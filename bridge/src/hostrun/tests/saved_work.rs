@@ -499,7 +499,16 @@ fn a_run_saved_once_then_pushed_and_squash_merged_comes_back_on_its_newest_work(
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(&wt)
-        .args(["commit", "-q", "-m", "loose, properly"])
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "loose, properly",
+        ])
         .env("GIT_COMMITTER_DATE", &later)
         .env("GIT_AUTHOR_DATE", &later)
         .output()

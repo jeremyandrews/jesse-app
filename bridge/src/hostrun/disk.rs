@@ -274,14 +274,31 @@ fn walk_build_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Whether anything but directories lies under `p` (no symlink followed): an empty tree frees
+/// nothing worth naming (only its directories' own blocks, 4 KB each on ext4 and 0 on APFS).
+fn holds_files(p: &Path) -> bool {
+    children(p)
+        .iter()
+        .any(|c| match std::fs::symlink_metadata(c) {
+            Ok(m) if m.is_dir() => holds_files(c),
+            Ok(_) => true,
+            Err(_) => false,
+        })
+}
+
 /// What goes when a run stops: every `target` and `target-*` directory directly under
-/// `run_dir`, its `tmp/`, and every cargo build folder [`cargo_build_dirs`] finds. A git
-/// checkout is never on the list.
+/// `run_dir` that holds any file, its `tmp/` (likewise), and every cargo build folder
+/// [`cargo_build_dirs`] finds. A git checkout is never on the list; an empty `target/` or `tmp/`
+/// (as a launch makes them) stays.
 pub fn stop_build_output(run_dir: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = Vec::new();
     for c in children(run_dir) {
         let n = name_of(&c);
-        if (is_target_name(&n) || n == RUN_TMP_DIR) && is_real_dir(&c) && !is_git_checkout(&c) {
+        if (is_target_name(&n) || n == RUN_TMP_DIR)
+            && is_real_dir(&c)
+            && !is_git_checkout(&c)
+            && holds_files(&c)
+        {
             v.push(c);
         }
     }

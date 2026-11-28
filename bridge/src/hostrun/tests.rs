@@ -1149,10 +1149,11 @@ async fn a_paused_run_keeps_its_worktree_past_keep_days_and_loses_only_artifacts
     // Merged or not, a paused run is not cleaned by the pull request rule.
     lock(&r.forge.states).insert(r.svc.get("GD5").unwrap().branch, PrState::Merged);
     r.svc.cleanup(now_ms());
-    // target/ went as the run stopped (0.230.2); the worktree stays.
-    assert!(!dir.join("target").exists() && dir.join("worktree").exists());
+    // An empty target/ frees nothing, so the stop leaves it (0.230.2).
+    assert!(dir.join("target").exists() && dir.join("worktree").exists());
     let day = 24 * 3_600_000;
     r.svc.cleanup(now_ms() + 8 * day);
+    assert!(!dir.join("target").exists(), "artifacts go after keep_days");
     assert!(dir.join("worktree").exists(), "the worktree stays");
     // After 30 days: one push first, then the worktree goes at the next cleanup.
     let fx = r.svc.cleanup(now_ms() + 31 * day);

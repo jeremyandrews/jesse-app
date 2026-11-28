@@ -524,3 +524,16 @@ async fn the_space_pass_sweeps_and_prunes_docker_before_it_removes_any_worktree(
     );
     assert_eq!(by[1][1], 5_500_001_500u64);
 }
+
+#[test]
+fn an_empty_target_or_tmp_is_not_build_output() {
+    // A launch makes both empty; on ext4 each still takes a block, so removing them would put a
+    // "Build output removed: 8.0 KB." line on every report.
+    let s = Scratch::new();
+    let dir = s.base.join("run");
+    std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+    std::fs::create_dir_all(dir.join("tmp")).unwrap();
+    assert!(disk::stop_build_output(&dir).is_empty());
+    std::fs::write(dir.join("tmp/a"), "x").unwrap();
+    assert_eq!(disk::stop_build_output(&dir), vec![dir.join("tmp")]);
+}

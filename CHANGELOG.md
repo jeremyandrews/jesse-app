@@ -14,6 +14,34 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.230.3] - 2026-11-28
+
+**A Codex model's health is its ChatGPT login, not whatever answers at its unused `base_url`
+(CXH1).**
+
+- **Root cause.** The health prober POSTed `/v1/messages` at every configured model's
+  `base_url`, including the Codex models on the ChatGPT login, whose turns never touch it
+  (`codex_provider_args` repoints a Codex turn only for `kind = "openai"`). The deployed
+  `codex-write` and `codex-sol` name `http://127.0.0.1:9100`, the local gateway, which sends an
+  unknown model id to its default upstream, the ds4 server on `:8899`. So a Codex model was
+  healthy exactly when ds4 was up. On 2026-11-28 ds4 was stopped at 11:09:48 UTC and its weights
+  deleted to free disk, on the reasonable belief that nothing used it. From the 11:12:19 UTC probe
+  on, the gateway answered 502 (`Connection refused` upstream), both Codex models read unhealthy,
+  and every review sent to `codex-write` was refused as `unhealthy right now` (DJ37, s-b83c,
+  B291c, s-b302c and the default reviewer of every later run). Codex itself was fine: the
+  credential is valid until 2026-12-05 and a hand-run `codex exec` on a copy of it answered.
+- **Fix.** `probe_targets` marks a `codex`-harness model of any kind but `openai` with the
+  canonical `CODEX_HOME`, and the probe checks that home's login (`codex_login_state`, the
+  check the quota reader already makes) instead of contacting the URL: healthy when it holds a
+  ChatGPT login, unhealthy as `not-logged-in` when it does not. An `openai`-kind Codex model,
+  whose turn does go to `base_url`, is still probed over HTTP.
+- **Guard.** The prober now logs every change of state, `health: model "<id>" is now UNHEALTHY
+  (<class>)` and `... is healthy again`, with the id and coarse class only. Before this a model
+  could sit unhealthy for hours with no log line saying so; the only trace was each refused turn.
+- **Regression test.** `health::tests::a_codex_login_model_is_probed_by_its_login_not_its_inert_url`:
+  a subscription Codex model pointing at a refused URL is unhealthy (`not-logged-in`) with no
+  login and healthy once one exists; an `openai` Codex model on the same URL still fails `connect`.
+
 ## [bridge 0.230.2] - 2026-11-28
 
 **Studio runs clean up their own build output, temp folders and Docker leftovers (DJ38).**

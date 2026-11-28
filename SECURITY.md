@@ -3061,7 +3061,8 @@ same trust a person gives Claude Code at a desk, and the reason the opt in below
 on only `hostrun::ENV_ALLOWLIST` (`HOME`, `PATH`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`,
 `LC_CTYPE`, `TMPDIR`, `SHELL`, `TERM`, `TZ`, `SSH_AUTH_SOCK`, `GH_CONFIG_DIR`,
 `GIT_CONFIG_GLOBAL`, `CARGO_HOME`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN`, `DEVELOPER_DIR`, `SDKROOT`,
-`__CF_USER_TEXT_ENCODING`) plus `JESSE_RUN_ID`, `JESSE_RUN_REPORT` and `CARGO_TARGET_DIR`, plus,
+`__CF_USER_TEXT_ENCODING`) plus `JESSE_RUN_ID`, `JESSE_RUN_REPORT`, `CARGO_TARGET_DIR` and a
+`TMPDIR` of its own (`<run dir>/target` and `<run dir>/tmp`, 0.230.2), plus,
 for a repository that has one, the variables of its **env file** (below). The allowlist alone
 fills the run's launchd `job.plist`. Every bridge secret is stripped: `JESSE_TOKEN`,
 the APNs key path and ids, the gateway's and every MCP server's credentials, the model and Codex
@@ -3200,7 +3201,12 @@ from whatever it has.
 
 **Cleanup deletes nothing outside `[hostrun] root`** except the Xcode DerivedData folders a run
 recorded as its own (folders directly under `~/Library/Developer/Xcode/DerivedData` whose
-`info.plist` names a workspace inside that run's worktree), and never a run directory: `run.json`,
+`info.plist` names a workspace inside that run's worktree), the orphaned cargo build folders the
+hourly sweep finds directly in `[hostrun] orphan_sweep_roots` (0.230.2: only the bridge user's
+own, idle for `orphan_sweep_min_age_hours`, holding no git checkout and open in no running
+agent), and what `docker container|volume|image|builder prune` reclaims once a day (never
+`system prune`, `-a` or `--all`, so never a named volume or a running container), and never a
+run directory: `run.json`,
 the logs and the reports stay. Build artifacts (`target/`, those DerivedData folders) go once the
 pull request is merged or closed or the branch (seen on origin before) is gone, or after
 `keep_days`; `<run dir>/extra/` (where a run clones any further repository it needs) goes with the

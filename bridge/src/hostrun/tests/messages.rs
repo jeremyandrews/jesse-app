@@ -372,7 +372,8 @@ fn the_agent_gets_the_mailbox_variable_and_a_settings_file_with_the_steer_hook()
         .collect();
     assert_eq!(mb.len(), 1);
     assert_eq!(mb[0].1, "/r/runs/GD5/mailbox");
-    // Nothing else of the environment moved: the run's own three, then the mailbox.
+    // Nothing else of the environment moved: the run's own three, its temp folder, then the
+    // mailbox.
     let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(
         names,
@@ -380,6 +381,7 @@ fn the_agent_gets_the_mailbox_variable_and_a_settings_file_with_the_steer_hook()
             "JESSE_RUN_ID",
             "JESSE_RUN_REPORT",
             "CARGO_TARGET_DIR",
+            "TMPDIR",
             mailbox::MAILBOX_ENV
         ]
     );

@@ -5229,10 +5229,13 @@ impl Config {
                 attribution_dir: state_dir
                     .as_deref()
                     .map(|d| crate::attribution::root(Path::new(d))),
-                ..crate::hostrun::HostRunSettings::from_toml(
+                // For this host: the orphan sweep's default roots include the bridge user's
+                // `$TMPDIR`, resolved once, here at startup.
+                ..crate::hostrun::HostRunSettings::for_host(
                     load_hostrun_table(&home),
                     &home,
                     &env_string("JESSE_CLAUDE_BIN").unwrap_or_else(|| "claude".to_string()),
+                    env_string("TMPDIR").map(PathBuf::from),
                 )
             },
             // 90m default; clamped to [1, HARD_TIMEOUT_CEILING].

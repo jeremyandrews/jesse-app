@@ -1046,6 +1046,9 @@ enabled = true
 # min_free_gb = 100
 # max_total_gb = 300
 # auto_resume_interrupted = true
+# orphan_sweep_roots = ["/private/tmp", "<$TMPDIR>"]   # [] turns the sweep off (0.230.2)
+# orphan_sweep_min_age_hours = 6
+# docker_prune = true
 # [hostrun.repos."owner/name"]
 # max_concurrent = 2
 # env_file = "~/.config/jesse/owner-name.env"
@@ -1092,6 +1095,45 @@ one of those removals now follows the same rules:
   restored from <ref>. The top commit is a snapshot of uncommitted work: review it and fold it
   into proper commits.` Only when none of those exists is the reply refused, naming every place
   it looked.
+
+**A run cleans up its own disk (0.230.2).** Each Studio run gets one build folder and one temp
+folder, both inside its run directory, and the bridge removes build output without a person:
+
+- **One build folder and one temp folder.** The agent runs with `CARGO_TARGET_DIR=<run
+  dir>/target` and `TMPDIR=<run dir>/tmp` (made before it starts), unless the draft's front matter
+  names its own (`CARGO_TARGET_DIR: /abs/path`, `TMPDIR: /abs/path`, recorded in `run.json` as
+  `agent_env`) or the repository's `env_file` sets them. Its prompt says: `Build into
+  $CARGO_TARGET_DIR and use $TMPDIR for scratch; do not create other target folders or write
+  build output to /tmp.`
+- **Build output goes when the run stops.** When a round ends `reported`, `failed`, `interrupted`
+  or `needs_you`, after its unsaved work is saved, the bridge removes every `target` and
+  `target-*` folder directly in the run directory, its `tmp/`, and every cargo build folder (a
+  folder whose `CACHEDIR.TAG` starts with cargo's `Signature: 8a477f597d28d172789f06886806bc55`)
+  up to four levels down. Inside a git worktree only its `target*` folders that git ignores go; a
+  worktree, a `.git` and any source are never touched, and no symlink is followed. A `paused` run
+  keeps its build output for the next round. The bytes freed are added to `run.json`
+  (`cleanup.build_freed_bytes`) and the report ends with `Build output removed: <size>.`
+- **One build folder while it runs.** At the hourly cleanup, a running run with more than one
+  cargo build folder loses every one but its `CARGO_TARGET_DIR` that nothing wrote to in the last
+  30 minutes.
+- **Orphans in the temp folders.** At the hourly cleanup the bridge looks at each folder directly
+  in `/private/tmp` and in its own user's `$TMPDIR` (`orphan_sweep_roots`). One goes only when all
+  hold: it is a folder of the bridge's user; it is, or directly holds, a cargo build folder;
+  nothing in it was written in the last 6 hours (`orphan_sweep_min_age_hours`); it is not a git
+  checkout and holds none two levels down; and no running run's agent has it open (`lsof` over
+  the agents' process groups; when that cannot be checked, it stays). Each removal is logged with
+  its size. `orphan_sweep_roots = []` turns the sweep off.
+- **Docker, once a day.** When `docker` is on `PATH` and `docker info` answers, the bridge runs
+  `docker container prune -f --filter until=24h`, `docker volume prune -f` (only on a Docker 23 or
+  later server, where it removes unused anonymous volumes and leaves named ones; skipped on an
+  older one), `docker image prune -f` (dangling images only) and `docker builder prune -f --filter
+  until=72h`, and logs each `Total reclaimed space:`. Never `docker system prune`, never `-a` or
+  `--all`, never a running container or a named volume. The time of the last prune is kept in
+  `<root>/docker-prune.json`. `docker_prune = false` turns it off.
+- **Under disk pressure.** When the space pass runs (free space under `min_free_gb` or the runs
+  over `max_total_gb`), it runs the orphan sweep and the Docker prune first, then build output,
+  worktrees and `extra/` as before. The `Disk low` and `Runs waiting for disk` pushes name what
+  each step freed, and `GET /jesse/runs` shows it under `disk.last_space_pass.freed_by`.
 
 **Which repository.** The draft's `devjob-repo`, else the caller's `repo`, else the strand's one
 `repos:` entry. A strand listing several repositories needs `repo`.

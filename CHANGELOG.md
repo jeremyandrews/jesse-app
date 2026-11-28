@@ -14,6 +14,52 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.230.2] - 2026-11-28
+
+**Studio runs clean up their own build output, temp folders and Docker leftovers (DJ38).**
+
+- **Root cause.** Runs had no assigned temp folder and nothing held them to their one build
+  folder, so agents scattered build output where no cleanup looked, and nothing pruned Docker. The
+  agent's `TMPDIR` was the bridge's own, its prompt never named `CARGO_TARGET_DIR`, and agents
+  made target folders of their own: on 2026-11-28 one run directory held seven (`target`, `target-a` to `target-f`, 630G),
+  and agents had left cargo build folders in `/private/tmp` (b156w 204G, bg14-p2-target 74G, b72s
+  36G, go335 20G) and in the user's `$TMPDIR` (b178c-main-target 45G). `space_pass_locked` acted
+  only below `min_free_gb` and only inside `jesse-runs/runs/`, so a finished run's build output
+  waited until the disk was nearly full and anything outside the run directory was never
+  reclaimed. Test suites' throwaway Postgres and Redis containers left about 350 anonymous volumes
+  (98G), 435G of unused build cache and 50G of unused images.
+- **Behavior change.**
+  - **One build folder and one temp folder per run.** The runner gives the agent
+    `CARGO_TARGET_DIR=<run dir>/target` and `TMPDIR=<run dir>/tmp` (made first), unless the
+    draft's front matter (`CARGO_TARGET_DIR:`, `TMPDIR:`, kept in `run.json` as `agent_env`) or
+    the repository's `env_file` sets them. The prompt's generated section gains `Build into
+    $CARGO_TARGET_DIR and use $TMPDIR for scratch; do not create other target folders or write
+    build output to /tmp.`
+  - **Build output goes when the run stops.** On `reported`, `failed`, `interrupted` and
+    `needs_you`, after the unsaved work is saved: every `target` and `target-*` directly in the
+    run directory, `tmp/`, and every cargo build folder (by its `CACHEDIR.TAG` signature) up to
+    four levels down. Inside a git worktree only its git-ignored `target*` folders; never a
+    worktree, a `.git` or a symlink's target. `paused` keeps it. `cleanup.build_freed_bytes`
+    records the bytes, and the report ends with `Build output removed: <size>.`
+  - **Live cap.** The hourly cleanup removes a running run's extra cargo build folders (all but
+    its `CARGO_TARGET_DIR`) that nothing wrote to in 30 minutes.
+  - **Orphan sweep.** The hourly cleanup removes a folder directly in `/private/tmp` or the bridge
+    user's `$TMPDIR` that is the bridge user's, is or directly holds a cargo build folder, was not
+    written in 6 hours, holds no git checkout, and no running agent has open (`lsof`; unknown
+    means kept). New `[hostrun]` keys `orphan_sweep_roots` (`[]` turns it off) and
+    `orphan_sweep_min_age_hours`.
+  - **Docker prune.** Once a day (`<root>/docker-prune.json`), with `docker info` answering:
+    `container prune -f --filter until=24h`, `volume prune -f` (Docker 23 or later only), `image
+    prune -f`, `builder prune -f --filter until=72h`, each `Total reclaimed space:` logged. Never
+    `system prune`, `-a` or `--all`. `docker_prune = false` turns it off.
+  - **Space pass.** Runs the orphan sweep and the Docker prune first, then build output,
+    worktrees and `extra/` as before. The `Disk low` and `Runs waiting for disk` pushes name what
+    each step freed; `last_space_pass` gains `freed_by`.
+- **Compatibility.** `agent_env`, `cleanup.build_freed_bytes` and `freed_by` are left out of the
+  JSON until set, so older records and the app's fixtures read the same. A service built without
+  the host's settings (every test) sweeps and prunes nothing unless its TOML says so. Cloud runs
+  and the dev-agent image are unchanged.
+
 ## [bridge 0.230.1] - 2026-11-28
 
 **A Studio run's unsaved work is saved before any removal, and continue resumes from it (DJ37).**

@@ -223,6 +223,27 @@ fn git_ignores(checkout: &Path, child: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Whether `git` in `checkout` tracks anything under `child` (a file force-added under an
+/// ignored folder, say): such a folder is part of the checkout, never build output.
+fn git_tracks_any(checkout: &Path, child: &Path) -> bool {
+    let Some(name) = child.file_name() else {
+        return true;
+    };
+    match Command::new("git")
+        .arg("-C")
+        .arg(checkout)
+        .args(["ls-files", "-z", "--"])
+        .arg(name)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(o) if o.status.success() => !o.stdout.is_empty(),
+        // Git could not say: treated as tracked, so the folder stays.
+        _ => true,
+    }
+}
+
 fn children(p: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(p)
         .map(|rd| rd.flatten().map(|e| e.path()).collect())
@@ -239,7 +260,7 @@ fn name_of(p: &Path) -> String {
 
 /// Every cargo build folder ([`is_cargo_build_dir`]) at most [`BUILD_DIR_MAX_DEPTH`] levels
 /// under `run_dir`, never inside a `.git` and never through a symlink. Inside a git checkout
-/// only its direct `target*` children count, and only those git ignores.
+/// only its direct `target*` children count, and only those git ignores and tracks nothing in.
 pub fn cargo_build_dirs(run_dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     walk_build_dirs(run_dir, 1, &mut out);
@@ -260,6 +281,7 @@ fn walk_build_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
                     && is_cargo_build_dir(&t)
                     && !is_git_checkout(&t)
                     && git_ignores(&c, &t)
+                    && !git_tracks_any(&c, &t)
                 {
                     out.push(t);
                 }
@@ -388,16 +410,15 @@ pub fn remove_all(paths: &[PathBuf]) -> u64 {
 
 // ---- THE LIVE CAP --------------------------------------------------------------------
 
-/// The cargo build folders of a running run that may go: when it holds more than one, every one
-/// but `own` (its `CARGO_TARGET_DIR`) with nothing written in the last [`LIVE_IDLE_MS`].
+/// The cargo build folders of a running run that may go: every one in its run directory but
+/// `own` (its `CARGO_TARGET_DIR`, wherever it is) with nothing written in the last
+/// [`LIVE_IDLE_MS`]. A run whose `CARGO_TARGET_DIR` is outside its run directory has no build
+/// folder of its own in it, so even a single idle one there is a spare.
 pub fn live_cap(run_dir: &Path, own: &Path, now: u64) -> Vec<PathBuf> {
-    let dirs = cargo_build_dirs(run_dir);
-    if dirs.len() <= 1 {
-        return Vec::new();
-    }
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let own = canon(own);
-    dirs.into_iter()
+    cargo_build_dirs(run_dir)
+        .into_iter()
         .filter(|d| canon(d) != own)
         .filter(|d| !touched_within(d, now, LIVE_IDLE_MS))
         .collect()
@@ -445,8 +466,11 @@ pub fn sweep_keeps(child: &Path, s: &Sweep) -> Option<&'static str> {
     }
 }
 
-/// The orphan sweep: every direct child of each root that [`sweep_keeps`] lets go is removed,
-/// and logged with its size. What was removed, with the bytes each freed.
+/// The orphan sweep: of every direct child of each root that [`sweep_keeps`] lets go, only the
+/// build output goes: the child itself when it is a cargo build folder, else its cargo build
+/// folders and nothing beside them (a scratch project's `src/` stays, and so does any git
+/// checkout at any depth, [`remove_sparing_git`]). A child left empty goes too. Each removal is
+/// logged with its size. What was removed (the child), with the bytes freed under it.
 pub fn orphan_sweep(s: &Sweep) -> Vec<(PathBuf, u64)> {
     let mut removed = Vec::new();
     for root in s.roots {
@@ -454,21 +478,31 @@ pub fn orphan_sweep(s: &Sweep) -> Vec<(PathBuf, u64)> {
             if sweep_keeps(&child, s).is_some() {
                 continue;
             }
-            let bytes = sys::tree_bytes(&child);
-            match sys::remove_tree(&child) {
-                Ok(()) => {
-                    eprintln!(
-                        "jesse-bridge: hostrun ORPHAN SWEEP removed {} ({})",
-                        child.display(),
-                        size(bytes)
-                    );
-                    removed.push((child, bytes));
-                }
-                Err(e) => eprintln!(
-                    "jesse-bridge: hostrun ORPHAN SWEEP could not remove {}: {e}",
-                    child.display()
-                ),
+            let targets: Vec<PathBuf> = if is_cargo_build_dir(&child) {
+                vec![child.clone()]
+            } else {
+                children(&child)
+                    .into_iter()
+                    .filter(|c| is_cargo_build_dir(c))
+                    .collect()
+            };
+            let bytes = remove_all(&targets);
+            if child.exists() && !holds_files(&child) && !holds_git(&child, 0) {
+                let _ = sys::remove_tree(&child);
             }
+            if bytes == 0 && child.exists() {
+                eprintln!(
+                    "jesse-bridge: hostrun ORPHAN SWEEP could not remove the build output in {}",
+                    child.display()
+                );
+                continue;
+            }
+            eprintln!(
+                "jesse-bridge: hostrun ORPHAN SWEEP removed the build output in {} ({})",
+                child.display(),
+                size(bytes)
+            );
+            removed.push((child, bytes));
         }
     }
     removed

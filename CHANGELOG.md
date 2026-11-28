@@ -14,6 +14,38 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.231.1] - 2026-11-29
+
+**Run cleanup never deletes a repository's default branch, a temp project's source or a
+force-added file, and continue restores the run's own newest work.**
+
+- **A local repository's `main` could be deleted.** The cleanup removes every git worktree in
+  a run's directory, including ones the agent made, and deletes each one's branch once its
+  commits are safe. A worktree the agent made on `main` was no exception: `main` is trivially
+  "merged into main", so `git branch -D main` ran, and a bare repository lets it, removing the
+  only copy of a local repository. `remove_worktree` now never deletes the default branch
+  (`main`, the bare clone's `HEAD`, or `origin/HEAD`).
+- **The orphan sweep removed whole folders, not build output.** A folder directly in a temp
+  root qualified when it merely *held* a cargo build folder, and the sweep then removed all of
+  it: a scratch project's `src/` with its `target/`, and any git checkout more than one level
+  down. It now removes only the cargo build folders (the folder itself, or those directly in
+  it), sparing git checkouts at any depth, and the folder only once it is left empty. A sweep
+  root inside `[hostrun] root` is refused.
+- **A force-added file under an ignored `target*` was build output.** Only the folder's name
+  was checked against `.gitignore`; a `target/` holding tracked files now stays.
+- **Continue could restore the wrong work.** A restore took the newest of all the run's saved
+  refs, so a sibling worktree's newer snapshot could come back on the run's own branch; work
+  saved from a sibling is no longer a candidate. A run saved in one round, then pushed and
+  squash merged in the next, came back on the old save: once a run has saved work, its own
+  worktree's `HEAD` is kept as a saved ref whenever nothing else needs saving. A commit only
+  another run's saved ref held counted as saved, so nothing was recorded for this run and a
+  restore could find nothing; only the run's own saved refs count now.
+- **The live cap kept a lone idle build folder** when the run's `CARGO_TARGET_DIR` was outside
+  its run directory; only the run's own is exempt now.
+- **`lsof` and a Docker prune ran under the service's lock** when the space pass ran (from the
+  pump when short of disk, or hourly), stalling every start, reply and cancel for as long as
+  they took. They run before the lock is taken now.
+
 ## [bridge 0.231.0] - 2026-11-28
 
 **A run whose default reviewer is down is reviewed by a fallback (Kimi) instead of going

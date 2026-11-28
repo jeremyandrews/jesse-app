@@ -379,6 +379,14 @@ Answer the question I asked, not the one you wish I had asked.
 # default_reviewers (optional): who reviews a run that names no reviewer and does not say "none".
 #   Default ["codex-write"]; [] turns the default review off. At most 3 registry ids.
 # review_timeout_minutes (optional): default 30, per reviewer answer.
+# orphan_sweep_roots (optional): default ["/private/tmp", the bridge user's $TMPDIR]. The hourly
+#   cleanup removes an orphaned cargo build folder directly in one of them (the bridge user's,
+#   idle for orphan_sweep_min_age_hours, holding no git checkout, open in no running run).
+#   [] turns the sweep off.
+# orphan_sweep_min_age_hours (optional): default 6.
+# docker_prune (optional): default true. Once a day: stopped containers older than 24h, unused
+#   anonymous volumes (Docker 23+), dangling images, build cache older than 72h. Never system
+#   prune, never -a or --all.
 #
 # [hostrun]
 # enabled = true

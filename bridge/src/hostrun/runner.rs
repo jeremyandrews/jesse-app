@@ -9,11 +9,13 @@
 //! The agent also gets `JESSE_RUN_MAILBOX`, and its settings file a `PostToolUse` hook that hands
 //! it Jeremy's messages after each tool call ([`super::mailbox`]).
 
+use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use super::disk::{CARGO_TARGET_DIR_ENV, RUN_TMP_DIR, TMPDIR_ENV};
 use super::{
     mailbox, now_ms, read_env_file, read_run, rfc, update_run, write_exit, ExitInfo, RunRecord,
     ENV_ALLOWLIST, PROMPT_MD, REPORT_MD, STREAM, TARGET_DIR, WORKTREE_DIR,
@@ -104,20 +106,65 @@ pub fn agent_env_with(
     from: impl Fn(&str) -> Option<String>,
     env_file: Vec<(String, String)>,
 ) -> Vec<(String, String)> {
+    agent_env_for(dir, run_id, from, env_file, &BTreeMap::new())
+}
+
+/// The run's one build folder and one temp folder: `<run dir>/target` and `<run dir>/tmp`, unless
+/// the run record (from the draft's front matter, `run_env`) or the repository's env file sets
+/// [`CARGO_TARGET_DIR_ENV`] or [`TMPDIR_ENV`]; the record wins over the file.
+pub fn build_dirs(
+    dir: &Path,
+    env_file: &[(String, String)],
+    run_env: &BTreeMap<String, String>,
+) -> [(String, String); 2] {
+    let pick = |k: &str, default: std::path::PathBuf| {
+        run_env
+            .get(k)
+            .cloned()
+            .or_else(|| {
+                env_file
+                    .iter()
+                    .rev()
+                    .find(|(n, _)| n == k)
+                    .map(|(_, v)| v.clone())
+            })
+            .unwrap_or_else(|| default.to_string_lossy().into_owned())
+    };
+    [
+        (
+            CARGO_TARGET_DIR_ENV.to_string(),
+            pick(CARGO_TARGET_DIR_ENV, dir.join(TARGET_DIR)),
+        ),
+        (
+            TMPDIR_ENV.to_string(),
+            pick(TMPDIR_ENV, dir.join(RUN_TMP_DIR)),
+        ),
+    ]
+}
+
+/// [`agent_env_with`], and the run record's own variables (`run_env`): the build and temp
+/// folders of [`build_dirs`] replace the runner's own `TMPDIR` and anything the env file set
+/// for them.
+pub fn agent_env_for(
+    dir: &Path,
+    run_id: &str,
+    from: impl Fn(&str) -> Option<String>,
+    env_file: Vec<(String, String)>,
+    run_env: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    let dirs = build_dirs(dir, &env_file, run_env);
     let mut env: Vec<(String, String)> = ENV_ALLOWLIST
         .iter()
         .filter_map(|k| from(k).map(|v| (k.to_string(), v)))
         .collect();
     env.extend(env_file);
+    env.retain(|(k, _)| k != CARGO_TARGET_DIR_ENV && k != TMPDIR_ENV);
     env.push(("JESSE_RUN_ID".into(), run_id.to_string()));
     env.push((
         "JESSE_RUN_REPORT".into(),
         dir.join(REPORT_MD).to_string_lossy().into_owned(),
     ));
-    env.push((
-        "CARGO_TARGET_DIR".into(),
-        dir.join(TARGET_DIR).to_string_lossy().into_owned(),
-    ));
+    env.extend(dirs);
     // Where the steer hook finds Jeremy's messages to the running run ([`mailbox`]).
     env.push((
         mailbox::MAILBOX_ENV.into(),
@@ -327,14 +374,24 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
         rec.claude,
         args.join(" ")
     );
+    // The run's one temp folder exists before the agent is pointed at it.
+    for (k, v) in build_dirs(dir, &file_env, &rec.agent_env) {
+        if k == TMPDIR_ENV {
+            std::fs::create_dir_all(&v).map_err(|e| format!("could not create {v}: {e}"))?;
+        }
+    }
+    let env = agent_env_for(
+        dir,
+        &rec.run_id,
+        |k| std::env::var(k).ok(),
+        file_env,
+        &rec.agent_env,
+    );
     let mut cmd = Command::new(&rec.claude);
     cmd.args(&args)
         .current_dir(&worktree)
         .env_clear()
-        .envs(with_attribution(
-            agent_env_with(dir, &rec.run_id, |k| std::env::var(k).ok(), file_env),
-            hooks.as_deref(),
-        ))
+        .envs(with_attribution(env, hooks.as_deref()))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

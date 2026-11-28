@@ -8,7 +8,7 @@
 //! entry whose draft says `devjob-repo` and `devjob-host: studio`. A person's start needs neither
 //! key: asking is the opt in ([`OptIn`]). All three go through [`HostRuns::create`]. The bridge gives
 //! the run its own git worktree of a shared bare clone, its own branch and its own
-//! `CARGO_TARGET_DIR`, then starts `jesse-runner` as **its own launchd job**
+//! `CARGO_TARGET_DIR` and `TMPDIR` (both inside its run directory, [`disk`]), then starts `jesse-runner` as **its own launchd job**
 //! (`<ns>.jesse-run.<run_id>`, `<ns>` the bridge's own label's namespace). The runner runs `claude -p` in the worktree and writes the
 //! stream, the exit and the agent's report into the run directory. A run outlives the bridge:
 //! a restart or a deploy of the bridge does not touch it.
@@ -38,8 +38,9 @@
 //!
 //! It writes nothing under `Strands/` or `Projects/drafts/`; its only vault writes are the Inbox
 //! reports, and strand bookkeeping is left to the two agent turns it sends. It deletes nothing
-//! outside `root` except the DerivedData folders a run recorded as its own, and never a run
-//! directory.
+//! outside `root` except the DerivedData folders a run recorded as its own, the orphaned cargo
+//! build folders the hourly sweep finds in the system temp folders, and what `docker` prunes of
+//! its own leftovers ([`disk`]), and never a run directory.
 //!
 //! **IT NEVER DELETES WORK THAT EXISTS ONLY ON THIS MACHINE.** Every removal of a run's worktrees
 //! (the hourly [`HostRuns::cleanup`], a paused run's after [`PAUSED_KEEP_DAYS`], the disk cap's
@@ -50,6 +51,7 @@
 //! whose worktree is gone restores it from that saved work ([`git::restore_worktree`]).
 
 pub mod cloud;
+pub mod disk;
 pub mod git;
 pub mod mailbox;
 pub mod review;
@@ -112,6 +114,8 @@ pub const WATCH_INTERVAL: Duration = Duration::from_secs(15);
 pub const CLEANUP_EVERY_MS: u64 = 60 * 60 * 1000;
 /// How often the reconcile runs (and once at start).
 pub const RECONCILE_EVERY_MS: u64 = 24 * 60 * 60 * 1000;
+/// Under disk pressure the space pass runs the orphan sweep at most this often.
+pub const SPACE_SWEEP_EVERY_MS: u64 = 10 * 60 * 1000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const GB: u64 = 1024 * 1024 * 1024;
 
@@ -184,8 +188,9 @@ pub const AUTO_ARCHIVE_AFTER_DAYS: u64 = 14;
 pub const ARCHIVED_AGED: &str = "finished over 14 days ago";
 
 /// The environment a run may see, by name. Everything else (every bridge secret, the APNs key,
-/// the gateway's credentials, the model tokens) is stripped. `JESSE_RUN_ID`, `JESSE_RUN_REPORT`
-/// and `CARGO_TARGET_DIR` are set by the runner itself.
+/// the gateway's credentials, the model tokens) is stripped. `JESSE_RUN_ID`, `JESSE_RUN_REPORT`,
+/// `CARGO_TARGET_DIR` and `TMPDIR` are set by the runner itself (`TMPDIR` here is the runner's
+/// own, which the run's `<run dir>/tmp` replaces: [`runner::build_dirs`]).
 pub const ENV_ALLOWLIST: [&str; 20] = [
     "HOME",
     "PATH",
@@ -258,6 +263,15 @@ pub struct HostRunToml {
     /// at most [`review::MAX_REVIEWERS`]. Default [`review::DEFAULT_REVIEWERS`]; `[]` turns the
     /// default off for the whole bridge.
     pub default_reviewers: Option<Vec<String>>,
+    /// The folders whose direct children the hourly orphan sweep looks at ([`disk::orphan_sweep`]).
+    /// Default `/private/tmp` and the bridge user's `$TMPDIR`; `[]` turns the sweep off.
+    pub orphan_sweep_roots: Option<Vec<PathBuf>>,
+    /// How long, in hours, an orphaned build folder must have gone unwritten before the sweep
+    /// removes it. Default [`disk::DEFAULT_SWEEP_MIN_AGE_HOURS`].
+    pub orphan_sweep_min_age_hours: Option<u64>,
+    /// The daily Docker prune of stopped containers, unused anonymous volumes, dangling images and
+    /// old build cache ([`disk::docker_prune`]). Default true.
+    pub docker_prune: Option<bool>,
 }
 
 /// Where the running [`HostRuns`] lives once `main` has built it.
@@ -314,6 +328,12 @@ pub struct HostRunSettings {
     /// `<state_dir>/attribution`: the bridge's git hooks and Claude Code settings, which every
     /// round's agent is pointed at ([`crate::attribution`]). `None` without a state dir.
     pub attribution_dir: Option<PathBuf>,
+    /// The orphan sweep's roots ([`HostRunToml::orphan_sweep_roots`]); empty: no sweep.
+    pub sweep_roots: Vec<PathBuf>,
+    /// The orphan sweep's age, in ms.
+    pub sweep_min_age_ms: u64,
+    /// Whether the daily Docker prune runs ([`HostRunToml::docker_prune`]).
+    pub docker_prune: bool,
 }
 
 impl Default for HostRunSettings {
@@ -341,8 +361,42 @@ fn default_runner() -> PathBuf {
 impl HostRunSettings {
     /// `claude_bin` is what the bridge runs for its own turns (`JESSE_CLAUDE_BIN`, else
     /// `claude`), the default for `[hostrun] claude`.
+    ///
+    /// Built this way (not for the host), the orphan sweep and the Docker prune are off unless
+    /// the TOML turns them on: a test's service never touches the real temp folders or Docker.
     pub fn from_toml(t: Option<HostRunToml>, home: &str, claude_bin: &str) -> HostRunSettings {
+        HostRunSettings::from_toml_on(t, home, claude_bin, None)
+    }
+
+    /// [`Self::from_toml`] for the bridge's own host: what the TOML leaves out, the orphan sweep
+    /// and the Docker prune take their defaults from (`/private/tmp` and `user_tmp`, the bridge
+    /// user's `$TMPDIR` as the bridge started with it; Docker on).
+    pub fn for_host(
+        t: Option<HostRunToml>,
+        home: &str,
+        claude_bin: &str,
+        user_tmp: Option<PathBuf>,
+    ) -> HostRunSettings {
+        HostRunSettings::from_toml_on(t, home, claude_bin, Some(user_tmp))
+    }
+
+    fn from_toml_on(
+        t: Option<HostRunToml>,
+        home: &str,
+        claude_bin: &str,
+        host: Option<Option<PathBuf>>,
+    ) -> HostRunSettings {
         let t = t.unwrap_or_default();
+        let sweep_roots = match (&t.orphan_sweep_roots, &host) {
+            (Some(v), _) => v.iter().map(|p| expand_home(p, home)).collect(),
+            (None, Some(user_tmp)) => disk::default_sweep_roots(user_tmp.clone()),
+            (None, None) => Vec::new(),
+        };
+        let docker_prune = t.docker_prune.unwrap_or(host.is_some());
+        let sweep_min_age_ms = t
+            .orphan_sweep_min_age_hours
+            .unwrap_or(disk::DEFAULT_SWEEP_MIN_AGE_HOURS)
+            .saturating_mul(60 * 60 * 1000);
         let root = match t.root {
             Some(p) => expand_home(&p, home),
             None => Path::new(home).join(DEFAULT_ROOT),
@@ -411,6 +465,9 @@ impl HostRunSettings {
             }),
             service: HostRunSlot::default(),
             attribution_dir: None,
+            sweep_roots,
+            sweep_min_age_ms,
+            docker_prune,
         }
     }
 
@@ -543,6 +600,22 @@ impl HostRunSettings {
         }
         if self.max_concurrent == 0 {
             out.push("[hostrun] max_concurrent must be at least 1".into());
+        }
+        // A root of the orphan sweep is a folder whose direct children it may remove: never a
+        // relative path, `/`, the home or the runs root itself.
+        for r in &self.sweep_roots {
+            if !r.is_absolute()
+                || r.parent().is_none()
+                || r == &self.home
+                || r == &self.root
+                || self.root.starts_with(r)
+            {
+                out.push(format!(
+                    "[hostrun] orphan_sweep_roots: {} may not be swept (an absolute temp folder, \
+                     not /, the home, or one holding root)",
+                    r.display()
+                ));
+            }
         }
         if self.max_per_repo == 0 {
             out.push("[hostrun] max_per_repo must be at least 1".into());
@@ -906,6 +979,11 @@ pub struct Cleanup {
     /// JSON until set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_ref: Option<String>,
+    /// The bytes of build output (`target*`, `tmp/`, cargo build folders) removed when the run's
+    /// rounds stopped, summed over every round ([`disk::stop_build_output`]). Left out of the
+    /// JSON until set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_freed_bytes: Option<u64>,
 }
 
 fn yes() -> bool {
@@ -1047,6 +1125,11 @@ pub struct RunRecord {
     /// restores from the newest when the worktree is gone. Absent until the first one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved_refs: Vec<git::SavedRef>,
+    /// The agent's own [`disk::CARGO_TARGET_DIR_ENV`] and [`disk::TMPDIR_ENV`], when the draft's
+    /// front matter names them: they replace the run's `<run dir>/target` and `<run dir>/tmp`
+    /// ([`runner::build_dirs`]). Absent when the draft names neither.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_env: BTreeMap<String, String>,
 }
 
 /// One message to a running run ([`RunRecord::messages`]).
@@ -1885,6 +1968,11 @@ head, then end the turn with a first line of AWAITING MERGE: followed by the pul
 https:// URL. Never poll for the merge yourself: the bridge watches it, and after the merge this \
 session is resumed with the merge commit SHA.";
 
+/// The line every Studio run is told about where it builds, exactly: the runner points
+/// `CARGO_TARGET_DIR` and `TMPDIR` into the run directory ([`runner::build_dirs`]).
+pub const BUILD_DIRS_SENTENCE: &str = "Build into $CARGO_TARGET_DIR and use $TMPDIR for scratch; \
+do not create other target folders or write build output to /tmp.";
+
 /// What a local repository's run is told in place of the push, pull request and fetch
 /// sentences, exactly.
 pub const LOCAL_REPO_SENTENCE: &str = "This repository exists only on the Mac Studio and has no \
@@ -1909,8 +1997,9 @@ pub fn generated_paragraph_local(run_id: &str) -> String {
 }
 
 /// The prompt a run is served: the section byte for byte, a blank line, then the generated
-/// section (where the run is, then the run's rules, then for a reviewed run
-/// [`review::REVIEWED_RUN_SENTENCE`] or [`review::REVIEWED_RUN_SENTENCE_LOCAL`]) and nothing else.
+/// section (where the run is, then the run's rules, then [`BUILD_DIRS_SENTENCE`], then for a
+/// reviewed run [`review::REVIEWED_RUN_SENTENCE`] or [`review::REVIEWED_RUN_SENTENCE_LOCAL`]) and
+/// nothing else.
 pub fn served_prompt(section: &str, place: &RunPlace) -> String {
     let mut s = section.to_string();
     if !s.ends_with('\n') {
@@ -1927,6 +2016,8 @@ pub fn served_prompt(section: &str, place: &RunPlace) -> String {
     } else {
         s.push_str(&generated_paragraph(place.run_id, place.pr_title_tag));
     }
+    s.push_str("\n\n");
+    s.push_str(BUILD_DIRS_SENTENCE);
     if place.reviewed {
         s.push_str("\n\n");
         s.push_str(if is_local_repo(place.repo) {
@@ -2881,6 +2972,56 @@ fn save_on_stop(root: &Path, dir: &Path, rec: &RunRecord) -> Vec<String> {
     lines
 }
 
+/// The statuses whose build output goes as the run stops ([`remove_stop_build_output`]).
+/// `paused` is not one: its next round reuses the build.
+pub fn drops_build_output(status: RunStatus) -> bool {
+    matches!(
+        status,
+        RunStatus::Reported | RunStatus::Failed | RunStatus::Interrupted | RunStatus::NeedsYou
+    )
+}
+
+/// When a Studio run stops, after [`save_on_stop`]: its build output goes
+/// ([`disk::stop_build_output`]: `target*` and `tmp/` in the run directory and every cargo build
+/// folder under it, never a git checkout nor anything in one but its ignored `target*`), and the
+/// bytes are added to `cleanup.build_freed_bytes`. The report line, `Build output removed:
+/// <size>.`, when anything went.
+pub fn remove_stop_build_output(dir: &Path, rec: &RunRecord, now: u64) -> Option<String> {
+    if rec.on_cloud() {
+        return None;
+    }
+    let paths = disk::stop_build_output(dir);
+    if paths.is_empty() {
+        return None;
+    }
+    let freed = disk::remove_all(&paths);
+    let names: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            p.strip_prefix(dir)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    eprintln!(
+        "jesse-bridge: hostrun {}: build output removed as the run stopped: {} ({})",
+        rec.run_id,
+        names.join(", "),
+        disk::size(freed)
+    );
+    if freed == 0 {
+        return None;
+    }
+    let at = rfc(now);
+    let _ = update_run(dir, |r| {
+        r.cleanup.build_freed_bytes = Some(r.cleanup.build_freed_bytes.unwrap_or(0) + freed);
+        r.cleanup.artifacts_removed = Some(at.clone());
+        r.cleanup.kept = false;
+    });
+    Some(format!("Build output removed: {}.", disk::size(freed)))
+}
+
 // ---- CLOSING A SETTLED RUN ----------------------------------------------------------------
 
 /// `superseded by <run_id>`.
@@ -3187,6 +3328,21 @@ pub struct SpacePass {
     pub freed_bytes: u64,
     pub total_bytes: u64,
     pub free_bytes: Option<u64>,
+    /// What each step freed, in the order they ran ([`FreedBy`]). Left out when the pass freed
+    /// nothing outside the runs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub freed_by: Vec<(String, u64)>,
+}
+
+/// The steps of a space pass, by name, and what each freed.
+pub type FreedBy = Vec<(String, u64)>;
+
+/// `orphan sweep 1.2 GB, Docker 3.0 GB, build output 0 B, ...`.
+pub fn freed_by_text(f: &[(String, u64)]) -> String {
+    f.iter()
+        .map(|(k, b)| format!("{k} {}", disk::size(*b)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Timings of the housekeeping passes and what they last measured. Not run state: a restart
@@ -3198,6 +3354,9 @@ struct Housekeeping {
     last_space_pass: Option<SpacePass>,
     last_total_bytes: Option<u64>,
     orphans: Vec<String>,
+    /// When the space pass last ran the orphan sweep, so a pump under pressure does not walk the
+    /// temp folders every few seconds.
+    last_sweep_ms: Option<u64>,
 }
 
 /// The `hostrun` service: the queue, the launcher and the watcher. One per process.
@@ -3230,6 +3389,9 @@ pub struct HostRuns {
     /// The run ids the cloud's Jobs carry, as its watcher last listed them
     /// ([`HostRuns::set_cloud_ids`]): a new run's id is none of them. Not run state.
     cloud_ids: Mutex<HashSet<String>>,
+    /// Who runs `docker` and `lsof` for the disk housekeeping ([`HostRuns::attach_commands`]);
+    /// the real commands until a test attaches its own.
+    commands: OnceLock<Arc<dyn disk::Commands>>,
 }
 
 /// How a cloud run's Job was stopped ([`CloudJobs::cancel`]).
@@ -3422,7 +3584,19 @@ impl HostRuns {
             merge_checks: Mutex::new(HashMap::new()),
             cloud_jobs: OnceLock::new(),
             cloud_ids: Mutex::new(HashSet::new()),
+            commands: OnceLock::new(),
         }
+    }
+
+    /// Who runs `docker` and `lsof` ([`disk::Commands`]). Once; a later call is ignored.
+    pub fn attach_commands(&self, c: Arc<dyn disk::Commands>) {
+        let _ = self.commands.set(c);
+    }
+
+    fn commands(&self) -> Arc<dyn disk::Commands> {
+        self.commands
+            .get_or_init(|| Arc::new(disk::RealCommands))
+            .clone()
     }
 
     /// The real service: launchd and `gh`.
@@ -3986,11 +4160,25 @@ impl HostRuns {
                     }
                     if push_disk {
                         let free = sys::free_bytes(&self.settings.root).unwrap_or(0);
-                        let held = lock(&self.house).last_total_bytes.unwrap_or(0);
+                        let (held, by) = {
+                            let h = lock(&self.house);
+                            (
+                                h.last_total_bytes.unwrap_or(0),
+                                h.last_space_pass
+                                    .as_ref()
+                                    .map(|p| p.freed_by.clone())
+                                    .unwrap_or_default(),
+                            )
+                        };
+                        let freed = if by.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; the space pass freed {}", freed_by_text(&by))
+                        };
                         effects.push(Effect::Push {
                             title: "Runs waiting for disk".into(),
                             body: format!(
-                                "{} is waiting: {} free, the runs hold {}",
+                                "{} is waiting: {} free, the runs hold {}{freed}",
                                 r.run_id,
                                 human_bytes(free),
                                 human_bytes(held)
@@ -4045,6 +4233,8 @@ impl HostRuns {
             }
             std::fs::create_dir_all(dir.join(TARGET_DIR))
                 .map_err(|e| format!("could not create target/: {e}"))?;
+            std::fs::create_dir_all(dir.join(disk::RUN_TMP_DIR))
+                .map_err(|e| format!("could not create tmp/: {e}"))?;
             if round.n == 1 && !dir.join(PROMPT_MD).exists() {
                 let section = std::fs::read_to_string(dir.join(SECTION_MD))
                     .map_err(|e| format!("could not read section.md: {e}"))?;
@@ -4089,7 +4279,12 @@ impl HostRuns {
         let started = rfc(now);
         let base_fields = base.clone();
         let label_for_record = self.settings.label(&rec.run_id);
+        let draft_env = self.draft_agent_env(rec);
         let _ = update_run(dir, |r| {
+            // The draft's own build and temp folders, unless the record already names them.
+            for (k, v) in &draft_env {
+                r.agent_env.entry(k.clone()).or_insert_with(|| v.clone());
+            }
             r.status = RunStatus::Running;
             r.waiting_for = None;
             r.disk_pushed = false;
@@ -4185,6 +4380,34 @@ impl HostRuns {
                 let _ = update_run(dir, |r| r.error = Some(e.clone()));
             }
         }
+    }
+
+    /// The [`disk::CARGO_TARGET_DIR_ENV`] and [`disk::TMPDIR_ENV`] the run's draft names in its
+    /// front matter, each an absolute path; nothing for a run with no draft or a draft that names
+    /// neither.
+    fn draft_agent_env(&self, rec: &RunRecord) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let Some(src) = rec
+            .prompt_path
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(self.notes_root.join(p)).ok())
+        else {
+            return out;
+        };
+        for k in [disk::CARGO_TARGET_DIR_ENV, disk::TMPDIR_ENV] {
+            if let Some(v) = fm(&src, k).map(|v| unquote(strip_comment(&v))) {
+                if Path::new(&v).is_absolute() {
+                    out.insert(k.to_string(), v);
+                } else if !v.is_empty() {
+                    eprintln!(
+                        "jesse-bridge: hostrun {}: the draft's {k} {v:?} is not an absolute path; \
+                         ignored",
+                        rec.run_id
+                    );
+                }
+            }
+        }
+        out
     }
 
     /// A new round on a finished run: the same worktree and session, the reply on stdin. A
@@ -6555,6 +6778,7 @@ impl HostRuns {
                     r.run_id
                 );
                 save_on_stop(&self.settings.root, &dir, &r);
+                remove_stop_build_output(&dir, &r, now);
                 // One automatic round, unless this run already had one since its last
                 // completed round: a second interruption waits for a person.
                 let resumed = self.settings.auto_resume_interrupted && !r.restart_resumed && {
@@ -6669,12 +6893,23 @@ impl HostRuns {
         let report = with_undelivered(report, &rec);
         // NOTHING LOST: what the round left that exists only on this machine is saved off it now,
         // whatever the round came to. A failed save is reported, never a reason to stop.
-        let saved_lines = {
+        let mut saved_lines = {
             let (root, d, r) = (self.settings.root.clone(), dir.clone(), rec.clone());
             tokio::task::spawn_blocking(move || save_on_stop(&root, &d, &r))
                 .await
                 .unwrap_or_else(|e| vec![format!("The run's work could not be saved: {e}.")])
         };
+        // Then its build output goes, once the work is saved: a stopped run rebuilds if it is
+        // continued. A paused run keeps it.
+        if drops_build_output(status) {
+            let (d, r) = (dir.clone(), rec.clone());
+            let line =
+                tokio::task::spawn_blocking(move || remove_stop_build_output(&d, &r, now_ms()))
+                    .await
+                    .ok()
+                    .flatten();
+            saved_lines.extend(line);
+        }
         // The answering round's note moves to `Inbox/archive/` as its report is written, and
         // the report links it where it now is.
         let notes_now = self.archive_answered_notes(&rec, &answering);
@@ -7170,13 +7405,128 @@ impl HostRuns {
         }
     }
 
+    /// The `CARGO_TARGET_DIR` the run's agent builds into ([`runner::build_dirs`]).
+    fn run_target_dir(&self, dir: &Path, rec: &RunRecord) -> PathBuf {
+        let file = rec
+            .env_file
+            .as_deref()
+            .and_then(|p| read_env_file(Path::new(p)).ok())
+            .unwrap_or_default();
+        let [(_, target), _] = runner::build_dirs(dir, &file, &rec.agent_env);
+        PathBuf::from(target)
+    }
+
+    /// The live cap of one running Studio run ([`disk::live_cap`]): with more than one cargo build
+    /// folder in its run directory, each but its `CARGO_TARGET_DIR` that nothing wrote to in the
+    /// last 30 minutes goes. The bytes freed.
+    fn live_cap(&self, dir: &Path, rec: &RunRecord, now: u64) -> u64 {
+        if rec.status != RunStatus::Running || rec.on_cloud() {
+            return 0;
+        }
+        let own = self.run_target_dir(dir, rec);
+        let extra = disk::live_cap(dir, &own, now);
+        if extra.is_empty() {
+            return 0;
+        }
+        let freed = disk::remove_all(&extra);
+        let names: Vec<String> = extra
+            .iter()
+            .map(|p| {
+                p.strip_prefix(dir)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        eprintln!(
+            "jesse-bridge: hostrun {}: LIVE CAP removed idle build folders {} ({}); kept {}",
+            rec.run_id,
+            names.join(", "),
+            disk::size(freed),
+            own.display()
+        );
+        freed
+    }
+
+    /// The orphan sweep of the system temp folders ([`disk::orphan_sweep`]) with the settings'
+    /// roots and age, the bridge's uid, and `lsof` over every running Studio run's agent. The
+    /// bytes freed.
+    fn sweep_orphans(&self, now: u64) -> u64 {
+        if self.settings.sweep_roots.is_empty() {
+            return 0;
+        }
+        lock(&self.house).last_sweep_ms = Some(now);
+        let pgids: Vec<i32> = self
+            .runs()
+            .iter()
+            .filter(|(_, r)| r.status == RunStatus::Running && !r.on_cloud())
+            .filter_map(|(_, r)| r.pgid)
+            .collect();
+        // A running run whose agent has not recorded its group yet cannot be checked.
+        let unknown = self
+            .runs()
+            .iter()
+            .any(|(_, r)| r.status == RunStatus::Running && !r.on_cloud() && r.pgid.is_none());
+        let cmd = self.commands();
+        let open: std::cell::OnceCell<Option<Vec<PathBuf>>> = std::cell::OnceCell::new();
+        let in_use = |p: &Path| -> Option<bool> {
+            if unknown {
+                return None;
+            }
+            let open = open
+                .get_or_init(|| disk::open_paths(&*cmd, &pgids))
+                .as_ref()?;
+            let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            Some(
+                open.iter()
+                    .any(|o| o.starts_with(p) || o.starts_with(&real)),
+            )
+        };
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let removed = disk::orphan_sweep(&disk::Sweep {
+            roots: &self.settings.sweep_roots,
+            uid,
+            now,
+            min_age_ms: self.settings.sweep_min_age_ms,
+            in_use: &in_use,
+        });
+        removed.iter().map(|(_, b)| *b).sum()
+    }
+
+    /// The Docker prune ([`disk::docker_prune`]) when it is on and its last run is at least
+    /// `every` ms old ([`disk::DOCKER_STAMP`]). The bytes Docker reported reclaimed.
+    fn docker_step(&self, now: u64, every: u64) -> u64 {
+        if !self.settings.docker_prune {
+            return 0;
+        }
+        if disk::docker_stamp(&self.settings.root).is_some_and(|t| now.saturating_sub(t) < every) {
+            return 0;
+        }
+        let r = disk::docker_prune(&*self.commands());
+        if r.skipped.is_none() {
+            disk::write_docker_stamp(&self.settings.root, now);
+            eprintln!(
+                "jesse-bridge: hostrun DOCKER PRUNE reclaimed {} in all",
+                disk::size(r.reclaimed())
+            );
+        }
+        r.reclaimed()
+    }
+
     /// The hourly cleanup. Build output goes early, worktrees later, `extra/` only `keep_days`
-    /// after the run finished (a day after a warning push), run directories never.
+    /// after the run finished (a day after a warning push), run directories never. A running
+    /// run's idle extra build folders go ([`HostRuns::live_cap`]), then the orphan sweep of the
+    /// system temp folders and, once a day, the Docker prune run, then the space pass.
     pub fn cleanup(&self, now: u64) -> Vec<Effect> {
         let mut effects = Vec::new();
         lock(&self.house).last_cleanup_ms = Some(now);
         let _gate = lock(&self.gate);
         for (dir, rec) in self.runs() {
+            if rec.status == RunStatus::Running {
+                self.live_cap(&dir, &rec, now);
+                continue;
+            }
             if !rec.status.is_finished() {
                 continue;
             }
@@ -7253,6 +7603,8 @@ impl HostRuns {
             }
         }
         drop(_gate);
+        self.sweep_orphans(now);
+        self.docker_step(now, disk::DOCKER_EVERY_MS);
         effects.extend(self.space_pass(now));
         effects
     }
@@ -7278,7 +7630,23 @@ impl HostRuns {
                 || free().is_some_and(|f| f < self.settings.min_free_bytes)
         };
         let mut freed = 0u64;
+        let mut freed_by: FreedBy = Vec::new();
         if over(total) {
+            // Outside the runs first: orphaned build folders in the temp folders, and Docker's
+            // leftovers, before any worktree. The sweep at most every few minutes and Docker at
+            // most hourly, so a pump under pressure does not walk them every pass.
+            let sweep_due = lock(&self.house)
+                .last_sweep_ms
+                .is_none_or(|t| now.saturating_sub(t) >= SPACE_SWEEP_EVERY_MS);
+            let swept = if sweep_due {
+                self.sweep_orphans(now)
+            } else {
+                0
+            };
+            let docker = self.docker_step(now, CLEANUP_EVERY_MS);
+            freed += swept + docker;
+            freed_by.push(("orphan sweep".into(), swept));
+            freed_by.push(("Docker".into(), docker));
             let mut finished: Vec<(PathBuf, RunRecord)> = self
                 .runs()
                 .into_iter()
@@ -7289,6 +7657,7 @@ impl HostRuns {
                 let fb = b.1.finished_at.as_deref().unwrap_or("");
                 fa.cmp(fb).then(a.1.run_id.cmp(&b.1.run_id))
             });
+            let mut build = 0u64;
             for (dir, rec) in &finished {
                 if !over(total) {
                     break;
@@ -7297,11 +7666,14 @@ impl HostRuns {
                     let f = self.remove_build_output(dir, rec, now);
                     total = total.saturating_sub(f);
                     freed += f;
+                    build += f;
                 }
             }
+            freed_by.push(("build output".into(), build));
             // A disk-full event is when runs stop mid work: a worktree whose work cannot be
             // saved is kept, and the pass goes on to the next.
             let mut unsaved: Vec<(String, usize)> = Vec::new();
+            let mut trees = 0u64;
             for (dir, rec) in &finished {
                 if !over(total) {
                     break;
@@ -7310,13 +7682,16 @@ impl HostRuns {
                     let (f, kept) = self.remove_worktrees(dir, rec, now);
                     total = total.saturating_sub(f);
                     freed += f;
+                    trees += f;
                     if !kept.is_empty() {
                         unsaved.push((rec.run_id.clone(), kept.len()));
                     }
                 }
             }
+            freed_by.push(("worktrees".into(), trees));
             // extra/ last, and only where the cleanup itself would remove it now.
             let mut kept: Vec<String> = Vec::new();
+            let mut extras = 0u64;
             for (dir, rec) in &finished {
                 if !over(total) {
                     break;
@@ -7329,10 +7704,12 @@ impl HostRuns {
                         let f = self.remove_extra(dir, rec, now);
                         total = total.saturating_sub(f);
                         freed += f;
+                        extras += f;
                     }
                     Err(why) => kept.push(format!("{} ({why})", rec.run_id)),
                 }
             }
+            freed_by.push(("extra/".into(), extras));
             if over(total) && !kept.is_empty() {
                 eprintln!(
                     "jesse-bridge: hostrun SPACE PASS still over the limit; kept extra/ of {}: \
@@ -7342,16 +7719,18 @@ impl HostRuns {
                 );
             }
             eprintln!(
-                "jesse-bridge: hostrun SPACE PASS freed {} (runs now hold {})",
+                "jesse-bridge: hostrun SPACE PASS freed {} ({}; runs now hold {})",
                 human_bytes(freed),
+                freed_by_text(&freed_by),
                 human_bytes(total)
             );
             if !unsaved.is_empty() && free().is_some_and(|f| f < self.settings.min_free_bytes) {
                 let n: usize = unsaved.iter().map(|(_, k)| k).sum();
                 let ids: Vec<&str> = unsaved.iter().map(|(id, _)| id.as_str()).collect();
                 let body = format!(
-                    "Disk low: {n} run worktrees hold unsaved work and were kept: {}",
-                    ids.join(", ")
+                    "Disk low: {n} run worktrees hold unsaved work and were kept: {}. Freed: {}.",
+                    ids.join(", "),
+                    freed_by_text(&freed_by)
                 );
                 eprintln!("jesse-bridge: hostrun SPACE PASS {body}");
                 effects.push(Effect::Push {
@@ -7369,6 +7748,7 @@ impl HostRuns {
                 freed_bytes: freed,
                 total_bytes: total,
                 free_bytes: free(),
+                freed_by,
             });
         }
         effects

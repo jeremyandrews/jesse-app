@@ -139,13 +139,24 @@ async fn the_space_pass_keeps_a_worktree_it_cannot_save_and_removes_a_pushed_one
     let fx = t.svc.space_pass(now_ms());
     assert!(du.join(WORKTREE_DIR).join("loose.txt").is_file(), "kept");
     assert!(!dp.join(WORKTREE_DIR).exists(), "the pushed one goes");
-    assert_eq!(
-        fx,
-        vec![Effect::Push {
-            title: "Disk low".into(),
-            body: "Disk low: 1 run worktrees hold unsaved work and were kept: s-unsaved".into(),
-            run_id: "s-unsaved".into(),
-        }]
+    assert_eq!(fx.len(), 1);
+    let Effect::Push {
+        title,
+        body,
+        run_id,
+    } = &fx[0];
+    assert_eq!((title.as_str(), run_id.as_str()), ("Disk low", "s-unsaved"));
+    // What each step freed follows (0.230.2).
+    assert!(
+        body.starts_with(
+            "Disk low: 1 run worktrees hold unsaved work and were kept: s-unsaved. Freed: \
+             orphan sweep 0 B, Docker 0 B, build output "
+        ),
+        "{body}"
+    );
+    assert!(
+        body.contains(", worktrees ") && body.ends_with(", extra/ 0 B."),
+        "{body}"
     );
 }
 

@@ -8,7 +8,8 @@ use crate::hostrun::review::*;
 
 // ---- FIXTURES ------------------------------------------------------------------------------
 
-/// A reviewer the tests script: `codex-write` and `glm` are known and healthy, `sick` is known
+/// A reviewer the tests script: `codex-write`, `glm` and `kimi` are known and healthy (unless
+/// put in `down`, which a test may change between the start and the review), `sick` is known
 /// and unhealthy, anything else unknown. Each `review` takes the next scripted answer and
 /// records the call; with `write` set it also writes into its worktree, as a reviewer whose
 /// posture failed would.
@@ -22,6 +23,7 @@ pub(super) struct FakeReviewer {
     pub(super) write: Mutex<bool>,
     pub(super) by_id: Mutex<HashMap<String, Vec<Result<String, String>>>>,
     pub(super) barrier: Option<Arc<tokio::sync::Barrier>>,
+    pub(super) down: Mutex<std::collections::HashSet<String>>,
 }
 
 impl FakeReviewer {
@@ -53,9 +55,13 @@ impl FakeReviewer {
 
 impl Reviewer for FakeReviewer {
     fn check(&self, id: &str) -> Result<ReviewerInfo, String> {
+        if lock(&self.down).contains(id) {
+            return Err(format!("reviewer {id:?} is unhealthy right now"));
+        }
         let label = match id {
             "codex-write" => "Codex",
             "glm" => "GLM 5",
+            "kimi" => "Kimi K3.1 Pro",
             "sick" => return Err(format!("reviewer {id:?} is unhealthy right now")),
             _ => return Err(format!("reviewer {id:?} is not a model this bridge knows")),
         };

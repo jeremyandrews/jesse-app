@@ -1337,11 +1337,32 @@ to, and the session that did the work judges what that model said.
   line) or `devjob-reviewer: none`. A reviewer named explicitly is checked before anything is
   created: a model the registry does not know, one not configured, one marked unhealthy, or one
   whose harness cannot give it a read only posture is refused, naming why. **A default reviewer
-  that cannot review does not refuse the run**: the run goes on unreviewed, as an ordinary run
-  (even when other default reviewers could have reviewed), and its finished report's first line
-  is `UNREVIEWED: default reviewer <id> unavailable: <reason>` (each such one, joined with
-  `; `). The run records `reviewers`,
-  `reviewers_source` (`explicit`, `default` or `none`) and any `reviewers_skipped`.
+  that cannot review does not refuse the run**: it is replaced by a fallback (below), and with
+  no fallback that can review the run goes on unreviewed, as an ordinary run (even when other
+  default reviewers could have reviewed), and its finished report's first line is `UNREVIEWED:
+  default reviewer <id> unavailable: <reason>` (each such one, joined with `; `; each fallback
+  tried follows its reason as `; fallback <id> unavailable: <why>`). The run records
+  `reviewers`, `reviewers_source` (`explicit`, `default`, `fallback` or `none`), any
+  `reviewers_skipped` and any `substituted`.
+- **A fallback for a down default (0.231.0).** `[hostrun] fallback_reviewers` is a list of
+  registry ids, defaulting in code to `["kimi"]` (`fallback_reviewers = []` means no fallback,
+  the behaviour before 0.231.0). A reviewer that came from `default_reviewers` and is unknown or
+  unhealthy, when the run is created or when its review is about to run, is replaced by the
+  first fallback that can review and is not already on the run: each down default its own,
+  never a duplicate, never more than 3. A reviewer the start or the draft named is never
+  replaced (refused at the start if down, failed at review time, as before), and `none` is still
+  no review. The run's `reviewers_source` becomes `fallback`, `reviewers` (and `reviewer` /
+  `reviewer_label`, still plain strings) name the ids actually used, and `substituted` lists
+  `{ from, to, reason }` for each; the hand off tells the session, and the final report's first
+  line is `REVIEWED BY FALLBACK: <to> (default <from> unavailable: <reason>)` (each one, joined
+  with `; `; after `PARTLY REVIEWED:` when that applies). A fallback that is then down or fails
+  names the default it stood in for. Selection only: a fallback runs at the same read only
+  posture as any reviewer, in the same one cycle with one answering round, and the leak check
+  looks for its id and label. `kimi` is the default fallback because a Codex outage does not
+  reach it: it reviews through the Claude Code harness against Fireworks' `/v1/messages`, with
+  its own key (`JESSE_MODEL_KIMI_AUTH_TOKEN`) and its own health probe, and shares no harness,
+  credential, route or probe with `codex-write`. Cloud runs resolve the same way; the cluster
+  is still never reviewed.
 - **The cluster** has no review path: a cluster `devjob_start` never gets the default (no
   refusal, no review), `reviewer: "none"` changes nothing there, and a reviewer by name (and
   `review_focus`) is refused as before.
@@ -1371,10 +1392,13 @@ to, and the session that did the work judges what that model said.
   saying the check could not run and why, and the report's first line is `UNREVIEWED: <reason>`
   (the bridge writes that line from its own record, replacing one the session wrote). The same
   holds for `PARTLY REVIEWED:`, and a `REVIEW LEAK:` line goes right after it, never above it.
-- **After the fact.** `devjob_review { run_id, reviewer, focus?, auto_reply? }` or `POST
+- **After the fact.** `devjob_review { run_id, reviewer?, focus?, auto_reply? }` or `POST
   /jesse/runs/:id/review` (paired device token) reviews a finished Studio run's commits;
   `reviewer` is one id or a list of up to three (`reviewers` on the tool), which run as one cycle
-  with one hand off. Refused
+  with one hand off. With no reviewer named (since 0.231.0) `default_reviewers` apply, each down
+  one replaced by its fallback exactly as at a start, so re-reviewing an unreviewed run while
+  Codex is down gets Kimi; with no default, or a down default and no fallback, it is refused
+  naming why. Refused
   with the reason for a run that is not a Studio run, one queued or running, one with no commits
   beyond its base, an unknown or unhealthy reviewer, and while another review of that run is
   running or waiting. `auto_reply` (default true) hands off at once; false writes the note,

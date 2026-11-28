@@ -14,6 +14,38 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.231.0] - 2026-11-28
+
+**A run whose default reviewer is down is reviewed by a fallback (Kimi) instead of going
+unreviewed (XR9).**
+
+- **Why.** Since 0.214.0 every Studio and cloud run that names no reviewer is reviewed by
+  `[hostrun] default_reviewers` (`codex-write`). A default that was unknown or unhealthy left the
+  run unreviewed (`UNREVIEWED: default reviewer codex-write unavailable: …`), and from about
+  11:00 UTC on 2026-11-28 every run shipped that way while Codex read unhealthy.
+- **`[hostrun] fallback_reviewers`**, a list of registry ids, defaults in code to `["kimi"]`, so
+  it works after a deploy with no config edit; `[]` means no fallback (the old behaviour). A
+  reviewer that came from `default_reviewers` and is unknown or unhealthy, when the run is
+  created or when its review is about to run, is replaced by the first fallback that can review
+  and is not already on the run: each down default its own, never a duplicate, at most 3. A
+  reviewer named by the start, the draft (`devjob-reviewer:`) or the request is never replaced,
+  and `none` is still no review. With no fallback that can review, `UNREVIEWED:` names every
+  reviewer tried and why.
+- **What the run says.** `reviewers_source` gains `fallback`; `reviewers`, `reviewer` and
+  `reviewer_label` (still plain strings) name the ids actually used; a new `substituted` array
+  holds `{ from, to, reason }` (served only when non-empty, so every earlier fixture is
+  unchanged). The hand off tells the session, and the final report's first line is
+  `REVIEWED BY FALLBACK: kimi (default codex-write unavailable: <reason>)`. One cycle and one
+  answering round as ever; the leak check looks for the fallback's id and label.
+- **Cloud runs** resolve the same way; the cluster is still never reviewed.
+- **`devjob_review` with no reviewer** (and `POST /jesse/runs/:id/review` with none) now uses the
+  same resolution instead of being refused, so re-reviewing an unreviewed run while Codex is
+  down gets Kimi.
+- **Kimi shares nothing with Codex.** `kimi` reviews through the Claude Code harness against
+  Fireworks' `/v1/messages`, with its own key and its own health probe; a test pins that it
+  passes the reviewer check with `codex-write` marked unhealthy.
+- App wire fixture `studio-run-fallback-served.json`, decoded by the app's tests.
+
 ## [bridge 0.230.3] - 2026-11-28
 
 **A Codex model's health is its ChatGPT login, not whatever answers at its unused `base_url`

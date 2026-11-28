@@ -3908,7 +3908,7 @@ pub fn tool_descriptors_with_studio() -> Vec<Value> {
             props.insert(
                 "reviewer".into(),
                 json!({ "type": "string",
-                        "description": "host studio: who reviews the run read only before it finishes: a model id exactly as the model picker names it, or \"none\" for no review (several: reviewers). Absent: the draft's devjob-reviewer:, else the bridge's default reviewers. A named one that is unknown or unhealthy is refused" }),
+                        "description": "host studio: who reviews the run read only before it finishes: a model id exactly as the model picker names it, or \"none\" for no review (several: reviewers). Absent: the draft's devjob-reviewer:, else the bridge's default reviewers, where one that is unknown or unhealthy is replaced by the first healthy fallback reviewer (Kimi by default) and the report's first line says REVIEWED BY FALLBACK. A named one that is unknown or unhealthy is refused, never replaced" }),
             );
             props.insert(
                 "reviewers".into(),
@@ -3986,16 +3986,18 @@ pub fn tool_descriptors_with_studio() -> Vec<Value> {
             they review at once, each writes its own note, and their findings are handed off \
             together. With auto_reply (the default) the findings then go to the run's own \
             session as its next round, one round however many reviewed, which checks each one, \
-            fixes only what holds and reports a verdict table. Refused for a run that is \
+            fixes only what holds and reports a verdict table. With no reviewer named, the \
+            bridge's default reviewers review, each one that is unknown or unhealthy replaced by \
+            the first healthy fallback reviewer (Kimi by default). Refused for a run that is \
             queued, running, paused or already being reviewed, one with no commits beyond its \
-            base, and a model that is unknown or unhealthy.",
+            base, and a named model that is unknown or unhealthy.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "required": ["run_id"],
             "properties": {
                 "run_id": { "type": "string" },
-                "reviewer": { "type": "string", "description": "a model id, exactly as the model picker names it (several: reviewers)" },
+                "reviewer": { "type": "string", "description": "a model id, exactly as the model picker names it (several: reviewers). Absent: the default reviewers, with their fallback" },
                 "reviewers": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 3,
                                "description": "up to three model ids, no repeats, reviewed at once and handed off together; pass reviewer or reviewers, not both" },
                 "focus": { "type": "string", "description": "what to look at most closely, at most 4 KiB" },
@@ -4605,9 +4607,8 @@ impl crate::gateway::InProcessServer for DevJobs {
                         args.reviewers,
                     ) {
                         Ok(Some(w)) => w,
-                        Ok(None) => {
-                            return Ok(error_result("reviewer is missing: name a model id"))
-                        }
+                        // Nothing named: the bridge's default reviewers, with their fallbacks.
+                        Ok(None) => crate::hostrun::review::ReviewerArg::One(String::new()),
                         Err(e) => return Ok(error_result(&e)),
                     };
                     match svc

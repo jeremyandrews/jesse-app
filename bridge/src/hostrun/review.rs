@@ -531,6 +531,8 @@ pub fn resolve_defaults<T: Clone>(
         substituted: Vec::new(),
         skipped: Vec::new(),
     };
+    // Each down default in order, so a run left unreviewed names every one of them.
+    let mut down: Vec<Skipped> = Vec::new();
     for slot in slots {
         match slot {
             Ok(info) => out.infos.push(info),
@@ -538,23 +540,51 @@ pub fn resolve_defaults<T: Clone>(
                 Ok(info) => {
                     let to = id_of(&info).to_string();
                     taken.push(to.clone());
+                    down.push(Skipped {
+                        reviewer: from.clone(),
+                        reason: format!(
+                            "{}; fallback {to} could stand in, but not every down default had \
+                             a fallback",
+                            one_line(&reason)
+                        ),
+                    });
                     out.substituted.push(Substitution { from, to, reason });
                     out.infos.push(info);
                 }
-                Err(tried) => out.skipped.push(Skipped {
-                    reviewer: from,
-                    reason: if tried.is_empty() {
-                        reason
-                    } else {
-                        with_fallbacks_tried(&reason, &tried)
-                    },
-                }),
+                Err(tried) => {
+                    // A fallback taken by another down default stands in for it, not for this
+                    // run's review: say which.
+                    let tried: Vec<(String, String)> = tried
+                        .into_iter()
+                        .map(
+                            |(id, why)| match out.substituted.iter().find(|x| x.to == id) {
+                                Some(x) => {
+                                    (id, format!("it already stands in for default {}", x.from))
+                                }
+                                None => (id, why),
+                            },
+                        )
+                        .collect();
+                    let skipped = Skipped {
+                        reviewer: from,
+                        reason: if tried.is_empty() {
+                            reason
+                        } else {
+                            with_fallbacks_tried(&reason, &tried)
+                        },
+                    };
+                    down.push(skipped.clone());
+                    out.skipped.push(skipped);
+                }
             },
         }
     }
+    // A default with no fallback leaves the run unreviewed: every down default is then named,
+    // the ones whose fallback could have stood in included.
     if !out.skipped.is_empty() {
         out.infos.clear();
         out.substituted.clear();
+        out.skipped = down;
     }
     out
 }
@@ -1076,13 +1106,18 @@ pub fn leak_terms(review: &Review) -> Vec<String> {
     leak_terms_all(std::slice::from_ref(review))
 }
 
-/// [`leak_terms`] of every review of a cycle: each reviewer's id and label, each finding id as
+/// [`leak_terms`] of every review of a cycle: each reviewer's id and label (and the default a
+/// fallback stood in for), each finding id as
 /// the reviewer gave it and as the hand off showed it (`F1` and `A.F1`), and [`LEAK_WORDS`].
 pub fn leak_terms_all(reviews: &[Review]) -> Vec<String> {
     let mut v = Vec::new();
     for r in reviews {
         v.push(r.reviewer.clone());
         v.push(r.reviewer_label.clone());
+        // The hand off names the default a fallback stood in for.
+        if let Some(sub) = &r.fallback_for {
+            v.push(sub.from.clone());
+        }
     }
     for r in reviews {
         for f in &r.findings {

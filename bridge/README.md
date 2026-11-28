@@ -1341,7 +1341,9 @@ to, and the session that did the work judges what that model said.
   no fallback that can review the run goes on unreviewed, as an ordinary run (even when other
   default reviewers could have reviewed), and its finished report's first line is `UNREVIEWED:
   default reviewer <id> unavailable: <reason>` (each such one, joined with `; `; each fallback
-  tried follows its reason as `; fallback <id> unavailable: <why>`). The run records
+  tried follows its reason as `; fallback <id> unavailable: <why>`; when one default has a
+  fallback and another has none, both are named, the first as `; fallback <id> could stand in, but
+  not every down default had a fallback`). The run records
   `reviewers`, `reviewers_source` (`explicit`, `default`, `fallback` or `none`), any
   `reviewers_skipped` and any `substituted`.
 - **A fallback for a down default (0.231.0).** `[hostrun] fallback_reviewers` is a list of

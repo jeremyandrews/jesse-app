@@ -30,7 +30,8 @@ unreviewed (XR9).**
   and is not already on the run: each down default its own, never a duplicate, at most 3. A
   reviewer named by the start, the draft (`devjob-reviewer:`) or the request is never replaced,
   and `none` is still no review. With no fallback that can review, `UNREVIEWED:` names every
-  reviewer tried and why.
+  down default and every fallback tried, and why. The leak check also looks for the id of the
+  default a fallback stood in for, since the hand off names it.
 - **What the run says.** `reviewers_source` gains `fallback`; `reviewers`, `reviewer` and
   `reviewer_label` (still plain strings) name the ids actually used; a new `substituted` array
   holds `{ from, to, reason }` (served only when non-empty, so every earlier fixture is

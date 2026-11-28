@@ -123,9 +123,29 @@ fn each_down_default_gets_its_own_fallback_never_a_duplicate_and_at_most_three()
             .collect::<Vec<_>>(),
         ["kimi", "glm"]
     );
-    // Two down and one fallback: the second has none, so the run is unreviewed.
+    // Two down and one fallback: the second has none, so the run is unreviewed, and both down
+    // defaults are named, each with what became of the one fallback.
     let d = resolve(&["a", "b"], &["kimi"], &["kimi"]);
     assert!(d.infos.is_empty() && d.substituted.is_empty());
+    assert_eq!(
+        d.skipped,
+        [
+            Skipped {
+                reviewer: "a".into(),
+                reason: "reviewer \"a\" is unhealthy right now; fallback kimi could stand in, \
+                         but not every down default had a fallback"
+                    .into()
+            },
+            Skipped {
+                reviewer: "b".into(),
+                reason: "reviewer \"b\" is unhealthy right now; fallback kimi unavailable: it \
+                         already stands in for default a"
+                    .into()
+            }
+        ]
+    );
+    // A fallback that is a healthy default already reviews the run, and says so.
+    let d = resolve(&["kimi", "b"], &["kimi"], &["kimi"]);
     assert_eq!(
         d.skipped,
         [Skipped {
@@ -536,12 +556,14 @@ async fn the_leak_check_looks_for_the_fallback_by_id_and_label() {
     let terms = leak_terms_all(&r.svc.get("GD5").unwrap().reviews);
     assert!(terms.contains(&"kimi".to_string()));
     assert!(terms.contains(&"Kimi K3.1 Pro".to_string()));
+    // The default it stood in for is named in the hand off, so it is looked for too.
+    assert!(terms.contains(&"codex-write".to_string()));
     let head = commit(
         &r,
         "GD5",
         "src/calc.rs",
         "b\n",
-        "Fix the bound Kimi K3.1 Pro found",
+        "Fix the bound Kimi K3.1 Pro found in place of codex-write",
     );
     finish_round(&r, "GD5", 0, Some("Done.\n"), "");
     settle(&r).await;
@@ -553,7 +575,7 @@ async fn the_leak_check_looks_for_the_fallback_by_id_and_label() {
     assert_eq!(
         lines.next().unwrap(),
         format!(
-            "{REVIEW_LEAK_PREFIX} commit {} message: kimi, Kimi K3.1 Pro",
+            "{REVIEW_LEAK_PREFIX} commit {} message: kimi, Kimi K3.1 Pro, codex-write",
             &head[..7]
         )
     );

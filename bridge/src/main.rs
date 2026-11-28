@@ -779,7 +779,7 @@ async fn main() {
     // models that are reachable right now. A no-op for an opus-only deploy (no targets), so
     // the health path is entirely absent there. Never blocks a turn (detached tasks); a
     // probe failure only demotes that model to unhealthy, never disturbs the bridge.
-    start_health_prober(state.health.clone(), &state.cfg.model_registry);
+    start_health_prober(state.health.clone(), &state.cfg);
     // THE VAULT WRITE LOCK'S BROKER. Children's `PreToolUse` / `PostToolUse` hooks connect to
     // this socket to take and release per-file locks; the bridge holds them, and releases
     // every lock a turn holds when that turn's task ends (see `TurnLockRelease`).

@@ -355,6 +355,18 @@ pub struct ProbeTarget {
     pub auth_token: String,
     pub model: String,
     pub health: HealthConfig,
+    /// `Some(canonical CODEX_HOME)` for a Codex model on the ChatGPT login: its health is that
+    /// login, checked by [`codex_login_outcome`], and `base_url` is never contacted. `None` for
+    /// every model whose turn really goes to `base_url`.
+    ///
+    /// The deployed `codex-write` / `codex-sol` entries are `kind = "hosted"` with
+    /// `base_url = http://127.0.0.1:9100`, the local gateway, a URL their turns never use
+    /// ([`codex_provider_args`] repoints a Codex turn only for [`ModelKind::OpenAi`]). The
+    /// gateway routes an unknown model id to its default upstream, the local ds4 server, so
+    /// for four months a Codex model's green light meant "ds4 is up". On 2026-11-28 ds4 was
+    /// stopped at 11:09:48 UTC to free disk, and from the 11:12:19 probe on every Codex review
+    /// was refused as unhealthy while Codex itself answered normally.
+    pub codex_login: Option<PathBuf>,
 }
 
 /// The outcome of one probe attempt. Content-free — never a token or response body.
@@ -430,6 +442,23 @@ pub async fn probe_and_record(
         outcome = probe.probe(&patient).await;
     }
     let prev = store.get(&target.id);
+    // Say so when a model changes state. Before this the prober wrote the store and nothing
+    // else, so a model could go unhealthy and stay there for hours with not one log line
+    // saying why: the only trace was each refused turn. Content-free: the id and the coarse
+    // class, never a URL, token or body.
+    let was_healthy = prev.as_ref().is_none_or(|s| s.healthy);
+    if was_healthy && !outcome.ok {
+        eprintln!(
+            "jesse-bridge: health: model {:?} is now UNHEALTHY ({})",
+            target.id,
+            outcome.error_class.as_deref().unwrap_or("unknown")
+        );
+    } else if !was_healthy && outcome.ok {
+        eprintln!(
+            "jesse-bridge: health: model {:?} is healthy again",
+            target.id
+        );
+    }
     let ever_passed =
         prev.as_ref().is_some_and(|s| s.ever_passed) || (outcome.ok && !outcome.tolerated_4xx);
     let tolerated_4xx_streak = if outcome.tolerated_4xx {
@@ -462,7 +491,10 @@ pub async fn probe_and_record(
 /// The configured non-ambient models the prober watches. An ambient or unconfigured entry
 /// (no resolved backend) is skipped, so an opus-only deploy yields an empty list and the
 /// prober starts nothing.
-pub fn probe_targets(registry: &ModelRegistry) -> Vec<ProbeTarget> {
+///
+/// A Codex model on the ChatGPT login (harness `codex`, any kind but [`ModelKind::OpenAi`]) is
+/// probed through its login at `codex_home`, not over HTTP: see [`ProbeTarget::codex_login`].
+pub fn probe_targets(registry: &ModelRegistry, codex_home: &Path) -> Vec<ProbeTarget> {
     registry
         .models
         .iter()
@@ -477,9 +509,27 @@ pub fn probe_targets(registry: &ModelRegistry) -> Vec<ProbeTarget> {
                 auth_token,
                 model,
                 health: m.health.clone(),
+                codex_login: (m.harness == CODEX_ID && !matches!(m.kind, ModelKind::OpenAi))
+                    .then(|| codex_home.to_path_buf()),
             })
         })
         .collect()
+}
+
+/// The health of a Codex model on the ChatGPT login: whether the canonical home holds that
+/// login ([`codex_login_state`], the same check the quota reader makes). A missing file, an
+/// unreadable one or an API-key account is `not-logged-in`, which is exactly the state that
+/// fails every Codex turn and is fixed only by `codex login`. Reads the file's mode and
+/// nothing else; never copies or logs a token.
+pub fn codex_login_outcome(home: &Path) -> ProbeOutcome {
+    let started = Instant::now();
+    let ok = codex_login_state(home).is_ok();
+    ProbeOutcome {
+        ok,
+        latency_ms: started.elapsed().as_millis() as u64,
+        error_class: (!ok).then(|| "not-logged-in".to_string()),
+        tolerated_4xx: false,
+    }
 }
 
 /// Current unix-millis wall clock (0 on a clock error — the prober never fails on it).
@@ -505,8 +555,8 @@ pub fn join_url(base: &str, path: &str) -> String {
 /// deploy (no targets → nothing spawned), so the health path is entirely absent there.
 /// Called once from `main` after `AppState` is built; tests never call this (they drive
 /// [`probe_and_record`] with a mock probe instead).
-pub fn start_health_prober(health: Arc<HealthStore>, registry: &ModelRegistry) {
-    let targets = probe_targets(registry);
+pub fn start_health_prober(health: Arc<HealthStore>, cfg: &Config) {
+    let targets = probe_targets(&cfg.model_registry, &codex_canonical_home(cfg));
     if targets.is_empty() {
         return;
     }
@@ -605,6 +655,10 @@ impl Default for ReqwestProbe {
 
 impl HealthProbe for ReqwestProbe {
     fn probe(&self, target: &ProbeTarget) -> Pin<Box<dyn Future<Output = ProbeOutcome> + Send>> {
+        if let Some(home) = &target.codex_login {
+            let outcome = codex_login_outcome(home);
+            return Box::pin(async move { outcome });
+        }
         let client = self.client.clone();
         let url = join_url(&target.base_url, &target.health.path);
         let token = target.auth_token.clone();
@@ -696,6 +750,7 @@ mod tests {
             auth_token: "secret-token".to_string(),
             model: "m".to_string(),
             health: HealthConfig::default(),
+            codex_login: None,
         }
     }
 
@@ -879,7 +934,10 @@ mod tests {
         let opus = registry.get("opus").unwrap();
         let h = model_health(opus, &store);
         assert!(h.configured && h.healthy && h.available());
-        assert!(probe_targets(&registry).is_empty(), "opus is never probed");
+        assert!(
+            probe_targets(&registry, Path::new("/nonexistent-codex-home")).is_empty(),
+            "opus is never probed"
+        );
     }
 
     /// A SUBSCRIPTION entry shares the ambient login, so it is healthy exactly when it names a
@@ -911,7 +969,7 @@ mod tests {
         let h = model_health(registry.get("fable").unwrap(), &store);
         assert!(h.configured && h.healthy && h.available());
         assert!(
-            probe_targets(&registry).is_empty(),
+            probe_targets(&registry, Path::new("/nonexistent-codex-home")).is_empty(),
             "a login has no endpoint to probe"
         );
     }
@@ -1008,7 +1066,7 @@ mod tests {
         let h = model_health(&unarmed, &store);
         assert!(!h.configured && !h.healthy && !h.available());
         assert!(
-            probe_targets(&registry).is_empty(),
+            probe_targets(&registry, Path::new("/nonexistent-codex-home")).is_empty(),
             "an unconfigured model is not probed"
         );
     }
@@ -1196,5 +1254,74 @@ mod tests {
         let s = store.get("qwen-local").expect("status recorded");
         assert!(s.healthy && s.ever_passed);
         assert_eq!((s.tolerated_4xx_streak, s.last_error_class), (0, None));
+    }
+
+    /// A Codex model on the deployed subscription posture (`kind = "hosted"`, harness `codex`,
+    /// `base_url` the local gateway). The probe URL is unreachable on purpose: on 2026-11-28 the
+    /// gateway's ds4 upstream was stopped and this exact shape went unhealthy while Codex worked.
+    fn codex_subscription(id: &str, kind: ModelKind) -> RegistryModel {
+        let mut m = ModelRegistry::opus_only().default_model().clone();
+        m.id = id.into();
+        m.kind = kind;
+        m.wire = Wire::default_for_kind(kind);
+        m.harness = CODEX_ID.to_string();
+        // Port 9 (discard) on loopback: connection refused, as the dead gateway upstream was.
+        m.backend = Some((
+            "http://127.0.0.1:9".into(),
+            "unused".into(),
+            "gpt-6.2-astra".into(),
+        ));
+        m.configured = true;
+        m
+    }
+
+    /// Regression, 2026-11-28: every `codex-write` review was refused as "unhealthy right now"
+    /// for 11 hours because the probe POSTed `/v1/messages` at a `base_url` no Codex turn uses.
+    /// A Codex model on the ChatGPT login is healthy exactly when that login is there.
+    #[tokio::test]
+    async fn a_codex_login_model_is_probed_by_its_login_not_its_inert_url() {
+        let home = std::env::temp_dir().join(format!("jesse-health-codex-{}", random_hex()));
+        std::fs::create_dir_all(&home).unwrap();
+        let registry = ModelRegistry {
+            models: vec![
+                codex_subscription("codex-write", ModelKind::Hosted),
+                codex_subscription("codex-kimi", ModelKind::OpenAi),
+            ],
+        };
+        let targets = probe_targets(&registry, &home);
+        let write = targets.iter().find(|t| t.id == "codex-write").unwrap();
+        let kimi = targets.iter().find(|t| t.id == "codex-kimi").unwrap();
+        assert_eq!(write.codex_login.as_deref(), Some(home.as_path()));
+        assert_eq!(
+            kimi.codex_login, None,
+            "a provider model's turn does go to base_url"
+        );
+
+        let probe = ReqwestProbe::new();
+        let store = HealthStore::seeded(&registry);
+
+        // No login: unhealthy, and the class says what to do about it.
+        probe_and_record(write, &probe, &store, 1).await;
+        let s = store.get("codex-write").unwrap();
+        assert!(!s.healthy);
+        assert_eq!(s.last_error_class.as_deref(), Some("not-logged-in"));
+
+        // Logged in: healthy, although nothing answers at base_url.
+        std::fs::write(
+            home.join("auth.json"),
+            json!({"auth_mode": "chatgpt", "tokens": {"id_token": "x"}}).to_string(),
+        )
+        .unwrap();
+        probe_and_record(write, &probe, &store, 2).await;
+        let s = store.get("codex-write").unwrap();
+        assert!(s.healthy && s.ever_passed, "{s:?}");
+        assert!(model_health(registry.get("codex-write").unwrap(), &store).available());
+
+        // The provider model still goes over HTTP, so the refused URL demotes it.
+        probe_and_record(kimi, &probe, &store, 3).await;
+        let s = store.get("codex-kimi").unwrap();
+        assert!(!s.healthy);
+        assert_eq!(s.last_error_class.as_deref(), Some("connect"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -82,7 +82,7 @@ fn job_of(
 
 /// What the Job does on kc1, here: a commit on `branch` pushed to the local origin `o/n`, and,
 /// with `pull`, the pull request's head ref as GitHub keeps it. Returns the commit.
-fn push_work(
+pub(super) fn push_work(
     s: &Scratch,
     branch: &str,
     file: &str,
@@ -133,7 +133,7 @@ fn push_work(
     sh(&c, &["rev-parse", "HEAD"]).trim().to_string()
 }
 
-fn ended(job: &str, status: RunStatus, report: &str) -> CloudEnd {
+pub(super) fn ended(job: &str, status: RunStatus, report: &str) -> CloudEnd {
     CloudEnd {
         job: job.into(),
         status,

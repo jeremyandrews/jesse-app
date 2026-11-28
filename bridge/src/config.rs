@@ -8524,6 +8524,89 @@ mod tests {
         }
     }
 
+    /// THE FALLBACK REVIEWER SHARES NOTHING WITH CODEX. `kimi` is
+    /// `[hostrun] fallback_reviewers`' default because a Codex outage cannot reach it: it runs
+    /// on the Claude Code harness, not Codex; its turn and its probe go to Fireworks with its own
+    /// key, not to the local gateway or the ChatGPT login; and its health is its own entry in the
+    /// store. So with `codex-write` marked unhealthy, as it was all of 2026-11-28, `kimi` still
+    /// passes the reviewer check.
+    #[test]
+    fn kimi_reviews_on_its_own_path_and_stays_healthy_when_codex_is_down() {
+        use crate::health::{probe_targets, HealthStatus, HealthStore};
+        let _g = ENV_LOCK.lock_ok();
+        let vars = [
+            "JESSE_CONFIG",
+            "JESSE_MODEL_KIMI_AUTH_TOKEN",
+            "JESSE_MODEL_KIMI_BASE_URL",
+            "JESSE_MODEL_KIMI_MODEL",
+            "JESSE_MODEL_KIMI_READ_ONLY",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for k in vars {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("JESSE_CONFIG", "/nonexistent/jesse.local.toml");
+        std::env::set_var("JESSE_MODEL_KIMI_AUTH_TOKEN", "fw-kimi");
+        let mut registry = ModelRegistry::from_env("");
+        // `codex-write` exactly as the live config declares it.
+        let mut codex = ModelRegistry::opus_only().default_model().clone();
+        codex.id = "codex-write".into();
+        codex.label = "Codex".into();
+        codex.kind = ModelKind::Hosted;
+        codex.harness = CODEX_ID.to_string();
+        codex.backend = Some((
+            "http://127.0.0.1:9100".into(),
+            "gateway".into(),
+            "gpt-6.2-astra".into(),
+        ));
+        codex.configured = true;
+        registry.models.push(codex);
+
+        let kimi = registry.get("kimi").unwrap();
+        assert_eq!(kimi.harness, CLAUDE_CODE_ID, "not the Codex harness");
+        let targets = probe_targets(&registry, Path::new("/codex-home"));
+        let k = targets.iter().find(|t| t.id == "kimi").unwrap();
+        let c = targets.iter().find(|t| t.id == "codex-write").unwrap();
+        assert_eq!(k.base_url, FIREWORKS_ANTHROPIC_BASE_URL);
+        assert_eq!(k.codex_login, None, "its health is not the ChatGPT login");
+        assert!(c.codex_login.is_some());
+        assert_ne!(k.base_url, c.base_url, "no shared route");
+        assert_ne!(k.auth_token, c.auth_token, "no shared credential");
+
+        let mut cfg = test_config();
+        cfg.model_registry = registry;
+        let health = HealthStore::seeded(&cfg.model_registry);
+        health.set(
+            "codex-write",
+            HealthStatus {
+                healthy: false,
+                checked_at_ms: 1,
+                latency_ms: Some(3),
+                last_error_class: Some("not-logged-in".into()),
+                tolerated_4xx_streak: 0,
+                ever_passed: false,
+            },
+        );
+        assert_eq!(
+            crate::hostrun::check_reviewer(&cfg, &health, "codex-write").unwrap_err(),
+            "reviewer \"codex-write\" is unhealthy right now"
+        );
+        let (info, cap) = crate::hostrun::check_reviewer(&cfg, &health, "kimi").unwrap();
+        assert_eq!(
+            (info.id.as_str(), info.label.as_str(), info.harness.as_str()),
+            ("kimi", "Kimi K3.1 Pro", CLAUDE_CODE_ID)
+        );
+        assert_eq!(cap, Capability::Read, "read only, as every reviewer");
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
     /// An exact id BEATS an alias, so a stale alias can never shadow a real entry and
     /// silently send a turn to another backend.
     #[test]

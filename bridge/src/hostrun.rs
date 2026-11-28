@@ -263,6 +263,10 @@ pub struct HostRunToml {
     /// at most [`review::MAX_REVIEWERS`]. Default [`review::DEFAULT_REVIEWERS`]; `[]` turns the
     /// default off for the whole bridge.
     pub default_reviewers: Option<Vec<String>>,
+    /// Who stands in for a default reviewer that is unknown or unhealthy: registry ids, tried in
+    /// order. Default [`review::DEFAULT_FALLBACK_REVIEWERS`]; `[]` means no fallback, and a
+    /// default that is down leaves the run unreviewed.
+    pub fallback_reviewers: Option<Vec<String>>,
     /// The folders whose direct children the hourly orphan sweep looks at ([`disk::orphan_sweep`]).
     /// Default `/private/tmp` and the bridge user's `$TMPDIR`; `[]` turns the sweep off.
     pub orphan_sweep_roots: Option<Vec<PathBuf>>,
@@ -324,6 +328,8 @@ pub struct HostRunSettings {
     pub review_timeout_minutes: u64,
     /// Who reviews a run that names no reviewer ([`HostRunToml::default_reviewers`]).
     pub default_reviewers: Vec<String>,
+    /// Who stands in for a down default ([`HostRunToml::fallback_reviewers`]).
+    pub fallback_reviewers: Vec<String>,
     pub service: HostRunSlot,
     /// `<state_dir>/attribution`: the bridge's git hooks and Claude Code settings, which every
     /// round's agent is pointed at ([`crate::attribution`]). `None` without a state dir.
@@ -459,6 +465,12 @@ impl HostRunSettings {
                 .unwrap_or(review::DEFAULT_REVIEW_TIMEOUT_MINUTES),
             default_reviewers: t.default_reviewers.unwrap_or_else(|| {
                 review::DEFAULT_REVIEWERS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            }),
+            fallback_reviewers: t.fallback_reviewers.unwrap_or_else(|| {
+                review::DEFAULT_FALLBACK_REVIEWERS
                     .iter()
                     .map(|s| s.to_string())
                     .collect()
@@ -661,6 +673,16 @@ impl HostRunSettings {
                         .into(),
                 ),
                 Err(e) => out.push(format!("[hostrun] default_reviewers: {e}")),
+            }
+        }
+        if !self.fallback_reviewers.is_empty() {
+            let arg = review::ReviewerArg::Many(self.fallback_reviewers.clone());
+            match review::choose(Some(&arg)) {
+                Ok(review::ReviewerChoice::Ids(_)) => {}
+                Ok(_) => out.push(
+                    "[hostrun] fallback_reviewers: write [] for no fallback, not \"none\"".into(),
+                ),
+                Err(e) => out.push(format!("[hostrun] fallback_reviewers: {e}")),
             }
         }
         let lcr = &self.local_checkout_root;
@@ -1081,13 +1103,19 @@ pub struct RunRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reviewer_labels: Vec<String>,
     /// Where the reviewers came from: [`review::SOURCE_EXPLICIT`] (the start or the draft),
-    /// [`review::SOURCE_DEFAULT`] or [`review::SOURCE_NONE`]. Absent before 0.213.0.
+    /// [`review::SOURCE_DEFAULT`], [`review::SOURCE_FALLBACK`] (the defaults applied and a
+    /// fallback replaced at least one) or [`review::SOURCE_NONE`]. Absent before 0.213.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewers_source: Option<String>,
     /// Default reviewers that could not review when the run was started, and why: the run went
     /// on without them, and its final report's first line says so.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reviewers_skipped: Vec<review::Skipped>,
+    /// Default reviewers that were down, at the start, at review time or for a `devjob_review`
+    /// that named none, and the fallback that reviewed in each one's place. `reviewers` holds
+    /// the ids actually used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub substituted: Vec<review::Substitution>,
     /// What the start asked the reviewer to look at most closely.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_focus: Option<String>,
@@ -1409,8 +1437,10 @@ impl RunRecord {
         let ids = self.reviewer_ids();
         let first = self.reviews.len() as u32 + 1;
         let many = ids.len() > 1;
+        let by_default = self.reviewers_by_default();
         for (i, id) in ids.iter().enumerate() {
             let label = self.reviewer_label_of(i);
+            let fallback_for = self.substituted.iter().rfind(|x| &x.to == id).cloned();
             self.reviews.push(Review {
                 n: first + i as u32,
                 reviewer: id.clone(),
@@ -1422,6 +1452,8 @@ impl RunRecord {
                 requested_at: now.to_string(),
                 cycle: many.then_some(first),
                 tag: many.then(|| review::tag_for(i)),
+                by_default,
+                fallback_for: if by_default { fallback_for } else { None },
                 ..Review::default()
             });
         }
@@ -1474,6 +1506,33 @@ impl RunRecord {
                 self.reviewer_label.clone().unwrap_or_default()
             }
             None => String::new(),
+        }
+    }
+
+    /// Whether the run's own reviewers came from `default_reviewers` (a fallback among them).
+    pub fn reviewers_by_default(&self) -> bool {
+        matches!(
+            self.source_of_reviewers(),
+            review::SOURCE_DEFAULT | review::SOURCE_FALLBACK
+        )
+    }
+
+    /// `reviewer`, `reviewer_label`, `reviewers` and `reviewer_labels` with `from` replaced by
+    /// `to`, and the substitution recorded ([`RunRecord::substituted`]).
+    fn substitute_reviewer(&mut self, sub: &review::Substitution, label: &str) {
+        let mut ids = self.reviewer_ids();
+        let mut labels: Vec<String> = (0..ids.len()).map(|i| self.reviewer_label_of(i)).collect();
+        if let Some(i) = ids.iter().position(|x| x == &sub.from) {
+            ids[i] = sub.to.clone();
+            labels[i] = label.to_string();
+        }
+        self.reviewer = ids.first().cloned();
+        self.reviewer_label = (!labels.is_empty()).then(|| labels.join(" + "));
+        self.reviewers = ids;
+        self.reviewer_labels = labels;
+        self.substituted.push(sub.clone());
+        if self.source_of_reviewers() == review::SOURCE_DEFAULT {
+            self.reviewers_source = Some(review::SOURCE_FALLBACK.into());
         }
     }
 
@@ -3213,8 +3272,14 @@ struct Picked {
     infos: Vec<ReviewerInfo>,
     /// Default reviewers that cannot review now.
     skipped: Vec<review::Skipped>,
+    /// Down defaults and the fallback that took each one's place.
+    substituted: Vec<review::Substitution>,
     source: &'static str,
 }
+
+/// What review-time substitution decided for one review ([`HostRuns::substitute_down_defaults`]):
+/// the fallback and its label, or why none could stand in.
+type SubstituteOutcome = Result<(review::Substitution, String), String>;
 
 /// The base, head and diff one review cycle reads ([`HostRuns::cycle_range`]).
 #[derive(Debug, Clone)]
@@ -3640,6 +3705,7 @@ impl HostRuns {
         let mut picked = Picked {
             infos: Vec::new(),
             skipped: Vec::new(),
+            substituted: Vec::new(),
             source: review::SOURCE_DEFAULT,
         };
         match choice {
@@ -3658,26 +3724,31 @@ impl HostRuns {
                 }
             }
             review::ReviewerChoice::Unset => {
-                for id in &self.settings.default_reviewers {
-                    match self.check_reviewer(id) {
-                        Ok(info) if !picked.infos.iter().any(|x| x.id == info.id) => {
-                            picked.infos.push(info)
-                        }
-                        Ok(_) => {}
-                        Err(reason) => picked.skipped.push(review::Skipped {
-                            reviewer: id.clone(),
-                            reason,
-                        }),
-                    }
+                // A default that cannot review is replaced by its own fallback; one with none
+                // that can leaves the run unreviewed, not reviewed by the rest of the list: the
+                // run goes on as an ordinary one and says why.
+                let d = self.resolve_defaults();
+                if !d.substituted.is_empty() {
+                    picked.source = review::SOURCE_FALLBACK;
                 }
-                // A default that cannot review leaves the run unreviewed, not reviewed by the
-                // rest of the list: the run goes on as an ordinary one and says why.
-                if !picked.skipped.is_empty() {
-                    picked.infos.clear();
-                }
+                picked.infos = d.infos;
+                picked.skipped = d.skipped;
+                picked.substituted = d.substituted;
             }
         }
         Ok(picked)
+    }
+
+    /// `[hostrun] default_reviewers` as they stand now, each down one replaced by the first of
+    /// `fallback_reviewers` that can review and is not already on the run
+    /// ([`review::resolve_defaults`]).
+    fn resolve_defaults(&self) -> review::DefaultPick<ReviewerInfo> {
+        review::resolve_defaults(
+            &self.settings.default_reviewers,
+            &self.settings.fallback_reviewers,
+            |id| self.check_reviewer(id),
+            |i: &ReviewerInfo| i.id.as_str(),
+        )
     }
 
     /// [`Reviewer::check`], or the refusal when no reviewer is attached.
@@ -3949,6 +4020,7 @@ impl HostRuns {
             reviewer_labels: picked.infos.iter().map(|r| r.label.clone()).collect(),
             reviewers_source: Some(picked.source.to_string()),
             reviewers_skipped: picked.skipped.clone(),
+            substituted: picked.substituted.clone(),
             review_focus: focus,
             priority: req.priority.or(draft_priority).unwrap_or_default(),
             ..RunRecord::default()
@@ -3980,6 +4052,12 @@ impl HostRuns {
         );
         for sk in &rec.reviewers_skipped {
             eprintln!("jesse-bridge: hostrun {run_id}: {}", sk.line());
+        }
+        for sub in &rec.substituted {
+            eprintln!(
+                "jesse-bridge: hostrun {run_id}: fallback reviewer {}",
+                sub.line()
+            );
         }
         // A further run of the item settles the earlier ones still waiting on Jeremy, cut off
         // or failed: the question they asked is now the new run's. Queued, running and paused
@@ -5846,6 +5924,9 @@ impl HostRuns {
             });
             return;
         };
+        // A default reviewer that went down since the start is replaced now, before anything
+        // reads the range: the cycle is still the one cycle, with one hand off.
+        let rec = self.substitute_down_defaults(&dir, cycle).unwrap_or(rec);
         let running: Vec<Review> = rec
             .reviews
             .iter()
@@ -6022,6 +6103,111 @@ impl HostRuns {
             };
             n.notify(title, body, run_id.to_string()).await;
         }
+    }
+
+    /// Every review of `cycle` still to run whose reviewer came from `default_reviewers` and
+    /// cannot review now is given the first fallback that can and is not already in the cycle,
+    /// recorded on the review and the run. One with no such fallback fails here, naming every
+    /// reviewer tried; with no fallbacks configured it is left to fail as it always has. A
+    /// reviewer named by the start, the draft or the request is never replaced. `None` when
+    /// nothing changed.
+    fn substitute_down_defaults(&self, dir: &Path, cycle: u32) -> Option<RunRecord> {
+        let rec = read_run(dir).ok()?;
+        let eligible = |v: &Review| {
+            v.cycle_of() == cycle
+                && v.status == ReviewStatus::Running
+                && v.fallback_for.is_none()
+                && (v.by_default
+                    || (v.origin == review::ORIGIN_START
+                        && rec.source_of_reviewers() == review::SOURCE_DEFAULT))
+        };
+        let mut taken: Vec<String> = rec
+            .reviews
+            .iter()
+            .filter(|v| v.cycle_of() == cycle)
+            .map(|v| v.reviewer.clone())
+            .collect();
+        let mut changes: Vec<(u32, SubstituteOutcome)> = Vec::new();
+        for v in rec.reviews.iter().filter(|v| eligible(v)) {
+            let Err(reason) = self.check_reviewer(&v.reviewer) else {
+                continue;
+            };
+            if self.settings.fallback_reviewers.is_empty() {
+                continue;
+            }
+            match review::pick_fallback(
+                &self.settings.fallback_reviewers,
+                &taken,
+                |id| self.check_reviewer(id),
+                |i: &ReviewerInfo| i.id.as_str(),
+            ) {
+                Ok(info) => {
+                    taken.push(info.id.clone());
+                    let sub = review::Substitution {
+                        from: v.reviewer.clone(),
+                        to: info.id.clone(),
+                        reason,
+                    };
+                    changes.push((v.n, Ok((sub, info.label))));
+                }
+                Err(tried) => {
+                    changes.push((v.n, Err(review::with_fallbacks_tried(&reason, &tried))))
+                }
+            }
+        }
+        if changes.is_empty() {
+            return None;
+        }
+        let now = rfc(now_ms());
+        let updated = update_run(dir, |r| {
+            for (n, change) in &changes {
+                let Some(i) = r.reviews.iter().position(|x| x.n == *n) else {
+                    continue;
+                };
+                if r.reviews[i].status != ReviewStatus::Running {
+                    continue;
+                }
+                match change {
+                    Ok((sub, label)) => {
+                        let start = r.reviews[i].origin == review::ORIGIN_START;
+                        let x = &mut r.reviews[i];
+                        x.reviewer = sub.to.clone();
+                        x.reviewer_label = label.clone();
+                        x.fallback_for = Some(sub.clone());
+                        x.by_default = true;
+                        if start {
+                            r.substitute_reviewer(sub, label);
+                        } else {
+                            r.substituted.push(sub.clone());
+                        }
+                    }
+                    Err(why) => {
+                        let x = &mut r.reviews[i];
+                        x.status = ReviewStatus::Failed;
+                        x.finished_at = Some(now.clone());
+                        x.error = Some(format!(
+                            "default reviewer {} unavailable: {why}",
+                            x.reviewer
+                        ));
+                    }
+                }
+            }
+        })
+        .ok()?;
+        for (n, change) in &changes {
+            match change {
+                Ok((sub, _)) => eprintln!(
+                    "jesse-bridge: hostrun {} review {n}: fallback reviewer {}",
+                    rec.run_id,
+                    sub.line()
+                ),
+                Err(why) => eprintln!(
+                    "jesse-bridge: hostrun {} review {n}: no fallback reviewer: {why}",
+                    rec.run_id
+                ),
+            }
+        }
+        Some(updated)
     }
 
     /// The range a review cycle reads, once for every reviewer in it: the default branch
@@ -6203,29 +6389,44 @@ impl HostRuns {
                 )
             }));
         }
-        out.extend(
-            members
-                .iter()
-                .filter(|v| v.status == ReviewStatus::Failed)
-                .map(|v| {
-                    format!(
-                        "{}: {}",
-                        v.reviewer,
-                        v.error.as_deref().unwrap_or("the review could not run")
-                    )
-                }),
-        );
+        for v in members.iter().filter(|v| v.status == ReviewStatus::Failed) {
+            if let Some(sub) = &v.fallback_for {
+                out.push(format!(
+                    "{}: default reviewer unavailable: {}",
+                    sub.from,
+                    review::one_line(&sub.reason)
+                ));
+            }
+            out.push(format!(
+                "{}: {}",
+                v.reviewer,
+                v.error.as_deref().unwrap_or("the review could not run")
+            ));
+        }
         out
+    }
+
+    /// The substitutions of the reviews of a cycle that ran.
+    fn cycle_fallbacks(members: &[Review]) -> Vec<review::Substitution> {
+        members
+            .iter()
+            .filter(|v| v.status != ReviewStatus::Failed)
+            .filter_map(|v| v.fallback_for.clone())
+            .collect()
     }
 
     /// Why a cycle none of whose reviews ran was handed off unreviewed: a lone review's own
     /// error, as 0.211.0 put it, else `<id>: <reason>` for each, joined with `; `.
     fn unreviewed_reason(rec: &RunRecord, members: &[Review]) -> String {
         match members {
-            [one] if rec.reviewers_skipped.is_empty() || one.origin != review::ORIGIN_START => one
-                .error
-                .clone()
-                .unwrap_or_else(|| "the review could not run".into()),
+            [one]
+                if one.fallback_for.is_none()
+                    && (rec.reviewers_skipped.is_empty() || one.origin != review::ORIGIN_START) =>
+            {
+                one.error
+                    .clone()
+                    .unwrap_or_else(|| "the review could not run".into())
+            }
             _ => review::partly_reason(&Self::cycle_failures(rec, members)),
         }
     }
@@ -6260,7 +6461,12 @@ impl HostRuns {
                 findings: v.shown_findings(),
             })
             .collect();
-        review::handoff_reply_cycle(&blocks, &Self::cycle_failures(rec, members), finish)
+        review::handoff_reply_cycle_with(
+            &blocks,
+            &Self::cycle_failures(rec, members),
+            &Self::cycle_fallbacks(members),
+            finish,
+        )
     }
 
     /// Queue the hand off of review cycle `cycle`: the run's next round, in its own worktree
@@ -6310,8 +6516,11 @@ impl HostRuns {
         auto_reply: bool,
     ) -> Result<RunRecord, Refusal> {
         let arg: review::ReviewerArg = reviewer.into();
+        // `None`: nothing named, so `default_reviewers` apply, each down one replaced by its
+        // fallback, exactly as at a run's start.
         let ids = match review::choose(Some(&arg)).map_err(Refusal::Invalid)? {
-            review::ReviewerChoice::Ids(ids) => ids,
+            review::ReviewerChoice::Ids(ids) => Some(ids),
+            review::ReviewerChoice::Unset if !self.settings.default_reviewers.is_empty() => None,
             review::ReviewerChoice::Unset | review::ReviewerChoice::Off => {
                 return Err(Refusal::Invalid(
                     "a review needs a reviewer: name a model id".into(),
@@ -6345,16 +6554,39 @@ impl HostRuns {
             )));
         }
         let mut infos: Vec<ReviewerInfo> = Vec::new();
-        for id in &ids {
-            let info = self.check_reviewer(id).map_err(Refusal::Invalid)?;
-            if infos.iter().any(|x| x.id == info.id) {
-                return Err(Refusal::Invalid(format!(
-                    "reviewer {:?} is named twice",
-                    info.id
-                )));
+        let mut subs: Vec<Option<review::Substitution>> = Vec::new();
+        match &ids {
+            Some(ids) => {
+                for id in ids {
+                    let info = self.check_reviewer(id).map_err(Refusal::Invalid)?;
+                    if infos.iter().any(|x| x.id == info.id) {
+                        return Err(Refusal::Invalid(format!(
+                            "reviewer {:?} is named twice",
+                            info.id
+                        )));
+                    }
+                    infos.push(info);
+                    subs.push(None);
+                }
             }
-            infos.push(info);
+            None => {
+                let d = self.resolve_defaults();
+                if !d.skipped.is_empty() {
+                    return Err(Refusal::Invalid(
+                        d.skipped
+                            .iter()
+                            .map(review::Skipped::line)
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    ));
+                }
+                for info in d.infos {
+                    subs.push(d.substituted.iter().find(|x| x.to == info.id).cloned());
+                    infos.push(info);
+                }
+            }
         }
+        let by_default = ids.is_none();
         let dir = self.settings.run_dir(run_id);
         let worktree = dir.join(WORKTREE_DIR);
         if !worktree.exists() {
@@ -6388,9 +6620,12 @@ impl HostRuns {
                     prior_status: Some(prior),
                     cycle: many.then_some(first),
                     tag: many.then(|| review::tag_for(i)),
+                    by_default,
+                    fallback_for: subs[i].clone(),
                     ..Review::default()
                 });
             }
+            r.substituted.extend(subs.iter().flatten().cloned());
             r.status = RunStatus::Reviewing;
         })
         .map_err(Refusal::Internal)?;
@@ -6607,19 +6842,28 @@ impl HostRuns {
                     review::ensure_unreviewed(&report, &Self::unreviewed_reason(rec, &members));
             } else {
                 let failed = Self::cycle_failures(rec, &members);
+                let fallbacks = Self::cycle_fallbacks(&members);
                 if !failed.is_empty() {
                     report = review::ensure_partly(&report, &failed);
+                    if !fallbacks.is_empty() {
+                        report =
+                            review::with_second_line(&report, &review::fallback_line(&fallbacks));
+                    }
+                } else if !fallbacks.is_empty() {
+                    report = review::ensure_fallback(&report, &fallbacks);
                 }
+                let status_first = !failed.is_empty() || !fallbacks.is_empty();
                 leaks = self
                     .review_leaks(checkout, head, rec, &members, &report)
                     .await;
                 if let Some(line) = review::leak_line(&leaks) {
                     eprintln!("jesse-bridge: hostrun {run_id} round {round_n}: {line}");
-                    // `PARTLY REVIEWED:` stays the first line; the leak follows it.
-                    report = if failed.is_empty() {
-                        format!("{line}\n\n{report}")
-                    } else {
+                    // `PARTLY REVIEWED:` or `REVIEWED BY FALLBACK:` stays the first line; the
+                    // leak follows it.
+                    report = if status_first {
                         review::with_second_line(&report, &line)
+                    } else {
+                        format!("{line}\n\n{report}")
                     };
                 }
             }
@@ -8277,7 +8521,9 @@ pub struct ReplyBody {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewBody {
-    pub reviewer: review::ReviewerArg,
+    /// Absent: `default_reviewers`, each down one replaced by its fallback.
+    #[serde(default)]
+    pub reviewer: Option<review::ReviewerArg>,
     pub focus: Option<String>,
     pub auto_reply: Option<bool>,
 }
@@ -8506,7 +8752,8 @@ pub async fn jesse_run_review(
     let r = svc
         .request_review_and_start(
             &run_id,
-            body.reviewer,
+            body.reviewer
+                .unwrap_or_else(|| review::ReviewerArg::One(String::new())),
             body.focus,
             body.auto_reply.unwrap_or(true),
         )

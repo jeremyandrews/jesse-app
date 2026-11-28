@@ -29,6 +29,23 @@ fn default_rig(s: &Scratch, reviewer: Arc<FakeReviewer>, defaults: &[&str]) -> R
     r
 }
 
+/// A rig whose bridge default is `defaults` and whose fallbacks are `fallbacks`.
+pub(super) fn fallback_rig(
+    s: &Scratch,
+    reviewer: Arc<FakeReviewer>,
+    defaults: &[&str],
+    fallbacks: &[&str],
+) -> Rig {
+    let mut st = settings(s);
+    st.default_reviewers = defaults.iter().map(|d| d.to_string()).collect();
+    st.fallback_reviewers = fallbacks.iter().map(|d| d.to_string()).collect();
+    st.max_concurrent = 20;
+    st.max_per_repo = 20;
+    let r = rig_with(s, st);
+    r.svc.attach_reviewer(reviewer);
+    r
+}
+
 fn with_reviewer(req: StartRequest, arg: ReviewerArg) -> StartRequest {
     StartRequest {
         reviewer: Some(arg),
@@ -180,6 +197,11 @@ fn a_draft_names_one_reviewer_a_list_or_none() {
 fn default_reviewers_is_codex_unless_the_config_says_otherwise() {
     let st = HostRunSettings::from_toml(None, "/home/u", "claude");
     assert_eq!(st.default_reviewers, ["codex-write"]);
+    assert_eq!(
+        st.fallback_reviewers,
+        ["kimi"],
+        "a deploy needs no config edit"
+    );
     let toml = |text: &str| -> HostRunSettings {
         let t: HostRunToml = toml::from_str(text).unwrap();
         HostRunSettings::from_toml(Some(t), "/home/u", "claude")
@@ -460,7 +482,8 @@ async fn a_default_reviewer_that_is_down_starts_the_run_unreviewed_and_its_repor
     vault_fixture(&s);
     remote_fixture(&s);
     let reviewer = FakeReviewer::answering(vec![]);
-    let r = default_rig(&s, reviewer.clone(), &["sick"]);
+    // No fallback configured: exactly the behaviour before `fallback_reviewers`.
+    let r = fallback_rig(&s, reviewer.clone(), &["sick"], &[]);
     let started = r.svc.start(item("GD5")).await.unwrap();
     assert_eq!(started.status, RunStatus::Running, "not refused");
     let rec = r.svc.get("GD5").unwrap();
@@ -502,7 +525,7 @@ async fn a_default_reviewer_that_is_down_starts_the_run_unreviewed_and_its_repor
     let s2 = Scratch::new();
     vault_fixture(&s2);
     remote_fixture(&s2);
-    let r = default_rig(&s2, reviewer.clone(), &["codex-write", "nobody"]);
+    let r = fallback_rig(&s2, reviewer.clone(), &["codex-write", "nobody"], &[]);
     r.svc.start(item("GD5")).await.unwrap();
     let rec = r.svc.get("GD5").unwrap();
     assert!(rec.reviewers.is_empty() && rec.reviewer.is_none());

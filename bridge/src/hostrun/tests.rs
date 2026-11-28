@@ -4000,6 +4000,7 @@ mod awaiting_merge;
 mod cloud_queue;
 mod cloud_review;
 mod disk_cleanup;
+mod fallback;
 mod messages;
 mod priority;
 mod review;

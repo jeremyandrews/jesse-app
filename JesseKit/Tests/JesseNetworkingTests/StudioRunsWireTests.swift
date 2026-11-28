@@ -290,6 +290,21 @@ final class StudioRunsWireTests: XCTestCase {
         XCTAssertTrue(run.reviews[1].path?.hasSuffix("-review-2.md") ?? false)
     }
 
+    /// A run whose default reviewer was down and a fallback reviewed instead, as bridge 0.231.0
+    /// serves it (`a_default_down_at_the_start_is_reviewed_by_kimi_and_the_report_says_so`):
+    /// `reviewers_source` is `fallback` and a new `substituted` array rides along, which this
+    /// build does not read; `reviewer` and `reviewer_label` are the plain strings they always
+    /// were, naming the fallback.
+    func testARunReviewedByAFallbackDecodesAsAnyReviewedRun() throws {
+        let run = try StudioRun.decode(from: fixture("studio-run-fallback-served"))
+        XCTAssertEqual(run.status, .reported)
+        XCTAssertEqual(run.reviewer, "kimi")
+        XCTAssertEqual(run.reviewerLabel, "Kimi K3.1 Pro")
+        XCTAssertTrue(run.isReviewed)
+        XCTAssertEqual(run.reviews.map(\.reviewer), ["kimi"])
+        XCTAssertEqual(run.reviews.map(\.status), [.answered])
+    }
+
     /// A run never reviewed, and every run from a bridge before 0.211.0, sends none of the
     /// review keys: it decodes with none of them.
     func testARunWithoutReviewKeysDecodesWithNoReview() throws {

@@ -1109,20 +1109,24 @@ folder, both inside its run directory, and the bridge removes build output witho
   or `needs_you`, after its unsaved work is saved, the bridge removes every `target` and
   `target-*` folder directly in the run directory, its `tmp/`, and every cargo build folder (a
   folder whose `CACHEDIR.TAG` starts with cargo's `Signature: 8a477f597d28d172789f06886806bc55`)
-  up to four levels down. Inside a git worktree only its `target*` folders that git ignores go; a
+  up to four levels down. Inside a git worktree only its `target*` folders that git ignores and
+tracks nothing in go (0.231.1); a
   worktree, a `.git` and any source are never touched, and no symlink is followed. A `paused` run
   keeps its build output for the next round. The bytes freed are added to `run.json`
   (`cleanup.build_freed_bytes`) and the report ends with `Build output removed: <size>.`
-- **One build folder while it runs.** At the hourly cleanup, a running run with more than one
-  cargo build folder loses every one but its `CARGO_TARGET_DIR` that nothing wrote to in the last
-  30 minutes.
+- **One build folder while it runs.** At the hourly cleanup, a running run loses every cargo
+  build folder in its run directory but its `CARGO_TARGET_DIR` that nothing wrote to in the last
+  30 minutes (0.231.1: a lone one too, when its `CARGO_TARGET_DIR` is elsewhere).
 - **Orphans in the temp folders.** At the hourly cleanup the bridge looks at each folder directly
   in `/private/tmp` and in its own user's `$TMPDIR` (`orphan_sweep_roots`). One goes only when all
   hold: it is a folder of the bridge's user; it is, or directly holds, a cargo build folder;
   nothing in it was written in the last 6 hours (`orphan_sweep_min_age_hours`); it is not a git
   checkout and holds none two levels down; and no running run's agent has it open (`lsof` over
-  the agents' process groups; when that cannot be checked, it stays). Each removal is logged with
-  its size. `orphan_sweep_roots = []` turns the sweep off.
+  the agents' process groups; when that cannot be checked, it stays). Only its build output goes
+  (0.231.1): the folder itself when it is a cargo build folder, else the cargo build folders
+  directly in it, never what lies beside them (a scratch project's source stays) and never a git
+  checkout at any depth; a folder left empty goes too. Each removal is logged with its size.
+  `orphan_sweep_roots = []` turns the sweep off; a root inside `[hostrun] root` is refused.
 - **Docker, once a day.** When `docker` is on `PATH` and `docker info` answers, the bridge runs
   `docker container prune -f --filter until=24h`, `docker volume prune -f` (only on a Docker 23 or
   later server, where it removes unused anonymous volumes and leaves named ones; skipped on an
@@ -1132,7 +1136,8 @@ folder, both inside its run directory, and the bridge removes build output witho
   `<root>/docker-prune.json`. `docker_prune = false` turns it off.
 - **Under disk pressure.** When the space pass runs (free space under `min_free_gb` or the runs
   over `max_total_gb`), it runs the orphan sweep and the Docker prune first, then build output,
-  worktrees and `extra/` as before. The `Disk low` and `Runs waiting for disk` pushes name what
+  worktrees and `extra/` as before. The sweep and the prune run outside the service's lock
+  (0.231.1), so no start, reply or cancel waits on `lsof` or Docker. The `Disk low` and `Runs waiting for disk` pushes name what
   each step freed, and `GET /jesse/runs` shows it under `disk.last_space_pass.freed_by`.
 
 **Which repository.** The draft's `devjob-repo`, else the caller's `repo`, else the strand's one

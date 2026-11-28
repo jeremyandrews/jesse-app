@@ -498,14 +498,18 @@ fn tips(bare: &Path, worktree: &Path, branch: &str) -> Vec<(String, String)> {
     out
 }
 
-/// How many commits of `tip` no remote branch, no saved ref, no pull request head the bridge
-/// fetched (`refs/jesse/pull/*`) and, in a local repository, no `main` contains. On GitHub, a
+/// How many commits of `tip` no remote branch, none of this run's saved refs
+/// (`refs/jesse/saved/<run_id>/*`), no pull request head the bridge fetched
+/// (`refs/jesse/pull/*`) and, in a local repository, no `main` contains. Only the run's own
+/// saved refs count: a restore looks only there ([`find_restore_point`]), so a commit kept by
+/// another run's ref alone is saved again under this run's. On GitHub, a
 /// tip that is exactly the head of one of origin's pull requests (`refs/pull/<n>/head`, kept by
 /// GitHub after a squash merge deletes the branch) is on origin too: it is recorded as
 /// `refs/jesse/pull/<n>` and counts as saved. When origin cannot be asked it does not.
-fn unsaved_commits(bare: &Path, tip: &str) -> Result<u64, String> {
+fn unsaved_commits(bare: &Path, tip: &str, run_id: &str) -> Result<u64, String> {
     let main = format!("refs/heads/{LOCAL_DEFAULT_BRANCH}");
     let origin = has_origin(bare);
+    let own_saved = format!("--glob={SAVED_PREFIX}/{run_id}");
     let count = || -> Result<u64, String> {
         let mut args = vec![
             "rev-list",
@@ -513,7 +517,7 @@ fn unsaved_commits(bare: &Path, tip: &str) -> Result<u64, String> {
             tip,
             "--not",
             "--remotes",
-            "--glob=refs/jesse/saved",
+            own_saved.as_str(),
             "--glob=refs/jesse/pull",
         ];
         if !origin && rev(bare, &main).is_some() {
@@ -549,10 +553,15 @@ fn unsaved_commits(bare: &Path, tip: &str) -> Result<u64, String> {
 
 /// What in `worktree` (and on `branch`) exists nowhere else, in one line: uncommitted or
 /// untracked changes (`status --porcelain`, so `.gitignore`d paths do not count), or commits no
-/// remote branch and no `refs/jesse/saved/*` ref contains (nor a pull request head on origin,
+/// remote branch and none of the run's `refs/jesse/saved/<run_id>/*` refs contains (nor a pull request head on origin,
 /// [`unsaved_commits`]). Run under the repository lock: it may record a pull request head. `Ok(None)` when everything is saved.
 /// `Err` when git could not say, which every caller treats as unsaved: never a guess of "safe".
-pub fn unsaved_work(bare: &Path, worktree: &Path, branch: &str) -> Result<Option<String>, String> {
+pub fn unsaved_work(
+    bare: &Path,
+    worktree: &Path,
+    branch: &str,
+    run_id: &str,
+) -> Result<Option<String>, String> {
     let mut parts: Vec<String> = Vec::new();
     if worktree.exists() {
         if !is_checkout(worktree) {
@@ -565,7 +574,7 @@ pub fn unsaved_work(bare: &Path, worktree: &Path, branch: &str) -> Result<Option
         }
     }
     for (what, tip) in tips(bare, worktree, branch) {
-        let n = unsaved_commits(bare, &tip)?;
+        let n = unsaved_commits(bare, &tip, run_id)?;
         if n > 0 {
             parts.push(format!(
                 "{n} commit(s) on {what} that no remote branch or saved ref has"
@@ -805,14 +814,42 @@ fn save_if_unsaved_locked(
     branch: &str,
     run_id: &str,
 ) -> Result<Option<SavedRef>, String> {
-    let what = match unsaved_work(bare, worktree, branch) {
-        Ok(None) => return Ok(None),
+    let what = match unsaved_work(bare, worktree, branch, run_id) {
+        Ok(None) => {
+            keep_tip_after_saves(bare, worktree, run_id)?;
+            return Ok(None);
+        }
         Ok(Some(w)) => w,
         Err(e) => format!("git could not say what is saved: {e}"),
     };
     save_work(bare, worktree, branch, run_id)
         .map(Some)
         .map_err(|e| format!("it holds unsaved work ({what}) and saving it failed: {e}"))
+}
+
+/// Once a run has saved work (`refs/jesse/saved/<run_id>/*`), its own worktree's `HEAD` is kept
+/// there too whenever nothing is left to save, so an older save never outranks the newest
+/// work. Without it, a run whose work was saved in one round, then pushed and squash merged in
+/// the next (its branch deleted on origin), would come back on the old save. A worktree an
+/// agent made beside the bridge's own is left alone ([`find_restore_point`] never restores it).
+fn keep_tip_after_saves(bare: &Path, worktree: &Path, run_id: &str) -> Result<(), String> {
+    if worktree.file_name().and_then(|n| n.to_str()) != Some(crate::hostrun::WORKTREE_DIR)
+        || !is_checkout(worktree)
+    {
+        return Ok(());
+    }
+    let saved = refs_matching(bare, &format!("{SAVED_PREFIX}/{run_id}/"));
+    if saved.is_empty() {
+        return Ok(());
+    }
+    let Some(head) = rev(worktree, "HEAD") else {
+        return Ok(());
+    };
+    if saved.iter().any(|(_, s)| *s == head) {
+        return Ok(());
+    }
+    let r = new_saved_ref(bare, run_id, unix_secs());
+    git(bare, &["update-ref", &r, &head, ""]).map(|_| ())
 }
 
 // ---- RESTORING A REMOVED WORKTREE ----------------------------------------------------------
@@ -877,6 +914,10 @@ fn refs_matching(bare: &Path, pattern: &str) -> Vec<(String, String)> {
 /// a local repository's own), unless saved work newer than it and built on it exists:
 /// `origin/jesse/<branch>-wip*`, then `refs/jesse/saved/<run_id>/*`, then the record's
 /// `saved_refs`, then a local branch the cleanup kept. `Err` names every place it looked.
+///
+/// It restores the bridge's own `worktree/`: work saved from a worktree an agent made beside it
+/// (`wt4`, recorded with that name in `saved_refs`) is never a candidate, so a sibling's newer
+/// snapshot is never checked out on the run's branch.
 fn find_restore_point(
     bare: &Path,
     local_repo: bool,
@@ -901,8 +942,18 @@ fn find_restore_point(
             found.push((r.trim_start_matches("refs/remotes/origin/").to_string(), s));
         }
     }
-    found.extend(refs_matching(bare, &format!("{SAVED_PREFIX}/{run_id}/")));
-    for s in saved.iter().rev() {
+    let own = crate::hostrun::WORKTREE_DIR;
+    let is_sibling = |s: &SavedRef| !s.worktree.is_empty() && s.worktree != own;
+    let sibling_only = |sha: &str| {
+        saved.iter().any(|s| is_sibling(s) && s.sha == sha)
+            && !saved.iter().any(|s| !is_sibling(s) && s.sha == sha)
+    };
+    found.extend(
+        refs_matching(bare, &format!("{SAVED_PREFIX}/{run_id}/"))
+            .into_iter()
+            .filter(|(_, sha)| !sibling_only(sha)),
+    );
+    for s in saved.iter().rev().filter(|s| !is_sibling(s)) {
         if let Some(sha) = rev(bare, &s.sha) {
             found.push((s.name.clone(), sha));
         }
@@ -1083,7 +1134,7 @@ pub fn remove_worktree(
         .map_err(|e| format!("{} was not removed: {e}", worktree.display()))?;
     // Checked once more: every commit worth keeping is on a remote branch or a saved ref now.
     for (what, tip) in tips(&bare, worktree, branch) {
-        match unsaved_commits(&bare, &tip) {
+        match unsaved_commits(&bare, &tip, run_id) {
             Ok(0) => {}
             Ok(n) => {
                 return Err(format!(
@@ -1112,11 +1163,29 @@ pub fn remove_worktree(
     }
     // The branch's commits are all on origin or in a saved ref (checked above). A local
     // repository's branch is the copy people use: it goes only once merged into its `main`.
-    if !is_local_repo(repo) || merged_into_local_main(&bare, branch) == Some(true) {
+    // The default branch never goes: a worktree an agent made on `main` is removed, `main`
+    // stays (it is trivially "merged into main", and in a local repository the only copy).
+    if !is_default_branch(&bare, branch)
+        && (!is_local_repo(repo) || merged_into_local_main(&bare, branch) == Some(true))
+    {
         let _ = git(&bare, &["branch", "-D", branch]);
     }
     git(&bare, &["worktree", "prune"])?;
     Ok(saved)
+}
+
+/// Whether `branch` is the repository's default branch: `main`, what the bare clone's `HEAD`
+/// names, or what `origin/HEAD` names. Never deleted by [`remove_worktree`].
+fn is_default_branch(bare: &Path, branch: &str) -> bool {
+    if branch == LOCAL_DEFAULT_BRANCH || branch == "master" {
+        return true;
+    }
+    let names = |r: &str, prefix: &str| {
+        git(bare, &["symbolic-ref", "--quiet", r])
+            .ok()
+            .is_some_and(|s| s.trim().strip_prefix(prefix) == Some(branch))
+    };
+    names("HEAD", "refs/heads/") || names("refs/remotes/origin/HEAD", "refs/remotes/origin/")
 }
 
 /// Whether `branch` is on the remote right now (`ls-remote`, no lock: it changes nothing).

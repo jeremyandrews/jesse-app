@@ -59,7 +59,9 @@ fn removal_saves_an_unpushed_commit_and_an_uncommitted_file_to_a_wip_ref_first()
     let wt = worktree(&s, &st, "R1", branch);
     let commit = unpushed_commit_and_loose_file(&wt);
     let bare = git::bare_path(&st.root, "o/n");
-    assert!(git::unsaved_work(&bare, &wt, branch).unwrap().is_some());
+    assert!(git::unsaved_work(&bare, &wt, branch, "R1")
+        .unwrap()
+        .is_some());
 
     let saved = git::remove_worktree(&st.root, "o/n", &wt, branch, "R1")
         .unwrap()
@@ -109,7 +111,9 @@ fn removal_whose_push_fails_removes_nothing_and_names_the_failure() {
     assert!(has_branch(&bare, branch));
     assert_eq!(sh(&wt, &["rev-parse", "HEAD"]).trim(), commit);
     // And nothing claims it is saved.
-    assert!(git::unsaved_work(&bare, &wt, branch).unwrap().is_some());
+    assert!(git::unsaved_work(&bare, &wt, branch, "R2")
+        .unwrap()
+        .is_some());
 }
 
 #[tokio::test]
@@ -385,4 +389,142 @@ fn a_squash_merged_branch_whose_head_is_a_pull_request_needs_no_wip_ref() {
         .trim()
         .is_empty());
     assert!(has_ref(&bare, "refs/jesse/pull/7"));
+}
+
+#[test]
+fn removing_an_agent_worktree_on_main_never_deletes_a_local_repositorys_main() {
+    let s = Scratch::new();
+    let st = settings(&s);
+    let repo = "local/keepmain";
+    let own = st.run_dir("R7").join(WORKTREE_DIR);
+    git::add_worktree(&st.root, repo, "", &own, "r7-work").unwrap();
+    let bare = git::bare_path(&st.root, repo);
+    let main = sh(&bare, &["rev-parse", "main"]).trim().to_string();
+    // The agent checks `main` out beside its own worktree.
+    let wt4 = st.run_dir("R7").join("wt4");
+    sh(
+        &bare,
+        &["worktree", "add", "-q", &wt4.to_string_lossy(), "main"],
+    );
+    assert_eq!(
+        git::remove_worktree(&st.root, repo, &wt4, "main", "R7").unwrap(),
+        None
+    );
+    assert!(!wt4.exists(), "the worktree goes");
+    assert!(has_branch(&bare, "main"), "main, the only copy, stays");
+    assert_eq!(sh(&bare, &["rev-parse", "main"]).trim(), main);
+}
+
+#[test]
+fn a_commit_only_another_runs_saved_ref_holds_is_saved_for_this_run_before_removal() {
+    let s = Scratch::new();
+    remote_fixture(&s);
+    let st = settings(&s);
+    let branch = "r8-work";
+    let wt = worktree(&s, &st, "R8", branch);
+    std::fs::write(wt.join("b.txt"), "b\n").unwrap();
+    sh(&wt, &["add", "b.txt"]);
+    sh(&wt, &["commit", "-q", "-m", "b"]);
+    let commit = sh(&wt, &["rev-parse", "HEAD"]).trim().to_string();
+    // Another run's own saved ref happens to hold the same commit, on this machine only.
+    let bare = git::bare_path(&st.root, "o/n");
+    sh(&bare, &["update-ref", "refs/jesse/saved/OTHER/1", &commit]);
+    assert!(git::unsaved_work(&bare, &wt, branch, "R8")
+        .unwrap()
+        .is_some());
+
+    let saved = git::remove_worktree(&st.root, "o/n", &wt, branch, "R8")
+        .unwrap()
+        .expect("saved under this run");
+    assert_eq!(saved.sha, commit);
+    assert!(saved.local.starts_with("refs/jesse/saved/R8/"));
+    let p = git::restore_worktree(&st.root, "o/n", &st.repo_url("o/n"), &wt, branch, "R8", &[])
+        .unwrap();
+    assert_eq!(p.sha, commit);
+}
+
+#[test]
+fn restore_never_takes_a_sibling_worktrees_newer_saved_work() {
+    let s = Scratch::new();
+    remote_fixture(&s);
+    let st = settings(&s);
+    let branch = "r9-work";
+    let wt = worktree(&s, &st, "R9", branch);
+    std::fs::write(wt.join("a.txt"), "a\n").unwrap();
+    sh(&wt, &["add", "a.txt"]);
+    sh(&wt, &["commit", "-q", "-m", "a"]);
+    sh(&wt, &["push", "-q", "origin", branch]);
+    let pushed = sh(&wt, &["rev-parse", "HEAD"]).trim().to_string();
+    // A sibling worktree built on the same commit, with newer unsaved work of its own.
+    let wt4 = st.run_dir("R9").join("wt4");
+    sh(
+        &wt,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "r9-work-wt4",
+            &wt4.to_string_lossy(),
+        ],
+    );
+    std::fs::write(wt4.join("other.txt"), "the sibling's\n").unwrap();
+    let sib = git::save_if_unsaved(&st.root, "o/n", &wt4, "r9-work-wt4", "R9")
+        .unwrap()
+        .expect("the sibling's work is saved");
+    assert_eq!(sib.worktree, "wt4");
+
+    let p = git::restore_point(&st.root, "o/n", &st.repo_url("o/n"), branch, "R9", &[sib]).unwrap();
+    assert_eq!(p.from, format!("origin/{branch}"));
+    assert_eq!(p.sha, pushed);
+    assert!(!p.saved);
+}
+
+#[test]
+fn a_run_saved_once_then_pushed_and_squash_merged_comes_back_on_its_newest_work() {
+    let s = Scratch::new();
+    remote_fixture(&s);
+    let st = settings(&s);
+    let branch = "r10-work";
+    let wt = worktree(&s, &st, "R10", branch);
+    // Round one stops with work only here: saved.
+    unpushed_commit_and_loose_file(&wt);
+    let first = git::save_if_unsaved(&st.root, "o/n", &wt, branch, "R10")
+        .unwrap()
+        .expect("saved");
+    // Round two commits the loose file (a minute later), pushes, and the branch is squash
+    // merged: GitHub deletes it and keeps its head as the pull request's.
+    sh(&wt, &["add", "loose.txt"]);
+    let later = (chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args(["commit", "-q", "-m", "loose, properly"])
+        .env("GIT_COMMITTER_DATE", &later)
+        .env("GIT_AUTHOR_DATE", &later)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let tip = sh(&wt, &["rev-parse", "HEAD"]).trim().to_string();
+    sh(&wt, &["push", "-q", "origin", branch]);
+    sh(&origin(&s), &["update-ref", "refs/pull/9/head", &tip]);
+    sh(&origin(&s), &["branch", "-q", "-D", branch]);
+    let bare = git::bare_path(&st.root, "o/n");
+    sh(&bare, &["fetch", "-q", "--prune", "origin"]);
+    assert_eq!(
+        git::remove_worktree(&st.root, "o/n", &wt, branch, "R10").unwrap(),
+        None
+    );
+
+    let p = git::restore_point(
+        &st.root,
+        "o/n",
+        &st.repo_url("o/n"),
+        branch,
+        "R10",
+        &[first],
+    )
+    .unwrap();
+    assert_eq!(p.sha, tip, "the newest work, not the round-one save");
+    assert!(!p.snapshot);
 }

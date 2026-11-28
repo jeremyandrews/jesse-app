@@ -621,10 +621,11 @@ impl HostRunSettings {
                 || r == &self.home
                 || r == &self.root
                 || self.root.starts_with(r)
+                || r.starts_with(&self.root)
             {
                 out.push(format!(
                     "[hostrun] orphan_sweep_roots: {} may not be swept (an absolute temp folder, \
-                     not /, the home, or one holding root)",
+                     not /, the home, one holding root, or one inside it)",
                     r.display()
                 ));
             }
@@ -4176,6 +4177,13 @@ impl HostRuns {
     /// then priority, then oldest first), skipping any still blocked; record why each other one
     /// waits.
     pub fn pump(&self, now: u64) -> Vec<Effect> {
+        // Short of disk with a run waiting to start: what lies outside the runs is freed first,
+        // before the gate is taken ([`HostRuns::relieve_disk`]).
+        let mut relief = (!self.disk_ok()
+            && self.runs().iter().any(|(_, r)| {
+                r.status == RunStatus::Queued && r.host.allows_studio() && !r.on_cloud()
+            }))
+        .then(|| self.relieve_disk(now));
         let _gate = lock(&self.gate);
         let mut effects = Vec::new();
         let runs = self.runs();
@@ -4216,7 +4224,8 @@ impl HostRuns {
                     None => {
                         let mut ok = self.disk_ok();
                         if !ok {
-                            self.space_pass_locked(now);
+                            let total = sys::tree_bytes(&self.settings.root);
+                            self.space_pass_locked(now, total, relief.take());
                             ok = self.disk_ok();
                         }
                         disk_checked = Some(ok);
@@ -7861,13 +7870,42 @@ impl HostRuns {
     /// work cannot be saved is skipped, never removed; when free space is still under the floor
     /// at the end and such worktrees were kept, the one push saying so is returned.
     pub fn space_pass(&self, now: u64) -> Vec<Effect> {
+        let total = sys::tree_bytes(&self.settings.root);
+        let relief = self.over_limits(total).then(|| self.relieve_disk(now));
         let _gate = lock(&self.gate);
-        self.space_pass_locked(now)
+        self.space_pass_locked(now, total, relief)
     }
 
-    fn space_pass_locked(&self, now: u64) -> Vec<Effect> {
+    /// Whether the runs hold more than `max_total_gb` or free space is under `min_free_gb`.
+    fn over_limits(&self, total: u64) -> bool {
+        total > self.settings.max_total_bytes
+            || sys::free_bytes(&self.settings.root)
+                .is_some_and(|f| f < self.settings.min_free_bytes)
+    }
+
+    /// What a space pass frees outside the runs, before any run's build output or worktree:
+    /// orphaned build folders in the temp folders (at most every [`SPACE_SWEEP_EVERY_MS`]) and
+    /// Docker's leftovers (at most hourly). `(swept, docker)` bytes. Run WITHOUT the gate: `lsof`
+    /// and a Docker prune can take minutes, and nothing in them reads or changes run state, so
+    /// creating, continuing or cancelling a run never waits on them.
+    fn relieve_disk(&self, now: u64) -> (u64, u64) {
+        let sweep_due = lock(&self.house)
+            .last_sweep_ms
+            .is_none_or(|t| now.saturating_sub(t) >= SPACE_SWEEP_EVERY_MS);
+        let swept = if sweep_due {
+            self.sweep_orphans(now)
+        } else {
+            0
+        };
+        let docker = self.docker_step(now, CLEANUP_EVERY_MS);
+        (swept, docker)
+    }
+
+    /// The space pass under the gate. `total` is what the runs held as the pass began, `relief`
+    /// what [`HostRuns::relieve_disk`] freed before the gate was taken (`None`: it did not run).
+    fn space_pass_locked(&self, now: u64, total: u64, relief: Option<(u64, u64)>) -> Vec<Effect> {
         let mut effects = Vec::new();
-        let mut total = sys::tree_bytes(&self.settings.root);
+        let mut total = total;
         let free = || sys::free_bytes(&self.settings.root);
         let over = |total: u64| {
             total > self.settings.max_total_bytes
@@ -7876,18 +7914,8 @@ impl HostRuns {
         let mut freed = 0u64;
         let mut freed_by: FreedBy = Vec::new();
         if over(total) {
-            // Outside the runs first: orphaned build folders in the temp folders, and Docker's
-            // leftovers, before any worktree. The sweep at most every few minutes and Docker at
-            // most hourly, so a pump under pressure does not walk them every pass.
-            let sweep_due = lock(&self.house)
-                .last_sweep_ms
-                .is_none_or(|t| now.saturating_sub(t) >= SPACE_SWEEP_EVERY_MS);
-            let swept = if sweep_due {
-                self.sweep_orphans(now)
-            } else {
-                0
-            };
-            let docker = self.docker_step(now, CLEANUP_EVERY_MS);
+            // Outside the runs first (already done, without the gate: [`relieve_disk`]).
+            let (swept, docker) = relief.unwrap_or((0, 0));
             freed += swept + docker;
             freed_by.push(("orphan sweep".into(), swept));
             freed_by.push(("Docker".into(), docker));

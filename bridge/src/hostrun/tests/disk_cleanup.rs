@@ -537,3 +537,151 @@ fn an_empty_target_or_tmp_is_not_build_output() {
     std::fs::write(dir.join("tmp/a"), "x").unwrap();
     assert_eq!(disk::stop_build_output(&dir), vec![dir.join("tmp")]);
 }
+
+#[test]
+fn the_orphan_sweep_removes_only_build_output_never_a_projects_source_or_a_deep_checkout() {
+    let s = Scratch::new();
+    let root = s.base.join("private-tmp");
+    let now = now_ms() + 7 * HOUR;
+    // A scratch project in a temp folder: source beside its ignored target/.
+    let proj = root.join("scratch-project");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    std::fs::write(proj.join("src/main.rs"), "fn main() {}\n").unwrap();
+    cargo_dir(&proj.join("target"), 8192);
+    // A build folder beside a checkout two levels down.
+    let deep = root.join("deep");
+    cargo_dir(&deep.join("target"), 4096);
+    std::fs::create_dir_all(deep.join("nested/repo/.git")).unwrap();
+    std::fs::write(deep.join("nested/repo/work.rs"), "unpushed\n").unwrap();
+    // A build folder holding a checkout deep inside it.
+    let inside = root.join("cargo-inside");
+    cargo_dir(&inside, 4096);
+    std::fs::create_dir_all(inside.join("a/b/repo/.git")).unwrap();
+    std::fs::write(inside.join("a/b/repo/work.rs"), "unpushed\n").unwrap();
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let roots = vec![root.clone()];
+    let removed = disk::orphan_sweep(&disk::Sweep {
+        roots: &roots,
+        uid,
+        now,
+        min_age_ms: 6 * HOUR,
+        in_use: &|_| Some(false),
+    });
+    assert!(!proj.join("target").exists(), "the build output goes");
+    assert!(proj.join("src/main.rs").is_file(), "the source stays");
+    assert!(proj.join("Cargo.toml").is_file());
+    assert!(!deep.join("target").exists());
+    assert_eq!(
+        std::fs::read_to_string(deep.join("nested/repo/work.rs")).unwrap(),
+        "unpushed\n"
+    );
+    assert!(!inside.join("debug").exists());
+    assert_eq!(
+        std::fs::read_to_string(inside.join("a/b/repo/work.rs")).unwrap(),
+        "unpushed\n"
+    );
+    assert!(
+        removed.iter().any(|(p, b)| p == &proj && *b >= 8192),
+        "{removed:?}"
+    );
+}
+
+#[test]
+fn an_ignored_target_holding_a_tracked_file_is_never_build_output() {
+    let s = Scratch::new();
+    let dir = s.base.join("run");
+    let wt = dir.join(WORKTREE_DIR);
+    std::fs::create_dir_all(&wt).unwrap();
+    sh(&wt, &["init", "-q"]);
+    std::fs::write(wt.join(".gitignore"), "target/\n").unwrap();
+    cargo_dir(&wt.join("target"), 4096);
+    std::fs::write(wt.join("target/fixture.json"), "{}\n").unwrap();
+    sh(&wt, &["add", ".gitignore"]);
+    sh(&wt, &["add", "-f", "target/fixture.json"]);
+    sh(
+        &wt,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "x",
+        ],
+    );
+    assert!(disk::stop_build_output(&dir).is_empty());
+    assert!(disk::live_cap(&dir, &dir.join("target"), now_ms() + 2 * HOUR).is_empty());
+    // Untracked, the same folder is build output.
+    let other = s.base.join("run2");
+    let wt2 = other.join(WORKTREE_DIR);
+    std::fs::create_dir_all(&wt2).unwrap();
+    sh(&wt2, &["init", "-q"]);
+    std::fs::write(wt2.join(".gitignore"), "target/\n").unwrap();
+    cargo_dir(&wt2.join("target"), 4096);
+    assert_eq!(disk::stop_build_output(&other), vec![wt2.join("target")]);
+}
+
+#[test]
+fn the_live_cap_removes_a_lone_idle_build_folder_when_the_runs_own_is_elsewhere() {
+    let s = Scratch::new();
+    let dir = s.base.join("run");
+    cargo_dir(&dir.join("target-x"), 4096);
+    let now = now_ms() + 2 * HOUR;
+    let external = s.base.join("elsewhere/target");
+    assert_eq!(
+        disk::live_cap(&dir, &external, now),
+        vec![dir.join("target-x")]
+    );
+    // When it is the run's own, it stays.
+    assert!(disk::live_cap(&dir, &dir.join("target-x"), now).is_empty());
+}
+
+#[test]
+fn a_sweep_root_inside_the_runs_root_is_refused() {
+    let s = Scratch::new();
+    let mut st = settings(&s);
+    st.sweep_roots = vec![st.root.join("runs")];
+    let p = st.problems();
+    assert!(p.iter().any(|x| x.contains("orphan_sweep_roots")), "{p:?}");
+}
+
+#[tokio::test]
+async fn the_sweep_and_the_docker_prune_never_hold_the_gate() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let tmp_root = s.base.join("sweep-root");
+    cargo_dir(&tmp_root.join("b72s"), 4096);
+    let mut tight = settings(&s);
+    tight.min_free_bytes = u64::MAX;
+    tight.sweep_roots = vec![tmp_root.clone()];
+    tight.docker_prune = true;
+    let t = rig_with(&s, tight);
+    let svc: Arc<OnceLock<Arc<HostRuns>>> = Arc::default();
+    let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+    let mut fake = FakeCommands::new("27.3.1");
+    {
+        let (svc, seen) = (svc.clone(), seen.clone());
+        fake.hook = Box::new(move |args: &[&str]| {
+            if let Some(h) = svc.get() {
+                let free = h.gate.try_lock().is_ok();
+                lock(&seen).push((args.join(" "), free));
+            }
+        });
+    }
+    t.svc.attach_commands(Arc::new(fake));
+    let _ = svc.set(t.svc.clone());
+    // A run queued short of disk: the pump frees what it can outside the runs first.
+    t.svc.start(item("GD5")).await.unwrap();
+    // And the hourly space pass, a day on.
+    t.svc.space_pass(now_ms() + 25 * HOUR);
+    let seen = lock(&seen).clone();
+    assert!(seen.iter().any(|(c, _)| c.contains("prune")), "{seen:?}");
+    for (c, free) in &seen {
+        assert!(free, "{c} ran under the gate");
+    }
+}

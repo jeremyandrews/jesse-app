@@ -3274,6 +3274,15 @@ pub fn settles_without_merge_wait(s: RunStatus) -> bool {
     )
 }
 
+/// Whether the round that left the run where it is wrote a report, when that round always does:
+/// a `failed` round writes the failure's report, so a failed run whose last round wrote none
+/// (refused before it ran, say) has not been reported to Jeremy and an earlier round's filed
+/// report does not settle it. An `interrupted` round never writes one (only a push says so), so
+/// its earlier rounds' reports are all an interrupted run has. In memory: no file is read.
+fn last_report_is_filed_with(r: &RunRecord) -> bool {
+    r.status != RunStatus::Failed || r.round().is_some_and(|x| x.report_path.is_some())
+}
+
 /// Whether every report of the run is gone from where it was written and at least one of them
 /// is in `Inbox/archive/` under the same name. A run with no report, or a report that is simply
 /// missing, is not archived.
@@ -5765,7 +5774,8 @@ impl HostRuns {
     /// `failed` run whose strand item's line is ticked ([`CLOSED_ITEM_TICKED`]), and every
     /// `needs_you`, `interrupted` or `failed` one ([`settles_without_merge_wait`]) that a later
     /// run of the same item followed ([`superseded_reason`] of the newest such run, whatever its
-    /// status) or whose reports have all moved to `Inbox/archive/` ([`CLOSED_REPORT_ARCHIVED`]).
+    /// status) or whose reports have all moved to `Inbox/archive/` ([`CLOSED_REPORT_ARCHIVED`];
+    /// a failed run's last round must have written one, [`last_report_is_filed_with`]).
     /// An `awaiting_merge` run is never closed by a later run or its archived report: only its
     /// merge watch, its ticked line or Jeremy settles it. Returns each run closed and why. Never
     /// touches a queued, running, paused or reviewing run.
@@ -5796,7 +5806,9 @@ impl HostRuns {
                 CLOSED_ITEM_TICKED.to_string()
             } else if let Some(reason) = newer() {
                 reason
-            } else if settles_without_merge_wait(r.status) && reports_archived(&self.notes_root, r)
+            } else if settles_without_merge_wait(r.status)
+                && last_report_is_filed_with(r)
+                && reports_archived(&self.notes_root, r)
             {
                 CLOSED_REPORT_ARCHIVED.to_string()
             } else {

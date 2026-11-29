@@ -21,7 +21,9 @@ has filed, or whose work a later run took over, leaves by itself, and a run wait
 is never closed by accident.**
 
 - The watcher closes an `interrupted` or `failed` run whose reports have all moved to
-  `Inbox/archive/` (`report archived`), as it already did a `needs_you` one. An `awaiting_merge`
+  `Inbox/archive/` (`report archived`), as it already did a `needs_you` one. A failed run counts
+  only when its failed round wrote a report. An interrupted round never writes one, so an
+  interrupted run's earlier reports are what count. An `awaiting_merge`
   run is never closed this way: only its merge watch or Jeremy settles it.
 - `devjob_start` with `prompt` (or `draft`) on the Studio or the cloud takes optional `strand` and
   `item_id`, together. The prompt or draft runs, not the line's own draft, but the run is recorded
@@ -33,8 +35,8 @@ is never closed by accident.**
   `awaiting_merge` run of that item: the merge is still owed. A ticked line still closes it.
 - `devjob_close`, `POST /jesse/runs/:id/close` and `POST /jesse/runs/:id/archive` refuse an
   `awaiting_merge` run with 409 naming its pull request URL, unless they pass `force: true` (the
-  archive route takes `?force=true`). The app's Archive on one run passes it, so that works as
-  before; `Archive all finished` does not, so a run that came to wait on a merge after the list
+  archive route takes `?force=true`). The app's Archive on one run it shows awaiting merge passes
+  it, so that works as before; any other Archive and `Archive all finished` do not, so a run that came to wait on a merge after the list
   loaded is refused rather than closed in bulk.
 - The bridge README's Studio runs section lists the settle rules.
 

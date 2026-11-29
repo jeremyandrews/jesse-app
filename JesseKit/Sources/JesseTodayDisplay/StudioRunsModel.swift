@@ -614,9 +614,10 @@ public final class StudioRunsModel {
     /// the bridge's words are in `alert` and the row comes back.
     public func archive(_ run: StudioRun) async {
         guard StudioRunSemantics.canArchive(run) else { return }
-        // Jeremy's own Archive on this row: an `awaiting_merge` run is closed first, as before.
+        // Jeremy's own Archive on this row: forced only when the row he saw waits on a merge,
+        // so a run that came to wait on one since the last refresh is refused, not closed.
         await archive([run], text: "Archived \u{201C}\(WorkSemantics.title(run))\u{201D}.",
-                      force: true)
+                      force: run.status == .awaitingMerge)
     }
 
     /// `Archive all finished`: the runs the Finished filter shows (for one project, or every
@@ -881,7 +882,9 @@ public final class StudioRunDetailModel {
     }
 
     public func archive() async {
-        if await post({ try await $0.archive(id: self.runID, force: true) }) {
+        // Forced only when the run on screen waits on a merge, as on a row.
+        let force = run?.status == .awaitingMerge
+        if await post({ try await $0.archive(id: self.runID, force: force) }) {
             await onArchiveChanged?()
         }
     }

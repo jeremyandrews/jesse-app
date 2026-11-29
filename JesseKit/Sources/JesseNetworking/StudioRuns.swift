@@ -895,7 +895,7 @@ public protocol StudioRunsProviding: Sendable {
     /// loaded is never closed in bulk.
     func archive(id: String) async throws -> StudioRun
     /// The same with `?force=true` when `force`: an `awaiting_merge` run is closed first, as
-    /// before 0.233.0. What Jeremy's Archive on one run sends. An older bridge ignores the
+    /// before 0.233.0. What Jeremy's Archive on one run he sees awaiting merge sends. An older bridge ignores the
     /// query. A provider that does not tell them apart archives as `archive(id:)` does.
     func archive(id: String, force: Bool) async throws -> StudioRun
     /// `POST /jesse/runs/:id/unarchive`: back in the list.

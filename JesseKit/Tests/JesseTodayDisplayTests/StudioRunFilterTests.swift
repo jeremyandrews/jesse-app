@@ -244,7 +244,15 @@ final class StudioRunFilterTests: XCTestCase {
         XCTAssertFalse(model.runs(filter: .finished, strand: nil).isEmpty, "Other's stays")
         XCTAssertEqual(fake.forced, [], "a bulk archive never forces an awaiting merge run")
         await model.archive(model.runs.first { $0.runID == "Needs you" }!)
-        XCTAssertEqual(fake.forced, ["Needs you"], "Jeremy's Archive on one row forces")
+        XCTAssertEqual(fake.forced, [], "a row that does not wait on a merge is not forced")
+        fake.list.runs.append(run("Merge", .awaitingMerge))
+        await model.load()
+        await model.archive(model.runs.first { $0.runID == "Merge" }!)
+        XCTAssertEqual(fake.forced, ["Merge"], "Jeremy's Archive on a row awaiting merge forces")
+        let detail = StudioRunDetailModel(runID: "Merge2", run: run("Merge2", .awaitingMerge),
+                                          makeClient: { fake })
+        await detail.archive()
+        XCTAssertEqual(fake.forced, ["Merge", "Merge2"], "so does the detail's Archive")
         XCTAssertEqual(StudioRunsList.archiveAllQuestion(4), "Archive 4 finished runs?")
         XCTAssertEqual(StudioRunsList.archiveAllQuestion(1), "Archive 1 finished run?")
     }

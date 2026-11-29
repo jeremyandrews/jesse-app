@@ -221,6 +221,15 @@ fn a_failed_run_with_one_report_still_in_the_inbox_is_not_closed() {
     let st = settings(&s);
     reported_run(&s, &st, "FA", RunStatus::Failed, 1);
     reported_run(&s, &st, "IN", RunStatus::Interrupted, 0);
+    // Both reports filed, but the failed round itself wrote none: not reported to Jeremy yet.
+    reported_run(&s, &st, "FN", RunStatus::Failed, 2);
+    update_run(&st.run_dir("FN"), |r| {
+        r.rounds.push(Round {
+            n: 3,
+            ..Round::default()
+        })
+    })
+    .unwrap();
     let r = rig_with(&s, st);
     for _ in 0..2 {
         assert_eq!(r.svc.close_settled(now_ms()), vec![]);
@@ -228,7 +237,8 @@ fn a_failed_run_with_one_report_still_in_the_inbox_is_not_closed() {
     }
     assert_eq!(rec(&r, "FA").status, RunStatus::Failed);
     assert_eq!(rec(&r, "IN").status, RunStatus::Interrupted);
-    assert_eq!(r.svc.list_json()["counts"]["needs_me"], 2);
+    assert_eq!(rec(&r, "FN").status, RunStatus::Failed);
+    assert_eq!(r.svc.list_json()["counts"]["needs_me"], 3);
 }
 
 #[test]

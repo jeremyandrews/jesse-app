@@ -1274,7 +1274,7 @@ pull request's head, with the first line `AWAITING MERGE: https://github.com/<ow
 - A reply treats an `awaiting_merge` run as a `needs_you` one. Since 0.233.0 `devjob_close`, its
   route and an archive refuse it (409) naming its pull request unless they pass `force: true`
   (`?force=true` on the archive route); the app's Archive on one run passes it, its `Archive all
-  finished` does not. A reply and a forced close or archive each end the wait; cancel refuses both, and so does an empty `Continue where you left
+  finished` does not, and neither does an Archive of a row the app last saw in another status. A reply and a forced close or archive each end the wait; cancel refuses it as it refuses a `needs_you` run, and so does an empty `Continue where you left
   off.` (the run waits for a merge; a blind continue would carry on as if it had happened). Of
   the automatic closes, only a ticked Drafts line closes it; since 0.233.0 a later run of the
   item does not, and moving its Inbox report to `Inbox/archive/` never did, so neither more work
@@ -1318,7 +1318,10 @@ back, `null` when the note gives nothing usable. Design and rules: `docs/ho5-wor
   has a live run, unless it passes `again`, and refused when the line is ticked;
 - every report it wrote has moved to `Inbox/archive/` (`report archived`): a `needs_you`,
   `interrupted` or `failed` run, never an `awaiting_merge` one. Filing the "merge needed" report
-  does not merge the pull request; only the merge watch or Jeremy settles that run.
+  does not merge the pull request; only the merge watch or Jeremy settles that run. A failed
+  run counts only when its failed round wrote a report; an interrupted round never writes one,
+  so for an interrupted run the earlier rounds' reports count (the interruption itself was only
+  a push).
 
 Nothing else closes a run: no rule by age, and never a queued, running, paused or reviewing run.
 `devjob_close` refuses an `awaiting_merge` run without `force: true`.

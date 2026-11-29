@@ -2,6 +2,7 @@
 //! closes it, so an archived later run never leaves the failure as the item's current run.
 
 use super::*;
+use crate::gateway::InProcessServer;
 
 /// A run of strand item `item` in `status`, created (and finished) `mins` minutes ago.
 fn item_run(st: &HostRunSettings, id: &str, status: RunStatus, mins: u64, item: &str) {
@@ -151,4 +152,234 @@ fn a_running_run_is_never_closed_or_archived_by_a_ticked_line_or_a_later_run() {
         closed_reason(&r, "GD6b").as_deref(),
         Some(CLOSED_ITEM_TICKED)
     );
+}
+
+// ---- REPORTS ARCHIVED (0.233.0) -------------------------------------------------------------
+
+/// A run in `status`, created an hour ago, of no strand item, whose rounds wrote `reports`
+/// (under `Inbox/`). `archived` of them are moved to `Inbox/archive/`; the rest stay.
+fn reported_run(s: &Scratch, st: &HostRunSettings, id: &str, status: RunStatus, archived: usize) {
+    fake_run(st, id, status, Some(now_ms() - 3_600_000), 1);
+    let names = [format!("{id}-1.md"), format!("{id}-2.md")];
+    update_run(&st.run_dir(id), |r| {
+        r.rounds = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| Round {
+                n: i as u32 + 1,
+                report_path: Some(format!("Inbox/{n}")),
+                ..Round::default()
+            })
+            .collect()
+    })
+    .unwrap();
+    let archive = s.notes().join(INBOX_ARCHIVE_DIR);
+    std::fs::create_dir_all(&archive).unwrap();
+    for (i, n) in names.iter().enumerate() {
+        let at = if i < archived {
+            archive.join(n)
+        } else {
+            s.notes().join("Inbox").join(n)
+        };
+        std::fs::write(at, "x").unwrap();
+    }
+}
+
+#[test]
+fn a_failed_or_interrupted_run_whose_reports_are_all_archived_is_closed_as_report_archived() {
+    let s = Scratch::new();
+    let st = settings(&s);
+    reported_run(&s, &st, "FA", RunStatus::Failed, 2);
+    reported_run(&s, &st, "IN", RunStatus::Interrupted, 2);
+    let r = rig_with(&s, st);
+    assert_eq!(r.svc.list_json()["counts"]["needs_me"], 2);
+    let mut closed = r.svc.close_settled(now_ms());
+    closed.sort();
+    assert_eq!(
+        closed,
+        vec![
+            ("FA".to_string(), CLOSED_REPORT_ARCHIVED.to_string()),
+            ("IN".to_string(), CLOSED_REPORT_ARCHIVED.to_string()),
+        ]
+    );
+    for id in ["FA", "IN"] {
+        let g = rec(&r, id);
+        assert_eq!(
+            (g.status, g.closed_reason.as_deref()),
+            (RunStatus::Closed, Some(CLOSED_REPORT_ARCHIVED)),
+            "{id}"
+        );
+    }
+    assert_eq!(r.svc.list_json()["counts"]["needs_me"], 0);
+    // Once.
+    assert_eq!(r.svc.close_settled(now_ms()), vec![]);
+}
+
+#[test]
+fn a_failed_run_with_one_report_still_in_the_inbox_is_not_closed() {
+    let s = Scratch::new();
+    let st = settings(&s);
+    reported_run(&s, &st, "FA", RunStatus::Failed, 1);
+    reported_run(&s, &st, "IN", RunStatus::Interrupted, 0);
+    let r = rig_with(&s, st);
+    for _ in 0..2 {
+        assert_eq!(r.svc.close_settled(now_ms()), vec![]);
+        r.svc.archive_settled(now_ms());
+    }
+    assert_eq!(rec(&r, "FA").status, RunStatus::Failed);
+    assert_eq!(rec(&r, "IN").status, RunStatus::Interrupted);
+    assert_eq!(r.svc.list_json()["counts"]["needs_me"], 2);
+}
+
+#[test]
+fn an_awaiting_merge_or_moving_run_whose_reports_are_all_archived_is_not_closed() {
+    let s = Scratch::new();
+    let st = settings(&s);
+    reported_run(&s, &st, "AM", RunStatus::AwaitingMerge, 2);
+    for (id, status) in [
+        ("QU", RunStatus::Queued),
+        ("RU", RunStatus::Running),
+        ("PA", RunStatus::Paused),
+        ("RV", RunStatus::Reviewing),
+    ] {
+        reported_run(&s, &st, id, status, 2);
+    }
+    let r = rig_with(&s, st);
+    for _ in 0..2 {
+        assert_eq!(r.svc.close_settled(now_ms()), vec![]);
+        r.svc.archive_settled(now_ms());
+    }
+    for (id, status) in [
+        ("AM", RunStatus::AwaitingMerge),
+        ("QU", RunStatus::Queued),
+        ("RU", RunStatus::Running),
+        ("PA", RunStatus::Paused),
+        ("RV", RunStatus::Reviewing),
+    ] {
+        let g = rec(&r, id);
+        assert_eq!(
+            (g.status, g.closed_reason, g.archived_at),
+            (status, None, None),
+            "{id}"
+        );
+    }
+}
+
+// ---- A FREE PROMPT THAT NAMES ITS STRAND ITEM (0.233.0) -------------------------------------
+
+/// The devjob tools with this rig's Studio attached (the cluster is unreachable).
+async fn studio_tools(s: &Scratch, r: &Rig) -> devjob::DevJobs {
+    let kc = s.base.join("kc.yaml");
+    std::fs::write(
+        &kc,
+        "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: https://127.0.0.1:1\n\
+         contexts:\n- name: x\n  context:\n    cluster: c\n    user: u\ncurrent-context: x\n\
+         users:\n- name: u\n  user:\n    token: not-a-real-token\n",
+    )
+    .unwrap();
+    let dj = devjob::DevJobs::connect(devjob::DevJobSettings::from_toml(
+        Some(devjob::DevJobToml {
+            enabled: true,
+            kubeconfig: Some(kc),
+            ..devjob::DevJobToml::default()
+        }),
+        "/home/u",
+    ))
+    .await
+    .unwrap();
+    dj.attach_studio(r.svc.clone());
+    dj
+}
+
+async fn start_free(dj: &devjob::DevJobs, slug: &str, extra: Value) -> Value {
+    let mut args = json!({
+        "host": "studio",
+        "repo": "o/n",
+        "prompt": format!("Continue GD5 as {slug}."),
+        "branch_slug": slug,
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        args[k] = v.clone();
+    }
+    dj.call(devjob::TOOL_START, args).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_free_prompt_naming_its_item_supersedes_the_failed_run_and_is_superseded_in_turn() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let st = settings(&s);
+    // GD5's line is open; its earlier run failed.
+    item_run(&st, "GD5", RunStatus::Failed, 60, "GD5");
+    let r = rig_with(&s, st);
+    let dj = studio_tools(&s, &r).await;
+    let item = json!({ "strand": "Gd", "item_id": "GD5" });
+    let one = start_free(&dj, "gd5-one", item.clone()).await;
+    assert_eq!(one["isError"], false, "{one}");
+    let g = rec(&r, "s-gd5-one");
+    assert_eq!(g.step(), Some(("Gd", "GD5")));
+    // The free prompt is what runs, not the line's draft.
+    assert_eq!(g.prompt_path, None);
+    let section = std::fs::read_to_string(r.svc.settings.run_dir("s-gd5-one").join(SECTION_MD));
+    assert_eq!(section.unwrap(), "Continue GD5 as gd5-one.");
+    assert_eq!(
+        r.svc.close_settled(now_ms()),
+        vec![("GD5".to_string(), superseded_reason("s-gd5-one"))]
+    );
+    // It fails in turn; a later free prompt of the item takes over.
+    update_run(&r.svc.settings.run_dir("s-gd5-one"), |x| {
+        x.status = RunStatus::Failed
+    })
+    .unwrap();
+    let two = start_free(&dj, "gd5-two", item.clone()).await;
+    assert_eq!(two["isError"], false, "{two}");
+    assert_eq!(
+        r.svc.close_settled(now_ms()),
+        vec![("s-gd5-one".to_string(), superseded_reason("s-gd5-two"))]
+    );
+    assert_eq!(rec(&r, "s-gd5-two").status, RunStatus::Queued);
+    // A draft outside its strand line may name the item too.
+    let d = dj
+        .call(
+            devjob::TOOL_START,
+            json!({ "host": "studio", "draft": "Projects/drafts/gd6-prompt.md",
+                    "strand": "Gd", "item_id": "GD5", "again": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d["isError"], false, "{d}");
+    assert_eq!(rec(&r, "s-gd6-prompt").step(), Some(("Gd", "GD5")));
+}
+
+#[tokio::test]
+async fn a_free_prompt_naming_an_item_its_strand_lacks_or_half_an_item_is_refused() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig(&s);
+    let dj = studio_tools(&s, &r).await;
+    for (extra, words) in [
+        (json!({ "strand": "Nope", "item_id": "GD5" }), "no strand \"Nope\""),
+        (json!({ "strand": "Gd", "item_id": "GD404" }), "Gd has no line GD404"),
+        (json!({ "strand": "Gd" }), "strand and item_id go together"),
+        (json!({ "item_id": "GD5" }), "strand and item_id go together"),
+    ] {
+        let v = start_free(&dj, "gd5-x", extra.clone()).await;
+        assert_eq!(v["isError"], true, "{extra}: {v}");
+        let text = v["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains(words), "{extra}: {text}");
+    }
+    assert!(r.svc.get("s-gd5-x").is_none());
+    // On the cloud the same arguments are accepted, and carry the item.
+    let plan = devjob::plan_start(
+        serde_json::from_value(json!({
+            "host": "cloud", "repo": "o/n", "prompt": "p", "branch_slug": "gd5-c",
+            "strand": "Gd", "item_id": "GD5",
+        }))
+        .unwrap(),
+        devjob::Agent::Claude,
+    );
+    let plan = format!("{plan:?}");
+    assert!(plan.starts_with("Ok(Cloud(") && plan.contains("\"GD5\""), "{plan}");
 }

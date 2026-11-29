@@ -345,6 +345,16 @@ public enum StudioRunSemantics {
         !run.isCloud && !run.status.isMoving && !run.isArchived
     }
 
+    /// The question before archiving a run that awaits merge.
+    public static let mergeArchiveQuestion = "Archive a run waiting on your merge?"
+
+    /// What that question explains: the pull request, and that the watch ends for good.
+    public static func mergeArchiveMessage(_ run: StudioRun?) -> String {
+        let pr = run?.mergeWait?.url ?? "Its pull request"
+        return "\(pr) is still open. Archiving stops the bridge watching it, and Undo does not "
+            + "start the watch again."
+    }
+
     /// Whether Unarchive is offered: on an archived run. Never on a cloud run.
     public static func canUnarchive(_ run: StudioRun) -> Bool {
         !run.isCloud && run.isArchived
@@ -611,13 +621,34 @@ public final class StudioRunsModel {
     // MARK: Archiving
 
     /// Archive one run: its row leaves the list at once and the Undo banner shows. On a refusal
-    /// the bridge's words are in `alert` and the row comes back.
+    /// the bridge's words are in `alert` and the row comes back. A run awaiting merge is not
+    /// archived at once: it waits in `pendingMergeArchive` for Jeremy to confirm, since the
+    /// archive ends the merge watch and Undo does not bring the watch back.
     public func archive(_ run: StudioRun) async {
         guard StudioRunSemantics.canArchive(run) else { return }
-        // Jeremy's own Archive on this row: forced only when the row he saw waits on a merge,
-        // so a run that came to wait on one since the last refresh is refused, not closed.
+        if run.status == .awaitingMerge {
+            pendingMergeArchive = run
+            return
+        }
+        // Not forced: a run that came to wait on a merge since the last refresh is refused.
         await archive([run], text: "Archived \u{201C}\(WorkSemantics.title(run))\u{201D}.",
-                      force: run.status == .awaitingMerge)
+                      force: false)
+    }
+
+    /// The run awaiting merge whose Archive waits for Jeremy's confirmation.
+    public var pendingMergeArchive: StudioRun?
+
+    /// The confirmation's button: the archive, forced, so the bridge ends the merge watch.
+    public func confirmMergeArchive() async {
+        guard let run = pendingMergeArchive else { return }
+        pendingMergeArchive = nil
+        await archive([run], text: "Archived \u{201C}\(WorkSemantics.title(run))\u{201D}.",
+                      force: true)
+    }
+
+    /// The confirmation's Keep: nothing is sent and the merge watch goes on.
+    public func cancelMergeArchive() {
+        pendingMergeArchive = nil
     }
 
     /// `Archive all finished`: the runs the Finished filter shows (for one project, or every
@@ -881,9 +912,26 @@ public final class StudioRunDetailModel {
         return StudioRunSemantics.canUnarchive(run)
     }
 
+    /// The toolbar's Archive. On a run awaiting merge it only asks (`confirmsMergeArchive`):
+    /// the archive ends the merge watch, and Undo does not bring the watch back.
     public func archive() async {
-        // Forced only when the run on screen waits on a merge, as on a row.
-        let force = run?.status == .awaitingMerge
+        if run?.status == .awaitingMerge {
+            confirmsMergeArchive = true
+            return
+        }
+        await send(archive: false)
+    }
+
+    /// Whether the toolbar's Archive waits for Jeremy to confirm ending the merge watch.
+    public var confirmsMergeArchive = false
+
+    /// The confirmation's button: the archive, forced.
+    public func confirmMergeArchive() async {
+        confirmsMergeArchive = false
+        await send(archive: true)
+    }
+
+    private func send(archive force: Bool) async {
         if await post({ try await $0.archive(id: self.runID, force: force) }) {
             await onArchiveChanged?()
         }

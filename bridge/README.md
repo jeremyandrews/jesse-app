@@ -1271,14 +1271,16 @@ pull request's head, with the first line `AWAITING MERGE: https://github.com/<ow
   time or the commit yet: asked again at the next check. Closed without merging: the run is
   `needs_you`, with one push. A read that fails is logged and asked again at the next check and
   never changes the run. There is no cap on the wait.
-- A reply treats an `awaiting_merge` run as a `needs_you` one. Since 0.233.0 `devjob_close`, its
-  route and an archive refuse it (409) naming its pull request unless they pass `force: true`
-  (`?force=true` on the archive route); the app's Archive on one run passes it, its `Archive all
-  finished` does not, and neither does an Archive of a row the app last saw in another status. A reply and a forced close or archive each end the wait; cancel refuses it as it refuses a `needs_you` run, and so does an empty `Continue where you left
-  off.` (the run waits for a merge; a blind continue would carry on as if it had happened). Of
-  the automatic closes, only a ticked Drafts line closes it; since 0.233.0 a later run of the
-  item does not, and moving its Inbox report to `Inbox/archive/` never did, so neither more work
-  nor filing the "merge needed" report drops the wait. It counts in `needs_me` and in a strand's `runs_needs_you`, and its worktree is never
+- A reply treats an `awaiting_merge` run as a `needs_you` one. Since 0.233.0 `devjob_close`,
+  its route and an archive refuse it (409) naming its pull request unless they pass
+  `force: true` (`?force=true` on the archive route). The app passes it only after Jeremy
+  confirms archiving a run it shows awaiting merge; `Archive all finished`, and an Archive of a
+  row the app last saw in another status, never do. A reply and a forced close or archive each
+  end the wait; cancel refuses it as it refuses a `needs_you` run, and so does an empty
+  `Continue where you left off.` (the run waits for a merge; a blind continue would carry on as
+  if it had happened). No automatic close settles it since 0.233.0: not a ticked Drafts line,
+  not a later run of the item, and not moving its Inbox report to `Inbox/archive/` (which never
+  did). It counts in `needs_me` and in a strand's `runs_needs_you`, and its worktree is never
   removed while it waits.
 - `AWAITING MERGE:` with no GitHub pull request URL on that line is read as `NEEDS YOU:`.
   The bridge only reads the pull request: it never merges it and never pushes for the run.
@@ -1308,8 +1310,8 @@ back, `null` when the note gives nothing usable. Design and rules: `docs/ho5-wor
 **How a run leaves "Needs me" (0.233.0).** The watcher's pass closes a settled run by itself
 (`closed_reason` says which rule), in one scan of the run records:
 
-- its Drafts line is ticked (`item ticked`): a `needs_you`, `awaiting_merge`, `interrupted` or
-  `failed` run;
+- its Drafts line is ticked (`item ticked`): a `needs_you`, `interrupted` or `failed` run, never
+  an `awaiting_merge` one (since 0.233.0);
 - a later run of the same strand item exists (`superseded by <run_id>`), whatever that run's
   status: a `needs_you`, `interrupted` or `failed` run, never an `awaiting_merge` one (nor when
   the later run starts with `again`). A free prompt or a draft started with `strand` and
@@ -1318,10 +1320,9 @@ back, `null` when the note gives nothing usable. Design and rules: `docs/ho5-wor
   has a live run, unless it passes `again`, and refused when the line is ticked;
 - every report it wrote has moved to `Inbox/archive/` (`report archived`): a `needs_you`,
   `interrupted` or `failed` run, never an `awaiting_merge` one. Filing the "merge needed" report
-  does not merge the pull request; only the merge watch or Jeremy settles that run. A failed
-  run counts only when its failed round wrote a report; an interrupted round never writes one,
-  so for an interrupted run the earlier rounds' reports count (the interruption itself was only
-  a push).
+  does not merge the pull request; only the merge watch or Jeremy settles that run. A round
+  that ends without a report (an interrupted round always does; a failed one refused before it
+  ran may) adds nothing to check, so the reports of the rounds before it are what count.
 
 Nothing else closes a run: no rule by age, and never a queued, running, paused or reviewing run.
 `devjob_close` refuses an `awaiting_merge` run without `force: true`.

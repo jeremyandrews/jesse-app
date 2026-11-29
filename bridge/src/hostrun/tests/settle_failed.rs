@@ -191,18 +191,28 @@ fn a_failed_or_interrupted_run_whose_reports_are_all_archived_is_closed_as_repor
     let st = settings(&s);
     reported_run(&s, &st, "FA", RunStatus::Failed, 2);
     reported_run(&s, &st, "IN", RunStatus::Interrupted, 2);
+    // Every report it wrote is filed; its last round ended with none (refused before it ran).
+    reported_run(&s, &st, "FN", RunStatus::Failed, 2);
+    update_run(&st.run_dir("FN"), |r| {
+        r.rounds.push(Round {
+            n: 3,
+            ..Round::default()
+        })
+    })
+    .unwrap();
     let r = rig_with(&s, st);
-    assert_eq!(r.svc.list_json()["counts"]["needs_me"], 2);
+    assert_eq!(r.svc.list_json()["counts"]["needs_me"], 3);
     let mut closed = r.svc.close_settled(now_ms());
     closed.sort();
     assert_eq!(
         closed,
         vec![
             ("FA".to_string(), CLOSED_REPORT_ARCHIVED.to_string()),
+            ("FN".to_string(), CLOSED_REPORT_ARCHIVED.to_string()),
             ("IN".to_string(), CLOSED_REPORT_ARCHIVED.to_string()),
         ]
     );
-    for id in ["FA", "IN"] {
+    for id in ["FA", "FN", "IN"] {
         let g = rec(&r, id);
         assert_eq!(
             (g.status, g.closed_reason.as_deref()),
@@ -221,15 +231,6 @@ fn a_failed_run_with_one_report_still_in_the_inbox_is_not_closed() {
     let st = settings(&s);
     reported_run(&s, &st, "FA", RunStatus::Failed, 1);
     reported_run(&s, &st, "IN", RunStatus::Interrupted, 0);
-    // Both reports filed, but the failed round itself wrote none: not reported to Jeremy yet.
-    reported_run(&s, &st, "FN", RunStatus::Failed, 2);
-    update_run(&st.run_dir("FN"), |r| {
-        r.rounds.push(Round {
-            n: 3,
-            ..Round::default()
-        })
-    })
-    .unwrap();
     let r = rig_with(&s, st);
     for _ in 0..2 {
         assert_eq!(r.svc.close_settled(now_ms()), vec![]);
@@ -237,8 +238,7 @@ fn a_failed_run_with_one_report_still_in_the_inbox_is_not_closed() {
     }
     assert_eq!(rec(&r, "FA").status, RunStatus::Failed);
     assert_eq!(rec(&r, "IN").status, RunStatus::Interrupted);
-    assert_eq!(rec(&r, "FN").status, RunStatus::Failed);
-    assert_eq!(r.svc.list_json()["counts"]["needs_me"], 3);
+    assert_eq!(r.svc.list_json()["counts"]["needs_me"], 2);
 }
 
 #[test]

@@ -918,8 +918,9 @@ impl RunStatus {
         !self.is_finished()
     }
 
-    /// Waiting on Jeremy, cut off or failed, with nothing running: what the automatic closes
-    /// (a ticked line, a later run of the item) may settle.
+    /// Waiting on Jeremy (a question or a merge), cut off or failed, with nothing running: what
+    /// Jeremy's close may settle. The automatic closes settle these but `awaiting_merge`
+    /// ([`settles_without_merge_wait`]).
     pub fn is_settleable(self) -> bool {
         matches!(
             self,
@@ -3263,24 +3264,15 @@ pub fn item_ticked(notes_root: &Path, slug: &str, item_id: &str) -> Option<bool>
     )
 }
 
-/// The statuses a later run of the item or the run's archived reports settle
-/// ([`HostRuns::close_settled`], and a start with `again`): waiting on Jeremy, cut off or
-/// failed. Never `awaiting_merge`: neither filing the report nor starting more work merges the
-/// pull request, so only its merge watch, a ticked line or Jeremy settles that run.
+/// The statuses the watcher's automatic closes settle ([`HostRuns::close_settled`]: a ticked
+/// line, a later run of the item, archived reports) and a start with `again` closes: waiting
+/// on Jeremy, cut off or failed. Never `awaiting_merge`: none of those merges the pull request,
+/// so only its merge watch or Jeremy settles that run.
 pub fn settles_without_merge_wait(s: RunStatus) -> bool {
     matches!(
         s,
         RunStatus::NeedsYou | RunStatus::Interrupted | RunStatus::Failed
     )
-}
-
-/// Whether the round that left the run where it is wrote a report, when that round always does:
-/// a `failed` round writes the failure's report, so a failed run whose last round wrote none
-/// (refused before it ran, say) has not been reported to Jeremy and an earlier round's filed
-/// report does not settle it. An `interrupted` round never writes one (only a push says so), so
-/// its earlier rounds' reports are all an interrupted run has. In memory: no file is read.
-fn last_report_is_filed_with(r: &RunRecord) -> bool {
-    r.status != RunStatus::Failed || r.round().is_some_and(|x| x.report_path.is_some())
 }
 
 /// Whether every report of the run is gone from where it was written and at least one of them
@@ -5770,28 +5762,24 @@ impl HostRuns {
         Ok(self.get(run_id).unwrap_or(rec))
     }
 
-    /// The watcher's settling: close every `needs_you`, `awaiting_merge`, `interrupted` or
-    /// `failed` run whose strand item's line is ticked ([`CLOSED_ITEM_TICKED`]), and every
-    /// `needs_you`, `interrupted` or `failed` one ([`settles_without_merge_wait`]) that a later
-    /// run of the same item followed ([`superseded_reason`] of the newest such run, whatever its
-    /// status) or whose reports have all moved to `Inbox/archive/` ([`CLOSED_REPORT_ARCHIVED`];
-    /// a failed run's last round must have written one, [`last_report_is_filed_with`]).
-    /// An `awaiting_merge` run is never closed by a later run or its archived report: only its
-    /// merge watch, its ticked line or Jeremy settles it. Returns each run closed and why. Never
-    /// touches a queued, running, paused or reviewing run.
+    /// The watcher's settling: close every `needs_you`, `interrupted` or `failed` run
+    /// ([`settles_without_merge_wait`]) whose strand item's line is ticked
+    /// ([`CLOSED_ITEM_TICKED`]), that a later run of the same item followed
+    /// ([`superseded_reason`] of the newest such run, whatever its status), or whose reports
+    /// have all moved to `Inbox/archive/` ([`CLOSED_REPORT_ARCHIVED`]). An `awaiting_merge` run
+    /// is never closed here: only its merge watch or Jeremy settles it, since neither a ticked
+    /// line, more work nor a filed report merges its pull request. Returns each run closed and
+    /// why. Never touches a queued, running, paused or reviewing run.
     pub fn close_settled(&self, now: u64) -> Vec<(String, String)> {
         let _gate = lock(&self.gate);
         let mut out = Vec::new();
         // Oldest first (by `created_at`, then id), so a later run of an item is one further on.
         let runs = self.runs();
         for (i, (dir, r)) in runs.iter().enumerate() {
-            if !r.status.is_settleable() {
+            if !settles_without_merge_wait(r.status) {
                 continue;
             }
             let newer = || {
-                if !settles_without_merge_wait(r.status) {
-                    return None;
-                }
                 let step = r.step()?;
                 runs[i + 1..]
                     .iter()
@@ -5806,19 +5794,12 @@ impl HostRuns {
                 CLOSED_ITEM_TICKED.to_string()
             } else if let Some(reason) = newer() {
                 reason
-            } else if settles_without_merge_wait(r.status)
-                && last_report_is_filed_with(r)
-                && reports_archived(&self.notes_root, r)
-            {
+            } else if reports_archived(&self.notes_root, r) {
                 CLOSED_REPORT_ARCHIVED.to_string()
             } else {
                 continue;
             };
-            let may = |s: RunStatus| match reason.as_str() {
-                CLOSED_ITEM_TICKED => s.is_settleable(),
-                _ => settles_without_merge_wait(s),
-            };
-            match close_run(dir, &reason, may, now) {
+            match close_run(dir, &reason, settles_without_merge_wait, now) {
                 Ok(Some(_)) => {
                     self.drop_ready_reviews(dir);
                     out.push((r.run_id.clone(), reason))

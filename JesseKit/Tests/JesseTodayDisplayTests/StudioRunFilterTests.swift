@@ -247,12 +247,28 @@ final class StudioRunFilterTests: XCTestCase {
         XCTAssertEqual(fake.forced, [], "a row that does not wait on a merge is not forced")
         fake.list.runs.append(run("Merge", .awaitingMerge))
         await model.load()
+        // A row awaiting merge only asks; Keep sends nothing and leaves the row.
         await model.archive(model.runs.first { $0.runID == "Merge" }!)
-        XCTAssertEqual(fake.forced, ["Merge"], "Jeremy's Archive on a row awaiting merge forces")
+        XCTAssertEqual(model.pendingMergeArchive?.runID, "Merge")
+        XCTAssertFalse(fake.archived.contains("Merge"), "nothing sent before the confirmation")
+        model.cancelMergeArchive()
+        XCTAssertNil(model.pendingMergeArchive)
+        await model.confirmMergeArchive()
+        XCTAssertFalse(fake.archived.contains("Merge"), "a kept run is not archived later")
+        XCTAssertTrue(ids(model.runs).contains("Merge"))
+        // Confirmed: the archive goes, forced.
+        await model.archive(model.runs.first { $0.runID == "Merge" }!)
+        await model.confirmMergeArchive()
+        XCTAssertEqual(fake.forced, ["Merge"], "the confirmed Archive of a run awaiting merge forces")
+        // The detail's Archive asks the same way.
         let detail = StudioRunDetailModel(runID: "Merge2", run: run("Merge2", .awaitingMerge),
                                           makeClient: { fake })
         await detail.archive()
-        XCTAssertEqual(fake.forced, ["Merge", "Merge2"], "so does the detail's Archive")
+        XCTAssertTrue(detail.confirmsMergeArchive)
+        XCTAssertFalse(fake.archived.contains("Merge2"), "nothing sent before the confirmation")
+        await detail.confirmMergeArchive()
+        XCTAssertFalse(detail.confirmsMergeArchive)
+        XCTAssertEqual(fake.forced, ["Merge", "Merge2"], "and forces once confirmed")
         XCTAssertEqual(StudioRunsList.archiveAllQuestion(4), "Archive 4 finished runs?")
         XCTAssertEqual(StudioRunsList.archiveAllQuestion(1), "Archive 1 finished run?")
     }

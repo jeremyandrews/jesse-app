@@ -454,6 +454,31 @@ async fn the_close_tool_refuses_an_awaiting_run_unless_forced() {
 }
 
 #[tokio::test]
+async fn ticking_the_line_of_an_awaiting_run_leaves_it_waiting_on_its_pull_request() {
+    let s = Scratch::new();
+    let r = awaiting(&s).await;
+    let note = s.notes().join("Strands/Gd.md");
+    let text = std::fs::read_to_string(&note).unwrap();
+    assert!(text.contains("- [ ] **GD5**"));
+    std::fs::write(&note, text.replace("- [ ] **GD5**", "- [x] **GD5**")).unwrap();
+    assert_eq!(item_ticked(&s.notes(), "Gd", "GD5"), Some(true));
+    for _ in 0..2 {
+        assert_eq!(r.svc.close_settled(now_ms()), vec![]);
+        r.svc.archive_settled(now_ms());
+    }
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(
+        (rec.status, rec.archived_at),
+        (RunStatus::AwaitingMerge, None)
+    );
+    assert_eq!(rec.merge_wait.unwrap().ended, None);
+    // The watch goes on: the merge still resumes the run.
+    set_pull(&r, merged());
+    step(&r, now_ms() + MERGE_CHECK_EVERY_MS).await;
+    assert_eq!(r.svc.get("GD5").unwrap().status, RunStatus::Running);
+}
+
+#[tokio::test]
 async fn a_further_run_of_the_item_with_again_leaves_an_awaiting_run_waiting() {
     let s = Scratch::new();
     let r = awaiting(&s).await;

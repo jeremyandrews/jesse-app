@@ -21,10 +21,9 @@ has filed, or whose work a later run took over, leaves by itself, and a run wait
 is never closed by accident.**
 
 - The watcher closes an `interrupted` or `failed` run whose reports have all moved to
-  `Inbox/archive/` (`report archived`), as it already did a `needs_you` one. A failed run counts
-  only when its failed round wrote a report. An interrupted round never writes one, so an
-  interrupted run's earlier reports are what count. An `awaiting_merge`
-  run is never closed this way: only its merge watch or Jeremy settles it.
+  `Inbox/archive/` (`report archived`), as it already did a `needs_you` one. A round that ended
+  without a report (every interrupted round) adds nothing to check, so the earlier rounds'
+  reports are what count.
 - `devjob_start` with `prompt` (or `draft`) on the Studio or the cloud takes optional `strand` and
   `item_id`, together. The prompt or draft runs, not the line's own draft, but the run is recorded
   as that item's, so it settles the item's earlier failed, interrupted or waiting runs and a later
@@ -32,11 +31,14 @@ is never closed by accident.**
   the line must not be ticked; a start that names one without the other, or a line the note
   lacks, is refused. As with a second start of the line, an item with a live run needs `again`.
 - A later run of an item (found by the watcher, or a start with `again`) no longer closes an
-  `awaiting_merge` run of that item: the merge is still owed. A ticked line still closes it.
+  `awaiting_merge` run of that item, and neither does its ticked Drafts line: the merge is still
+  owed. No automatic close settles an `awaiting_merge` run; only its merge watch or Jeremy does.
 - `devjob_close`, `POST /jesse/runs/:id/close` and `POST /jesse/runs/:id/archive` refuse an
   `awaiting_merge` run with 409 naming its pull request URL, unless they pass `force: true` (the
-  archive route takes `?force=true`). The app's Archive on one run it shows awaiting merge passes
-  it, so that works as before; any other Archive and `Archive all finished` do not, so a run that came to wait on a merge after the list
+  archive route takes `?force=true`). In the app, Archive on a run it shows awaiting merge (a
+  row's swipe or menu, or the run's toolbar) first asks "Archive a run waiting on your merge?",
+  naming the pull request and saying Undo does not bring the watch back; only confirming sends
+  `force`; any other Archive and `Archive all finished` do not, so a run that came to wait on a merge after the list
   loaded is refused rather than closed in bulk.
 - The bridge README's Studio runs section lists the settle rules.
 

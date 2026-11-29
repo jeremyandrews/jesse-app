@@ -14,6 +14,25 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.232.0] - 2026-11-29
+
+**A reviewer checks every change from eight fixed angles and says what it checked for each.**
+
+- The reviewer's prompt lists eight angles, one paragraph each: correctness, performance,
+  security, kiss, maintainability, scope, tests and docs. Performance asks for each changed
+  path's worst case and how often it runs (per request, tick, poll or startup), and flags a cost
+  that grows with run length, data size or user count where a bounded one would do.
+- Each finding carries a required `angle`, and the answer a required `angles` object with
+  exactly the eight keys, each a non-empty sentence. An answer missing a key, with an extra
+  one, with an empty one or a placeholder such as `...`, with an unknown angle, or with the
+  angles or a finding given as an array, fails the schema and is retried once.
+- The findings list shows each finding's angle, and the review note ends with
+  `## Angles checked`. The hand off does not carry the angles. In a cycle of several
+  reviewers, the note's summary and angle lines cite finding ids as their headings show them
+  (`B.F1`).
+- The hand off's rules say an accepted finding about a redundant test is fixed by removing or
+  merging the test, not by adding another.
+
 ## [bridge 0.231.1] - 2026-11-29
 
 **Run cleanup never deletes a repository's default branch, a temp project's source or a

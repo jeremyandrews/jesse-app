@@ -3296,6 +3296,7 @@ struct ReviewDone {
     head: String,
     base: String,
     findings: Vec<Finding>,
+    angles: review::Angles,
     summary: String,
     path: String,
 }
@@ -5999,6 +6000,7 @@ impl HostRuns {
                             x.base = Some(out.base.clone());
                             x.findings = out.findings.clone();
                             x.summary = Some(out.summary.clone());
+                            x.angles = Some(out.angles.clone());
                             x.path = Some(out.path.clone());
                         }
                         Err(e) => {
@@ -6369,6 +6371,7 @@ impl HostRuns {
             base: Some(base.clone()),
             findings: out.findings.clone(),
             summary: Some(out.summary.clone()),
+            angles: Some(out.angles.clone()),
             ..v.clone()
         };
         let text = review::render_note(&rec.run_id, &rec.repo, &rec.branch, &noted);
@@ -6377,6 +6380,7 @@ impl HostRuns {
             head,
             base,
             findings: out.findings,
+            angles: out.angles,
             summary: out.summary,
             path: rel,
         })

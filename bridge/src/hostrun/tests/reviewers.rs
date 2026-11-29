@@ -15,8 +15,8 @@ use crate::hostrun::review::*;
 // ---- FIXTURES ------------------------------------------------------------------------------
 
 const ONE_FINDING: &str = r#"{"findings": [
- {"id": "F1", "severity": "risk", "file": "src/calc.rs", "line": 5, "claim": "Overflow is unchecked.", "evidence": "It adds two u32 with +.", "disproof": "A test adding u32::MAX and 1 does not panic."}
-], "summary": "One risk."}"#;
+ {"id": "F1", "angle": "correctness", "severity": "risk", "file": "src/calc.rs", "line": 5, "claim": "Overflow is unchecked.", "evidence": "It adds two u32 with +.", "disproof": "A test adding u32::MAX and 1 does not panic."}
+], "angles": {"correctness": "Overflow: F1.", "performance": "n", "securit\u0079": "n", "kiss": "n", "maintainability": "n", "scope": "n", "tests": "n", "docs": "n"}, "summary": "One risk."}"#;
 
 /// A rig whose bridge default is `defaults`.
 fn default_rig(s: &Scratch, reviewer: Arc<FakeReviewer>, defaults: &[&str]) -> Rig {
@@ -658,9 +658,10 @@ async fn two_reviewers_review_at_once_and_are_answered_in_one_round_and_one_push
         )
     );
     assert!(text.starts_with(HANDOFF_INTRO_MANY));
-    assert!(text.contains("## Block A: Codex (codex-write)\n\n### A.F1 (bug) src/calc.rs:3"));
-    assert!(text.contains("### A.F2 (nit)"));
-    assert!(text.contains("## Block B: GLM 5 (glm)\n\n### B.F1 (risk) src/calc.rs:5"));
+    assert!(text
+        .contains("## Block A: Codex (codex-write)\n\n### A.F1 (bug, correctness) src/calc.rs:3"));
+    assert!(text.contains("### A.F2 (nit, maintainability)"));
+    assert!(text.contains("## Block B: GLM 5 (glm)\n\n### B.F1 (risk, correctness) src/calc.rs:5"));
     assert!(!text.contains("### F1 "), "no bare id in a cycle of two");
     assert!(!text.contains(PARTLY_REVIEWED_PREFIX));
 

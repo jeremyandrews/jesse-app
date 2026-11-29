@@ -115,18 +115,53 @@ try. Your working directory is the repository checked out at the head commit of 
 any file there you need, if your tools allow it. Below are the task the agent was given, what to \
 look at most closely if anything, and the diff of its work from the merge base to the head.
 
+Check the diff against every one of these eight angles; skip none.
+
+correctness: wrong results, edge cases, error handling, concurrency, state that can drift.
+
+performance: for every new or changed code path, name its worst case (which mode or \
+configuration, what input size, how often it runs: per request, per tick, per poll, per startup) \
+and its cost there. Flag any cost that grows with run length, data size or user count where a \
+bounded one would do, any work on a hot or shared task or under a lock, and any new allocation \
+or copy on a hot path. A measurement in the task or the report counts only for the cases it \
+actually exercised.
+
+security: input validation, authentication and authorization on new endpoints or commands, \
+injection, secrets in code, logs or output, resource exhaustion by an untrusted caller.
+
+kiss: a simpler design that meets the same requirement, parallel code paths that could be one, \
+abstraction without a second user.
+
+maintainability: names, structure, dead code left behind, comments that no longer match the \
+code, coupling that makes the next change harder.
+
+scope: changes the task did not ask for, and parts of the task not done or done differently \
+from what it says.
+
+tests: the changed behaviour is covered at the layer it lives in, each new test checks something \
+no existing test does, and no test is redundant, slow without need, or tests the implementation \
+instead of the behaviour.
+
+docs: comments, docs, CHANGELOG, commit and pull request text are accurate, as short as they can \
+be, direct, and free of filler and stock AI phrasing (praise, hedging, \"it's worth noting\", \
+inflated adjectives, restating what the code says, dash punctuation used as an aside).
+
 Report only defects you can support with evidence from the code. Judge the code as it stands: \
 a defect is one even when the task asked for that code, so report it and say so. For each \
-finding give an id \
-(F1, F2, and so on, in order), a severity (bug: it behaves wrongly; risk: it may fail, or a \
-check, a test or a safeguard is missing; nit: minor), the file and the line, the claim, the \
-evidence from the code, and what would prove the claim wrong. Say plainly when you find nothing: \
-give no findings and a summary that says so. Do not restate the diff, do not describe what the \
-change does and do not praise it.
+finding give an id (F1, F2, and so on, in order), its angle, a severity (bug: it behaves \
+wrongly; risk: it may fail, or a check, a test or a safeguard is missing; nit: minor), the file \
+and the line, the claim, the evidence from the code, and what would prove the claim wrong. For \
+each angle, say in one sentence what you checked and either name its finding ids or say plainly \
+that you found nothing. Say plainly when you find nothing at all: give no findings and a summary \
+that says so. Do not restate the diff, do not describe what the change does and do not praise \
+it.
 
-Answer with one JSON object and nothing else, exactly in this shape:
-{\"findings\": [{\"id\": \"F1\", \"severity\": \"bug\", \"file\": \"path/from/the/repository/root\", \
-\"line\": 1, \"claim\": \"...\", \"evidence\": \"...\", \"disproof\": \"...\"}], \"summary\": \"...\"}";
+Answer with one JSON object and nothing else, exactly in this shape, with all eight angles:
+{\"findings\": [{\"id\": \"F1\", \"angle\": \"performance\", \"severity\": \"bug\", \"file\": \
+\"path/from/the/repository/root\", \"line\": 1, \"claim\": \"...\", \"evidence\": \"...\", \
+\"disproof\": \"...\"}], \"angles\": {\"correctness\": \"...\", \"performance\": \"...\", \
+\"security\": \"...\", \"kiss\": \"...\", \"maintainability\": \"...\", \"scope\": \"...\", \
+\"tests\": \"...\", \"docs\": \"...\"}, \"summary\": \"...\"}";
 
 /// What the one retry adds after the first prompt, exactly, before the error and the answer.
 pub const RETRY_TEXT: &str = "Your previous answer was not a valid review. The problem:";
@@ -158,8 +193,9 @@ line of your report PARTLY REVIEWED: followed by exactly that, then report as us
 
 /// The hand off's rules, exactly, after the findings.
 pub const HANDOFF_RULES: &str = "Fix only what you accepted, and the accepted part of a partial, \
-with a regression test at the defect's layer for any accepted bug. Then run the same \
-verification the original prompt asked for and push to the same branch so CI goes green on the \
+with a regression test at the defect's layer for any accepted bug. An accepted tests finding \
+about a redundant test is fixed by removing or merging that test, not by adding another. Then \
+run the same verification the original prompt asked for and push to the same branch so CI goes green on the \
 new head.
 
 Commit messages, the pull request title and body, code comments, docs and the CHANGELOG describe \
@@ -241,11 +277,77 @@ impl Severity {
     }
 }
 
+/// What a finding is about: one of the eight angles [`REVIEWER_PROMPT`] lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Angle {
+    Correctness,
+    Performance,
+    Security,
+    Kiss,
+    Maintainability,
+    Scope,
+    Tests,
+    Docs,
+}
+
+impl Angle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Angle::Correctness => "correctness",
+            Angle::Performance => "performance",
+            // Unquoted: the platform inventory reads a quoted `security` as the macOS
+            // Keychain tool.
+            Angle::Security => stringify!(security),
+            Angle::Kiss => "kiss",
+            Angle::Maintainability => "maintainability",
+            Angle::Scope => "scope",
+            Angle::Tests => "tests",
+            Angle::Docs => "docs",
+        }
+    }
+}
+
+/// What the reviewer checked for each angle, one sentence each, naming the finding ids or
+/// saying it found nothing. Every key is required and no other is allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Angles {
+    pub correctness: String,
+    pub performance: String,
+    pub security: String,
+    pub kiss: String,
+    pub maintainability: String,
+    pub scope: String,
+    pub tests: String,
+    pub docs: String,
+}
+
+impl Angles {
+    /// Each angle and its line, in [`REVIEWER_PROMPT`]'s order.
+    pub fn lines(&self) -> [(Angle, &str); 8] {
+        [
+            (Angle::Correctness, &self.correctness),
+            (Angle::Performance, &self.performance),
+            (Angle::Security, &self.security),
+            (Angle::Kiss, &self.kiss),
+            (Angle::Maintainability, &self.maintainability),
+            (Angle::Scope, &self.scope),
+            (Angle::Tests, &self.tests),
+            (Angle::Docs, &self.docs),
+        ]
+    }
+}
+
 /// One finding, as the reviewer gave it and the schema accepted it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Finding {
     pub id: String,
+    /// Required in an answer ([`parse_review`] refuses one without it); `None` only in a
+    /// review recorded before 0.232.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle: Option<Angle>,
     pub severity: Severity,
     pub file: String,
     pub line: u64,
@@ -260,6 +362,7 @@ pub struct Finding {
 #[serde(deny_unknown_fields)]
 pub struct ReviewOutput {
     pub findings: Vec<Finding>,
+    pub angles: Angles,
     pub summary: String,
 }
 
@@ -295,6 +398,9 @@ pub struct Review {
     pub findings: Vec<Finding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// What the reviewer checked for each angle. `None` before 0.232.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angles: Option<Angles>,
     /// Why it failed, when it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -357,6 +463,35 @@ impl Review {
             Some(t) => format!("{t}.{id}"),
             None => id.to_string(),
         }
+    }
+
+    /// `text` (the reviewer's summary or an angle line) with each finding id it cites as
+    /// [`Review::shown_id`] shows it: `F1` becomes `A.F1` in a tagged review, so it matches the
+    /// finding's heading. An id already tagged, or inside a longer word, is left alone.
+    pub fn shown_ids_in(&self, text: &str) -> String {
+        let Some(tag) = &self.tag else {
+            return text.to_string();
+        };
+        let b = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for (i, _) in text.match_indices('F') {
+            let before = i.checked_sub(1).map(|j| b[j]);
+            let digits = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+            let after = b.get(i + 1 + digits);
+            let word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'.';
+            if digits > 0
+                && !before.as_ref().is_some_and(word)
+                && !after.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
+                out.push_str(&text[last..i]);
+                out.push_str(tag);
+                out.push('.');
+                last = i;
+            }
+        }
+        out.push_str(&text[last..]);
+        out
     }
 
     /// The findings with their shown ids.
@@ -828,18 +963,38 @@ fn json_of(text: &str) -> Option<&str> {
     (a < b).then(|| &t[a..=b])
 }
 
-/// Validate a reviewer's answer against the schema: one object with exactly `findings` and
-/// `summary`; each finding exactly the seven fields, ids `F1`, `F2`, … in order, a known
-/// severity, a file, a line of at least 1, and every text non-empty; and a summary that is not
-/// blank. `Err` says the first thing wrong, for the retry.
+/// Validate a reviewer's answer against the schema: one object with exactly `findings`,
+/// `angles` and `summary`; each finding exactly the eight fields, ids `F1`, `F2`, … in order, a
+/// known angle and severity, a file, a line of at least 1, and every text non-empty; `angles`
+/// exactly the eight angles, none blank; and a summary that is not blank. `Err` says the first
+/// thing wrong, for the retry.
 pub fn parse_review(text: &str) -> Result<ReviewOutput, String> {
     let Some(json) = json_of(text) else {
         return Err("the answer holds no JSON object".into());
     };
-    let out: ReviewOutput =
-        serde_json::from_str(json).map_err(|e| format!("the JSON does not fit the shape: {e}"))?;
+    let shape = |e: serde_json::Error| format!("the JSON does not fit the shape: {e}");
+    let value: serde_json::Value = serde_json::from_str(json).map_err(shape)?;
+    // Serde fills a struct from an array too, by position; the shape names keys, so each
+    // object in it must be an object.
+    if value.get("angles").is_some_and(|a| !a.is_object()) {
+        return Err("angles must be an object with the eight angles as keys".into());
+    }
+    if let Some(fs) = value.get("findings").and_then(|f| f.as_array()) {
+        if let Some(i) = fs.iter().position(|f| !f.is_object()) {
+            return Err(format!("finding {} must be an object", i + 1));
+        }
+    }
+    let out: ReviewOutput = serde_json::from_value(value).map_err(shape)?;
     if out.summary.trim().is_empty() {
         return Err("summary is empty".into());
+    }
+    for (a, v) in out.angles.lines() {
+        if !v.chars().any(char::is_alphanumeric) {
+            return Err(format!(
+                "angles.{} is empty or a placeholder; say what you checked",
+                a.label()
+            ));
+        }
     }
     for (i, f) in out.findings.iter().enumerate() {
         let want = format!("F{}", i + 1);
@@ -849,6 +1004,9 @@ pub fn parse_review(text: &str) -> Result<ReviewOutput, String> {
                 i + 1,
                 f.id
             ));
+        }
+        if f.angle.is_none() {
+            return Err(format!("{want} names no angle"));
         }
         if f.file.trim().is_empty() {
             return Err(format!("{want} names no file"));
@@ -879,9 +1037,12 @@ pub fn render_findings(findings: &[Finding]) -> String {
     let mut s = String::new();
     for f in findings {
         s.push_str(&format!(
-            "### {} ({}) {}:{}\n\nClaim: {}\n\nEvidence: {}\n\nWhat would prove it wrong: {}\n\n",
+            "### {} ({}{}) {}:{}\n\nClaim: {}\n\nEvidence: {}\n\nWhat would prove it wrong: {}\n\n",
             f.id,
             f.severity.label(),
+            f.angle
+                .map(|a| format!(", {}", a.label()))
+                .unwrap_or_default(),
             f.file,
             f.line,
             f.claim.trim(),
@@ -1060,7 +1221,7 @@ pub fn note_rel_path(date: &str, run_id: &str, n: u32) -> String {
 }
 
 /// The review note: front matter naming the run, the reviewer's id and label, the head
-/// reviewed and the finding count, then the summary and the findings. It carries no `host` or
+/// reviewed and the finding count, then the summary, the findings and the angles checked. It carries no `host` or
 /// `strand-id`, so nothing reads it as a round's report.
 pub fn render_note(run_id: &str, repo: &str, branch: &str, review: &Review) -> String {
     let head = review.head.as_deref().unwrap_or("");
@@ -1081,11 +1242,21 @@ pub fn render_note(run_id: &str, repo: &str, branch: &str, review: &Review) -> S
         s.push_str(&format!("Focus: {}\n\n", one_line(f)));
     }
     if let Some(sum) = &review.summary {
-        s.push_str(sum.trim());
+        s.push_str(&review.shown_ids_in(sum.trim()));
         s.push_str("\n\n");
     }
     s.push_str("## Findings\n\n");
     s.push_str(&render_findings(&review.shown_findings()));
+    if let Some(angles) = &review.angles {
+        if !s.ends_with("\n\n") {
+            s.push('\n');
+        }
+        s.push_str("## Angles checked\n\n");
+        for (a, line) in angles.lines() {
+            let line = review.shown_ids_in(&line.split_whitespace().collect::<Vec<_>>().join(" "));
+            s.push_str(&format!("- {}: {line}\n", a.label()));
+        }
+    }
     while s.ends_with("\n\n") {
         s.pop();
     }

@@ -1416,12 +1416,18 @@ to, and the session that did the work judges what that model said.
   beyond its own model's key, in a detached worktree of the run's head under the run directory
   (`review-<n>`). The run's own worktree is never touched. It is given the diff from the merge
   base with `main` to the head (cut at 192 KiB), the prompt's task section and the focus, and
-  answers one JSON object: findings `F1…` with severity `bug`, `risk` or `nit`, file, line,
-  claim, evidence and what would prove it wrong. An invalid answer is retried once; each raw
-  answer is kept as `review-<n>-answer-<k>.txt`. If its worktree is not clean at the head
-  afterwards, the review is void. `[hostrun] review_timeout_minutes` (default 30) bounds it.
+  checks the diff from eight angles (`correctness`, `performance`, `security`, `kiss`,
+  `maintainability`, `scope`, `tests`, `docs`). It answers one JSON object: findings `F1…`,
+  each with an angle, severity `bug`, `risk` or `nit`, file, line, claim, evidence and what
+  would prove it wrong; `angles`, an object with exactly the eight keys, each one sentence
+  (not blank, not a placeholder) on what it checked, naming the finding ids or saying it found
+  nothing; and a summary. An invalid answer is retried once; each raw answer is kept as
+  `review-<n>-answer-<k>.txt`. If its worktree is not clean at the head afterwards, the review
+  is void. `[hostrun] review_timeout_minutes` (default 30) bounds it.
 - **The note** is `Inbox/<date>-run-<run_id>-review-<n>.md`, front matter `run`, `review`,
-  `reviewer`, `reviewer-label`, `repo`, `branch`, `head`, `base`, `findings`, then the findings.
+  `reviewer`, `reviewer-label`, `repo`, `branch`, `head`, `base`, `findings`, then the summary,
+  the findings and `## Angles checked`, one line per angle. The hand off carries the findings
+  only.
   It moves to `Inbox/archive/` when the answering round's report is written, or when its run is
   closed or archived with the review never handed off. It is not a round report: a run's
   `report archived` close and archive look at its round reports only.

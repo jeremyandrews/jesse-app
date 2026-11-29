@@ -149,6 +149,7 @@ fn free(slug: &str) -> StartRequest {
             prompt: "Read the README. Write a two line report. Make no changes.".into(),
             slug: slug.into(),
             model: None,
+            item: None,
         },
         origin: "turn".into(),
         again: false,
@@ -425,6 +426,7 @@ async fn steer_real_claude() {
                 .into(),
             slug: "steer".into(),
             model: Some("haiku".into()),
+            item: None,
         },
         ..free("steer")
     };

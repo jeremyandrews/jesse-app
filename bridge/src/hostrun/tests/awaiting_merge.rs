@@ -5,6 +5,7 @@
 //! closed or archived.
 
 use super::*;
+use crate::gateway::InProcessServer;
 
 const URL: &str = "https://github.com/jeremyandrews/k3s/pull/412";
 const TITLE: &str = "Give dev jobs a second cloud slot";
@@ -334,12 +335,85 @@ async fn cancel_refuses_an_awaiting_run_as_it_refuses_a_needs_you_one() {
     assert_eq!(r.svc.get("GD5").unwrap().status, RunStatus::AwaitingMerge);
 }
 
+fn route_state(r: &Rig) -> AppState {
+    let cfg = crate::testutil::test_config();
+    let _ = cfg.hostrun.service.0.set(r.svc.clone());
+    AppState::new(cfg)
+}
+
+/// `POST path` with the paired token and `body` (empty when `None`).
+async fn post(st: &AppState, path: &str, body: Option<Value>) -> (StatusCode, String) {
+    use tower::ServiceExt;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("authorization", "Bearer test-token")
+        .header("content-type", "application/json");
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let res = crate::handlers::app(st.clone())
+        .oneshot(req.body(axum::body::Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// What a close or an archive of GD5 without `force` is refused with: its pull request.
+fn assert_refused_naming_the_pull_request(r: &Rig, status: StatusCode, body: &str) {
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains(URL), "{body}");
+    assert!(body.contains("force"), "{body}");
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.status, RunStatus::AwaitingMerge);
+    assert_eq!(rec.archived_at, None);
+    assert_eq!(rec.merge_wait.unwrap().ended, None);
+}
+
 #[tokio::test]
-async fn close_settles_an_awaiting_run_silently_and_ends_the_watch() {
+async fn close_refuses_an_awaiting_run_naming_its_pull_request_unless_forced() {
     let s = Scratch::new();
     let r = awaiting(&s).await;
+    let app = route_state(&r);
+    // The service, the route and the route with force false: refused, the run untouched.
+    let e = r.svc.close("GD5", None).unwrap_err();
+    assert_refused_naming_the_pull_request(&r, e.status(), e.message());
+    let (status, body) = post(&app, "/jesse/runs/GD5/close", None).await;
+    assert_refused_naming_the_pull_request(&r, status, &body);
+    let (status, body) = post(
+        &app,
+        "/jesse/runs/GD5/close",
+        Some(json!({ "reason": "done", "force": false })),
+    )
+    .await;
+    assert_refused_naming_the_pull_request(&r, status, &body);
+    // A needs_you run needs no force.
+    fake_run(
+        &r.svc.settings,
+        "NY",
+        RunStatus::NeedsYou,
+        Some(now_ms()),
+        1,
+    );
+    assert_eq!(r.svc.close("NY", None).unwrap().status, RunStatus::Closed);
+}
+
+#[tokio::test]
+async fn close_with_force_settles_an_awaiting_run_silently_and_ends_the_watch() {
+    let s = Scratch::new();
+    let r = awaiting(&s).await;
+    let app = route_state(&r);
     let pushed = pushes(&r).len();
-    let rec = r.svc.close("GD5", None).unwrap();
+    let (status, body) = post(
+        &app,
+        "/jesse/runs/GD5/close",
+        Some(json!({ "force": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rec = r.svc.get("GD5").unwrap();
     assert_eq!(rec.status, RunStatus::Closed);
     assert_eq!(rec.closed_reason.as_deref(), Some(CLOSED_BY_JEREMY));
     assert_eq!(
@@ -357,10 +431,76 @@ async fn close_settles_an_awaiting_run_silently_and_ends_the_watch() {
 }
 
 #[tokio::test]
-async fn archive_closes_an_awaiting_run_first_as_it_does_a_needs_you_one() {
+async fn the_close_tool_refuses_an_awaiting_run_unless_forced() {
     let s = Scratch::new();
     let r = awaiting(&s).await;
-    let rec = r.svc.archive("GD5").unwrap();
+    let dj = studio_tools(&s, &r).await;
+    let v = dj
+        .call(devjob::TOOL_CLOSE, json!({ "run_id": "GD5" }))
+        .await
+        .unwrap();
+    assert_eq!(v["isError"], true, "{v}");
+    let text = v["content"][0]["text"].as_str().unwrap_or_default();
+    assert_refused_naming_the_pull_request(&r, StatusCode::CONFLICT, text);
+    let v = dj
+        .call(
+            devjob::TOOL_CLOSE,
+            json!({ "run_id": "GD5", "force": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v["isError"], false, "{v}");
+    assert_eq!(r.svc.get("GD5").unwrap().status, RunStatus::Closed);
+}
+
+#[tokio::test]
+async fn ticking_the_line_of_an_awaiting_run_leaves_it_waiting_on_its_pull_request() {
+    let s = Scratch::new();
+    let r = awaiting(&s).await;
+    let note = s.notes().join("Strands/Gd.md");
+    let text = std::fs::read_to_string(&note).unwrap();
+    assert!(text.contains("- [ ] **GD5**"));
+    std::fs::write(&note, text.replace("- [ ] **GD5**", "- [x] **GD5**")).unwrap();
+    assert_eq!(item_ticked(&s.notes(), "Gd", "GD5"), Some(true));
+    for _ in 0..2 {
+        assert_eq!(r.svc.close_settled(now_ms()), vec![]);
+        r.svc.archive_settled(now_ms());
+    }
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(
+        (rec.status, rec.archived_at),
+        (RunStatus::AwaitingMerge, None)
+    );
+    assert_eq!(rec.merge_wait.unwrap().ended, None);
+    // The watch goes on: the merge still resumes the run.
+    set_pull(&r, merged());
+    step(&r, now_ms() + MERGE_CHECK_EVERY_MS).await;
+    assert_eq!(r.svc.get("GD5").unwrap().status, RunStatus::Running);
+}
+
+#[tokio::test]
+async fn a_further_run_of_the_item_with_again_leaves_an_awaiting_run_waiting() {
+    let s = Scratch::new();
+    let r = awaiting(&s).await;
+    assert_eq!(r.svc.start(again("GD5")).await.unwrap().run_id, "GD5b");
+    r.svc.close_settled(now_ms());
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.status, RunStatus::AwaitingMerge);
+    assert_eq!(rec.merge_wait.unwrap().ended, None);
+}
+
+#[tokio::test]
+async fn archive_refuses_an_awaiting_run_unless_forced_and_then_closes_it_first() {
+    let s = Scratch::new();
+    let r = awaiting(&s).await;
+    let app = route_state(&r);
+    let e = r.svc.archive("GD5").unwrap_err();
+    assert_refused_naming_the_pull_request(&r, e.status(), e.message());
+    let (status, body) = post(&app, "/jesse/runs/GD5/archive", None).await;
+    assert_refused_naming_the_pull_request(&r, status, &body);
+    let (status, body) = post(&app, "/jesse/runs/GD5/archive?force=true", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rec = r.svc.get("GD5").unwrap();
     assert_eq!(rec.status, RunStatus::Closed);
     assert!(rec.is_archived());
 }

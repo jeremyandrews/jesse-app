@@ -291,6 +291,9 @@ pub struct CloudStart {
     /// Who reviews the run, as on the Studio: `None` is the draft's, else the bridge's default.
     pub reviewer: Option<crate::hostrun::review::ReviewerArg>,
     pub review_focus: Option<String>,
+    /// The strand item a draft or a free prompt names beside it (strand slug, item id), as on
+    /// the Studio ([`crate::hostrun::StartKind::Free`]); `None` for a strand item's own start.
+    pub item: Option<(String, String)>,
 }
 
 /// Decide a start. Without `host` (or with `cluster`) this is [`DevJobSpec::validate`] and
@@ -379,16 +382,13 @@ pub fn plan_start(args: DevJobArgs, default_agent: Agent) -> Result<StartPlan, S
                 Some(r) if valid_repo(r) => Some(r.to_string()),
                 Some(r) => return Err(format!("repo {r:?} is not owner/name")),
             };
+            let item = named_item(&args)?;
             if let Some(draft) = args.draft {
-                if args.strand.is_some()
-                    || args.item_id.is_some()
-                    || args.prompt.is_some()
-                    || args.branch_slug.is_some()
-                    || args.model.is_some()
-                {
+                if args.prompt.is_some() || args.branch_slug.is_some() || args.model.is_some() {
                     return Err(
                         "a draft takes its prompt and model from the file: pass draft \
-                                alone, and repo if it names none"
+                                alone, and repo if it names none, and strand and item_id if \
+                                it continues a strand item"
                             .into(),
                     );
                 }
@@ -396,6 +396,7 @@ pub fn plan_start(args: DevJobArgs, default_agent: Agent) -> Result<StartPlan, S
                     kind: crate::hostrun::StartKind::Draft {
                         draft: draft.trim().to_string(),
                         repo,
+                        item,
                     },
                     again,
                     reviewer: reviewer.clone(),
@@ -404,8 +405,8 @@ pub fn plan_start(args: DevJobArgs, default_agent: Agent) -> Result<StartPlan, S
                 });
             }
             match (args.strand, args.item_id) {
-                (Some(strand), Some(item_id)) => {
-                    if args.prompt.is_some() || args.branch_slug.is_some() || args.model.is_some() {
+                (Some(strand), Some(item_id)) if args.prompt.is_none() => {
+                    if args.branch_slug.is_some() || args.model.is_some() {
                         return Err(
                             "a strand item takes its prompt and model from its draft: pass \
                              strand and item_id, and repo if its draft names none"
@@ -425,7 +426,7 @@ pub fn plan_start(args: DevJobArgs, default_agent: Agent) -> Result<StartPlan, S
                         priority,
                     })
                 }
-                (None, None) => {
+                (None, None) | (Some(_), Some(_)) => {
                     let model = match args.model.as_deref().map(str::trim) {
                         None | Some("") => None,
                         Some(m) if valid_model(m) => Some(m.to_string()),
@@ -437,6 +438,7 @@ pub fn plan_start(args: DevJobArgs, default_agent: Agent) -> Result<StartPlan, S
                             prompt: args.prompt.unwrap_or_default(),
                             slug: args.branch_slug.unwrap_or_default().trim().to_string(),
                             model,
+                            item,
                         },
                         again,
                         reviewer: reviewer.clone(),
@@ -465,6 +467,17 @@ fn start_reviewer(
     Ok((reviewer, args.review_focus.clone()))
 }
 
+/// The strand item a free prompt or a draft names beside it (`strand` and `item_id`, both or
+/// neither), trimmed. Whether the strand note has the line is the run's creation's
+/// ([`crate::hostrun::checked_strand_item`]).
+fn named_item(args: &DevJobArgs) -> Result<Option<(String, String)>, String> {
+    match (&args.strand, &args.item_id) {
+        (Some(s), Some(i)) => Ok(Some((s.trim().to_string(), i.trim().to_string()))),
+        (None, None) => Ok(None),
+        _ => Err("strand and item_id go together".into()),
+    }
+}
+
 /// `host: "cloud"`: a strand item, a draft or a free prompt, like the Studio's three, with the
 /// cluster's `agent`, `test_command` and `timeout_minutes`, reviewed as a Studio run is
 /// ([`start_reviewer`]). No `again`, never a `local/<name>` repository.
@@ -491,6 +504,7 @@ fn plan_cloud(args: DevJobArgs, default_agent: Agent) -> Result<CloudStart, Stri
         .as_deref()
         .map(crate::hostrun::Priority::parse)
         .transpose()?;
+    let item = named_item(&args)?;
     let from_draft = |kind: CloudKind, args: &DevJobArgs| -> Result<CloudStart, String> {
         if args.prompt.is_some() || args.branch_slug.is_some() || args.model.is_some() {
             return Err(
@@ -500,7 +514,6 @@ fn plan_cloud(args: DevJobArgs, default_agent: Agent) -> Result<CloudStart, Stri
             );
         }
         Ok(CloudStart {
-            kind,
             merge,
             agent: args.agent.clone(),
             test_command: args.test_command.clone(),
@@ -508,12 +521,14 @@ fn plan_cloud(args: DevJobArgs, default_agent: Agent) -> Result<CloudStart, Stri
             priority,
             reviewer: reviewer.clone(),
             review_focus: review_focus.clone(),
+            item: match kind {
+                CloudKind::Item { .. } => None,
+                _ => item.clone(),
+            },
+            kind,
         })
     };
     if let Some(draft) = args.draft.clone() {
-        if args.strand.is_some() || args.item_id.is_some() {
-            return Err("pass draft, or strand and item_id, not both".into());
-        }
         return from_draft(
             CloudKind::Draft {
                 draft: draft.trim().to_string(),
@@ -523,7 +538,7 @@ fn plan_cloud(args: DevJobArgs, default_agent: Agent) -> Result<CloudStart, Stri
         );
     }
     match (args.strand.clone(), args.item_id.clone()) {
-        (Some(strand), Some(item_id)) => from_draft(
+        (Some(strand), Some(item_id)) if args.prompt.is_none() => from_draft(
             CloudKind::Item {
                 strand: strand.trim().to_string(),
                 item_id: item_id.trim().to_string(),
@@ -531,7 +546,7 @@ fn plan_cloud(args: DevJobArgs, default_agent: Agent) -> Result<CloudStart, Stri
             },
             &args,
         ),
-        (None, None) => {
+        (None, None) | (Some(_), Some(_)) => {
             if repo.is_none() {
                 return Err(
                     "repo is missing: a cloud run's free prompt names its repository".into(),
@@ -552,6 +567,7 @@ fn plan_cloud(args: DevJobArgs, default_agent: Agent) -> Result<CloudStart, Stri
                 priority,
                 reviewer,
                 review_focus,
+                item,
             })
         }
         _ => Err("strand and item_id go together".into()),
@@ -3852,8 +3868,14 @@ pub fn tool_descriptors_with_studio() -> Vec<Value> {
              the draft's devjob-repo, else repo, else the strand's one repos entry (a strand with \
              several needs repo). Or pass draft (a path under Projects/drafts/), and repo if it \
              names none, to run a draft outside any strand line, or prompt and branch_slug (and \
-             repo) for a free prompt. On the Studio repo is optional: local/<name> names a \
-             repository that exists only on the Studio, with no GitHub remote, no push, no pull \
+             repo) for a free prompt. A free prompt or a draft that continues or relaunches a \
+             strand item (a failed run's work under a new branch_slug, say) may also pass \
+             strand and item_id, together: the prompt or draft still runs, not the line's own \
+             draft, but the run is recorded as that item's, so it settles the item's earlier \
+             failed, interrupted or waiting runs (never one awaiting merge) and a later run of \
+             the item settles it. The strand note must exist and contain the id, the line must \
+             not be ticked, and an item with a live run needs again. On the Studio repo is \
+             optional: local/<name> names a repository that exists only on the Studio, with no GitHub remote, no push, no pull \
              request and no CI (the agent merges into its main), created on first use. When \
              nothing names a repository, a strand with no repos uses local/<strand slug>, a \
              loose draft local/scratch, and a free prompt local/<branch_slug>. The cluster \
@@ -3889,11 +3911,11 @@ pub fn tool_descriptors_with_studio() -> Vec<Value> {
             );
             props.insert(
                 "strand".into(),
-                json!({ "type": "string", "description": "host studio: the strand note's slug (Strands/<strand>.md)" }),
+                json!({ "type": "string", "description": "host studio: the strand note's slug (Strands/<strand>.md). Alone with item_id it runs that line's draft; beside prompt or draft it names the item that run continues" }),
             );
             props.insert(
                 "item_id".into(),
-                json!({ "type": "string", "description": "host studio: the Drafts line's bold id, e.g. GD5" }),
+                json!({ "type": "string", "description": "host studio: the Drafts line's bold id, e.g. GD5; goes with strand" }),
             );
             props.insert(
                 "draft".into(),
@@ -3965,7 +3987,9 @@ pub fn tool_descriptors_with_studio() -> Vec<Value> {
         "description": "Close a Studio run whose question is settled, so it no longer counts as \
             needing Jeremy: a run that needs you, was interrupted or failed. Nothing is stopped and \
             nothing is deleted; a reply still continues it. Queued, running and paused runs are \
-            refused (cancel those).",
+            refused (cancel those). A run awaiting merge is refused, naming its pull request, \
+            because its merge is still owed: pass force true only when Jeremy has said to drop \
+            the wait.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -3973,6 +3997,7 @@ pub fn tool_descriptors_with_studio() -> Vec<Value> {
             "properties": {
                 "run_id": { "type": "string" },
                 "reason": { "type": "string", "description": "why; default \"closed by Jeremy\"" },
+                "force": { "type": "boolean", "description": "close a run awaiting merge too; its merge is then no longer watched. Default false" },
             },
         },
     }));
@@ -4085,6 +4110,9 @@ struct PriorityArgs {
 struct CloseArgs {
     run_id: String,
     reason: Option<String>,
+    /// Close an `awaiting_merge` run, which is refused without it.
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Deserialize)]
@@ -4589,7 +4617,10 @@ impl crate::gateway::InProcessServer for DevJobs {
                         Ok(a) => a,
                         Err(e) => return Ok(error_result(&format!("bad arguments: {e}"))),
                     };
-                    match svc.close_blocking(args.run_id.trim(), args.reason).await {
+                    match svc
+                        .close_blocking(args.run_id.trim(), args.reason, args.force)
+                        .await
+                    {
                         Ok(r) => Ok(text_result(&studio_brief(&r), false)),
                         Err(e) => Ok(error_result(e.message())),
                     }

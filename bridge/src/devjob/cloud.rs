@@ -1999,12 +1999,17 @@ impl DevJobs {
                 repo,
                 scheduled: false,
             },
-            CloudKind::Draft { draft, repo } => crate::hostrun::StartKind::Draft { draft, repo },
+            CloudKind::Draft { draft, repo } => crate::hostrun::StartKind::Draft {
+                draft,
+                repo,
+                item: req.item.clone(),
+            },
             CloudKind::Free(spec) => crate::hostrun::StartKind::Free {
                 repo: spec.repo,
                 prompt: spec.prompt,
                 slug: spec.branch_slug,
                 model: spec.model,
+                item: req.item.clone(),
             },
         };
         let part = crate::hostrun::CloudPart {

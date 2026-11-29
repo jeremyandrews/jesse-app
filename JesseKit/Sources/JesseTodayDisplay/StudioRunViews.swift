@@ -309,6 +309,17 @@ struct StudioRunsList: View {
                 }
             }
         }
+        .confirmationDialog(StudioRunSemantics.mergeArchiveQuestion,
+                            isPresented: Binding(get: { model.pendingMergeArchive != nil },
+                                                 set: { if !$0 { model.cancelMergeArchive() } }),
+                            titleVisibility: .visible) {
+            Button("Archive and stop watching", role: .destructive) {
+                Task { await model.confirmMergeArchive() }
+            }
+            Button("Keep waiting", role: .cancel) { model.cancelMergeArchive() }
+        } message: {
+            Text(StudioRunSemantics.mergeArchiveMessage(model.pendingMergeArchive))
+        }
         .confirmationDialog(Self.archiveAllQuestion(archivable), isPresented: $confirmsArchiveAll,
                             titleVisibility: .visible) {
             Button(Self.archiveAllButton(archivable)) {
@@ -677,6 +688,16 @@ public struct StudioRunDetailView: View {
                     .accessibilityIdentifier("studio-run-unarchive")
                 }
             }
+        }
+        .confirmationDialog(StudioRunSemantics.mergeArchiveQuestion,
+                            isPresented: $model.confirmsMergeArchive,
+                            titleVisibility: .visible) {
+            Button("Archive and stop watching", role: .destructive) {
+                Task { await model.confirmMergeArchive() }
+            }
+            Button("Keep waiting", role: .cancel) {}
+        } message: {
+            Text(StudioRunSemantics.mergeArchiveMessage(model.run))
         }
         .confirmationDialog("Cancel this run?", isPresented: $confirmsCancel,
                             titleVisibility: .visible) {

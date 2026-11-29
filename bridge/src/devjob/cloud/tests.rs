@@ -478,8 +478,13 @@ fn host_cloud_refuses_what_the_cloud_cannot_do() {
             json!({ "host": "cloud", "repo": "o/n", "prompt": "x", "branch_slug": "x", "reviewer": "codex", "reviewers": ["glm"] }),
             "pass reviewer or reviewers, not both",
         ),
+        // A free prompt may name its strand item, but still names its repository.
         (
             json!({ "host": "cloud", "strand": "Gd", "item_id": "GD5", "prompt": "x" }),
+            "repo is missing",
+        ),
+        (
+            json!({ "host": "cloud", "strand": "Gd", "item_id": "GD5", "branch_slug": "x" }),
             "takes its prompt and model from the file",
         ),
         (
@@ -487,8 +492,8 @@ fn host_cloud_refuses_what_the_cloud_cannot_do() {
             "strand and item_id go together",
         ),
         (
-            json!({ "host": "cloud", "draft": "a.md", "strand": "Gd", "item_id": "GD5" }),
-            "not both",
+            json!({ "host": "cloud", "draft": "a.md", "strand": "Gd" }),
+            "strand and item_id go together",
         ),
         (
             json!({ "host": "cloud", "draft": "a.md", "agent": "llama" }),

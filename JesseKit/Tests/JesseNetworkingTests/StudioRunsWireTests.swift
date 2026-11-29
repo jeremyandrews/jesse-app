@@ -429,6 +429,13 @@ final class StudioRunsWireTests: XCTestCase {
                        [URLQueryItem(name: "host", value: "cloud")])
         XCTAssertEqual(JesseBridgeClient.hostQuery(cloud: false), [])
     }
+
+    /// Bridge 0.233.0 refuses to archive an `awaiting_merge` run without `force`; Jeremy's
+    /// Archive on one run passes it.
+    func testAForcedArchivePassesForce() {
+        XCTAssertEqual(JesseBridgeClient.archiveQuery,
+                       [URLQueryItem(name: "force", value: "true")])
+    }
 }
 
 private extension ISO8601DateFormatter {

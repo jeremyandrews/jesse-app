@@ -888,9 +888,11 @@ public protocol StudioRunsProviding: Sendable {
     func runLog(id: String, tail: Int?) async throws -> StudioRunLog
     func replyToRun(id: String, text: String) async throws -> StudioRun
     func cancelRun(id: String) async throws -> StudioRun
-    /// `POST /jesse/runs/:id/archive`: out of the list. Refused (409) for a queued, running,
-    /// paused or reviewing run; a `needs_you`, `awaiting_merge` or `interrupted` run is closed
-    /// first.
+    /// `POST /jesse/runs/:id/archive?force=true`: out of the list. Refused (409) for a queued,
+    /// running, paused or reviewing run; a `needs_you`, `awaiting_merge` or `interrupted` run is
+    /// closed first. Every archive the app sends is Jeremy's own action, so it passes `force`:
+    /// since bridge 0.233.0 an `awaiting_merge` run is refused without it, so that nothing else
+    /// drops a merge still owed. An older bridge ignores the query.
     func archive(id: String) async throws -> StudioRun
     /// `POST /jesse/runs/:id/unarchive`: back in the list.
     func unarchive(id: String) async throws -> StudioRun
@@ -929,7 +931,8 @@ extension JesseBridgeClient: StudioRunsProviding {
 
     public func archive(id: String) async throws -> StudioRun {
         let data = try await runCall("/jesse/runs/\(Self.runPathEscaped(id))/archive",
-                                     method: "POST", body: [String: String]())
+                                     method: "POST", query: Self.archiveQuery,
+                                     body: [String: String]())
         return try runDecode { try StudioRun.decode(from: data) }
     }
 
@@ -966,6 +969,10 @@ extension JesseBridgeClient: StudioRunsProviding {
                                      query: query)
         return try runDecode { try StudioRunLog.decode(from: data) }
     }
+
+    /// An archive's query: `force=true`, so an `awaiting_merge` run Jeremy archives is closed
+    /// first rather than refused.
+    static let archiveQuery = [URLQueryItem(name: "force", value: "true")]
 
     /// `host=cloud` for a cloud run; nothing for a Studio run, as before.
     static func hostQuery(cloud: Bool) -> [URLQueryItem] {

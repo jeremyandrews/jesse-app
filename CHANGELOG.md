@@ -14,6 +14,26 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.233.0] - 2026-11-29
+
+**"Needs me" lists only runs that still need Jeremy: a failed or cut off run whose reports he
+has filed, or whose work a later run took over, leaves by itself, and a run waiting on his merge
+is never closed by accident.**
+
+- The watcher closes an `interrupted` or `failed` run whose reports have all moved to
+  `Inbox/archive/` (`report archived`), as it already did a `needs_you` one. An `awaiting_merge`
+  run is never closed this way: only its merge watch or Jeremy settles it.
+- `devjob_start` with `prompt` (or `draft`) on the Studio or the cloud takes optional `strand` and
+  `item_id`, together. The prompt or draft runs, not the line's own draft, but the run is recorded
+  as that item's, so it settles the item's earlier failed, interrupted or waiting runs and a later
+  run of the item settles it. The strand note must exist, not be done, and contain the id; a start
+  that names one without the other, or a line the note lacks, is refused.
+- `devjob_close`, `POST /jesse/runs/:id/close` and `POST /jesse/runs/:id/archive` refuse an
+  `awaiting_merge` run with 409 naming its pull request URL, unless they pass `force: true` (the
+  archive route takes `?force=true`). The app's Archive passes it, so archiving such a run from
+  the app works as before.
+- The bridge README's Studio runs section lists the settle rules.
+
 ## [bridge 0.232.0] - 2026-11-29
 
 **A reviewer checks every change from eight fixed angles and says what it checked for each.**

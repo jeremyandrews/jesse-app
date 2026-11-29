@@ -311,6 +311,7 @@ fn free(slug: &str) -> StartRequest {
             prompt: "Read the README.".into(),
             slug: slug.into(),
             model: None,
+            item: None,
         },
         origin: "turn".into(),
         again: false,
@@ -1769,6 +1770,7 @@ async fn a_draft_by_its_path_runs_as_a_free_run_with_an_s_id() {
             kind: StartKind::Draft {
                 draft: "Projects/drafts/loose-fix-prompt.md".into(),
                 repo: Some("o/n".into()),
+                item: None,
             },
             origin: "turn".into(),
             again: false,
@@ -1817,7 +1819,8 @@ async fn a_draft_by_its_path_runs_as_a_free_run_with_an_s_id() {
         body(json!({ "draft": "Projects/drafts/x.md", "repo": "o/n" })).unwrap(),
         StartKind::Draft {
             draft: "Projects/drafts/x.md".into(),
-            repo: Some("o/n".into())
+            repo: Some("o/n".into()),
+            item: None,
         }
     );
     assert_eq!(
@@ -1842,7 +1845,8 @@ async fn a_draft_by_its_path_runs_as_a_free_run_with_an_s_id() {
         devjob::StartPlan::Studio {
             kind: StartKind::Draft {
                 draft: "Projects/drafts/x.md".into(),
-                repo: Some("o/n".into())
+                repo: Some("o/n".into()),
+                item: None,
             },
             again: false,
             reviewer: None,
@@ -3042,8 +3046,11 @@ async fn an_archived_report_closes_a_needs_you_run_and_a_deleted_one_does_not() 
     );
 }
 
+/// Since 0.233.0 an interrupted run settles by its archived reports as a needs_you one does
+/// (before, this run stayed in "Needs me" until Jeremy closed it by hand). A reported run is
+/// not settleable and is never closed.
 #[tokio::test]
-async fn an_archived_report_does_not_close_an_interrupted_or_reported_run() {
+async fn an_archived_report_closes_an_interrupted_run_and_never_a_reported_one() {
     let s = Scratch::new();
     vault_fixture(&s);
     remote_fixture(&s);
@@ -3065,8 +3072,27 @@ async fn an_archived_report_does_not_close_an_interrupted_or_reported_run() {
         archive.join(rel.rsplit('/').next().unwrap()),
     )
     .unwrap();
-    assert_eq!(r.svc.close_settled(now_ms()), vec![]);
-    assert_eq!(r.svc.get("s-done").unwrap().status, RunStatus::Interrupted);
+    fake_run(
+        &r.svc.settings,
+        "RE",
+        RunStatus::Reported,
+        Some(now_ms()),
+        1,
+    );
+    update_run(&r.svc.settings.run_dir("RE"), |x| {
+        x.rounds = vec![Round {
+            n: 1,
+            report_path: Some(rel.clone()),
+            ..Round::default()
+        }]
+    })
+    .unwrap();
+    assert_eq!(
+        r.svc.close_settled(now_ms()),
+        vec![("s-done".to_string(), CLOSED_REPORT_ARCHIVED.to_string())]
+    );
+    assert_eq!(r.svc.get("s-done").unwrap().status, RunStatus::Closed);
+    assert_eq!(r.svc.get("RE").unwrap().status, RunStatus::Reported);
 }
 
 #[tokio::test]
@@ -3317,6 +3343,7 @@ fn free_in(repo: &str, slug: &str) -> StartRequest {
             prompt: "Write a file.".into(),
             slug: slug.into(),
             model: None,
+            item: None,
         },
         origin: "turn".into(),
         again: false,
@@ -3480,6 +3507,7 @@ async fn with_nothing_named_a_studio_run_falls_back_to_a_local_repository() {
             kind: StartKind::Draft {
                 draft: "Projects/drafts/loose-fix-prompt.md".into(),
                 repo: None,
+                item: None,
             },
             origin: "turn".into(),
             again: false,
@@ -3504,7 +3532,8 @@ async fn with_nothing_named_a_studio_run_falls_back_to_a_local_repository() {
                 repo: String::new(),
                 prompt: "p".into(),
                 slug: "x".into(),
-                model: None
+                model: None,
+                item: None,
             },
             again: false,
             reviewer: None,
@@ -4019,6 +4048,7 @@ fn by_draft(path: &str) -> StartRequest {
         kind: StartKind::Draft {
             draft: path.into(),
             repo: None,
+            item: None,
         },
         origin: "turn".into(),
         again: false,

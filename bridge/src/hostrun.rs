@@ -2396,6 +2396,18 @@ pub fn studio_item(
     item_id: &str,
     opt_in: OptIn,
 ) -> Result<StudioItem, String> {
+    let (strand, item) = strand_line(notes_root, slug, item_id)?;
+    studio_item_of(notes_root, slug, &item, &strand.repos, opt_in)
+}
+
+/// The strand note `Strands/<slug>.md` and its line `item_id`, with the checks every launch
+/// that names a strand item makes: a safe slug, a note that exists, a strand not `done`, and
+/// the line in it. Its draft is not consulted.
+fn strand_line(
+    notes_root: &Path,
+    slug: &str,
+    item_id: &str,
+) -> Result<(crate::strands::Strand, crate::strands::StrandItem), String> {
     if !crate::strands::is_safe_slug(slug) {
         return Err(format!("no strand {slug:?}"));
     }
@@ -2406,10 +2418,32 @@ pub fn studio_item(
     if strand.state.trim() == "done" {
         return Err(format!("strand {slug} is done"));
     }
-    let Some(item) = strand.items.iter().find(|i| i.id == item_id) else {
+    let Some(item) = strand.items.iter().find(|i| i.id == item_id).cloned() else {
         return Err(format!("{slug} has no line {item_id}"));
     };
-    studio_item_of(notes_root, slug, item, &strand.repos, opt_in)
+    Ok((strand, item))
+}
+
+/// The strand item a free prompt or a draft names (`strand` and `item_id` beside `prompt` or
+/// `draft`), checked as a strand line launch checks it ([`strand_line`]), trimmed. `None` when
+/// it names none.
+pub fn checked_strand_item(
+    notes_root: &Path,
+    item: Option<&(String, String)>,
+) -> Result<Option<(String, String)>, String> {
+    let Some((slug, id)) = item else {
+        return Ok(None);
+    };
+    let (slug, id) = (slug.trim(), id.trim());
+    strand_line(notes_root, slug, id)?;
+    Ok(Some((slug.to_string(), id.to_string())))
+}
+
+fn checked_step(
+    notes_root: &Path,
+    item: Option<&(String, String)>,
+) -> Result<Option<(String, String)>, Refusal> {
+    checked_strand_item(notes_root, item).map_err(Refusal::Invalid)
 }
 
 /// A draft started by its path, outside any strand line: a free run named after the file.
@@ -3220,6 +3254,16 @@ pub fn item_ticked(notes_root: &Path, slug: &str, item_id: &str) -> Option<bool>
     )
 }
 
+/// The statuses a run's archived reports settle ([`HostRuns::close_settled`]): waiting on
+/// Jeremy, cut off or failed. Never `awaiting_merge`: Jeremy archiving the report does not
+/// merge the pull request, so only its merge watch or Jeremy settles that run.
+pub fn settles_by_archived_report(s: RunStatus) -> bool {
+    matches!(
+        s,
+        RunStatus::NeedsYou | RunStatus::Interrupted | RunStatus::Failed
+    )
+}
+
 /// Whether every report of the run is gone from where it was written and at least one of them
 /// is in `Inbox/archive/` under the same name. A run with no report, or a report that is simply
 /// missing, is not archived.
@@ -3315,14 +3359,23 @@ pub enum StartKind {
         repo: Option<String>,
         scheduled: bool,
     },
-    /// A draft by its path, with no strand line: a free run `s-<file stem>`.
-    Draft { draft: String, repo: Option<String> },
-    /// A free prompt from a chat turn: `s-<slug>`.
+    /// A draft by its path, with no strand line: a free run `s-<file stem>`. `item` names the
+    /// strand item it continues ([`checked_strand_item`]): the draft still runs, not the line's.
+    Draft {
+        draft: String,
+        repo: Option<String>,
+        item: Option<(String, String)>,
+    },
+    /// A free prompt from a chat turn: `s-<slug>`. `item` (strand slug, item id) names the
+    /// strand item it continues, recorded on the run so it supersedes the item's earlier runs
+    /// and a later run of the item supersedes it ([`RunRecord::step`]); the prompt still runs,
+    /// not the line's draft.
     Free {
         repo: String,
         prompt: String,
         slug: String,
         model: Option<String>,
+        item: Option<(String, String)>,
     },
 }
 
@@ -3856,16 +3909,17 @@ impl HostRuns {
                     item.priority,
                 )
             }
-            StartKind::Draft { draft, repo } => {
+            StartKind::Draft { draft, repo, item } => {
                 let d = studio_draft_or_local(&self.notes_root, draft, repo.as_deref())
                     .map_err(Refusal::Invalid)?;
+                let step = checked_step(&self.notes_root, item.as_ref())?;
                 (
                     format!("s-{}", d.slug),
                     d.repo,
                     d.section,
                     None,
                     d.model,
-                    None,
+                    step,
                     Some(d.prompt_path),
                     d.reviewer,
                     d.priority,
@@ -3876,6 +3930,7 @@ impl HostRuns {
                 prompt,
                 slug,
                 model,
+                item,
             } => {
                 // A free prompt that names no repository goes to `local/<branch_slug>`.
                 let repo = if repo.trim().is_empty() && valid_slug(slug) {
@@ -3901,13 +3956,14 @@ impl HostRuns {
                         "branch_slug {slug:?} must be lowercase letters, digits and hyphens"
                     )));
                 }
+                let step = checked_step(&self.notes_root, item.as_ref())?;
                 (
                     format!("s-{slug}"),
                     repo,
                     prompt.clone(),
                     None,
                     model.clone(),
-                    None,
+                    step,
                     None,
                     None,
                     None,
@@ -5551,9 +5607,22 @@ impl HostRuns {
         Ok(rec)
     }
 
-    /// Close a run Jeremy has settled: `needs_you`, `interrupted` or `failed` only. `reason`
-    /// defaults to [`CLOSED_BY_JEREMY`]. Silent: no push and no turn.
+    /// Close a run Jeremy has settled: `needs_you`, `interrupted` or `failed` only; an
+    /// `awaiting_merge` run is refused, naming its pull request ([`HostRuns::close_with`]).
+    /// `reason` defaults to [`CLOSED_BY_JEREMY`]. Silent: no push and no turn.
     pub fn close(&self, run_id: &str, reason: Option<&str>) -> Result<RunRecord, Refusal> {
+        self.close_with(run_id, reason, false)
+    }
+
+    /// [`HostRuns::close`]; with `force`, an `awaiting_merge` run too, whose merge is then no
+    /// longer watched. Without it that run is refused with its pull request's URL, so a run
+    /// still waiting on Jeremy's merge never leaves the list by accident.
+    pub fn close_with(
+        &self,
+        run_id: &str,
+        reason: Option<&str>,
+        force: bool,
+    ) -> Result<RunRecord, Refusal> {
         let reason = match reason.map(str::trim) {
             None | Some("") => CLOSED_BY_JEREMY.to_string(),
             Some(r) if r.len() > MAX_CLOSE_REASON_BYTES => {
@@ -5570,46 +5639,49 @@ impl HostRuns {
         let may = |s: RunStatus| {
             matches!(
                 s,
-                RunStatus::NeedsYou
-                    | RunStatus::AwaitingMerge
-                    | RunStatus::Interrupted
-                    | RunStatus::Failed
-            )
+                RunStatus::NeedsYou | RunStatus::Interrupted | RunStatus::Failed
+            ) || (force && s == RunStatus::AwaitingMerge)
         };
         let _gate = lock(&self.gate);
         let rec = self
             .get(run_id)
             .ok_or_else(|| Refusal::NotFound(format!("no run {run_id:?}")))?;
-        let refused = |s: RunStatus| {
-            Refusal::State(format!(
+        let refused = |r: &RunRecord| match (r.status, &r.merge_wait) {
+            (RunStatus::AwaitingMerge, w) => Refusal::State(format!(
+                "{run_id} is awaiting_merge: its pull request {} is still waiting on Jeremy's \
+                 merge. Pass force: true to close it anyway",
+                w.as_ref()
+                    .map(|w| w.url.as_str())
+                    .unwrap_or("(no URL recorded)")
+            )),
+            (s, _) => Refusal::State(format!(
                 "{run_id} is {}; only a needs_you, interrupted or failed run can be closed",
                 s.label()
-            ))
+            )),
         };
         if !may(rec.status) {
-            return Err(refused(rec.status));
+            return Err(refused(&rec));
         }
         match close_run(&self.settings.run_dir(run_id), &reason, may, now_ms()) {
             Ok(Some(r)) => {
                 self.drop_ready_reviews(&self.settings.run_dir(run_id));
                 Ok(self.get(run_id).unwrap_or(r))
             }
-            Ok(None) => Err(refused(
-                self.get(run_id).map(|r| r.status).unwrap_or(rec.status),
-            )),
+            Ok(None) => Err(refused(&self.get(run_id).unwrap_or(rec))),
             Err(e) => Err(Refusal::Internal(e)),
         }
     }
 
-    /// Close, off the async runtime.
+    /// [`HostRuns::close_with`], off the async runtime.
     pub async fn close_blocking(
         self: &Arc<Self>,
         run_id: &str,
         reason: Option<String>,
+        force: bool,
     ) -> Result<RunRecord, Refusal> {
         let this = self.clone();
         let id = run_id.to_string();
-        tokio::task::spawn_blocking(move || this.close(&id, reason.as_deref()))
+        tokio::task::spawn_blocking(move || this.close_with(&id, reason.as_deref(), force))
             .await
             .map_err(|e| Refusal::Internal(format!("the close task failed: {e}")))?
     }
@@ -5679,12 +5751,14 @@ impl HostRuns {
         Ok(self.get(run_id).unwrap_or(rec))
     }
 
-    /// The watcher's settling: close every `needs_you`, `interrupted` or `failed` run whose
-    /// strand item's line is ticked ([`CLOSED_ITEM_TICKED`]) or that a later run of the same
-    /// item followed ([`superseded_reason`] of the newest such run, whatever its status), and
-    /// every `needs_you` run whose reports have all moved to `Inbox/archive/`
-    /// ([`CLOSED_REPORT_ARCHIVED`]). Returns each run closed and why. Never touches a queued,
-    /// running or paused run.
+    /// The watcher's settling: close every `needs_you`, `awaiting_merge`, `interrupted` or
+    /// `failed` run whose strand item's line is ticked ([`CLOSED_ITEM_TICKED`]) or that a later
+    /// run of the same item followed ([`superseded_reason`] of the newest such run, whatever its
+    /// status), and every `needs_you`, `interrupted` or `failed` run whose reports have all
+    /// moved to `Inbox/archive/` ([`CLOSED_REPORT_ARCHIVED`],
+    /// [`settles_by_archived_report`]). An `awaiting_merge` run is never closed by its archived
+    /// report: only its merge watch or Jeremy settles it. Returns each run closed and why. Never
+    /// touches a queued, running, paused or reviewing run.
     pub fn close_settled(&self, now: u64) -> Vec<(String, String)> {
         let _gate = lock(&self.gate);
         let mut out = Vec::new();
@@ -5709,13 +5783,14 @@ impl HostRuns {
                 CLOSED_ITEM_TICKED.to_string()
             } else if let Some(reason) = newer() {
                 reason
-            } else if r.status == RunStatus::NeedsYou && reports_archived(&self.notes_root, r) {
+            } else if settles_by_archived_report(r.status) && reports_archived(&self.notes_root, r)
+            {
                 CLOSED_REPORT_ARCHIVED.to_string()
             } else {
                 continue;
             };
             let may = |s: RunStatus| match reason.as_str() {
-                CLOSED_REPORT_ARCHIVED => s == RunStatus::NeedsYou,
+                CLOSED_REPORT_ARCHIVED => settles_by_archived_report(s),
                 _ => s.is_settleable(),
             };
             match close_run(dir, &reason, may, now) {
@@ -5734,10 +5809,17 @@ impl HostRuns {
 
     /// Take a run out of the runs list. Refuses a queued, running or paused run; closes a
     /// `needs_you` or `interrupted` run first ([`HostRuns::close`] with
-    /// [`ARCHIVED_BY_JEREMY`]); flags a `failed` one, like every other finished run, in place
-    /// with its status kept. Idempotent: an archived run is answered as it is. A flag only:
-    /// nothing of the run is moved or deleted. Silent: no push and no turn.
+    /// [`ARCHIVED_BY_JEREMY`]); refuses an `awaiting_merge` run, naming its pull request, as
+    /// close does ([`HostRuns::archive_with`]); flags a `failed` one, like every other finished
+    /// run, in place with its status kept. Idempotent: an archived run is answered as it is. A
+    /// flag only: nothing of the run is moved or deleted. Silent: no push and no turn.
     pub fn archive(&self, run_id: &str) -> Result<RunRecord, Refusal> {
+        self.archive_with(run_id, false)
+    }
+
+    /// [`HostRuns::archive`]; with `force`, an `awaiting_merge` run is closed first too
+    /// ([`HostRuns::close_with`]).
+    pub fn archive_with(&self, run_id: &str, force: bool) -> Result<RunRecord, Refusal> {
         let rec = self
             .get(run_id)
             .ok_or_else(|| Refusal::NotFound(format!("no run {run_id:?}")))?;
@@ -5748,7 +5830,7 @@ impl HostRuns {
             )));
         }
         if rec.status.is_settleable() && !rec.status.is_archivable() {
-            self.close(run_id, Some(ARCHIVED_BY_JEREMY))?;
+            self.close_with(run_id, Some(ARCHIVED_BY_JEREMY), force)?;
         }
         lock(&self.unarchived).remove(run_id);
         let _gate = lock(&self.gate);
@@ -5785,17 +5867,19 @@ impl HostRuns {
         .map_err(Refusal::Internal)
     }
 
-    /// [`HostRuns::archive`] or [`HostRuns::unarchive`], off the async runtime.
+    /// [`HostRuns::archive_with`] (`force` as given) or [`HostRuns::unarchive`], off the
+    /// async runtime.
     pub async fn archive_blocking(
         self: &Arc<Self>,
         run_id: &str,
         archived: bool,
+        force: bool,
     ) -> Result<RunRecord, Refusal> {
         let this = self.clone();
         let id = run_id.to_string();
         tokio::task::spawn_blocking(move || {
             if archived {
-                this.archive(&id)
+                this.archive_with(&id, force)
             } else {
                 this.unarchive(&id)
             }
@@ -8535,7 +8619,11 @@ impl StartBody {
                 repo,
                 scheduled: false,
             }),
-            (None, None, Some(draft)) => Ok(StartKind::Draft { draft, repo }),
+            (None, None, Some(draft)) => Ok(StartKind::Draft {
+                draft,
+                repo,
+                item: None,
+            }),
             (_, _, Some(_)) => Err("draft goes alone, without strand and item_id".into()),
             _ => Err("pass strand and item_id, or draft".into()),
         }
@@ -8560,11 +8648,14 @@ pub struct ReviewBody {
     pub auto_reply: Option<bool>,
 }
 
-/// `POST /jesse/runs/:run_id/close`: an optional `{ "reason": "..." }`.
+/// `POST /jesse/runs/:run_id/close`: an optional `{ "reason": "...", "force": true }`.
+/// `force` closes an `awaiting_merge` run, which is refused without it.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct CloseBody {
     pub reason: Option<String>,
+    #[serde(default)]
+    pub force: bool,
 }
 
 impl CloseBody {
@@ -8819,23 +8910,35 @@ pub async fn jesse_run_close(
     refuse_cloud(&st, &svc, &run_id, &q).await?;
     let body = CloseBody::parse(&body).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let r = svc
-        .close_blocking(&run_id, body.reason)
+        .close_blocking(&run_id, body.reason, body.force)
         .await
         .map_err(refusal)?;
     Ok(Json(run_json(&r)).into_response())
 }
 
+/// `POST /jesse/runs/:run_id/archive?force=true`: `force` archives an `awaiting_merge` run.
+#[derive(Deserialize, Default)]
+pub struct ArchiveQuery {
+    pub host: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
 /// `POST /jesse/runs/:run_id/archive`: the run as the routes serve it, now archived. 409 for
-/// a queued, running or paused run.
+/// a queued, running or paused run, and for an `awaiting_merge` one without `?force=true`.
 pub async fn jesse_run_archive(
     State(st): State<AppState>,
     UrlPath(run_id): UrlPath<String>,
-    Query(q): Query<HostQuery>,
+    Query(q): Query<ArchiveQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let svc = guard(&st, &headers)?;
-    refuse_cloud(&st, &svc, &run_id, &q).await?;
-    let r = svc.archive_blocking(&run_id, true).await.map_err(refusal)?;
+    let host = HostQuery { host: q.host };
+    refuse_cloud(&st, &svc, &run_id, &host).await?;
+    let r = svc
+        .archive_blocking(&run_id, true, q.force)
+        .await
+        .map_err(refusal)?;
     Ok(Json(svc.served_one(&r)).into_response())
 }
 
@@ -8849,7 +8952,7 @@ pub async fn jesse_run_unarchive(
     let svc = guard(&st, &headers)?;
     refuse_cloud(&st, &svc, &run_id, &q).await?;
     let r = svc
-        .archive_blocking(&run_id, false)
+        .archive_blocking(&run_id, false, false)
         .await
         .map_err(refusal)?;
     Ok(Json(svc.served_one(&r)).into_response())

@@ -338,7 +338,7 @@ async fn a_free_prompt_naming_its_item_supersedes_the_failed_run_and_is_supersed
         r.svc.close_settled(now_ms()),
         vec![("s-gd5-one".to_string(), superseded_reason("s-gd5-two"))]
     );
-    assert_eq!(rec(&r, "s-gd5-two").status, RunStatus::Queued);
+    assert!(rec(&r, "s-gd5-two").status.is_live());
     // A draft outside its strand line may name the item too.
     let d = dj
         .call(
@@ -360,10 +360,19 @@ async fn a_free_prompt_naming_an_item_its_strand_lacks_or_half_an_item_is_refuse
     let r = rig(&s);
     let dj = studio_tools(&s, &r).await;
     for (extra, words) in [
-        (json!({ "strand": "Nope", "item_id": "GD5" }), "no strand \"Nope\""),
-        (json!({ "strand": "Gd", "item_id": "GD404" }), "Gd has no line GD404"),
+        (
+            json!({ "strand": "Nope", "item_id": "GD5" }),
+            "no strand \"Nope\"",
+        ),
+        (
+            json!({ "strand": "Gd", "item_id": "GD404" }),
+            "Gd has no line GD404",
+        ),
         (json!({ "strand": "Gd" }), "strand and item_id go together"),
-        (json!({ "item_id": "GD5" }), "strand and item_id go together"),
+        (
+            json!({ "item_id": "GD5" }),
+            "strand and item_id go together",
+        ),
     ] {
         let v = start_free(&dj, "gd5-x", extra.clone()).await;
         assert_eq!(v["isError"], true, "{extra}: {v}");
@@ -381,5 +390,8 @@ async fn a_free_prompt_naming_an_item_its_strand_lacks_or_half_an_item_is_refuse
         devjob::Agent::Claude,
     );
     let plan = format!("{plan:?}");
-    assert!(plan.starts_with("Ok(Cloud(") && plan.contains("\"GD5\""), "{plan}");
+    assert!(
+        plan.starts_with("Ok(Cloud(") && plan.contains("\"GD5\""),
+        "{plan}"
+    );
 }

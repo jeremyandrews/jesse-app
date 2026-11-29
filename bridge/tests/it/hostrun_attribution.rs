@@ -269,6 +269,7 @@ printf 'Pushed the change.\n' > "$JESSE_RUN_REPORT"
                     prompt: "Change something.".into(),
                     slug: "attr".into(),
                     model: None,
+                    item: None,
                 },
                 origin: "turn".into(),
                 again: false,

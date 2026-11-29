@@ -1271,8 +1271,10 @@ pull request's head, with the first line `AWAITING MERGE: https://github.com/<ow
   time or the commit yet: asked again at the next check. Closed without merging: the run is
   `needs_you`, with one push. A read that fails is logged and asked again at the next check and
   never changes the run. There is no cap on the wait.
-- A reply, `devjob_close` and an archive of the run treat an `awaiting_merge` run as a `needs_you`
-  one, and each ends the wait; cancel refuses both, and so does an empty `Continue where you left
+- A reply treats an `awaiting_merge` run as a `needs_you` one. `devjob_close`, its route and an
+  archive refuse it (409) naming its pull request unless they pass `force: true` (the route
+  `?force=true` for an archive), since 0.233.0; the app's own Archive passes it. A reply and a
+  forced close or archive each end the wait; cancel refuses both, and so does an empty `Continue where you left
   off.` (the run waits for a merge; a blind continue would carry on as if it had happened). Of
   the automatic closes, a ticked Drafts line and a later run of the item close it; moving its
   Inbox report to `Inbox/archive/` does not, so filing the "merge needed" report never drops the
@@ -1303,6 +1305,22 @@ back, `null` when the note gives nothing usable. Design and rules: `docs/ho5-wor
 - `next_title`: the first queued Drafts line, named from its whole text (its first clause; a one
   or two word label keeps the first clause of its tail), scrubbed as above.
 
+**How a run leaves "Needs me" (0.233.0).** The watcher's pass closes a settled run by itself
+(`closed_reason` says which rule), in one scan of the run records:
+
+- its Drafts line is ticked (`item ticked`): a `needs_you`, `awaiting_merge`, `interrupted` or
+  `failed` run;
+- a later run of the same strand item exists (`superseded by <run_id>`), whatever that run's
+  status: the same four. A free prompt or a draft started with `strand` and `item_id` beside it
+  counts as a run of that item, so a continuation under a new branch slug settles the run it
+  continues;
+- every report it wrote has moved to `Inbox/archive/` (`report archived`): a `needs_you`,
+  `interrupted` or `failed` run, never an `awaiting_merge` one. Filing the "merge needed" report
+  does not merge the pull request; only the merge watch or Jeremy settles that run.
+
+Nothing else closes a run: no rule by age, and never a queued, running, paused or reviewing run.
+`devjob_close` refuses an `awaiting_merge` run without `force: true`.
+
 **Archiving (0.204.0).** A flag on `run.json`, never a move or a delete: the run's directory, log
 and reports stay where they are.
 
@@ -1310,7 +1328,7 @@ and reports stay where they are.
   after an unarchive; older records read unchanged.
 - `POST /jesse/runs/:id/archive` (paired device token) refuses a `queued`, `running` or `paused`
   run with 409 naming its status; a `needs_you` or `interrupted` run is closed first (`closed_reason`
-  `archived by Jeremy`). `POST /jesse/runs/:id/unarchive` clears both fields and nothing else. Both
+  `archived by Jeremy`), and an `awaiting_merge` one only with `?force=true`. `POST /jesse/runs/:id/unarchive` clears both fields and nothing else. Both
   are idempotent and silent (no push, no turn), and answer the run as `GET /jesse/runs/:id` does.
 - `GET /jesse/runs` leaves archived runs out; `?archived=only` serves only them, newest archived
   first; `?archived=all` serves both. `counts` gains `needs_me` (`needs_you`, `interrupted`,

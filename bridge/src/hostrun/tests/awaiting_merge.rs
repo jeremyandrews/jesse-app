@@ -390,7 +390,13 @@ async fn close_refuses_an_awaiting_run_naming_its_pull_request_unless_forced() {
     .await;
     assert_refused_naming_the_pull_request(&r, status, &body);
     // A needs_you run needs no force.
-    fake_run(&r.svc.settings, "NY", RunStatus::NeedsYou, Some(now_ms()), 1);
+    fake_run(
+        &r.svc.settings,
+        "NY",
+        RunStatus::NeedsYou,
+        Some(now_ms()),
+        1,
+    );
     assert_eq!(r.svc.close("NY", None).unwrap().status, RunStatus::Closed);
 }
 
@@ -400,7 +406,12 @@ async fn close_with_force_settles_an_awaiting_run_silently_and_ends_the_watch() 
     let r = awaiting(&s).await;
     let app = route_state(&r);
     let pushed = pushes(&r).len();
-    let (status, body) = post(&app, "/jesse/runs/GD5/close", Some(json!({ "force": true }))).await;
+    let (status, body) = post(
+        &app,
+        "/jesse/runs/GD5/close",
+        Some(json!({ "force": true })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let rec = r.svc.get("GD5").unwrap();
     assert_eq!(rec.status, RunStatus::Closed);
@@ -450,7 +461,10 @@ async fn the_close_tool_refuses_an_awaiting_run_unless_forced() {
     let text = v["content"][0]["text"].as_str().unwrap_or_default();
     assert_refused_naming_the_pull_request(&r, StatusCode::CONFLICT, text);
     let v = dj
-        .call(devjob::TOOL_CLOSE, json!({ "run_id": "GD5", "force": true }))
+        .call(
+            devjob::TOOL_CLOSE,
+            json!({ "run_id": "GD5", "force": true }),
+        )
         .await
         .unwrap();
     assert_eq!(v["isError"], false, "{v}");

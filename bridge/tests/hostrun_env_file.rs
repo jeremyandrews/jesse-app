@@ -299,6 +299,7 @@ fn main() {
                         prompt: "Read the README.".into(),
                         slug: "envcheck".into(),
                         model: None,
+                        item: None,
                     },
                     origin: "turn".into(),
                     again: false,

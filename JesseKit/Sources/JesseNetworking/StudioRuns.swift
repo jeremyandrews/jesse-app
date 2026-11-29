@@ -888,12 +888,16 @@ public protocol StudioRunsProviding: Sendable {
     func runLog(id: String, tail: Int?) async throws -> StudioRunLog
     func replyToRun(id: String, text: String) async throws -> StudioRun
     func cancelRun(id: String) async throws -> StudioRun
-    /// `POST /jesse/runs/:id/archive?force=true`: out of the list. Refused (409) for a queued,
-    /// running, paused or reviewing run; a `needs_you`, `awaiting_merge` or `interrupted` run is
-    /// closed first. Every archive the app sends is Jeremy's own action, so it passes `force`:
-    /// since bridge 0.233.0 an `awaiting_merge` run is refused without it, so that nothing else
-    /// drops a merge still owed. An older bridge ignores the query.
+    /// `POST /jesse/runs/:id/archive`: out of the list. Refused (409) for a queued, running,
+    /// paused or reviewing run; a `needs_you` or `interrupted` run is closed first. Since bridge
+    /// 0.233.0 an `awaiting_merge` run is refused too, naming its pull request: what
+    /// `Archive all finished` sends, so a run that came to wait on a merge after the list
+    /// loaded is never closed in bulk.
     func archive(id: String) async throws -> StudioRun
+    /// The same with `?force=true` when `force`: an `awaiting_merge` run is closed first, as
+    /// before 0.233.0. What Jeremy's Archive on one run sends. An older bridge ignores the
+    /// query. A provider that does not tell them apart archives as `archive(id:)` does.
+    func archive(id: String, force: Bool) async throws -> StudioRun
     /// `POST /jesse/runs/:id/unarchive`: back in the list.
     func unarchive(id: String) async throws -> StudioRun
     /// `GET /jesse/work/last-look`.
@@ -907,6 +911,10 @@ public protocol StudioRunsProviding: Sendable {
 }
 
 extension StudioRunsProviding {
+    public func archive(id: String, force: Bool) async throws -> StudioRun {
+        try await archive(id: id)
+    }
+
     /// The list as the app shows it: every run not archived.
     public func listRuns() async throws -> StudioRunList {
         try await listRuns(archived: .hide)
@@ -930,8 +938,12 @@ extension JesseBridgeClient: StudioRunsProviding {
     }
 
     public func archive(id: String) async throws -> StudioRun {
+        try await archive(id: id, force: false)
+    }
+
+    public func archive(id: String, force: Bool) async throws -> StudioRun {
         let data = try await runCall("/jesse/runs/\(Self.runPathEscaped(id))/archive",
-                                     method: "POST", query: Self.archiveQuery,
+                                     method: "POST", query: force ? Self.archiveQuery : [],
                                      body: [String: String]())
         return try runDecode { try StudioRun.decode(from: data) }
     }
@@ -970,8 +982,8 @@ extension JesseBridgeClient: StudioRunsProviding {
         return try runDecode { try StudioRunLog.decode(from: data) }
     }
 
-    /// An archive's query: `force=true`, so an `awaiting_merge` run Jeremy archives is closed
-    /// first rather than refused.
+    /// A forced archive's query: `force=true`, so an `awaiting_merge` run Jeremy archives is
+    /// closed first rather than refused.
     static let archiveQuery = [URLQueryItem(name: "force", value: "true")]
 
     /// `host=cloud` for a cloud run; nothing for a Studio run, as before.

@@ -614,7 +614,9 @@ public final class StudioRunsModel {
     /// the bridge's words are in `alert` and the row comes back.
     public func archive(_ run: StudioRun) async {
         guard StudioRunSemantics.canArchive(run) else { return }
-        await archive([run], text: "Archived \u{201C}\(WorkSemantics.title(run))\u{201D}.")
+        // Jeremy's own Archive on this row: an `awaiting_merge` run is closed first, as before.
+        await archive([run], text: "Archived \u{201C}\(WorkSemantics.title(run))\u{201D}.",
+                      force: true)
     }
 
     /// `Archive all finished`: the runs the Finished filter shows (for one project, or every
@@ -622,7 +624,9 @@ public final class StudioRunsModel {
     public func archiveAllFinished(strand: String?) async {
         let shown = archivableFinished(strand: strand)
         guard !shown.isEmpty else { return }
-        await archive(shown, text: shown.count == 1 ? "Archived 1 run." : "Archived \(shown.count) runs.")
+        // Not forced: a run that came to wait on a merge since the list loaded is refused.
+        await archive(shown, text: shown.count == 1 ? "Archived 1 run." : "Archived \(shown.count) runs.",
+                      force: false)
     }
 
     /// What `Archive all finished` archives: the Finished filter's Studio runs. A cloud run is
@@ -631,7 +635,7 @@ public final class StudioRunsModel {
         runs(filter: .finished, strand: strand).filter { !$0.isCloud }
     }
 
-    private func archive(_ targets: [StudioRun], text: String) async {
+    private func archive(_ targets: [StudioRun], text: String, force: Bool) async {
         let ids = Set(targets.map(\.runID))
         runs.removeAll { ids.contains($0.runID) }
         adjustCounts(archiving: targets)
@@ -639,7 +643,7 @@ public final class StudioRunsModel {
         let client = makeClient()
         for run in targets {
             do {
-                let archived = try await client.archive(id: run.runID)
+                let archived = try await client.archive(id: run.runID, force: force)
                 done.append(run.runID)
                 details[run.runID]?.adopt(archived)
             } catch {
@@ -877,7 +881,9 @@ public final class StudioRunDetailModel {
     }
 
     public func archive() async {
-        if await post({ try await $0.archive(id: self.runID) }) { await onArchiveChanged?() }
+        if await post({ try await $0.archive(id: self.runID, force: true) }) {
+            await onArchiveChanged?()
+        }
     }
 
     public func unarchive() async {

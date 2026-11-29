@@ -2425,7 +2425,8 @@ fn strand_line(
 }
 
 /// The strand item a free prompt or a draft names (`strand` and `item_id` beside `prompt` or
-/// `draft`), checked as a strand line launch checks it ([`strand_line`]), trimmed. `None` when
+/// `draft`), checked as a strand line launch checks it ([`strand_line`], and a line that is
+/// not ticked), trimmed. `None` when
 /// it names none.
 pub fn checked_strand_item(
     notes_root: &Path,
@@ -2435,7 +2436,15 @@ pub fn checked_strand_item(
         return Ok(None);
     };
     let (slug, id) = (slug.trim(), id.trim());
-    strand_line(notes_root, slug, id)?;
+    let (strand, _) = strand_line(notes_root, slug, id)?;
+    // A ticked line would close the run on the watcher's next pass, whatever it waits on.
+    if strand
+        .items
+        .iter()
+        .any(|i| i.id == id && (i.checked || i.section == StrandSection::Done))
+    {
+        return Err(format!("{id} is checked"));
+    }
     Ok(Some((slug.to_string(), id.to_string())))
 }
 
@@ -3254,10 +3263,11 @@ pub fn item_ticked(notes_root: &Path, slug: &str, item_id: &str) -> Option<bool>
     )
 }
 
-/// The statuses a run's archived reports settle ([`HostRuns::close_settled`]): waiting on
-/// Jeremy, cut off or failed. Never `awaiting_merge`: Jeremy archiving the report does not
-/// merge the pull request, so only its merge watch or Jeremy settles that run.
-pub fn settles_by_archived_report(s: RunStatus) -> bool {
+/// The statuses a later run of the item or the run's archived reports settle
+/// ([`HostRuns::close_settled`], and a start with `again`): waiting on Jeremy, cut off or
+/// failed. Never `awaiting_merge`: neither filing the report nor starting more work merges the
+/// pull request, so only its merge watch, a ticked line or Jeremy settles that run.
+pub fn settles_without_merge_wait(s: RunStatus) -> bool {
     matches!(
         s,
         RunStatus::NeedsYou | RunStatus::Interrupted | RunStatus::Failed
@@ -4119,16 +4129,16 @@ impl HostRuns {
         }
         // A further run of the item settles the earlier ones still waiting on Jeremy, cut off
         // or failed: the question they asked is now the new run's. Queued, running and paused
-        // runs go on.
+        // runs go on, and so does one awaiting merge: its pull request is still owed.
         if req.again {
             if let Some((strand, item_id)) = &step {
                 let reason = superseded_reason(&run_id);
                 for (d, r) in self.runs() {
                     if r.run_id != run_id
                         && r.step() == Some((strand.as_str(), item_id.as_str()))
-                        && r.status.is_settleable()
+                        && settles_without_merge_wait(r.status)
                     {
-                        match close_run(&d, &reason, RunStatus::is_settleable, now_ms()) {
+                        match close_run(&d, &reason, settles_without_merge_wait, now_ms()) {
                             Ok(Some(_)) => self.drop_ready_reviews(&d),
                             Ok(None) => {}
                             Err(e) => {
@@ -5649,7 +5659,7 @@ impl HostRuns {
         let refused = |r: &RunRecord| match (r.status, &r.merge_wait) {
             (RunStatus::AwaitingMerge, w) => Refusal::State(format!(
                 "{run_id} is awaiting_merge: its pull request {} is still waiting on Jeremy's \
-                 merge. Pass force: true to close it anyway",
+                 merge. Pass force: true (an archive: ?force=true) to close it anyway",
                 w.as_ref()
                     .map(|w| w.url.as_str())
                     .unwrap_or("(no URL recorded)")
@@ -5752,12 +5762,12 @@ impl HostRuns {
     }
 
     /// The watcher's settling: close every `needs_you`, `awaiting_merge`, `interrupted` or
-    /// `failed` run whose strand item's line is ticked ([`CLOSED_ITEM_TICKED`]) or that a later
+    /// `failed` run whose strand item's line is ticked ([`CLOSED_ITEM_TICKED`]), and every
+    /// `needs_you`, `interrupted` or `failed` one ([`settles_without_merge_wait`]) that a later
     /// run of the same item followed ([`superseded_reason`] of the newest such run, whatever its
-    /// status), and every `needs_you`, `interrupted` or `failed` run whose reports have all
-    /// moved to `Inbox/archive/` ([`CLOSED_REPORT_ARCHIVED`],
-    /// [`settles_by_archived_report`]). An `awaiting_merge` run is never closed by its archived
-    /// report: only its merge watch or Jeremy settles it. Returns each run closed and why. Never
+    /// status) or whose reports have all moved to `Inbox/archive/` ([`CLOSED_REPORT_ARCHIVED`]).
+    /// An `awaiting_merge` run is never closed by a later run or its archived report: only its
+    /// merge watch, its ticked line or Jeremy settles it. Returns each run closed and why. Never
     /// touches a queued, running, paused or reviewing run.
     pub fn close_settled(&self, now: u64) -> Vec<(String, String)> {
         let _gate = lock(&self.gate);
@@ -5769,6 +5779,9 @@ impl HostRuns {
                 continue;
             }
             let newer = || {
+                if !settles_without_merge_wait(r.status) {
+                    return None;
+                }
                 let step = r.step()?;
                 runs[i + 1..]
                     .iter()
@@ -5783,15 +5796,15 @@ impl HostRuns {
                 CLOSED_ITEM_TICKED.to_string()
             } else if let Some(reason) = newer() {
                 reason
-            } else if settles_by_archived_report(r.status) && reports_archived(&self.notes_root, r)
+            } else if settles_without_merge_wait(r.status) && reports_archived(&self.notes_root, r)
             {
                 CLOSED_REPORT_ARCHIVED.to_string()
             } else {
                 continue;
             };
             let may = |s: RunStatus| match reason.as_str() {
-                CLOSED_REPORT_ARCHIVED => settles_by_archived_report(s),
-                _ => s.is_settleable(),
+                CLOSED_ITEM_TICKED => s.is_settleable(),
+                _ => settles_without_merge_wait(s),
             };
             match close_run(dir, &reason, may, now) {
                 Ok(Some(_)) => {

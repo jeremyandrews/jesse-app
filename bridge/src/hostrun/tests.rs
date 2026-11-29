@@ -1372,6 +1372,30 @@ async fn the_strands_snapshot_gains_studio_runnable_and_runs_active() {
         .all(|d| d["studio_runnable"] == false));
 }
 
+/// The devjob tools with this rig's Studio attached (the cluster is unreachable).
+async fn studio_tools(s: &Scratch, r: &Rig) -> devjob::DevJobs {
+    let kc = s.base.join("kc.yaml");
+    std::fs::write(
+        &kc,
+        "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: https://127.0.0.1:1\n\
+         contexts:\n- name: x\n  context:\n    cluster: c\n    user: u\ncurrent-context: x\n\
+         users:\n- name: u\n  user:\n    token: not-a-real-token\n",
+    )
+    .unwrap();
+    let dj = devjob::DevJobs::connect(devjob::DevJobSettings::from_toml(
+        Some(devjob::DevJobToml {
+            enabled: true,
+            kubeconfig: Some(kc),
+            ..devjob::DevJobToml::default()
+        }),
+        "/home/u",
+    ))
+    .await
+    .unwrap();
+    dj.attach_studio(r.svc.clone());
+    dj
+}
+
 fn tool_text(v: &Value) -> Value {
     serde_json::from_str(v["content"][0]["text"].as_str().unwrap()).unwrap_or(json!(null))
 }

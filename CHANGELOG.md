@@ -26,12 +26,16 @@ is never closed by accident.**
 - `devjob_start` with `prompt` (or `draft`) on the Studio or the cloud takes optional `strand` and
   `item_id`, together. The prompt or draft runs, not the line's own draft, but the run is recorded
   as that item's, so it settles the item's earlier failed, interrupted or waiting runs and a later
-  run of the item settles it. The strand note must exist, not be done, and contain the id; a start
-  that names one without the other, or a line the note lacks, is refused.
+  run of the item settles it. The strand note must exist, not be done, and contain the id, and
+  the line must not be ticked; a start that names one without the other, or a line the note
+  lacks, is refused. As with a second start of the line, an item with a live run needs `again`.
+- A later run of an item (found by the watcher, or a start with `again`) no longer closes an
+  `awaiting_merge` run of that item: the merge is still owed. A ticked line still closes it.
 - `devjob_close`, `POST /jesse/runs/:id/close` and `POST /jesse/runs/:id/archive` refuse an
   `awaiting_merge` run with 409 naming its pull request URL, unless they pass `force: true` (the
-  archive route takes `?force=true`). The app's Archive passes it, so archiving such a run from
-  the app works as before.
+  archive route takes `?force=true`). The app's Archive on one run passes it, so that works as
+  before; `Archive all finished` does not, so a run that came to wait on a merge after the list
+  loaded is refused rather than closed in bulk.
 - The bridge README's Studio runs section lists the settle rules.
 
 ## [bridge 0.232.0] - 2026-11-29

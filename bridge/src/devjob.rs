@@ -3872,9 +3872,10 @@ pub fn tool_descriptors_with_studio() -> Vec<Value> {
              strand item (a failed run's work under a new branch_slug, say) may also pass \
              strand and item_id, together: the prompt or draft still runs, not the line's own \
              draft, but the run is recorded as that item's, so it settles the item's earlier \
-             failed, interrupted or waiting runs and a later run of the item settles it. The \
-             strand note must exist and contain the id. On the Studio repo is optional: local/<name> names a \
-             repository that exists only on the Studio, with no GitHub remote, no push, no pull \
+             failed, interrupted or waiting runs (never one awaiting merge) and a later run of \
+             the item settles it. The strand note must exist and contain the id, the line must \
+             not be ticked, and an item with a live run needs again. On the Studio repo is \
+             optional: local/<name> names a repository that exists only on the Studio, with no GitHub remote, no push, no pull \
              request and no CI (the agent merges into its main), created on first use. When \
              nothing names a repository, a strand with no repos uses local/<strand slug>, a \
              loose draft local/scratch, and a free prompt local/<branch_slug>. The cluster \

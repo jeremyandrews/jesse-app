@@ -244,6 +244,13 @@ fn an_awaiting_merge_or_moving_run_whose_reports_are_all_archived_is_not_closed(
     ] {
         reported_run(&s, &st, id, status, 2);
     }
+    // An awaiting merge run of an item with a later run of that item is not superseded either.
+    update_run(&st.run_dir("AM"), |r| {
+        r.strand = Some("Gd".into());
+        r.item_id = Some("GD5".into());
+    })
+    .unwrap();
+    item_run(&st, "GD5b", RunStatus::Reported, 30, "GD5");
     let r = rig_with(&s, st);
     for _ in 0..2 {
         assert_eq!(r.svc.close_settled(now_ms()), vec![]);
@@ -266,30 +273,6 @@ fn an_awaiting_merge_or_moving_run_whose_reports_are_all_archived_is_not_closed(
 }
 
 // ---- A FREE PROMPT THAT NAMES ITS STRAND ITEM (0.233.0) -------------------------------------
-
-/// The devjob tools with this rig's Studio attached (the cluster is unreachable).
-async fn studio_tools(s: &Scratch, r: &Rig) -> devjob::DevJobs {
-    let kc = s.base.join("kc.yaml");
-    std::fs::write(
-        &kc,
-        "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: https://127.0.0.1:1\n\
-         contexts:\n- name: x\n  context:\n    cluster: c\n    user: u\ncurrent-context: x\n\
-         users:\n- name: u\n  user:\n    token: not-a-real-token\n",
-    )
-    .unwrap();
-    let dj = devjob::DevJobs::connect(devjob::DevJobSettings::from_toml(
-        Some(devjob::DevJobToml {
-            enabled: true,
-            kubeconfig: Some(kc),
-            ..devjob::DevJobToml::default()
-        }),
-        "/home/u",
-    ))
-    .await
-    .unwrap();
-    dj.attach_studio(r.svc.clone());
-    dj
-}
 
 async fn start_free(dj: &devjob::DevJobs, slug: &str, extra: Value) -> Value {
     let mut args = json!({
@@ -368,6 +351,11 @@ async fn a_free_prompt_naming_an_item_its_strand_lacks_or_half_an_item_is_refuse
             json!({ "strand": "Gd", "item_id": "GD404" }),
             "Gd has no line GD404",
         ),
+        // GD6's line is ticked: the watcher would close the run at once.
+        (
+            json!({ "strand": "Gd", "item_id": "GD6" }),
+            "GD6 is checked",
+        ),
         (json!({ "strand": "Gd" }), "strand and item_id go together"),
         (
             json!({ "item_id": "GD5" }),
@@ -380,6 +368,17 @@ async fn a_free_prompt_naming_an_item_its_strand_lacks_or_half_an_item_is_refuse
         assert!(text.contains(words), "{extra}: {text}");
     }
     assert!(r.svc.get("s-gd5-x").is_none());
+    // An item with a live run takes a free prompt only with again, as a second start does.
+    r.svc.start(item("GD5")).await.unwrap();
+    let item = json!({ "strand": "Gd", "item_id": "GD5" });
+    let v = start_free(&dj, "gd5-y", item.clone()).await;
+    assert_eq!(v["isError"], true, "{v}");
+    assert!(v.to_string().contains("GD5 is still"), "{v}");
+    let mut with_again = item;
+    with_again["again"] = json!(true);
+    let v = start_free(&dj, "gd5-y", with_again).await;
+    assert_eq!(v["isError"], false, "{v}");
+    assert_eq!(rec(&r, "s-gd5-y").step(), Some(("Gd", "GD5")));
     // On the cloud the same arguments are accepted, and carry the item.
     let plan = devjob::plan_start(
         serde_json::from_value(json!({
@@ -389,9 +388,27 @@ async fn a_free_prompt_naming_an_item_its_strand_lacks_or_half_an_item_is_refuse
         .unwrap(),
         devjob::Agent::Claude,
     );
-    let plan = format!("{plan:?}");
-    assert!(
-        plan.starts_with("Ok(Cloud(") && plan.contains("\"GD5\""),
-        "{plan}"
+    let named = Some(("Gd".to_string(), "GD5".to_string()));
+    match plan {
+        Ok(devjob::StartPlan::Cloud(c)) => {
+            assert!(matches!(c.kind, devjob::CloudKind::Free(_)), "{c:?}");
+            assert_eq!(c.item, named);
+        }
+        other => panic!("{other:?}"),
+    }
+    let plan = devjob::plan_start(
+        serde_json::from_value(json!({
+            "host": "cloud", "draft": "Projects/drafts/gd6-prompt.md",
+            "strand": "Gd", "item_id": "GD5",
+        }))
+        .unwrap(),
+        devjob::Agent::Claude,
     );
+    match plan {
+        Ok(devjob::StartPlan::Cloud(c)) => {
+            assert!(matches!(c.kind, devjob::CloudKind::Draft { .. }), "{c:?}");
+            assert_eq!(c.item, named);
+        }
+        other => panic!("{other:?}"),
+    }
 }

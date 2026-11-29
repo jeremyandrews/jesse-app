@@ -434,25 +434,7 @@ async fn close_with_force_settles_an_awaiting_run_silently_and_ends_the_watch() 
 async fn the_close_tool_refuses_an_awaiting_run_unless_forced() {
     let s = Scratch::new();
     let r = awaiting(&s).await;
-    let kc = s.base.join("kc.yaml");
-    std::fs::write(
-        &kc,
-        "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: https://127.0.0.1:1\n\
-         contexts:\n- name: x\n  context:\n    cluster: c\n    user: u\ncurrent-context: x\n\
-         users:\n- name: u\n  user:\n    token: not-a-real-token\n",
-    )
-    .unwrap();
-    let dj = devjob::DevJobs::connect(devjob::DevJobSettings::from_toml(
-        Some(devjob::DevJobToml {
-            enabled: true,
-            kubeconfig: Some(kc),
-            ..devjob::DevJobToml::default()
-        }),
-        "/home/u",
-    ))
-    .await
-    .unwrap();
-    dj.attach_studio(r.svc.clone());
+    let dj = studio_tools(&s, &r).await;
     let v = dj
         .call(devjob::TOOL_CLOSE, json!({ "run_id": "GD5" }))
         .await
@@ -469,6 +451,17 @@ async fn the_close_tool_refuses_an_awaiting_run_unless_forced() {
         .unwrap();
     assert_eq!(v["isError"], false, "{v}");
     assert_eq!(r.svc.get("GD5").unwrap().status, RunStatus::Closed);
+}
+
+#[tokio::test]
+async fn a_further_run_of_the_item_with_again_leaves_an_awaiting_run_waiting() {
+    let s = Scratch::new();
+    let r = awaiting(&s).await;
+    assert_eq!(r.svc.start(again("GD5")).await.unwrap().run_id, "GD5b");
+    r.svc.close_settled(now_ms());
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.status, RunStatus::AwaitingMerge);
+    assert_eq!(rec.merge_wait.unwrap().ended, None);
 }
 
 #[tokio::test]

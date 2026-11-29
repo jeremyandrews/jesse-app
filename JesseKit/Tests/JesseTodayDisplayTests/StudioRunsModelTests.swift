@@ -358,6 +358,12 @@ final class FakeRuns: StudioRunsProviding, @unchecked Sendable {
         if let listError { throw listError }
         return mode == .only ? archivedList : list
     }
+    /// The archives sent with `force`.
+    var forced: [String] = []
+    func archive(id: String, force: Bool) async throws -> StudioRun {
+        if force { forced.append(id) }
+        return try await archive(id: id)
+    }
     func archive(id: String) async throws -> StudioRun {
         if let message = archiveRefusals[id] {
             throw StudioRunError.refused(status: 409, message: message)

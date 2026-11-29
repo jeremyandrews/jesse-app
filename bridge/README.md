@@ -1271,14 +1271,14 @@ pull request's head, with the first line `AWAITING MERGE: https://github.com/<ow
   time or the commit yet: asked again at the next check. Closed without merging: the run is
   `needs_you`, with one push. A read that fails is logged and asked again at the next check and
   never changes the run. There is no cap on the wait.
-- A reply treats an `awaiting_merge` run as a `needs_you` one. `devjob_close`, its route and an
-  archive refuse it (409) naming its pull request unless they pass `force: true` (the route
-  `?force=true` for an archive), since 0.233.0; the app's own Archive passes it. A reply and a
-  forced close or archive each end the wait; cancel refuses both, and so does an empty `Continue where you left
+- A reply treats an `awaiting_merge` run as a `needs_you` one. Since 0.233.0 `devjob_close`, its
+  route and an archive refuse it (409) naming its pull request unless they pass `force: true`
+  (`?force=true` on the archive route); the app's Archive on one run passes it, its `Archive all
+  finished` does not. A reply and a forced close or archive each end the wait; cancel refuses both, and so does an empty `Continue where you left
   off.` (the run waits for a merge; a blind continue would carry on as if it had happened). Of
-  the automatic closes, a ticked Drafts line and a later run of the item close it; moving its
-  Inbox report to `Inbox/archive/` does not, so filing the "merge needed" report never drops the
-  wait. It counts in `needs_me` and in a strand's `runs_needs_you`, and its worktree is never
+  the automatic closes, only a ticked Drafts line closes it; since 0.233.0 a later run of the
+  item does not, and moving its Inbox report to `Inbox/archive/` never did, so neither more work
+  nor filing the "merge needed" report drops the wait. It counts in `needs_me` and in a strand's `runs_needs_you`, and its worktree is never
   removed while it waits.
 - `AWAITING MERGE:` with no GitHub pull request URL on that line is read as `NEEDS YOU:`.
   The bridge only reads the pull request: it never merges it and never pushes for the run.
@@ -1311,9 +1311,11 @@ back, `null` when the note gives nothing usable. Design and rules: `docs/ho5-wor
 - its Drafts line is ticked (`item ticked`): a `needs_you`, `awaiting_merge`, `interrupted` or
   `failed` run;
 - a later run of the same strand item exists (`superseded by <run_id>`), whatever that run's
-  status: the same four. A free prompt or a draft started with `strand` and `item_id` beside it
-  counts as a run of that item, so a continuation under a new branch slug settles the run it
-  continues;
+  status: a `needs_you`, `interrupted` or `failed` run, never an `awaiting_merge` one (nor when
+  the later run starts with `again`). A free prompt or a draft started with `strand` and
+  `item_id` beside it counts as a run of that item, so a continuation under a new branch slug
+  settles the run it continues. Like a second start of the line it is refused while the item
+  has a live run, unless it passes `again`, and refused when the line is ticked;
 - every report it wrote has moved to `Inbox/archive/` (`report archived`): a `needs_you`,
   `interrupted` or `failed` run, never an `awaiting_merge` one. Filing the "merge needed" report
   does not merge the pull request; only the merge watch or Jeremy settles that run.

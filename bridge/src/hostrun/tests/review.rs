@@ -110,9 +110,19 @@ impl Reviewer for FakeReviewer {
 }
 
 pub(super) const TWO_FINDINGS: &str = r#"{"findings": [
- {"id": "F1", "severity": "bug", "file": "src/calc.rs", "line": 3, "claim": "The loop stops one short.", "evidence": "It uses < len - 1.", "disproof": "A test summing [1, 2, 3] returns 6."},
- {"id": "F2", "severity": "nit", "file": "src/calc.rs", "line": 9, "claim": "The shift is unusual.", "evidence": "It writes x << 1 for doubling.", "disproof": "It is equal to x * 2 for every u32 below 2^31."}
-], "summary": "One real defect and one style point."}"#;
+ {"id": "F1", "angle": "correctness", "severity": "bug", "file": "src/calc.rs", "line": 3, "claim": "The loop stops one short.", "evidence": "It uses < len - 1.", "disproof": "A test summing [1, 2, 3] returns 6."},
+ {"id": "F2", "angle": "maintainability", "severity": "nit", "file": "src/calc.rs", "line": 9, "claim": "The shift is unusual.", "evidence": "It writes x << 1 for doubling.", "disproof": "It is equal to x * 2 for every u32 below 2^31."}
+], "angles": {"correctness": "The loop bounds and the empty input: F1.", "performance": "The sum is one pass over its input; nothing found.", "securit\u0079": "No input crosses a trust boundary; nothing found.", "kiss": "Nothing simpler meets the task; nothing found.", "maintainability": "Names and idioms: F2.", "scope": "The diff does what the task asked and no more; nothing found.", "tests": "The new test covers the sum and duplicates none; nothing found.", "docs": "The one comment matches the code; nothing found."}, "summary": "One real defect and one style point."}"#;
+
+/// An `angles` object that found nothing, for answers built in a test. In these fixtures
+/// `securit\u0079` is `security` escaped, which the platform inventory would read as the macOS
+/// Keychain tool.
+pub(super) const NOTHING_ANGLES: &str = r#"{"correctness": "n", "performance": "n", "securit\u0079": "n", "kiss": "n", "maintainability": "n", "scope": "n", "tests": "n", "docs": "n"}"#;
+
+/// A whole answer: `findings` (the inside of the array) and [`NOTHING_ANGLES`].
+pub(super) fn answer(findings: &str) -> String {
+    format!(r#"{{"findings": [{findings}], "angles": {NOTHING_ANGLES}, "summary": "s"}}"#)
+}
 
 pub(super) fn findings() -> Vec<Finding> {
     parse_review(TWO_FINDINGS).unwrap().findings
@@ -174,17 +184,43 @@ fn the_fixed_texts_are_exactly_these() {
          directory is the repository checked out at the head commit of the change; read any \
          file there you need, if your tools allow it. Below are the task the agent was given, \
          what to look at most closely if anything, and the diff of its work from the merge base \
-         to the head.\n\nReport only defects you can support with evidence from the code. Judge the code as \
-         it stands: a defect is one even when the task asked for that code, so report it and \
-         say so. For each finding give an id (F1, F2, and so on, in order), a severity (bug: it behaves \
-         wrongly; risk: it may fail, or a check, a test or a safeguard is missing; nit: minor), \
-         the file and the line, the claim, the evidence from the code, and what would prove the \
-         claim wrong. Say plainly when you find nothing: give no findings and a summary that \
+         to the head.\n\nCheck the diff against every one of these eight angles; skip \
+         none.\n\ncorrectness: wrong results, edge cases, error handling, concurrency, state \
+         that can drift.\n\nperformance: for every new or changed code path, name its worst \
+         case (which mode or configuration, what input size, how often it runs: per request, \
+         per tick, per poll, per startup) and its cost there. Flag any cost that grows with run \
+         length, data size or user count where a bounded one would do, any work on a hot or \
+         shared task or under a lock, and any new allocation or copy on a hot path. A \
+         measurement in the task or the report counts only for the cases it actually \
+         exercised.\n\nsecurity: input validation, authentication and authorization on new \
+         endpoints or commands, injection, secrets in code, logs or output, resource exhaustion \
+         by an untrusted caller.\n\nkiss: a simpler design that meets the same requirement, \
+         parallel code paths that could be one, abstraction without a second \
+         user.\n\nmaintainability: names, structure, dead code left behind, comments that no \
+         longer match the code, coupling that makes the next change harder.\n\nscope: changes \
+         the task did not ask for, and parts of the task not done or done differently from what \
+         it says.\n\ntests: the changed behaviour is covered at the layer it lives in, each new \
+         test checks something no existing test does, and no test is redundant, slow without \
+         need, or tests the implementation instead of the behaviour.\n\ndocs: comments, docs, \
+         CHANGELOG, commit and pull request text are accurate, as short as they can be, direct, \
+         and free of filler and stock AI phrasing (praise, hedging, \"it's worth noting\", \
+         inflated adjectives, restating what the code says, dash punctuation used as an \
+         aside).\n\nReport only defects you can support with evidence from the code. Judge the \
+         code as it stands: a defect is one even when the task asked for that code, so report \
+         it and say so. For each finding give an id (F1, F2, and so on, in order), its angle, a \
+         severity (bug: it behaves wrongly; risk: it may fail, or a check, a test or a \
+         safeguard is missing; nit: minor), the file and the line, the claim, the evidence from \
+         the code, and what would prove the claim wrong. For each angle, say in one sentence \
+         what you checked and either name its finding ids or say plainly that you found \
+         nothing. Say plainly when you find nothing at all: give no findings and a summary that \
          says so. Do not restate the diff, do not describe what the change does and do not \
-         praise it.\n\nAnswer with one JSON object and nothing else, exactly in this shape:\n\
-         {\"findings\": [{\"id\": \"F1\", \"severity\": \"bug\", \"file\": \
-         \"path/from/the/repository/root\", \"line\": 1, \"claim\": \"...\", \"evidence\": \
-         \"...\", \"disproof\": \"...\"}], \"summary\": \"...\"}"
+         praise it.\n\nAnswer with one JSON object and nothing else, exactly in this shape, \
+         with all eight angles:\n{\"findings\": [{\"id\": \"F1\", \"angle\": \
+         \"performance\", \"severity\": \"bug\", \"file\": \"path/from/the/repository/root\", \
+         \"line\": 1, \"claim\": \"...\", \"evidence\": \"...\", \"disproof\": \"...\"}], \
+         \"angles\": {\"correctness\": \"...\", \"performance\": \"...\", \"security\": \
+         \"...\", \"kiss\": \"...\", \"maintainability\": \"...\", \"scope\": \"...\", \
+         \"tests\": \"...\", \"docs\": \"...\"}, \"summary\": \"...\"}"
     );
     assert_eq!(
         HANDOFF_INTRO,
@@ -196,8 +232,9 @@ fn the_fixed_texts_are_exactly_these() {
     assert_eq!(
         HANDOFF_RULES,
         "Fix only what you accepted, and the accepted part of a partial, with a regression test \
-         at the defect's layer for any accepted bug. Then run the same verification the \
-         original prompt asked for and push to the same branch so CI goes green on the new \
+         at the defect's layer for any accepted bug. An accepted tests finding about a redundant \
+         test is fixed by removing or merging that test, not by adding another. Then run the \
+         same verification the original prompt asked for and push to the same branch so CI goes green on the new \
          head.\n\nCommit messages, the pull request title and body, code comments, docs and the \
          CHANGELOG describe the change itself and never mention a review, a reviewer, another \
          model, finding ids or this exchange. Write them as if you found the issue \
@@ -307,9 +344,9 @@ fn the_hand_off_reply_is_exactly_this() {
     assert_eq!(
         reply,
         format!(
-            "{HANDOFF_INTRO}\n\n### F1 (bug) src/calc.rs:3\n\nClaim: The loop stops one \
+            "{HANDOFF_INTRO}\n\n### F1 (bug, correctness) src/calc.rs:3\n\nClaim: The loop stops one \
              short.\n\nEvidence: It uses < len - 1.\n\nWhat would prove it wrong: A test summing \
-             [1, 2, 3] returns 6.\n\n### F2 (nit) src/calc.rs:9\n\nClaim: The shift is \
+             [1, 2, 3] returns 6.\n\n### F2 (nit, maintainability) src/calc.rs:9\n\nClaim: The shift is \
              unusual.\n\nEvidence: It writes x << 1 for doubling.\n\nWhat would prove it wrong: \
              It is equal to x * 2 for every u32 below 2^31.\n\n{HANDOFF_RULES}\n\n\
              {HANDOFF_FINISH}\n"
@@ -357,20 +394,28 @@ fn the_schema_accepts_a_review_and_refuses_each_fault_by_name() {
     assert_eq!(ok.findings[0].severity, Severity::Bug);
     // In a fence, after a sentence; and nothing found, said plainly.
     assert!(parse_review(&format!("Here it is:\n```json\n{TWO_FINDINGS}\n```\n")).is_ok());
-    let none = parse_review(r#"{"findings": [], "summary": "I found nothing."}"#).unwrap();
+    let none = parse_review(&answer("")).unwrap();
     assert!(none.findings.is_empty());
-    let one = |f: &str| format!(r#"{{"findings": [{f}], "summary": "s"}}"#);
-    let good = r#""id": "F1", "severity": "risk", "file": "a.rs", "line": 2, "claim": "c", "evidence": "e", "disproof": "d""#;
+    let one = answer;
+    let good = r#""id": "F1", "angle": "tests", "severity": "risk", "file": "a.rs", "line": 2, "claim": "c", "evidence": "e", "disproof": "d""#;
     assert!(parse_review(&one(&format!("{{{good}}}"))).is_ok());
     for (bad, why) in [
         ("I looked and it is fine.".to_string(), "no JSON object"),
+        (answer("").replace("\"s\"}", "\" \"}"), "summary is empty"),
         (
-            r#"{"findings": [], "summary": " "}"#.to_string(),
-            "summary is empty",
+            answer("").replace("\"summary\"", "\"score\": 3, \"summary\""),
+            "unknown field `score`",
         ),
         (
-            r#"{"findings": [], "summary": "s", "score": 3}"#.to_string(),
-            "unknown field `score`",
+            r#"{"findings": [], "summary": "s"}"#.to_string(),
+            "missing field `angles`",
+        ),
+        (
+            one(&format!(
+                "{{{}}}",
+                good.replace("\"angle\": \"tests\", ", "")
+            )),
+            "F1 names no angle",
         ),
         (
             one(&format!("{{{}}}", good.replace("F1", "F2"))),
@@ -410,6 +455,33 @@ fn the_schema_accepts_a_review_and_refuses_each_fault_by_name() {
         let e = parse_review(&bad).unwrap_err();
         assert!(e.contains(why), "{bad}: {e}");
     }
+}
+
+#[test]
+fn an_answer_missing_an_angle_or_with_an_extra_or_empty_one_is_refused() {
+    let missing = answer("").replace(r#""kiss": "n", "#, "");
+    let e = parse_review(&missing).unwrap_err();
+    assert!(e.contains("missing field `kiss`"), "{e}");
+    let extra = answer("").replace(r#""docs": "n""#, r#""docs": "n", "style": "n""#);
+    let e = parse_review(&extra).unwrap_err();
+    assert!(e.contains("unknown field `style`"), "{e}");
+    let empty = answer("").replace(r#""scope": "n""#, r#""scope": " ""#);
+    assert_eq!(parse_review(&empty).unwrap_err(), "angles.scope is empty");
+}
+
+#[test]
+fn a_finding_with_an_unknown_angle_is_refused() {
+    let f = |angle: &str| {
+        answer(&format!(
+            r#"{{"id": "F1", "angle": "{angle}", "severity": "nit", "file": "a.rs", "line": 1, "claim": "c", "evidence": "e", "disproof": "d"}}"#
+        ))
+    };
+    assert_eq!(
+        parse_review(&f("performance")).unwrap().findings[0].angle,
+        Some(Angle::Performance)
+    );
+    let e = parse_review(&f("style")).unwrap_err();
+    assert!(e.contains("unknown variant `style`"), "{e}");
 }
 
 // ---- FRONT MATTER AND THE START ----------------------------------------------------------------
@@ -615,7 +687,24 @@ async fn a_reviewed_run_implements_is_reviewed_hands_off_and_finishes_once() {
         "---\nrun: GD5\nreview: 1\nreviewer: codex-write\nreviewer-label: Codex\nrepo: o/n\n\
          branch: gd5-run-the-thing-on-the-studio\nhead: {head}\nbase: {base}\nfindings: 2\n---\n"
     )));
-    assert!(note.contains("### F1 (bug) src/calc.rs:3"));
+    assert!(note.contains("### F1 (bug, correctness) src/calc.rs:3"));
+    assert!(note.ends_with(
+        "## Angles checked\n\n- correctness: The loop bounds and the empty input: F1.\n\
+         - performance: The sum is one pass over its input; nothing found.\n\
+         - security: No input crosses a trust boundary; nothing found.\n\
+         - kiss: Nothing simpler meets the task; nothing found.\n\
+         - maintainability: Names and idioms: F2.\n\
+         - scope: The diff does what the task asked and no more; nothing found.\n\
+         - tests: The new test covers the sum and duplicates none; nothing found.\n\
+         - docs: The one comment matches the code; nothing found.\n"
+    ));
+    assert!(!rec
+        .round()
+        .unwrap()
+        .text
+        .as_deref()
+        .unwrap()
+        .contains("Angles checked"));
     assert!(fm(&note, "host").is_none() && fm(&note, "strand-id").is_none());
     assert_eq!(
         rec.status,
@@ -752,10 +841,7 @@ async fn an_invalid_answer_is_retried_once_then_the_review_fails_keeping_the_raw
     vault_fixture(&s);
     remote_fixture(&s);
     // Once invalid, then valid: the retry carries the problem and the review succeeds.
-    let reviewer = FakeReviewer::answering(vec![
-        Ok("Looks good to me!".into()),
-        Ok(r#"{"findings": [], "summary": "Nothing found."}"#.into()),
-    ]);
+    let reviewer = FakeReviewer::answering(vec![Ok("Looks good to me!".into()), Ok(answer(""))]);
     let r = review_rig(&s, reviewer.clone());
     r.svc.start(reviewed(free("one"), "glm")).await.unwrap();
     commit(&r, "s-one", "a.txt", "a\n", "A");

@@ -465,6 +465,35 @@ impl Review {
         }
     }
 
+    /// `text` (the reviewer's summary or an angle line) with each finding id it cites as
+    /// [`Review::shown_id`] shows it: `F1` becomes `A.F1` in a tagged review, so it matches the
+    /// finding's heading. An id already tagged, or inside a longer word, is left alone.
+    pub fn shown_ids_in(&self, text: &str) -> String {
+        let Some(tag) = &self.tag else {
+            return text.to_string();
+        };
+        let b = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for (i, _) in text.match_indices('F') {
+            let before = i.checked_sub(1).map(|j| b[j]);
+            let digits = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+            let after = b.get(i + 1 + digits);
+            let word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'.';
+            if digits > 0
+                && !before.as_ref().is_some_and(word)
+                && !after.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
+                out.push_str(&text[last..i]);
+                out.push_str(tag);
+                out.push('.');
+                last = i;
+            }
+        }
+        out.push_str(&text[last..]);
+        out
+    }
+
     /// The findings with their shown ids.
     pub fn shown_findings(&self) -> Vec<Finding> {
         self.findings
@@ -943,14 +972,28 @@ pub fn parse_review(text: &str) -> Result<ReviewOutput, String> {
     let Some(json) = json_of(text) else {
         return Err("the answer holds no JSON object".into());
     };
-    let out: ReviewOutput =
-        serde_json::from_str(json).map_err(|e| format!("the JSON does not fit the shape: {e}"))?;
+    let shape = |e: serde_json::Error| format!("the JSON does not fit the shape: {e}");
+    let value: serde_json::Value = serde_json::from_str(json).map_err(shape)?;
+    // Serde fills a struct from an array too, by position; the shape names keys, so each
+    // object in it must be an object.
+    if value.get("angles").is_some_and(|a| !a.is_object()) {
+        return Err("angles must be an object with the eight angles as keys".into());
+    }
+    if let Some(fs) = value.get("findings").and_then(|f| f.as_array()) {
+        if let Some(i) = fs.iter().position(|f| !f.is_object()) {
+            return Err(format!("finding {} must be an object", i + 1));
+        }
+    }
+    let out: ReviewOutput = serde_json::from_value(value).map_err(shape)?;
     if out.summary.trim().is_empty() {
         return Err("summary is empty".into());
     }
     for (a, v) in out.angles.lines() {
-        if v.trim().is_empty() {
-            return Err(format!("angles.{} is empty", a.label()));
+        if !v.chars().any(char::is_alphanumeric) {
+            return Err(format!(
+                "angles.{} is empty or a placeholder; say what you checked",
+                a.label()
+            ));
         }
     }
     for (i, f) in out.findings.iter().enumerate() {
@@ -1199,7 +1242,7 @@ pub fn render_note(run_id: &str, repo: &str, branch: &str, review: &Review) -> S
         s.push_str(&format!("Focus: {}\n\n", one_line(f)));
     }
     if let Some(sum) = &review.summary {
-        s.push_str(sum.trim());
+        s.push_str(&review.shown_ids_in(sum.trim()));
         s.push_str("\n\n");
     }
     s.push_str("## Findings\n\n");
@@ -1210,7 +1253,7 @@ pub fn render_note(run_id: &str, repo: &str, branch: &str, review: &Review) -> S
         }
         s.push_str("## Angles checked\n\n");
         for (a, line) in angles.lines() {
-            let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            let line = review.shown_ids_in(&line.split_whitespace().collect::<Vec<_>>().join(" "));
             s.push_str(&format!("- {}: {line}\n", a.label()));
         }
     }

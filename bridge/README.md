@@ -1419,10 +1419,11 @@ to, and the session that did the work judges what that model said.
   checks the diff from eight angles (`correctness`, `performance`, `security`, `kiss`,
   `maintainability`, `scope`, `tests`, `docs`). It answers one JSON object: findings `F1…`,
   each with an angle, severity `bug`, `risk` or `nit`, file, line, claim, evidence and what
-  would prove it wrong; `angles`, exactly the eight keys, each one non-empty sentence on what it
-  checked, naming the finding ids or saying it found nothing; and a summary. An invalid answer is retried once; each raw
-  answer is kept as `review-<n>-answer-<k>.txt`. If its worktree is not clean at the head
-  afterwards, the review is void. `[hostrun] review_timeout_minutes` (default 30) bounds it.
+  would prove it wrong; `angles`, an object with exactly the eight keys, each one sentence
+  (not blank, not a placeholder) on what it checked, naming the finding ids or saying it found
+  nothing; and a summary. An invalid answer is retried once; each raw answer is kept as
+  `review-<n>-answer-<k>.txt`. If its worktree is not clean at the head afterwards, the review
+  is void. `[hostrun] review_timeout_minutes` (default 30) bounds it.
 - **The note** is `Inbox/<date>-run-<run_id>-review-<n>.md`, front matter `run`, `review`,
   `reviewer`, `reviewer-label`, `repo`, `branch`, `head`, `base`, `findings`, then the summary,
   the findings and `## Angles checked`, one line per angle. The hand off carries the findings

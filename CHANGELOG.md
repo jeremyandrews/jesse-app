@@ -24,9 +24,12 @@ CI both run it). See the "Versioning" section of `bridge/README.md`.
   that grows with run length, data size or user count where a bounded one would do.
 - Each finding carries a required `angle`, and the answer a required `angles` object with
   exactly the eight keys, each a non-empty sentence. An answer missing a key, with an extra
-  one, with an empty one, or with an unknown angle fails the schema and is retried once.
+  one, with an empty one or a placeholder such as `...`, with an unknown angle, or with the
+  angles or a finding given as an array, fails the schema and is retried once.
 - The findings list shows each finding's angle, and the review note ends with
-  `## Angles checked`. The hand off does not carry the angles.
+  `## Angles checked`. The hand off does not carry the angles. In a cycle of several
+  reviewers, the note's summary and angle lines cite finding ids as their headings show them
+  (`B.F1`).
 - The hand off's rules say an accepted finding about a redundant test is fixed by removing or
   merging the test, not by adding another.
 

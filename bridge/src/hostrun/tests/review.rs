@@ -465,8 +465,56 @@ fn an_answer_missing_an_angle_or_with_an_extra_or_empty_one_is_refused() {
     let extra = answer("").replace(r#""docs": "n""#, r#""docs": "n", "style": "n""#);
     let e = parse_review(&extra).unwrap_err();
     assert!(e.contains("unknown field `style`"), "{e}");
-    let empty = answer("").replace(r#""scope": "n""#, r#""scope": " ""#);
-    assert_eq!(parse_review(&empty).unwrap_err(), "angles.scope is empty");
+    for blank in [" ", "...", "-"] {
+        let empty = answer("").replace(r#""scope": "n""#, &format!(r#""scope": "{blank}""#));
+        assert_eq!(
+            parse_review(&empty).unwrap_err(),
+            "angles.scope is empty or a placeholder; say what you checked",
+            "{blank:?}"
+        );
+    }
+    // The eight values by position fill the struct but name no angle.
+    let by_position = answer("").replace(
+        NOTHING_ANGLES,
+        r#"["n", "n", "n", "n", "n", "n", "n", "n"]"#,
+    );
+    assert_eq!(
+        parse_review(&by_position).unwrap_err(),
+        "angles must be an object with the eight angles as keys"
+    );
+    let finding_by_position = answer(r#"["F1", "tests", "nit", "a.rs", 1, "c", "e", "d"]"#);
+    assert_eq!(
+        parse_review(&finding_by_position).unwrap_err(),
+        "finding 1 must be an object"
+    );
+}
+
+#[test]
+fn a_tagged_note_cites_finding_ids_as_its_headings_show_them() {
+    let out = parse_review(TWO_FINDINGS).unwrap();
+    let v = Review {
+        n: 2,
+        reviewer: "glm".into(),
+        reviewer_label: "GLM 5".into(),
+        findings: out.findings,
+        summary: Some("F1 is real; F2 is style, unlike F10x.".into()),
+        angles: Some(out.angles),
+        tag: Some("B".into()),
+        ..Review::default()
+    };
+    let note = render_note("GD5", "o/n", "gd5-x", &v);
+    assert!(note.contains("### B.F1 (bug, correctness)"), "{note}");
+    assert!(
+        note.contains("B.F1 is real; B.F2 is style, unlike F10x."),
+        "{note}"
+    );
+    assert!(note.contains("- correctness: The loop bounds and the empty input: B.F1.\n"));
+    assert!(note.contains("- maintainability: Names and idioms: B.F2.\n"));
+    assert_eq!(v.shown_ids_in("A.F1 and F3"), "A.F1 and B.F3");
+    // Untagged, the text is as the reviewer wrote it.
+    let alone = Review { tag: None, ..v };
+    assert!(render_note("GD5", "o/n", "gd5-x", &alone)
+        .contains("- maintainability: Names and idioms: F2.\n"));
 }
 
 #[test]

@@ -1247,11 +1247,15 @@ pub fn report_and_tail(
             parse_report(text).unwrap_or_else(|e| DevJobReport::missing(&e)),
             tail_lines(text, REPORT_LOG_LINES),
         ),
+        // The entrypoint's own report, when the copy caught it (a SIGTERM's, printed before
+        // the pod went), else why there is none.
         (Err(e), Some((path, text))) => (
-            DevJobReport::missing(&format!(
-                "{e}; the log below is the end of the full log the bridge kept while it ran, {}",
-                path.display()
-            )),
+            parse_report(text).unwrap_or_else(|_| {
+                DevJobReport::missing(&format!(
+                    "{e}; the log below is the end of the full log the bridge kept while it ran, {}",
+                    path.display()
+                ))
+            }),
             tail_lines(text, REPORT_LOG_LINES),
         ),
         (Err(e), None) => (
@@ -1340,7 +1344,11 @@ pub fn mask_credentials(log: &str) -> String {
             }
         }
         for a in AFTER {
-            if rest.len() >= a.len() && rest[..a.len()].eq_ignore_ascii_case(a) {
+            if rest
+                .as_bytes()
+                .get(..a.len())
+                .is_some_and(|b| b.eq_ignore_ascii_case(a.as_bytes()))
+            {
                 let len = rest[a.len()..]
                     .find(|c: char| !secret_char(c))
                     .unwrap_or(rest.len() - a.len());

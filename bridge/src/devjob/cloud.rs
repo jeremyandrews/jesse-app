@@ -1417,6 +1417,21 @@ pub fn lost_worker_failure(worker: &str) -> String {
     )
 }
 
+/// `workers` with every one a Job is resumed onto this pass (`resume`, as [`Placement::resume`])
+/// busy from now, so the same pass's plan never stops it.
+pub fn with_resumed_busy(workers: Vec<PoolWorker>, resume: &[(String, String)]) -> Vec<PoolWorker> {
+    workers
+        .into_iter()
+        .map(|mut w| {
+            if resume.iter().any(|(_, n)| *n == w.name) {
+                w.busy = true;
+                w.idle_for = Duration::ZERO;
+            }
+            w
+        })
+        .collect()
+}
+
 /// What one pass asks kc-burst for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BurstPlan {
@@ -2746,6 +2761,7 @@ impl DevJobs {
             unplaced,
             rt.settings.effective_worker_life_minutes(),
         );
+        let workers = with_resumed_busy(workers, &placement.resume);
         let plan = plan_pass(
             &workers,
             &placement.spent,

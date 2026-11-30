@@ -3051,3 +3051,30 @@ async fn a_running_pods_whole_log_is_kept_in_its_run_record_and_never_overwritte
     assert!(!dir.join("agent-job-b-aaaaa.log").exists());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn a_worker_a_job_is_resumed_onto_is_not_stopped_in_the_same_pass() {
+    // Two long idle workers, one run: the plan wants one gone, and the longest idle is the one
+    // the run was just placed on.
+    let a = worker("aaaaaa", false, 30, Some(200));
+    let b = worker("bbbbbb", false, 20, Some(200));
+    let resume = vec![("job".to_string(), a.name.clone())];
+    assert_eq!(
+        plan_pass(
+            &[a.clone(), b.clone()],
+            &[],
+            0,
+            1,
+            2,
+            Duration::from_secs(600)
+        )
+        .down,
+        ["aaaaaa"],
+        "without it, the resumed worker goes"
+    );
+    let workers = with_resumed_busy(vec![a, b], &resume);
+    assert_eq!(
+        plan_pass(&workers, &[], 0, 1, 2, Duration::from_secs(600)).down,
+        ["bbbbbb"]
+    );
+}

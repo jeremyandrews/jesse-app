@@ -1396,6 +1396,11 @@ fn credentials_are_masked_and_ordinary_text_is_not() {
         "url?token=[masked]&x=1 password=[masked]"
     );
     assert_eq!(mask_credentials("é ghp_short ok"), "é ghp_short ok");
+    // Multi-byte text where a key's length lands inside a character: never a panic.
+    for t in ["────x", "日本語x", "é€é", "Bearer ─", "token=日本"] {
+        let _ = mask_credentials(t);
+    }
+    assert_eq!(mask_credentials("token=日本 ok"), "token=日本 ok");
     assert_eq!(
         mask_credentials(&format!("used {}{}, then", "ghp", "_abcdefghijklmnopqrstuvwxyz0123456789")),
         "used ghp_[masked], then"

@@ -1319,12 +1319,43 @@ pub fn pod_live(p: &Pod) -> bool {
     )
 }
 
+/// The worker (node name) a cloud Job's pod is pinned to by [`pin_to_worker`]: the single
+/// value of its pod template's required node affinity on `metadata.name`. `None` for a Job
+/// that was never resumed (or never pinned).
+pub fn pinned_worker(job: &Job) -> Option<String> {
+    job.spec
+        .as_ref()?
+        .template
+        .spec
+        .as_ref()?
+        .affinity
+        .as_ref()?
+        .node_affinity
+        .as_ref()?
+        .required_during_scheduling_ignored_during_execution
+        .as_ref()?
+        .node_selector_terms
+        .iter()
+        .flat_map(|t| t.match_fields.iter().flatten())
+        .find(|r| r.key == "metadata.name" && r.operator == "In")
+        .and_then(|r| r.values.as_ref()?.first().cloned())
+}
+
 /// The workers (node names) a pass must treat as taken: every one a live dev job pod is bound
-/// to.
-pub fn busy_workers(pods: &[Pod], _jobs: &[(Job, JobView)]) -> HashSet<String> {
+/// to, and every one a released, unfinished Job is pinned to ([`pinned_worker`]). The second is
+/// what keeps a worker alive between a resume and its pod being bound: the pod may wait on the
+/// quota or the scheduler for minutes, and the worker, idle since it joined, would otherwise
+/// look long idle and be stopped, leaving the pod pinned to a node that no longer exists until
+/// the Job's deadline (B347, B348, B326's continuation, 2026-11-28 to 30).
+pub fn busy_workers(pods: &[Pod], jobs: &[(Job, JobView)]) -> HashSet<String> {
     pods.iter()
         .filter(|p| pod_live(p))
         .filter_map(|p| p.spec.as_ref().and_then(|s| s.node_name.clone()))
+        .chain(
+            jobs.iter()
+                .filter(|(_, v)| v.is_active())
+                .filter_map(|(j, _)| pinned_worker(j)),
+        )
         .collect()
 }
 
@@ -2369,9 +2400,12 @@ impl DevJobs {
                     .and_then(|l| l.get(super::POD_JOB_LABEL).cloned())
             })
             .collect();
+        // A pinned Job already holds its own worker (busy above), so it takes no other.
         let unplaced = jobs
             .iter()
-            .filter(|(_, v)| v.is_active() && !placed_jobs.contains(&v.name))
+            .filter(|(j, v)| {
+                v.is_active() && !placed_jobs.contains(&v.name) && pinned_worker(j).is_none()
+            })
             .count();
         // Expiries matter for a busy worker (to extend it) and an age for an idle ready one (to
         // place a Job onto it), so kc-burst (a provider API call) is asked only while there is a

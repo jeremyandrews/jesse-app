@@ -3222,6 +3222,15 @@ impl DevJobs {
                     let f = report.failure.take().unwrap_or_default();
                     report.status = "failed".into();
                     report.failure = Some(format!("cancelled by Jeremy; {f}"));
+                } else if let Some(w) = job
+                    .metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get(cloud::ANN_LOST_WORKER))
+                {
+                    let f = report.failure.take().unwrap_or_default();
+                    report.status = "failed".into();
+                    report.failure = Some(format!("{}; {f}", cloud::lost_worker_failure(w)));
                 }
                 let prompt = match &v.config_map {
                     Some(cm) => self

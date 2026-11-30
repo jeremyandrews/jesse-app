@@ -2907,3 +2907,44 @@ fn a_resumed_jobs_extensions_are_paid_up_front_so_the_cap_never_refuses_them() {
     assert!((full.committed_eur - 44.0).abs() < 1e-9);
     assert!(!full.draw_prepaid("qcsrvz"));
 }
+
+// ---- DJ40: a Job whose worker is gone ends now, with the reason ------------------------------
+
+fn pod_of_job(job: &str, node: Option<&str>, phase: &str) -> Pod {
+    let mut p = pod_on(node, phase);
+    p.metadata.labels = Some(
+        [("batch.kubernetes.io/job-name".to_string(), job.to_string())]
+            .into_iter()
+            .collect(),
+    );
+    p
+}
+
+#[test]
+fn a_released_job_pinned_to_a_worker_that_is_gone_is_lost() {
+    let jobs = vec![
+        // B343's continuation today: its worker stopped, its new pod Pending on no node.
+        pinned_job("lost", Some("kcb-xbfnmc-1"), false, false),
+        pinned_job("alive", Some("kcb-udyelf-1"), false, false),
+        pinned_job("queued", Some("kcb-gone-1"), true, false),
+        pinned_job("done", Some("kcb-gone-1"), false, true),
+    ];
+    let pods = vec![pod_of_job("lost", None, "Pending")];
+    let nodes: HashSet<String> = ["kcb-udyelf-1".to_string()].into_iter().collect();
+    assert_eq!(
+        lost_worker_jobs(&jobs, &pods, &nodes),
+        [("lost".to_string(), "kcb-xbfnmc-1".to_string())]
+    );
+    // A pod still running there (the node object lags its droplet) is not lost yet.
+    let running = vec![pod_of_job("lost", Some("kcb-xbfnmc-1"), "Running")];
+    assert!(lost_worker_jobs(&jobs, &running, &nodes).is_empty());
+    // Once marked, it is not ended twice.
+    let mut marked = pinned_job("lost", Some("kcb-xbfnmc-1"), false, false);
+    marked.0.metadata.annotations = Some(
+        [(ANN_LOST_WORKER.to_string(), "kcb-xbfnmc-1".to_string())]
+            .into_iter()
+            .collect(),
+    );
+    assert!(lost_worker_jobs(&[marked], &pods, &nodes).is_empty());
+    assert!(lost_worker_failure("kcb-xbfnmc-1").starts_with("its worker kcb-xbfnmc-1 is gone"));
+}

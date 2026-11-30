@@ -271,6 +271,12 @@ pub const ANN_MERGE: &str = "jesse.dev/merge";
 pub const ANN_REVIEW: &str = "jesse.dev/review";
 /// On a cloud Job a person cancelled.
 pub const ANN_CANCELLED: &str = "jesse.dev/cancelled";
+/// On a cloud Job the bridge ended because the worker it was pinned to is gone: that worker's
+/// node name ([`lost_worker_jobs`]).
+pub const ANN_LOST_WORKER: &str = "jesse.dev/lost-worker";
+/// How long a released Job's pinned worker must stay missing from the node list before the
+/// bridge ends the Job, so one odd listing cannot end a run.
+pub const LOST_WORKER_GRACE: Duration = Duration::from_secs(3 * 60);
 /// The draft key that asks a cloud run to merge at green.
 pub const MERGE_KEY: &str = "devjob-merge";
 /// Where the agent may write the pull request's title, inside the Job.
@@ -1359,6 +1365,47 @@ pub fn busy_workers(pods: &[Pod], jobs: &[(Job, JobView)]) -> HashSet<String> {
         .collect()
 }
 
+/// The released, unfinished Jobs pinned to a worker that is no longer a node (`nodes`), with no
+/// pod running: stopped as idle, or reaped by kc-burst at its TTL. Such a Job can never run
+/// again, since its pod may only go to that worker; left alone it waits for its deadline, hours
+/// later, with no pod and no log. Each as (Job name, worker).
+pub fn lost_worker_jobs(
+    jobs: &[(Job, JobView)],
+    pods: &[Pod],
+    nodes: &HashSet<String>,
+) -> Vec<(String, String)> {
+    jobs.iter()
+        .filter(|(_, v)| v.is_active() && !v.cancelled)
+        .filter(|(j, _)| {
+            j.metadata
+                .annotations
+                .as_ref()
+                .is_none_or(|a| !a.contains_key(ANN_LOST_WORKER))
+        })
+        .filter_map(|(j, v)| Some((v.name.clone(), pinned_worker(j)?)))
+        .filter(|(_, w)| !nodes.contains(w))
+        .filter(|(name, _)| {
+            !pods.iter().any(|p| {
+                pod_live(p)
+                    && p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running")
+                    && p.metadata
+                        .labels
+                        .as_ref()
+                        .and_then(|l| l.get(super::POD_JOB_LABEL))
+                        == Some(name)
+            })
+        })
+        .collect()
+}
+
+/// The failure line of a Job the bridge ended for a lost worker ([`ANN_LOST_WORKER`]).
+pub fn lost_worker_failure(worker: &str) -> String {
+    format!(
+        "its worker {worker} is gone (stopped or reaped by kc-burst) and its pod may run on no \
+         other, so the bridge ended the run instead of letting it wait for its deadline"
+    )
+}
+
 /// What one pass asks kc-burst for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BurstPlan {
@@ -1708,6 +1755,8 @@ pub struct CloudRuntime {
     blocked: Mutex<Option<String>>,
     /// Serialises the ledger's read, commit and write.
     ledger: Arc<Mutex<()>>,
+    /// When each Job's pinned worker was first seen gone ([`lost_worker_jobs`]).
+    lost_since: Mutex<HashMap<String, tokio::time::Instant>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1729,6 +1778,7 @@ impl CloudRuntime {
             last_up_error: Arc::new(Mutex::new(None)),
             blocked: Mutex::new(None),
             ledger: Arc::new(Mutex::new(())),
+            lost_since: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2508,6 +2558,12 @@ impl DevJobs {
         let live = |p: &&Pod| pod_live(p);
         let jobs = self.views().await?;
         let busy = busy_workers(&pods.items, &jobs);
+        let node_names: HashSet<String> = list
+            .items
+            .iter()
+            .filter_map(|n| n.metadata.name.clone())
+            .collect();
+        self.end_lost(rt, &jobs, &pods.items, &node_names).await;
         // Released Jobs whose pod is not on a node yet: each will take an idle worker.
         let placed_jobs: HashSet<String> = pods
             .items
@@ -2589,6 +2645,50 @@ impl DevJobs {
             })
             .collect();
         Ok((workers, unplaced))
+    }
+
+    /// End every released Job whose pinned worker has been gone [`LOST_WORKER_GRACE`]
+    /// ([`lost_worker_jobs`]): marked [`ANN_LOST_WORKER`] and stopped through its deadline, as a
+    /// cancel is, so it is reported failed now, with the reason, not hours later with none.
+    async fn end_lost(
+        &self,
+        rt: &CloudRuntime,
+        jobs: &[(Job, JobView)],
+        pods: &[Pod],
+        nodes: &HashSet<String>,
+    ) {
+        let lost = lost_worker_jobs(jobs, pods, nodes);
+        let now = tokio::time::Instant::now();
+        let due: Vec<(String, String)> = {
+            let mut since = lock(&rt.lost_since);
+            since.retain(|k, _| lost.iter().any(|(n, _)| n == k));
+            lost.into_iter()
+                .filter(|(n, _)| {
+                    now.saturating_duration_since(*since.entry(n.clone()).or_insert(now))
+                        >= LOST_WORKER_GRACE
+                })
+                .collect()
+        };
+        for (name, worker) in due {
+            let patch = json!({
+                "metadata": { "annotations": { ANN_LOST_WORKER: worker } },
+                "spec": { "activeDeadlineSeconds": 1 },
+            });
+            match self
+                .jobs()
+                .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+            {
+                Ok(_) => {
+                    lock(&rt.lost_since).remove(&name);
+                    eprintln!(
+                        "jesse-bridge: devjob LOST {name}: its worker {worker} is gone; ended"
+                    );
+                    self.wake.notify_one();
+                }
+                Err(e) => eprintln!("jesse-bridge: devjob {name}: could not end it: {e}"),
+            }
+        }
     }
 
     /// One cloud pass, after the reports: take what the Studio's queue offers, plan the workers,

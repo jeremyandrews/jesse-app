@@ -425,10 +425,12 @@ and spend limits. When that account refuses the agent, the pod exits about 3 sec
 session limit resets 8pm (UTC)`. Before 0.236.0 the run failed and the next queued run started
 on the same exhausted account, and died the same way.
 
-**Detection.** `devjob::cloud::limit_refusal` reads the report: it failed, the agent itself
-exited non zero, the Job did not hit its own deadline, no pull request was opened, and a line
-of the agent's last message says `hit your` and then `limit`. Any other failure is reported as
-before, and so is a cancelled run or one whose worker was lost. The reset is read from the
+**Detection.** `devjob::cloud::limit_refusal` reads the report: it failed, its agent is Claude,
+the agent itself exited non zero, the Job did not hit its own deadline, and the agent's last
+message opens with the CLI's refusal (its first line starts `You've hit your` and names a
+`limit`). Text that only quotes those words, another agent's failure and any other failure are
+reported as before, and so is a cancelled run or one whose worker was lost. A further round on a
+run whose pull request is already open is held like any other. The reset is read from the
 message's `resets …` (`Dec 3, 9am (UTC)`, `8pm (UTC)`, `6pm`; with no zone the bridge's own, as
 the Studio assumes); a message that names none waits an hour, as the Studio's pause does.
 
@@ -444,15 +446,22 @@ second push, and the hold waits for the later of the two resets.
 
 While the hold is on the cloud starts no new Job. Every queued run only the cloud may start
 shows `waiting_for: cloud limit`; a queued run whose draft says `devjob-host: any` and never
-started on the cloud may still start on a Studio slot. A Job already running is left alone.
+started on the cloud may still start on a Studio slot. A Job already running is left alone. A
+Job made before the refusal and still suspended, waiting for a worker, stays suspended and
+holds no slot until the hold lifts: only the probe's Job is released or asks for a worker.
 
 **The release.** At `resume_at` exactly one held run starts, the first in the queue's order, as
 the probe; nothing else starts while it is out. Once its agent has been running for 5 minutes
-(the refusal comes seconds in), or its Job ends any way but refused, the hold lifts: every held
+(the refusal comes seconds in), or its Job reports (or reaches its time limit and continues),
+the hold lifts: every held
 run waits for a cloud slot again (`waiting_for: cloud`) and starts under the usual slot rules
 and daily cost cap. A probe refused again goes back to the queue and the hold moves to the new
-reset, with no new push. A `devjob_reply` on a held run (Jeremy raised the limit) releases it at
-once as the probe; its round stays the one the limit held, so the reply text adds no round.
+reset, with no new push. A probe that fails for another reason (its clone, a lost worker) or is
+cancelled says nothing of the limit: the hold stays, and the next held run due is the probe. A
+`devjob_reply` on a held run (Jeremy raised the limit) releases it at once as the next probe,
+ahead of any other held run already due; its round stays the one the limit held, so the reply
+text adds no round. A bridge that stops between taking a probe and naming its Job never adopts
+the refused Job as the probe's.
 
 **Apart from the Studio.** The Studio's own pause (`paused`, its `limit` wait) counts only
 Studio runs, and the cloud's hold counts only the cloud's: a cloud refusal never holds a Studio

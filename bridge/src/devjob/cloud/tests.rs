@@ -3827,9 +3827,27 @@ fn only_a_refusal_by_the_accounts_limit_matches() {
         ),
         None
     );
+    // A further round on a run whose pull request is open is refused like any other.
     let mut opened = refused.clone();
     opened.pull_request = Some("https://github.com/o/n/pull/7".into());
-    assert_eq!(limit_refusal(&opened, None, now), None);
+    assert!(limit_refusal(&opened, None, now).is_some());
+    // Only Claude's own refusal: another agent's words, and a failure that quotes them, are not.
+    let mut codex = refused.clone();
+    codex.agent = Some("codex".into());
+    assert_eq!(limit_refusal(&codex, None, now), None);
+    let quoting = crate::devjob::parse_report(&refused_log(
+        "3 tests failed: the test expected hit your rate limit · resets Dec 31, 9am (UTC)",
+    ))
+    .unwrap();
+    assert_eq!(limit_refusal(&quoting, None, now), None);
+    let later_line = crate::devjob::parse_report(&refused_log("Tests failed.")).unwrap();
+    let mut later_line = later_line;
+    later_line.agent_final_message = Some(format!("Tests failed.\n{SPEND_LIMIT}"));
+    assert_eq!(limit_refusal(&later_line, None, now), None);
+    // The CLI's typographic apostrophe reads the same.
+    let mut curly = refused.clone();
+    curly.agent_final_message = Some(SPEND_LIMIT.replace('\'', "\u{2019}"));
+    assert!(limit_refusal(&curly, None, now).is_some());
     let mut ok = refused.clone();
     ok.status = "ok".into();
     ok.failure = None;
@@ -3839,4 +3857,55 @@ fn only_a_refusal_by_the_accounts_limit_matches() {
     not_run.agent_exit = Some("not run".into());
     not_run.failure = Some("OPENAI_API_KEY is not set".into());
     assert_eq!(limit_refusal(&not_run, None, now), None);
+}
+
+#[test]
+fn while_the_hold_is_on_only_the_probes_suspended_job_counts_or_is_released() {
+    let mut early = view("agent-early-aaaaa", 1, true, None);
+    early.run_id = Some("E1".into());
+    let mut probe = view("agent-probe-bbbbb", 2, true, None);
+    probe.run_id = Some("P1".into());
+    let running = view("agent-run-ccccc", 0, false, None);
+    let all = vec![early.clone(), probe.clone(), running.clone()];
+    // Off: every Job.
+    assert_eq!(held_back(all.clone(), None), all);
+    // On, no probe out yet: the suspended Job made before the refusal neither starts nor holds
+    // a slot.
+    let none = std::collections::HashSet::new();
+    let kept = held_back(all.clone(), Some(&none));
+    assert_eq!(kept, vec![running.clone()]);
+    assert!(cloud_slot_free(&kept, 2));
+    assert!(crate::devjob::to_resume(&kept, 2).is_empty());
+    // On, the probe's Job made: it alone is released.
+    let probes = std::collections::HashSet::from([probe.name.clone()]);
+    let kept = held_back(all, Some(&probes));
+    assert_eq!(kept, vec![probe.clone(), running]);
+    assert_eq!(crate::devjob::to_resume(&kept, 2), vec![probe.name]);
+}
+
+#[test]
+fn an_unnamed_probe_never_adopts_the_job_the_limit_refused() {
+    let taken_ms = 1_796_040_000_000;
+    let rec = crate::hostrun::RunRecord {
+        run_id: "H1".into(),
+        cloud: Some(crate::hostrun::CloudPart {
+            taken_at: Some(crate::hostrun::rfc(taken_ms)),
+            limit_refused: vec!["agent-h1-aaaaa".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // The refused Job: same link id, made seconds before, already marked reported.
+    let mut refused = view("agent-h1-aaaaa", taken_ms - 10_000, false, Some(false));
+    refused.run_id = Some("H1".into());
+    refused.reported = true;
+    assert!(adopted_job(std::slice::from_ref(&refused), &rec).is_none());
+    // Not yet marked reported, it is still set aside by name.
+    refused.reported = false;
+    assert!(adopted_job(std::slice::from_ref(&refused), &rec).is_none());
+    // The probe's own Job is adopted.
+    let mut own = view("agent-h1-bbbbb", taken_ms + 1_000, true, None);
+    own.run_id = Some("H1".into());
+    let views = vec![refused, own];
+    assert_eq!(adopted_job(&views, &rec).unwrap().name, "agent-h1-bbbbb");
 }

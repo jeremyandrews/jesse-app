@@ -3350,6 +3350,18 @@ impl DevJobs {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|pod| names.iter().any(|n| pod.starts_with(n)));
         }
+        // The usage limit hold's probe Jobs, read once a pass: only their logs are searched
+        // for the agent's start ([`DevJobs::probe_progress`]).
+        let probes = match (&self.rt, self.studio.get().cloned()) {
+            (Some(_), Some(studio)) => {
+                tokio::task::spawn_blocking(move || studio.cloud_hold_probes())
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            }
+            _ => Default::default(),
+        };
         for (_, v) in views.iter().filter(|(_, v)| v.is_active()) {
             if let Some(p) = self.pod_of(&v.name).await {
                 let running = p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running");
@@ -3363,7 +3375,9 @@ impl DevJobs {
                     if let Ok(log) = self.log_lines(name, lines).await {
                         if self.rt.is_some() {
                             self.keep_full_log(&v.name, name, &log).await;
-                            self.probe_progress(&v.name, &log).await;
+                            if probes.contains(&v.name) {
+                                self.probe_progress(&v.name, &log).await;
+                            }
                         }
                         self.tails.lock().unwrap_or_else(|e| e.into_inner()).insert(
                             v.name.clone(),
@@ -3855,9 +3869,10 @@ impl DevJobs {
         hit: crate::hostrun::stream::UsageLimit,
         now: u64,
     ) -> Result<(), String> {
+        // A record that could not be written leaves the Job unreported: the next pass tries again.
         let held = studio
             .cloud_held_and_push(&v.name, hit.resets_at_ms, now)
-            .await;
+            .await?;
         eprintln!(
             "jesse-bridge: devjob {}: refused by the cloud's usage limit{}",
             v.name,

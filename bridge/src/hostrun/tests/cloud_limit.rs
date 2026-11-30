@@ -1,7 +1,8 @@
 //! The cloud account's Claude usage limit (DJ42): a cloud run whose agent the limit refused is
 //! held, not failed; the cloud starts nothing new until the reset, then one probe; a reply lifts
 //! the hold. The Studio's own `paused` and the cloud's hold never hold each other's runs. The
-//! Job side is faked: what the cloud's watcher hands the record is called directly.
+//! Job side is faked: what the cloud's watcher hands the record is called directly. Every time
+//! is an explicit instant, on tokio's paused clock: nothing sleeps.
 
 use super::*;
 
@@ -52,7 +53,7 @@ fn inbox(s: &Scratch) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refused_cloud_run_is_held_not_failed_with_one_push_for_the_whole_pause() {
     let s = Scratch::new();
     vault_fixture(&s);
@@ -67,6 +68,7 @@ async fn a_refused_cloud_run_is_held_not_failed_with_one_push_for_the_whole_paus
         .svc
         .cloud_held_and_push("job-a", Some(reset), NOW)
         .await
+        .unwrap()
         .expect("held");
     assert!(held.first);
     let rec = r.svc.get(&a).unwrap();
@@ -111,6 +113,7 @@ async fn a_refused_cloud_run_is_held_not_failed_with_one_push_for_the_whole_paus
         .svc
         .cloud_held_and_push("job-a", Some(reset), NOW)
         .await
+        .unwrap()
         .is_none());
 
     // A Job already running when the hold began is refused too: it joins, with no second push.
@@ -118,6 +121,7 @@ async fn a_refused_cloud_run_is_held_not_failed_with_one_push_for_the_whole_paus
         .svc
         .cloud_held_and_push("job-b", Some(reset), NOW + 60_000)
         .await
+        .unwrap()
         .expect("held");
     assert!(!joined.first);
     assert_eq!(joined.held, 2);
@@ -128,7 +132,7 @@ async fn a_refused_cloud_run_is_held_not_failed_with_one_push_for_the_whole_paus
     assert!(inbox(&s).is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn while_held_no_cloud_job_starts_and_the_studio_and_cloud_holds_stay_apart() {
     let s = Scratch::new();
     vault_fixture(&s);
@@ -142,6 +146,7 @@ async fn while_held_no_cloud_job_starts_and_the_studio_and_cloud_holds_stay_apar
     r.svc
         .cloud_held_and_push("job-a", Some(NOW + 2 * HOUR), NOW)
         .await
+        .unwrap()
         .unwrap();
     let c = queued_cloud(&r, "c", 3);
 
@@ -174,7 +179,7 @@ async fn while_held_no_cloud_job_starts_and_the_studio_and_cloud_holds_stay_apar
     assert!(r.svc.get(&a).unwrap().holds_cloud());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_studio_pause_never_holds_a_cloud_run() {
     let s = Scratch::new();
     vault_fixture(&s);
@@ -191,7 +196,7 @@ async fn a_studio_pause_never_holds_a_cloud_run() {
     assert_eq!(r.svc.take_for_cloud_at(&s.notes(), NOW).unwrap().run_id, c);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn at_the_reset_one_probe_starts_and_a_probe_past_the_limit_releases_the_rest() {
     let s = Scratch::new();
     vault_fixture(&s);
@@ -202,10 +207,12 @@ async fn at_the_reset_one_probe_starts_and_a_probe_past_the_limit_releases_the_r
     r.svc
         .cloud_held_and_push("job-a", Some(reset), NOW)
         .await
+        .unwrap()
         .unwrap();
     r.svc
         .cloud_held_and_push("job-b", Some(reset), NOW)
         .await
+        .unwrap()
         .unwrap();
     let c = queued_cloud(&r, "c", 3);
 
@@ -255,7 +262,7 @@ async fn at_the_reset_one_probe_starts_and_a_probe_past_the_limit_releases_the_r
     assert_eq!(pushes(&r).len(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_probe_whose_job_ends_without_a_refusal_releases_the_rest() {
     let s = Scratch::new();
     vault_fixture(&s);
@@ -266,10 +273,12 @@ async fn a_probe_whose_job_ends_without_a_refusal_releases_the_rest() {
     r.svc
         .cloud_held_and_push("job-a", Some(reset), NOW)
         .await
+        .unwrap()
         .unwrap();
     r.svc
         .cloud_held_and_push("job-b", Some(reset), NOW)
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(
         r.svc.take_for_cloud_at(&s.notes(), reset).unwrap().run_id,
@@ -296,7 +305,7 @@ async fn a_probe_whose_job_ends_without_a_refusal_releases_the_rest() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_probe_refused_again_extends_the_hold_with_no_new_push() {
     let s = Scratch::new();
     vault_fixture(&s);
@@ -307,10 +316,12 @@ async fn a_probe_refused_again_extends_the_hold_with_no_new_push() {
     r.svc
         .cloud_held_and_push("job-a", Some(reset), NOW)
         .await
+        .unwrap()
         .unwrap();
     r.svc
         .cloud_held_and_push("job-b", Some(reset), NOW)
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(
         r.svc.take_for_cloud_at(&s.notes(), reset).unwrap().run_id,
@@ -323,6 +334,7 @@ async fn a_probe_refused_again_extends_the_hold_with_no_new_push() {
         .svc
         .cloud_held_and_push("job-a2", Some(later), reset + 10_000)
         .await
+        .unwrap()
         .unwrap();
     assert!(!again.first);
     assert_eq!(again.until_ms, later);
@@ -346,7 +358,7 @@ async fn a_probe_refused_again_extends_the_hold_with_no_new_push() {
     assert!(r.svc.take_for_cloud_at(&s.notes(), later).is_none());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_reply_on_a_held_run_lifts_the_hold_and_starts_it() {
     let s = Scratch::new();
     vault_fixture(&s);
@@ -357,10 +369,12 @@ async fn a_reply_on_a_held_run_lifts_the_hold_and_starts_it() {
     r.svc
         .cloud_held_and_push("job-a", Some(reset), now_ms())
         .await
+        .unwrap()
         .unwrap();
     r.svc
         .cloud_held_and_push("job-b", Some(reset), now_ms())
         .await
+        .unwrap()
         .unwrap();
     assert!(r.svc.take_for_cloud(&s.notes()).is_none());
 
@@ -377,4 +391,109 @@ async fn a_reply_on_a_held_run_lifts_the_hold_and_starts_it() {
     assert_eq!(probe.run_id, b);
     assert!(probe.cloud_limit().unwrap().probe);
     assert!(r.svc.take_for_cloud(&s.notes()).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_probe_that_fails_for_another_reason_does_not_lift_the_hold() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    let r = rig_wide(&s);
+    let a = running_cloud(&r, &s, "a", "job-a", 1);
+    let b = running_cloud(&r, &s, "b", "job-b", 2);
+    let reset = NOW + HOUR;
+    r.svc
+        .cloud_held_and_push("job-a", Some(reset), NOW)
+        .await
+        .unwrap();
+    r.svc
+        .cloud_held_and_push("job-b", Some(reset), NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        r.svc.take_for_cloud_at(&s.notes(), reset).unwrap().run_id,
+        a
+    );
+    r.svc.note_job(&a, "job-a2", "jesse/a").unwrap();
+    assert_eq!(
+        r.svc.cloud_hold_probes(),
+        Some(HashSet::from(["job-a2".to_string()]))
+    );
+    // Its setup failed before the agent ran: nothing is known of the limit.
+    let end = r
+        .svc
+        .cloud_ended(&CloudEnd {
+            job: "job-a2".into(),
+            status: RunStatus::Failed,
+            report_path: Some("Inbox/2026-11-30-run-a.md".into()),
+            continued_as: None,
+            error: Some("the clone failed".into()),
+            leaks: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(end.status, RunStatus::Failed);
+    let rb = r.svc.get(&b).unwrap();
+    assert!(rb.holds_cloud(), "still held");
+    assert_eq!(rb.waiting_for.as_deref(), Some(WAITING_CLOUD_LIMIT));
+    assert_eq!(r.svc.cloud_hold_probes(), Some(HashSet::new()));
+    // The next held run is the probe now, alone.
+    let next = r.svc.take_for_cloud_at(&s.notes(), reset).unwrap();
+    assert_eq!(next.run_id, b);
+    assert!(next.cloud_limit().unwrap().probe);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_releases_its_run_ahead_of_older_held_runs_already_due() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    let r = rig_wide(&s);
+    let a = running_cloud(&r, &s, "a", "job-a", 1);
+    let b = running_cloud(&r, &s, "b", "job-b", 2);
+    r.svc
+        .cloud_held_and_push("job-a", None, now_ms())
+        .await
+        .unwrap();
+    r.svc
+        .cloud_held_and_push("job-b", None, now_ms())
+        .await
+        .unwrap();
+    // The reset passed while no slot was free: both are due.
+    for id in [&a, &b] {
+        update_run(&r.svc.settings.run_dir(id), |x| {
+            x.resume_at = Some(rfc(now_ms() - HOUR))
+        })
+        .unwrap();
+    }
+    r.svc.reply_full_and_pump(&b, "raised").await.unwrap();
+    let probe = r.svc.take_for_cloud(&s.notes()).unwrap();
+    assert_eq!(probe.run_id, b, "the run replied to, not the older one");
+    assert!(!probe.cloud_limit().unwrap().released);
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_hold_whose_record_cannot_be_written_is_an_error_and_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Scratch::new();
+    vault_fixture(&s);
+    let r = rig_wide(&s);
+    let a = running_cloud(&r, &s, "a", "job-a", 1);
+    let dir = r.svc.settings.run_dir(&a);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let res = r
+        .svc
+        .cloud_held_and_push("job-a", Some(NOW + HOUR), NOW)
+        .await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(res.is_err(), "{res:?}");
+    assert_eq!(r.svc.get(&a).unwrap().status, RunStatus::Running);
+    assert!(pushes(&r).is_empty());
+    // The next pass holds it.
+    let held = r
+        .svc
+        .cloud_held_and_push("job-a", Some(NOW + HOUR), NOW)
+        .await
+        .unwrap()
+        .expect("held");
+    assert!(held.first);
+    assert_eq!(held.record.status, RunStatus::Queued);
 }

@@ -2319,21 +2319,27 @@ pub fn agent_started(log: &str) -> bool {
 
 /// Whether a cloud run's agent was refused by its Claude account's own usage limit (a session,
 /// weekly, per model or spend limit), and the reset its words name (DJ42). Read from the run's
-/// report: it failed, the agent itself exited non zero (`agent exited <n>`), the Job did not hit
-/// its own deadline, no pull request was opened, and a line of the agent's last message says
-/// `hit your` and then `limit`, as the CLI's refusal does (`You've hit your individual spend
-/// limit · … · your weekly limit resets Dec 3, 9am (UTC)`). Any other failure is not matched.
-/// The reset is [`crate::hostrun::stream::reset_in_text`]'s reading of that message; `None` in
-/// it when the message names none.
+/// report: it failed, its agent is Claude (`agent: claude`), the agent itself exited non zero
+/// (`agent exited <n>`), the Job did not hit its own deadline, and the agent's last message
+/// opens with the CLI's refusal: its first line starts `You've hit your` and names a `limit`
+/// (`You've hit your individual spend limit · … · your weekly limit resets Dec 3, 9am (UTC)`).
+/// Text that only quotes those words later in a message, any other agent and any other failure
+/// are not matched. A run that already has a pull request (a further round on it) is matched
+/// as any other. The reset is [`crate::hostrun::stream::reset_in_text`]'s reading of that
+/// first line; `None` in it when the line names none.
 pub fn limit_refusal(
     report: &super::DevJobReport,
     failure_reason: Option<&str>,
     now_ms: u64,
 ) -> Option<crate::hostrun::stream::UsageLimit> {
-    if report.ok() || report.pull_request_url().is_some() {
+    if report.ok() || failure_reason.is_some_and(|r| r.starts_with("DeadlineExceeded")) {
         return None;
     }
-    if failure_reason.is_some_and(|r| r.starts_with("DeadlineExceeded")) {
+    let claude = report
+        .agent
+        .as_deref()
+        .is_some_and(|a| a.trim().eq_ignore_ascii_case("claude"));
+    if !claude {
         return None;
     }
     let exited = report
@@ -2348,13 +2354,19 @@ pub fn limit_refusal(
     if !exited {
         return None;
     }
-    let message = report.agent_final_message.as_deref()?;
-    let refused = message.lines().any(|l| {
-        let l = l.to_ascii_lowercase();
-        l.find("hit your").is_some_and(|i| l[i..].contains("limit"))
-    });
+    let first = report
+        .agent_final_message
+        .as_deref()?
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let lower = first.to_ascii_lowercase().replace('\u{2019}', "'");
+    let refused = ["you've hit your", "you have hit your"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+        && lower.contains("limit");
     refused.then(|| crate::hostrun::stream::UsageLimit {
-        resets_at_ms: crate::hostrun::stream::reset_in_text(message, now_ms),
+        resets_at_ms: crate::hostrun::stream::reset_in_text(first, now_ms),
     })
 }
 
@@ -2395,11 +2407,37 @@ pub fn adopted_job<'a>(
         .and_then(crate::hostrun::ms_of)?;
     let ran = rec.cloud.as_ref().map(|c| c.jobs.len() as u32).unwrap_or(0);
     let id = link_run_id(&rec.run_id, ran);
+    // A Job already reported, or one the usage limit refused, ended an earlier attempt of the
+    // same link: it is never this attempt's.
+    let refused = rec
+        .cloud
+        .as_ref()
+        .map(|c| c.limit_refused.as_slice())
+        .unwrap_or_default();
     views
         .iter()
         .filter(|v| v.run_id.as_deref() == Some(id.as_str()))
+        .filter(|v| !v.reported && !refused.contains(&v.name))
         .filter(|v| v.created_ms + ADOPT_SKEW_MS >= taken)
         .max_by_key(|v| v.created_ms)
+}
+
+/// The Jobs a pass may count and release while the cloud's usage limit hold is on (`probes`,
+/// [`crate::hostrun::HostRuns::cloud_hold_probes`]): every Job but a suspended one that is not
+/// the hold's probe. A Job made before the refusal and still waiting for a worker would meet
+/// the same limit, so it stays suspended, and holds no slot the probe needs, until the hold
+/// lifts. With the hold off (`None`), every Job.
+pub fn held_back(
+    views: Vec<super::JobView>,
+    probes: Option<&HashSet<String>>,
+) -> Vec<super::JobView> {
+    match probes {
+        None => views,
+        Some(p) => views
+            .into_iter()
+            .filter(|v| !v.is_queued() || p.contains(&v.name))
+            .collect(),
+    }
 }
 
 impl DevJobs {
@@ -2660,6 +2698,12 @@ impl DevJobs {
                 Ok(v) => v.into_iter().map(|(_, v)| v).collect(),
                 Err(_) => return,
             };
+            let s = studio.clone();
+            let probes = tokio::task::spawn_blocking(move || s.cloud_hold_probes())
+                .await
+                .ok()
+                .flatten();
+            let views = held_back(views, probes.as_ref());
             if !cloud_slot_free(&views, rt.settings.max_concurrent) {
                 return;
             }
@@ -2955,6 +2999,15 @@ impl DevJobs {
                 return;
             }
         };
+        // While the usage limit hold is on, only its probe's Job is released or asks for a worker.
+        let probes = match self.studio.get().cloned() {
+            Some(s) => tokio::task::spawn_blocking(move || s.cloud_hold_probes())
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        let views = held_back(views, probes.as_ref());
         let demand = views
             .iter()
             .filter(|v| v.is_active() || v.is_queued())

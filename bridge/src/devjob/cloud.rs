@@ -1486,15 +1486,37 @@ pub fn extension_hours(expires_in: Option<Duration>, deadline: Duration) -> u64 
 
 impl Ledger {
     /// Pay `hours` of extension for kc-burst run `run` now, against `day`'s cap.
+    /// Refused, paying nothing, when it would pass the cap. A new day keeps what was paid.
     pub fn prepay(&mut self, day: &str, run: &str, hours: u64, hourly: f64, cap: f64) -> bool {
-        let _ = (day, run, hours, hourly, cap);
+        if hours == 0 {
+            return true;
+        }
+        if !self.try_commit(day, hours as f64 * hourly, cap) {
+            return false;
+        }
+        *self.prepaid.entry(run.to_string()).or_default() += hours;
         true
     }
 
     /// Take one paid hour for `run`'s extension; `false` when none is left.
     pub fn draw_prepaid(&mut self, run: &str) -> bool {
-        let _ = run;
-        false
+        let Some(h) = self.prepaid.get_mut(run) else {
+            return false;
+        };
+        *h -= 1;
+        if *h == 0 {
+            self.prepaid.remove(run);
+        }
+        true
+    }
+
+    /// Forget the paid hours of every run not in `live` (a worker that is gone). Nothing is
+    /// refunded: they may have been paid on an earlier day, and the ledger counts the worst
+    /// case anyway. `true` when anything was forgotten.
+    pub fn release_prepaid(&mut self, live: &HashSet<String>) -> bool {
+        let before = self.prepaid.len();
+        self.prepaid.retain(|r, _| live.contains(r));
+        self.prepaid.len() != before
     }
 
     /// Commit `cost` for `day` if it keeps the day within `cap`. A new day starts at zero.
@@ -1753,6 +1775,82 @@ fn commit_in(m: &Mutex<()>, settings: &CloudSettings, cost: f64) -> Result<bool,
     }
     l.save(&settings.ledger)?;
     Ok(true)
+}
+
+/// Run `f` on the ledger file under its lock, saving it when `f` says it changed something.
+fn with_ledger<T>(
+    m: &Mutex<()>,
+    settings: &CloudSettings,
+    f: impl FnOnce(&mut Ledger) -> (T, bool),
+) -> Result<T, String> {
+    let _held = lock(m);
+    let mut l = Ledger::load(&settings.ledger);
+    let (out, changed) = f(&mut l);
+    if changed {
+        l.save(&settings.ledger)?;
+    }
+    Ok(out)
+}
+
+impl CloudRuntime {
+    /// Pay `hours` of extension for kc-burst run `run` against today's cap
+    /// ([`Ledger::prepay`]). `Ok(false)` when the cap cannot take it.
+    pub fn prepay(&self, run: &str, hours: u64) -> Result<bool, String> {
+        let (hourly, cap) = (
+            self.settings.hourly_cost_eur,
+            self.settings.daily_cost_cap_eur,
+        );
+        with_ledger(&self.ledger, &self.settings, |l| {
+            let ok = l.prepay(&today(), run, hours, hourly, cap);
+            (ok, ok && hours > 0)
+        })
+    }
+
+    /// Give back `hours` paid for `run` that will not be used (a resume that failed), as paid
+    /// hours taken away and, the same day, refunded.
+    fn unprepay(&self, run: &str, hours: u64) {
+        let hourly = self.settings.hourly_cost_eur;
+        let r = with_ledger(&self.ledger, &self.settings, |l| {
+            let mut took = 0;
+            while took < hours && l.draw_prepaid(run) {
+                took += 1;
+            }
+            l.refund(&today(), took as f64 * hourly);
+            ((), took > 0)
+        });
+        if let Err(e) = r {
+            eprintln!("jesse-bridge: devjob cloud: {e}");
+        }
+    }
+
+    /// One paid hour of `run`'s extension, when one is left ([`Ledger::draw_prepaid`]).
+    fn draw_prepaid(&self, run: &str) -> Result<bool, String> {
+        with_ledger(&self.ledger, &self.settings, |l| {
+            let ok = l.draw_prepaid(run);
+            (ok, ok)
+        })
+    }
+
+    /// Put back one paid hour `run`'s extension took but did not use (the extend failed).
+    fn restore_prepaid(&self, run: &str) {
+        let r = with_ledger(&self.ledger, &self.settings, |l| {
+            *l.prepaid.entry(run.to_string()).or_default() += 1;
+            ((), true)
+        });
+        if let Err(e) = r {
+            eprintln!("jesse-bridge: devjob cloud: {e}");
+        }
+    }
+
+    /// Forget the paid hours of workers that are gone ([`Ledger::release_prepaid`]).
+    fn release_prepaid(&self, live: &HashSet<String>) {
+        let r = with_ledger(&self.ledger, &self.settings, |l| {
+            ((), l.release_prepaid(live))
+        });
+        if let Err(e) = r {
+            eprintln!("jesse-bridge: devjob cloud: {e}");
+        }
+    }
 }
 
 fn refund_in(m: &Mutex<()>, settings: &CloudSettings, cost: f64) {
@@ -2545,15 +2643,58 @@ impl DevJobs {
             Duration::from_secs(rt.settings.idle_minutes * 60),
         );
         self.carry_out(rt, &plan).await;
+        // Only a worker kc-burst lists can be extended; one that is not listed, but has paid
+        // hours, is gone. Nothing is forgotten while kc-burst could not be asked.
+        if workers.iter().all(|w| w.expires_in.is_some()) {
+            rt.release_prepaid(&workers.iter().map(|w| w.run.clone()).collect());
+        }
         for (name, worker) in placement.resume {
+            // The worker's extensions to this Job's deadline are paid now, so the daily cap can
+            // hold a Job back but never reap its worker under it mid run (B292, B349, B350).
+            let deadline = views
+                .iter()
+                .find(|v| v.name == name)
+                .and_then(|v| v.active_deadline_secs)
+                .unwrap_or(0)
+                .max(0) as u64;
+            let paid = workers.iter().find(|w| w.name == worker).map(|w| {
+                (
+                    w.run.clone(),
+                    extension_hours(w.expires_in, Duration::from_secs(deadline)),
+                )
+            });
+            if let Some((run, hours)) = &paid {
+                match rt.prepay(run, *hours) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        *lock(&rt.blocked) = Some(format!(
+                            "the daily cost cap ({:.2} EUR, [devjob.cloud] daily_cost_cap_eur) cannot pay a worker to the next run's deadline today ({hours} h of extension)",
+                            rt.settings.daily_cost_cap_eur
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("jesse-bridge: devjob cloud: {e}");
+                        continue;
+                    }
+                }
+            }
             let patch = pin_to_worker(&worker);
             match self
                 .jobs()
                 .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
                 .await
             {
-                Ok(_) => eprintln!("jesse-bridge: devjob RESUME {name} (cloud, on {worker})"),
-                Err(e) => eprintln!("jesse-bridge: devjob {name}: could not resume: {e}"),
+                Ok(_) => eprintln!(
+                    "jesse-bridge: devjob RESUME {name} (cloud, on {worker}, {} h of extension paid)",
+                    paid.as_ref().map(|(_, h)| *h).unwrap_or(0)
+                ),
+                Err(e) => {
+                    eprintln!("jesse-bridge: devjob {name}: could not resume: {e}");
+                    if let Some((run, hours)) = &paid {
+                        rt.unprepay(run, *hours);
+                    }
+                }
             }
         }
     }
@@ -2626,6 +2767,23 @@ impl DevJobs {
             });
         }
         for run in &plan.extend {
+            // Paid when its Job was resumed: no cap applies.
+            match rt.draw_prepaid(run) {
+                Ok(true) => {
+                    match rt.burst.extend(run, EXTEND_BY).await {
+                        Ok(()) => eprintln!(
+                            "jesse-bridge: devjob cloud: worker run {run} extended (paid at resume)"
+                        ),
+                        Err(e) => {
+                            eprintln!("jesse-bridge: devjob cloud: {e}");
+                            rt.restore_prepaid(run);
+                        }
+                    }
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => eprintln!("jesse-bridge: devjob cloud: {e}"),
+            }
             match rt.commit(rt.settings.extend_cost()) {
                 Ok(true) => match rt.burst.extend(run, EXTEND_BY).await {
                     Ok(()) => eprintln!("jesse-bridge: devjob cloud: worker run {run} extended"),

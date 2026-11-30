@@ -1338,7 +1338,10 @@ fn a_cloud_runs_log_survives_a_deadline_kill_from_the_copy_kept_on_disk() {
     for i in 0..500 {
         log.push_str(&format!("checkpoint: line {i}\n"));
     }
-    log.push_str(&format!("GH_TOKEN={}{} Bearer abc.def\n", "ghp", "_abcdefghijklmnopqrstuvwxyz0123456789"));
+    log.push_str(&format!(
+        "GH_TOKEN={}{} Bearer abc.def\n",
+        "ghp", "_abcdefghijklmnopqrstuvwxyz0123456789"
+    ));
     let path = full_log_path(&dir, "agent-b347-x-abcde");
     crate::write_atomic(&path, mask_credentials(&log).as_bytes()).unwrap();
     // An earlier link's log in the same record directory is not this Job's.
@@ -1346,10 +1349,7 @@ fn a_cloud_runs_log_survives_a_deadline_kill_from_the_copy_kept_on_disk() {
     assert!(newest_full_log(&dir, "agent-b347-y").is_none());
     let full = newest_full_log(&dir, "agent-b347-x").expect("kept");
     assert_eq!(full.0, path);
-    assert!(
-        !full.1.contains("_abcdefghijklmnop"),
-        "the token is masked"
-    );
+    assert!(!full.1.contains("_abcdefghijklmnop"), "the token is masked");
     assert!(
         full.1.contains("GH_TOKEN=[masked] Bearer [masked]"),
         "{}",
@@ -1388,7 +1388,10 @@ fn credentials_are_masked_and_ordinary_text_is_not() {
     let plain = "cargo test: 12 passed; sk-learn is a word; skip=3 token: present";
     assert_eq!(mask_credentials(plain), plain);
     assert_eq!(
-        mask_credentials(&format!("key {}{} end", "sk-ant", "-api03-AAAAAAAAAAAAAAAAAAAAAAAA")),
+        mask_credentials(&format!(
+            "key {}{} end",
+            "sk-ant", "-api03-AAAAAAAAAAAAAAAAAAAAAAAA"
+        )),
         "key sk-ant-[masked] end"
     );
     assert_eq!(
@@ -1402,7 +1405,10 @@ fn credentials_are_masked_and_ordinary_text_is_not() {
     }
     assert_eq!(mask_credentials("token=日本 ok"), "token=日本 ok");
     assert_eq!(
-        mask_credentials(&format!("used {}{}, then", "ghp", "_abcdefghijklmnopqrstuvwxyz0123456789")),
+        mask_credentials(&format!(
+            "used {}{}, then",
+            "ghp", "_abcdefghijklmnopqrstuvwxyz0123456789"
+        )),
         "used ghp_[masked], then"
     );
 }

@@ -22,9 +22,10 @@ always extended to its deadline, and workers are paid hour by hour as they are u
 - A worker a Job is running on or pinned to is extended whenever it nears its expiry, and the
   time the extension actually adds is recorded as spent, even past the cap (`extended (over the
   daily cap)` in the log). `kc-burst extend` moves the expiry to now plus an hour, so an extend
-  30 minutes before expiry adds 30 minutes: it is charged that, not a whole hour. An idle worker
-  is never extended; one busy only with a pod that outlived its Job is extended within the cap
-  only.
+  30 minutes before expiry adds 30 minutes: it is charged that, not a whole hour. A charge the
+  ledger file cannot take is kept in memory, counted by every admission, and written with the
+  next. A worker with no Job on it is never extended, including one busy only with a pod that
+  outlived its Job.
 - 0.234.0's prepaid extension hours are gone: a resume no longer charges extension hours up
   front, and hours a run did not use no longer stay charged to the day. A ledger file that still
   has a `prepaid` key loads, and the key is ignored.
@@ -35,8 +36,9 @@ always extended to its deadline, and workers are paid hour by hour as they are u
   fresh worker's worst case for each one still starting, fresh from the Jobs and workers and never
   stored, so a run that ends frees it at once. A worker is started, or a queued Job resumed onto
   an idle one, only when the day's spend, the reserve and the run's own worst case fit within
-  `daily_cost_cap_eur`. Refused, the run stays queued, and its waiting reason names the EUR
-  committed today and the EUR reserved. The Studio drain uses the same check.
+  `daily_cost_cap_eur`; an `up` is priced at the longest queued deadline, so a short run is not
+  priced as the longest possible one. Refused, the run stays queued, and its waiting reason names the EUR
+  committed today and the EUR reserved.
 - Spend stays within the cap; it can pass it only when runs already going outgrow it (a lowered
   cap, runs started before 0.235.0), and then by at most their reserve.
 

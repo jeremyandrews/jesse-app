@@ -143,13 +143,14 @@ request is reduced, either host's reply names the requested and the granted valu
 run may begin, and a run that has begun is always extended to its deadline (0.235.0). Spend is
 kept against today's total in a ledger file (`ledger`, default
 `~/.jesse-bridge/devjob-cloud-ledger.json`). Each `up` commits its whole TTL (`hourly_cost_eur` x
-TTL) when it is made. A busy worker is extended once within 30 minutes of its expiry
+TTL) when it is made. A worker a Job holds is extended once within 30 minutes of its expiry
 ([`EXTEND_WITHIN`]), and `kc-burst extend` moves its expiry to now plus an hour, so each extend
 records the time it actually added (an hour less what the worker had left) at `hourly_cost_eur`,
 with no cap check, even when that takes the day past the cap (the log says `extended (over the
-daily cap)`). An idle worker is never extended, and one busy only with a pod that outlived its
-Job (a node gone bad can keep it running for ever) is no Job's worker: its extension is checked
-against the cap, as before 0.235.0.
+daily cap)`). When the ledger file cannot be written, that spend is kept in memory, counted by
+every admission, and written with the next extension. A worker with no Job on it is never
+extended: neither an idle one nor one busy only with a pod that outlived its Job (a node gone bad
+can keep such a pod running for ever).
 
 Admission counts the worst case of what is already running. Each pass works out the **reserve**
 ([`reserve_secs`]): for every Job running on or pinned to a worker, the worker time extensions
@@ -157,18 +158,25 @@ can still add before the Job ends ([`extension_secs`]: the time to its deadline 
 minute termination grace and a 5 minute margin for pass lag ([`EXTEND_MARGIN`]), plus the hour
 the last extension adds, less the worker's remaining TTL; nothing when the worker already
 outlives that end by 30 minutes), at `hourly_cost_eur`, plus a fresh worker's worst case for
-each `up` still starting. It is not rounded, so each extension lowers a run's reserve by exactly
-what it charges and the reserve never grows while the Job runs. A fresh worker's worst case
-counts its TTL less the 15 minute boot allowance, so a worker admitted at a tight cap still
-takes its Job once booted.
-It is computed fresh from the Jobs and workers each pass and never stored, so a run that ends
-early frees its reserve in the next pass. Starting a worker, or resuming a queued Job onto an
-idle one, is allowed only when the day's spend, the reserve and the run's own worst case (`up`
-cost for a new worker, plus its own extensions to its deadline) fit within the cap. Otherwise
-the run stays queued and its `waiting_reason` says the cap is reached, naming the EUR committed
-today and the EUR reserved. The Studio drain takes a run into the cloud queue under the same
-check. A new day starts the ledger at zero; extensions made after midnight count against the new
-day, and the reserve is worked out against it.
+each `up` still starting. It is computed fresh from the Jobs and workers each pass and never
+stored, so a run that ends early frees its reserve in the next pass. It is not rounded, so once a
+Job's deadline clock runs, each extension lowers its reserve by exactly what it charges and the
+reserve does not grow. (In the seconds between a resume and Kubernetes starting the Job's clock,
+the whole deadline counts while the worker's TTL runs down, so it can grow by those seconds.)
+
+Starting a worker, or resuming a queued Job onto an idle one, is allowed only when the day's
+spend, the reserve and the run's own worst case fit within the cap. A resume's worst case is its
+own extensions to its deadline on that worker. An `up`'s is its cost plus a fresh worker's
+extensions (its TTL less the 15 minute boot allowance) to the longest deadline among the queued
+Jobs, so a short run is not priced as the longest possible one; a worker still starting is held
+to the same. A worker that boots within the allowance therefore still takes its Job at a tight
+cap; one that boots slower may find its Job's resume refused, which leaves the worker idle but
+never passes the cap. A refused run stays queued and its `waiting_reason` says the cap is
+reached, naming the EUR committed today and the EUR reserved. The Studio drain takes a run into
+the cloud queue when an idle worker is free for it, or when a fresh worker's worst case for the
+longest possible run fits; the run's resume is then admitted, or not, as above. A new day starts
+the ledger at zero; extensions made after midnight count against the new day, and the reserve is
+worked out against it.
 
 So spend stays within the cap. It can pass it only when runs already going outgrow it (a cap
 lowered in the config, runs started before 0.235.0, a day whose ledger already held 0.234.0's

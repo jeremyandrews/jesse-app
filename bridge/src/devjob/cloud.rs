@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{Node, Pod};
 use kube::api::{DeleteParams, ListParams, LogParams, Patch, PatchParams, PropagationPolicy};
 use kube::Api;
@@ -1310,6 +1311,23 @@ pub fn remaining_life(w: &PoolWorker, worker_life_minutes: u64) -> Duration {
     }
 }
 
+/// A pod that has not finished: it holds, or is about to hold, its worker.
+pub fn pod_live(p: &Pod) -> bool {
+    !matches!(
+        p.status.as_ref().and_then(|s| s.phase.as_deref()),
+        Some("Succeeded") | Some("Failed")
+    )
+}
+
+/// The workers (node names) a pass must treat as taken: every one a live dev job pod is bound
+/// to.
+pub fn busy_workers(pods: &[Pod], _jobs: &[(Job, JobView)]) -> HashSet<String> {
+    pods.iter()
+        .filter(|p| pod_live(p))
+        .filter_map(|p| p.spec.as_ref().and_then(|s| s.node_name.clone()))
+        .collect()
+}
+
 /// What one pass asks kc-burst for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BurstPlan {
@@ -2335,18 +2353,9 @@ impl DevJobs {
             .list(&ListParams::default())
             .await
             .map_err(|e| format!("could not list the dev job pods: {e}"))?;
-        let live = |p: &&Pod| {
-            !matches!(
-                p.status.as_ref().and_then(|s| s.phase.as_deref()),
-                Some("Succeeded") | Some("Failed")
-            )
-        };
-        let busy: HashSet<String> = pods
-            .items
-            .iter()
-            .filter(live)
-            .filter_map(|p| p.spec.as_ref().and_then(|s| s.node_name.clone()))
-            .collect();
+        let live = |p: &&Pod| pod_live(p);
+        let jobs = self.views().await?;
+        let busy = busy_workers(&pods.items, &jobs);
         // Released Jobs whose pod is not on a node yet: each will take an idle worker.
         let placed_jobs: HashSet<String> = pods
             .items
@@ -2360,10 +2369,8 @@ impl DevJobs {
                     .and_then(|l| l.get(super::POD_JOB_LABEL).cloned())
             })
             .collect();
-        let unplaced = self
-            .views()
-            .await?
-            .into_iter()
+        let unplaced = jobs
+            .iter()
             .filter(|(_, v)| v.is_active() && !placed_jobs.contains(&v.name))
             .count();
         // Expiries matter for a busy worker (to extend it) and an age for an idle ready one (to

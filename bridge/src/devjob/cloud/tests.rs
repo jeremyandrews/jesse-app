@@ -2775,3 +2775,84 @@ fn the_delivery_read_starts_before_the_oldest_waiting_message() {
     assert_eq!(lp.limit_bytes, Some(STEER_LOG_BYTES));
     assert!(steer_log_params(&RunRecord::default(), now).is_none());
 }
+
+// ---- DJ40: a worker a Job is pinned to is never idle -----------------------------------
+
+/// A cloud Job as the bridge leaves it after [`pin_to_worker`]: released (or still queued) and
+/// pinned to `worker`, unfinished unless `finished` says so.
+fn pinned_job(name: &str, worker: Option<&str>, suspended: bool, finished: bool) -> (Job, JobView) {
+    let mut j = json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": { "name": name, "labels": { "jesse.dev/devjob": "true" } },
+        "spec": {
+            "suspend": suspended,
+            "template": { "spec": { "containers": [{ "name": "agent", "image": "x" }] } }
+        },
+    });
+    if let Some(w) = worker {
+        let pin = pin_to_worker(w);
+        j["spec"]["template"]["spec"]["affinity"] =
+            pin["spec"]["template"]["spec"]["affinity"].clone();
+    }
+    if finished {
+        j["status"] = json!({ "conditions": [{ "type": "Failed", "status": "True", "reason": "DeadlineExceeded" }] });
+    }
+    let job: Job = serde_json::from_value(j).unwrap();
+    let v = JobView::of(&job);
+    (job, v)
+}
+
+fn pod_on(node: Option<&str>, phase: &str) -> Pod {
+    let mut p = json!({
+        "metadata": { "name": "p" },
+        "spec": { "containers": [{ "name": "agent", "image": "x" }] },
+        "status": { "phase": phase },
+    });
+    if let Some(n) = node {
+        p["spec"]["nodeName"] = json!(n);
+    }
+    serde_json::from_value(p).unwrap()
+}
+
+/// B347, B348 and B326's continuation: resumed onto a fresh worker, whose pod was not bound yet
+/// (the quota refused it, or the scheduler had not run), so the next pass saw the worker with no
+/// pod, long idle since it joined, and stopped it; the pod pinned to it then waited for a node
+/// that no longer existed until the Job's deadline.
+#[test]
+fn a_worker_a_released_job_is_pinned_to_is_busy_before_its_pod_is_bound() {
+    let jobs = vec![pinned_job("agent-b347", Some("kcb-hegobx-1"), false, false)];
+    let pods = vec![pod_on(None, "Pending")];
+    let busy = busy_workers(&pods, &jobs);
+    assert!(busy.contains("kcb-hegobx-1"), "{busy:?}");
+    // So the pass never stops it as idle, however long it has been up.
+    let w = PoolWorker {
+        busy: busy.contains("kcb-hegobx-1"),
+        ..worker("hegobx", false, 120, Some(200))
+    };
+    let plan = plan_pass(
+        std::slice::from_ref(&w),
+        &[],
+        0,
+        0,
+        2,
+        Duration::from_secs(600),
+    );
+    assert!(plan.down.is_empty(), "{plan:?}");
+}
+
+#[test]
+fn a_finished_or_queued_job_does_not_hold_its_worker() {
+    let jobs = vec![
+        pinned_job("done", Some("kcb-a-1"), false, true),
+        pinned_job("queued", Some("kcb-b-1"), true, false),
+        pinned_job("unpinned", None, false, false),
+    ];
+    let busy = busy_workers(&[], &jobs);
+    assert!(busy.is_empty(), "{busy:?}");
+    // A live pod bound to a node still makes it busy, as before.
+    let busy = busy_workers(&[pod_on(Some("kcb-c-1"), "Running")], &[]);
+    assert!(busy.contains("kcb-c-1"));
+    let busy = busy_workers(&[pod_on(Some("kcb-c-1"), "Failed")], &[]);
+    assert!(busy.is_empty());
+}

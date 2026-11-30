@@ -14,6 +14,36 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.234.0] - 2026-11-30
+
+**A cloud run either finishes inside its deadline or fails fast with a log that says why: none
+sits for hours on a worker that is gone and dies on `DeadlineExceeded` with no pull request and no
+log.**
+
+B347, B348, B326's continuation, B292, B349 and B350 each ended `DeadlineExceeded` with "the Job
+has no pod left to read a log from". None was a hung agent; each lost its burst worker, and the
+pod replacing its own was pinned to a node that no longer existed and waited for the deadline.
+
+- A worker a released, unfinished Job is pinned to counts as busy before its pod is bound, so a
+  pass never stops it as idle (B347, B348, B326's continuation: the worker was stopped minutes
+  after the resume, while the pod waited on the quota or the scheduler).
+- A resumed Job's worker extensions are paid when it is resumed (`extension_hours`, kept per
+  kc-burst run in the ledger's `prepaid`), and each extension of that worker draws one with no
+  cap check: the daily cap can hold a Job in the queue but never reap a running Job's worker
+  (B292, B349, B350: every hourly extension was refused at the cap and the worker was reaped at
+  its 240 minute TTL).
+- A released Job pinned to a worker that is no longer a node, with no pod running, for 3 minutes
+  is ended now, marked `jesse.dev/lost-worker`, its failure `its worker <node> is gone`. It is
+  not continued.
+- The bridge keeps each running cloud pod's whole log in its run record,
+  `<root>/runs/<run_id>/agent-<pod>.log`, credential shaped text masked, rewritten each pass it
+  grows; a report whose pod is gone shows its last 200 lines and names the file.
+- `[devjob.cloud] agent_idle_minutes` (default 45, 0 off) reaches the pod as
+  `IDLE_WATCHDOG_SECONDS`, for the entrypoint's idle watchdog (a companion change to
+  `images/dev-agent/run.sh` in `jeremyandrews/k3s`): no output, no new checkpoint and under 10%
+  of a CPU across the process tree for that long ends the run as `failed`, `idle 45 min`, with
+  the process tree in the report; a silent but busy build is left alone.
+
 ## [bridge 0.233.0] - 2026-11-29
 
 **"Needs me" lists only runs that still need Jeremy: a failed or cut off run whose reports he

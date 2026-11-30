@@ -2652,6 +2652,7 @@ fn steer_rig(answer: fn(&str, &str) -> (u16, String)) -> (DevJobs, Seen, PathBuf
         client,
         sink: std::sync::OnceLock::new(),
         tails: Mutex::new(HashMap::new()),
+        full_logs: Mutex::new(HashMap::new()),
         wake: Arc::new(tokio::sync::Notify::new()),
         gate: tokio::sync::Mutex::new(()),
         studio: std::sync::OnceLock::new(),

@@ -1323,3 +1323,78 @@ fn the_chain_section_lists_every_link_and_is_inserted_before_the_log() {
     let log_at = with_section.find("## Log").unwrap();
     assert!(chain_at < log_at, "the chain section comes before the log");
 }
+
+// ---- DJ40: a cloud run's whole log outlives its pod ----------------------------------------
+
+/// B347, B348 and B326's continuation reported "the Job has no pod left to read a log from" and
+/// an empty log: the pod went with its worker, and a restart had emptied the in-memory tail. The
+/// full log kept on disk as the run streamed is what the report shows once the deadline has
+/// taken the pod, and the failure says where the whole of it is.
+#[test]
+fn a_cloud_runs_log_survives_a_deadline_kill_from_the_copy_kept_on_disk() {
+    let dir = std::env::temp_dir().join(format!("jesse-dj40-log-{}", crate::random_hex()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut log = String::new();
+    for i in 0..500 {
+        log.push_str(&format!("checkpoint: line {i}\n"));
+    }
+    log.push_str(&format!("GH_TOKEN={}{} Bearer abc.def\n", "ghp", "_abcdefghijklmnopqrstuvwxyz0123456789"));
+    let path = full_log_path(&dir, "agent-b347-x-abcde");
+    crate::write_atomic(&path, mask_credentials(&log).as_bytes()).unwrap();
+    let full = newest_full_log(&dir).expect("kept");
+    assert_eq!(full.0, path);
+    assert!(
+        !full.1.contains("_abcdefghijklmnop"),
+        "the token is masked"
+    );
+    assert!(
+        full.1.contains("GH_TOKEN=[masked] Bearer [masked]"),
+        "{}",
+        full.1
+    );
+    assert!(
+        full.1.contains("checkpoint: line 0\n"),
+        "the whole log, not a tail"
+    );
+
+    let gone: Result<String, String> = Err("the Job has no pod left to read a log from".into());
+    let (report, tail) = report_and_tail(&gone, Some(&full), None);
+    assert_eq!(tail.len(), REPORT_LOG_LINES);
+    assert!(tail[0].contains("line 301"), "{:?}", tail.first());
+    let failure = report.failure.unwrap();
+    assert!(
+        failure.contains("the full log the bridge kept while it ran")
+            && failure.contains(&path.display().to_string()),
+        "{failure}"
+    );
+    // Without a copy on disk, the in-memory tail as before; without either, why.
+    let (r, t) = report_and_tail(&gone, None, Some(&vec!["a".into()]));
+    assert_eq!(t, ["a"]);
+    assert!(r.failure.unwrap().contains("the tail the bridge kept"));
+    let (r, t) = report_and_tail(&gone, None, None);
+    assert!(t.is_empty());
+    assert_eq!(
+        r.failure.as_deref(),
+        Some("the Job has no pod left to read a log from")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn credentials_are_masked_and_ordinary_text_is_not() {
+    let plain = "cargo test: 12 passed; sk-learn is a word; skip=3 token: present";
+    assert_eq!(mask_credentials(plain), plain);
+    assert_eq!(
+        mask_credentials(&format!("key {}{} end", "sk-ant", "-api03-AAAAAAAAAAAAAAAAAAAAAAAA")),
+        "key sk-ant-[masked] end"
+    );
+    assert_eq!(
+        mask_credentials("url?token=s3cr3t&x=1 password=hunter2"),
+        "url?token=[masked]&x=1 password=[masked]"
+    );
+    assert_eq!(mask_credentials("é ghp_short ok"), "é ghp_short ok");
+    assert_eq!(
+        mask_credentials(&format!("used {}{}, then", "ghp", "_abcdefghijklmnopqrstuvwxyz0123456789")),
+        "used ghp_[masked], then"
+    );
+}

@@ -1235,6 +1235,117 @@ pub fn parse_report(log: &str) -> Result<DevJobReport, String> {
 }
 
 /// The last `n` lines of `log`.
+/// A finished Job's report and the log tail it shows: from the pod's own log while the pod is
+/// there; else from the `full` log the bridge kept on disk while it ran, named in the failure
+/// (DJ40); else from the tail it `kept` in memory; else nothing, with why.
+pub fn report_and_tail(
+    log: &Result<String, String>,
+    full: Option<&(PathBuf, String)>,
+    kept: Option<&Vec<String>>,
+) -> (DevJobReport, Vec<String>) {
+    match (log, full) {
+        (Ok(text), _) => (
+            parse_report(text).unwrap_or_else(|e| DevJobReport::missing(&e)),
+            tail_lines(text, REPORT_LOG_LINES),
+        ),
+        (Err(e), Some((path, text))) => (
+            DevJobReport::missing(&format!(
+                "{e}; the log below is the end of the full log the bridge kept while it ran, {}",
+                path.display()
+            )),
+            tail_lines(text, REPORT_LOG_LINES),
+        ),
+        (Err(e), None) => (
+            DevJobReport::missing(&match kept {
+                Some(_) => format!("{e}; the log below is the tail the bridge kept while it ran"),
+                None => e.clone(),
+            }),
+            kept.cloned().unwrap_or_default(),
+        ),
+    }
+}
+
+/// Where a cloud pod's full log is kept in its run record's directory.
+pub fn full_log_path(dir: &Path, pod: &str) -> PathBuf {
+    dir.join(format!("agent-{pod}.log"))
+}
+
+/// The most recently written `agent-*.log` in `dir`: the full log of a Job's newest pod.
+pub fn newest_full_log(dir: &Path) -> Option<(PathBuf, String)> {
+    let newest = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            n.starts_with("agent-") && n.ends_with(".log")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max()?
+        .1;
+    let text = std::fs::read_to_string(&newest).ok()?;
+    Some((newest, text))
+}
+
+/// `log` with anything shaped like a credential masked, before the bridge keeps it on disk:
+/// GitHub tokens (`ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`, `github_pat_`), Anthropic and OpenAI
+/// keys (`sk-ant-`, `sk-`), and whatever follows `Bearer ` or a `token=` / `password=` /
+/// `secret=`. The entrypoint prints none of these; this is the backstop for an agent that does.
+pub fn mask_credentials(log: &str) -> String {
+    const PREFIXES: [&str; 8] = [
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "ghr_",
+        "sk-ant-",
+        "sk-",
+    ];
+    const AFTER: [&str; 4] = ["Bearer ", "token=", "password=", "secret="];
+    let secret_char =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '+' | '=');
+    let mut out = String::with_capacity(log.len());
+    let mut rest = log;
+    'scan: while !rest.is_empty() {
+        for p in PREFIXES {
+            if rest.starts_with(p)
+                && out
+                    .chars()
+                    .last()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            {
+                let len = rest[p.len()..]
+                    .find(|c: char| !secret_char(c))
+                    .unwrap_or(rest.len() - p.len());
+                if len >= 16 {
+                    out.push_str(p);
+                    out.push_str("[masked]");
+                    rest = &rest[p.len() + len..];
+                    continue 'scan;
+                }
+            }
+        }
+        for a in AFTER {
+            if rest.len() >= a.len() && rest[..a.len()].eq_ignore_ascii_case(a) {
+                let len = rest[a.len()..]
+                    .find(|c: char| !secret_char(c))
+                    .unwrap_or(rest.len() - a.len());
+                if len > 0 {
+                    out.push_str(&rest[..a.len()]);
+                    out.push_str("[masked]");
+                    rest = &rest[a.len() + len..];
+                    continue 'scan;
+                }
+            }
+        }
+        let c = rest.chars().next().unwrap_or(' ');
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
 pub fn tail_lines(log: &str, n: usize) -> Vec<String> {
     let lines: Vec<&str> = log.lines().collect();
     lines[lines.len().saturating_sub(n)..]
@@ -2527,6 +2638,10 @@ pub struct DevJobs {
     /// pod that outlives `activeDeadlineSeconds`). Memory only: a restart loses it, and the
     /// report then says the log was gone.
     tails: Mutex<HashMap<String, Vec<String>>>,
+    /// A cloud run's full agent log, kept on disk as it streams ([`DevJobs::keep_full_log`]):
+    /// each Job's run record directory once found, and the size last written per pod, so an
+    /// unchanged log is not written again.
+    full_logs: Mutex<HashMap<String, (PathBuf, usize)>>,
     wake: Arc<tokio::sync::Notify>,
     /// Serialises every queue decision (a start, a resume) against every other.
     gate: tokio::sync::Mutex<()>,
@@ -2595,6 +2710,7 @@ impl DevJobs {
             client,
             sink: OnceLock::new(),
             tails: Mutex::new(HashMap::new()),
+            full_logs: Mutex::new(HashMap::new()),
             wake: Arc::new(tokio::sync::Notify::new()),
             gate: tokio::sync::Mutex::new(()),
             studio: OnceLock::new(),
@@ -2828,17 +2944,88 @@ impl DevJobs {
     }
 
     async fn log_of(&self, pod: &str, tail: i64) -> Result<String, String> {
+        self.log_lines(pod, Some(tail)).await
+    }
+
+    /// The agent container's log: its last `tail` lines, or all of it.
+    async fn log_lines(&self, pod: &str, tail: Option<i64>) -> Result<String, String> {
         self.pods()
             .logs(
                 pod,
                 &LogParams {
                     container: Some("agent".into()),
-                    tail_lines: Some(tail),
+                    tail_lines: tail,
                     ..LogParams::default()
                 },
             )
             .await
             .map_err(|e| format!("could not read the log of {pod}: {e}"))
+    }
+
+    /// Keep a running cloud pod's whole log in its run record's directory,
+    /// `agent-<pod>.log` ([`full_log_path`]), with anything shaped like a credential masked
+    /// ([`mask_credentials`]). Rewritten whole each pass it has grown, so when the pod is gone
+    /// (its deadline, its worker) the report still has every line it printed up to the last
+    /// pass. A Job no run record owns keeps nothing.
+    async fn keep_full_log(&self, job: &str, pod: &str, log: &str) {
+        let Some(studio) = self.studio.get().cloned() else {
+            return;
+        };
+        let known = self
+            .full_logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(pod)
+            .cloned();
+        let dir = match known {
+            Some((_, len)) if len == log.len() => return,
+            Some((dir, _)) => dir,
+            None => {
+                let job = job.to_string();
+                match tokio::task::spawn_blocking(move || studio.cloud_job_dir(&job))
+                    .await
+                    .ok()
+                    .flatten()
+                {
+                    Some(dir) => dir,
+                    None => return,
+                }
+            }
+        };
+        let path = full_log_path(&dir, pod);
+        let text = mask_credentials(log);
+        let written = {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || crate::write_atomic(&path, text.as_bytes()))
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))
+                .and_then(|r| r)
+        };
+        match written {
+            Ok(()) => {
+                self.full_logs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(pod.to_string(), (dir, log.len()));
+            }
+            Err(e) => eprintln!(
+                "jesse-bridge: devjob {job}: could not keep its log at {}: {e}",
+                path.display()
+            ),
+        }
+    }
+
+    /// The full log [`DevJobs::keep_full_log`] kept for `job`'s newest pod, when there is one:
+    /// its path and text.
+    fn kept_full_log(&self, pods: &[Pod]) -> Option<(PathBuf, String)> {
+        let map = self.full_logs.lock().unwrap_or_else(|e| e.into_inner());
+        pods.iter().rev().find_map(|p| {
+            let name = p.metadata.name.as_deref()?;
+            let (dir, _) = map.get(name)?;
+            let path = full_log_path(dir, name);
+            let text = std::fs::read_to_string(&path).ok()?;
+            Some((path, text))
+        })
     }
 
     /// The newest Warning event on `job`, for a released Job that has no pod (the quota refused
@@ -3066,12 +3253,26 @@ impl DevJobs {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|k, _| names.contains(k.as_str()));
+            // A pod's name is its Job's name and a suffix.
+            self.full_logs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|pod, _| names.iter().any(|n| pod.starts_with(n)));
         }
         for (_, v) in views.iter().filter(|(_, v)| v.is_active()) {
             if let Some(p) = self.pod_of(&v.name).await {
                 let running = p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running");
                 if let (true, Some(name)) = (running, p.metadata.name.as_deref()) {
-                    if let Ok(log) = self.log_of(name, REPORT_LOG_LINES as i64).await {
+                    // A cloud run's whole log, so it outlives a pod its deadline or its worker
+                    // takes (DJ40); the home cluster keeps the tail it always has.
+                    let lines = match self.rt {
+                        Some(_) => None,
+                        None => Some(REPORT_LOG_LINES as i64),
+                    };
+                    if let Ok(log) = self.log_lines(name, lines).await {
+                        if self.rt.is_some() {
+                            self.keep_full_log(&v.name, name, &log).await;
+                        }
                         self.tails
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -3181,22 +3382,19 @@ impl DevJobs {
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&v.name)
                     .cloned();
-                let (mut report, tail) = match &log {
-                    Ok(text) => (
-                        parse_report(text).unwrap_or_else(|e| DevJobReport::missing(&e)),
-                        tail_lines(text, REPORT_LOG_LINES),
-                    ),
-                    // The pod is gone: the tail the watcher kept while it ran, if any.
-                    Err(e) => (
-                        DevJobReport::missing(&match &kept {
-                            Some(_) => format!(
-                                "{e}; the log below is the tail the bridge kept while it ran"
-                            ),
-                            None => e.clone(),
-                        }),
-                        kept.clone().unwrap_or_default(),
-                    ),
+                // A cloud run's whole log, kept on disk while it ran (DJ40). The pods are read
+                // from the cluster when it still lists them, else every pod this bridge kept a log
+                // of for the Job, so a restart or a pod already deleted still finds it.
+                let full = match cloud_run {
+                    Some(_) => self.kept_full_log(&pods).or_else(|| {
+                        self.studio
+                            .get()
+                            .and_then(|s| s.cloud_job_dir(&v.name))
+                            .and_then(|dir| newest_full_log(&dir))
+                    }),
+                    None => None,
                 };
+                let (mut report, tail) = report_and_tail(&log, full.as_ref(), kept.as_ref());
                 // A cloud run's pod is sized from config: say when it ran out of memory. Only
                 // the newest pod's own kill decides whether a continuation is still worth
                 // trying (DJ29's `oom_killed`): an earlier pod that died is not this attempt's

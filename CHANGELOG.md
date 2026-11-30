@@ -14,6 +14,30 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.236.0] - 2026-11-30
+
+**A cloud run refused by its Claude account's usage limit waits for the reset instead of
+failing, and the cloud starts nothing new until then.**
+
+- When a cloud run's agent is refused by the account's session, weekly, per model or spend
+  limit (it exits 1 seconds in, its last message `You've hit your … limit · … resets Dec 3,
+  9am (UTC)`), the run is held, not failed: its round ends `held`, no failed report is written,
+  and it goes back to `queued` with `waiting_for: cloud limit` and `resume_at` the reset (an
+  hour on when the message names none). Its branch, checkpoint and prompt are untouched; the
+  refused Job is set aside (`cloud.limit_refused`), so the next attempt is the Job a fresh launch
+  would make. The hold is marked on the record's `cloud.limit`.
+- One push for the whole pause, the first time a run is held: "Cloud paused", `<n> cloud run(s)
+  held for the Claude usage limit until <local time>`. A running Job refused too joins the hold
+  with no second push.
+- While held the cloud starts no new Job; queued cloud runs show `waiting_for: cloud limit`, and
+  a `devjob-host: any` run may still start on the Studio. At `resume_at` exactly one held run
+  starts as the probe; once its agent has run 5 minutes, or its Job ends any way but refused, the
+  hold lifts and the rest start under the usual slot and cost cap rules. A probe refused again
+  moves the hold to the new reset, with no new push. A `devjob_reply` on a held run releases it
+  at once as the probe.
+- The Studio's own usage limit pause is unchanged, and the two never hold each other's runs.
+- `devjob_start`'s description says so; `docs/devjob-cloud.md` has "The Claude usage limit".
+
 ## [bridge 0.235.0] - 2026-11-30
 
 **The daily cost cap decides only whether a new cloud run may start; a run that has started is

@@ -2307,6 +2307,57 @@ pub fn record_slug(rec: &crate::hostrun::RunRecord) -> String {
     }
 }
 
+/// The outcome a Job the usage limit refused is marked with: its run is held, not reported.
+pub const OUTCOME_HELD: &str = "held";
+/// The pod log's line that opens the agent's own part (`docker/dev-agent`'s entrypoint).
+pub const AGENT_SECTION: &str = "==> agent";
+
+/// Whether a pod's log shows its agent started ([`AGENT_SECTION`]).
+pub fn agent_started(log: &str) -> bool {
+    log.lines().any(|l| l.trim_end() == AGENT_SECTION)
+}
+
+/// Whether a cloud run's agent was refused by its Claude account's own usage limit (a session,
+/// weekly, per model or spend limit), and the reset its words name (DJ42). Read from the run's
+/// report: it failed, the agent itself exited non zero (`agent exited <n>`), the Job did not hit
+/// its own deadline, no pull request was opened, and a line of the agent's last message says
+/// `hit your` and then `limit`, as the CLI's refusal does (`You've hit your individual spend
+/// limit · … · your weekly limit resets Dec 3, 9am (UTC)`). Any other failure is not matched.
+/// The reset is [`crate::hostrun::stream::reset_in_text`]'s reading of that message; `None` in
+/// it when the message names none.
+pub fn limit_refusal(
+    report: &super::DevJobReport,
+    failure_reason: Option<&str>,
+    now_ms: u64,
+) -> Option<crate::hostrun::stream::UsageLimit> {
+    if report.ok() || report.pull_request_url().is_some() {
+        return None;
+    }
+    if failure_reason.is_some_and(|r| r.starts_with("DeadlineExceeded")) {
+        return None;
+    }
+    let exited = report
+        .agent_exit
+        .as_deref()
+        .and_then(|e| e.trim().parse::<i64>().ok())
+        .is_some_and(|code| code != 0)
+        || report
+            .failure
+            .as_deref()
+            .is_some_and(|f| f.contains("agent exited"));
+    if !exited {
+        return None;
+    }
+    let message = report.agent_final_message.as_deref()?;
+    let refused = message.lines().any(|l| {
+        let l = l.to_ascii_lowercase();
+        l.find("hit your").is_some_and(|i| l[i..].contains("limit"))
+    });
+    refused.then(|| crate::hostrun::stream::UsageLimit {
+        resets_at_ms: crate::hostrun::stream::reset_in_text(message, now_ms),
+    })
+}
+
 /// The Job that continues the capped link `link_run_id` (its `jesse.dev/continuation-of`), the
 /// newest when a retried pass made two. `None` when the link did not continue.
 pub fn continuation_job(
@@ -2576,6 +2627,10 @@ impl DevJobs {
         };
         let views: Vec<JobView> = all.into_iter().map(|(_, v)| v).collect();
         studio.set_cloud_ids(views.iter().filter_map(|v| v.run_id.clone()).collect());
+        // The cloud's usage limit hold: each queued cloud run says whether it waits for it.
+        // While it is on, `take_for_cloud` takes only the hold's one probe, at its reset.
+        let s = studio.clone();
+        let _ = tokio::task::spawn_blocking(move || s.cloud_hold_pass()).await;
         // A run taken but never named: the bridge stopped in between. Nothing is being taken
         // now (this pass is the only taker), so each is adopted by its Job or queued again.
         let s = studio.clone();
@@ -3325,6 +3380,10 @@ impl crate::hostrun::CloudJobs for DevJobs {
 
     fn default_agent(&self) -> super::Agent {
         self.default_agent
+    }
+
+    fn wake(&self) {
+        self.wake.notify_one();
     }
 
     fn cancel<'a>(

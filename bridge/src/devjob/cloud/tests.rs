@@ -3707,3 +3707,136 @@ fn an_extension_the_ledger_could_not_record_is_counted_and_recorded_with_the_nex
     assert!((rt.committed_today() - 1.75).abs() < 1e-9);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// ---- the cloud account's usage limit (DJ42) -------------------------------------------------
+
+/// Epoch milliseconds of a UTC wall clock time.
+fn utc_ms(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> u64 {
+    use chrono::TimeZone;
+    chrono::Utc
+        .with_ymd_and_hms(y, mo, d, h, mi, 0)
+        .unwrap()
+        .timestamp_millis() as u64
+}
+
+/// The two refusals seen on 2026-11-27 and 2026-11-30.
+const SPEND_LIMIT: &str = "You've hit your individual spend limit · ask your admin to raise it at \
+     claude.ai/admin-settings/usage · your weekly limit resets Dec 3, 9am (UTC)";
+const SESSION_LIMIT: &str = "You've hit your session limit · your session limit resets 8pm (UTC)";
+
+/// A cloud run's pod log whose agent exited 1 with `message` as its last word.
+fn refused_log(message: &str) -> String {
+    format!(
+        "==> input\nrepo=o/n agent=claude branch=jesse/x\n==> agent\n{message}\n\
+         JESSE-DEV-REPORT\nstatus: failed\nfailure: agent exited 1\nrepo: o/n\nagent: claude\n\
+         branch: jesse/x\npull_request: none\nagent_exit: 1\nwall_seconds: 3\n\
+         agent_final_message: |\n  {message}\nJESSE-DEV-REPORT-END\n"
+    )
+}
+
+#[test]
+fn the_two_real_limit_messages_parse_to_their_reset_times() {
+    let now = utc_ms(2026, 11, 30, 12, 0);
+    assert_eq!(
+        crate::hostrun::stream::reset_in_text(SPEND_LIMIT, now),
+        Some(utc_ms(2026, 12, 3, 9, 0))
+    );
+    assert_eq!(
+        crate::hostrun::stream::reset_in_text(SESSION_LIMIT, now),
+        Some(utc_ms(2026, 11, 30, 20, 0))
+    );
+    // Past today's 8pm, the next one.
+    let late = utc_ms(2026, 11, 30, 21, 0);
+    assert_eq!(
+        crate::hostrun::stream::reset_in_text(SESSION_LIMIT, late),
+        Some(utc_ms(2026, 12, 1, 20, 0))
+    );
+    // No zone: the bridge's own, as the Studio's reading assumes.
+    let local = {
+        use chrono::TimeZone;
+        let today = chrono::Local
+            .timestamp_millis_opt(now as i64)
+            .unwrap()
+            .date_naive();
+        let at = |d: chrono::NaiveDate| {
+            chrono::Local
+                .from_local_datetime(&d.and_hms_opt(18, 0, 0).unwrap())
+                .earliest()
+                .unwrap()
+                .timestamp_millis() as u64
+        };
+        let t = at(today);
+        if t > now {
+            t
+        } else {
+            at(today.succ_opt().unwrap())
+        }
+    };
+    assert_eq!(
+        crate::hostrun::stream::reset_in_text("your limit resets 6pm", now),
+        Some(local)
+    );
+    assert_eq!(
+        crate::hostrun::stream::reset_in_text("tests failed", now),
+        None
+    );
+
+    // The same, read from the report a refused pod writes.
+    for (msg, at) in [
+        (SPEND_LIMIT, utc_ms(2026, 12, 3, 9, 0)),
+        (SESSION_LIMIT, utc_ms(2026, 11, 30, 20, 0)),
+    ] {
+        let report = crate::devjob::parse_report(&refused_log(msg)).unwrap();
+        assert_eq!(
+            limit_refusal(
+                &report,
+                Some("BackoffLimitExceeded: Job has reached the specified backoff limit"),
+                now
+            ),
+            Some(crate::hostrun::stream::UsageLimit {
+                resets_at_ms: Some(at)
+            }),
+            "{msg}"
+        );
+    }
+}
+
+#[test]
+fn only_a_refusal_by_the_accounts_limit_matches() {
+    let now = utc_ms(2026, 11, 30, 12, 0);
+    let refused = crate::devjob::parse_report(&refused_log(SPEND_LIMIT)).unwrap();
+    assert!(limit_refusal(&refused, None, now).is_some());
+    // A refusal that names no reset is still one; the hold then waits an hour.
+    let bare = crate::devjob::parse_report(&refused_log("You've hit your usage limit")).unwrap();
+    assert_eq!(
+        limit_refusal(&bare, None, now),
+        Some(crate::hostrun::stream::UsageLimit { resets_at_ms: None })
+    );
+    // An ordinary failure is not.
+    let ordinary =
+        crate::devjob::parse_report(&refused_log("error: 3 tests failed in bridge/src/x.rs"))
+            .unwrap();
+    assert_eq!(limit_refusal(&ordinary, None, now), None);
+    // Nor a run that hit its own time limit, nor one that opened its pull request, nor one that
+    // finished.
+    assert_eq!(
+        limit_refusal(
+            &refused,
+            Some("DeadlineExceeded: Job was active longer"),
+            now
+        ),
+        None
+    );
+    let mut opened = refused.clone();
+    opened.pull_request = Some("https://github.com/o/n/pull/7".into());
+    assert_eq!(limit_refusal(&opened, None, now), None);
+    let mut ok = refused.clone();
+    ok.status = "ok".into();
+    ok.failure = None;
+    assert_eq!(limit_refusal(&ok, None, now), None);
+    // An agent that never ran (no exit) was not refused by the limit.
+    let mut not_run = refused.clone();
+    not_run.agent_exit = Some("not run".into());
+    not_run.failure = Some("OPENAI_API_KEY is not set".into());
+    assert_eq!(limit_refusal(&not_run, None, now), None);
+}

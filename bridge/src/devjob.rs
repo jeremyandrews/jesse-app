@@ -3363,6 +3363,7 @@ impl DevJobs {
                     if let Ok(log) = self.log_lines(name, lines).await {
                         if self.rt.is_some() {
                             self.keep_full_log(&v.name, name, &log).await;
+                            self.probe_progress(&v.name, &log).await;
                         }
                         self.tails.lock().unwrap_or_else(|e| e.into_inner()).insert(
                             v.name.clone(),
@@ -3416,6 +3417,18 @@ impl DevJobs {
                 Err(e) => eprintln!("jesse-bridge: devjob {name}: could not resume: {e}"),
             }
         }
+    }
+
+    /// The cloud's usage limit hold: whether the running Job `job`, when it is the hold's probe,
+    /// has its agent running ([`cloud::agent_started`]), so the hold lifts once it has run long
+    /// enough ([`crate::hostrun::HostRuns::cloud_probe_seen`]).
+    async fn probe_progress(&self, job: &str, log: &str) {
+        let Some(studio) = self.studio.get().cloned() else {
+            return;
+        };
+        let (j, agent) = (job.to_string(), cloud::agent_started(log));
+        let now = crate::system_time_to_ms(std::time::SystemTime::now());
+        let _ = tokio::task::spawn_blocking(move || studio.cloud_probe_seen(&j, agent, now)).await;
     }
 
     /// Whether the run that owns the Job `job` has a message waiting for the hook.
@@ -3560,6 +3573,32 @@ impl DevJobs {
                     }
                     None => None,
                 };
+                // A cloud run whose agent its Claude account's usage limit refused (DJ42): held
+                // for the reset, never reported failed. A cancelled run, or one whose worker was
+                // lost, is reported as it was.
+                let lost = job
+                    .metadata
+                    .annotations
+                    .as_ref()
+                    .is_some_and(|a| a.contains_key(cloud::ANN_LOST_WORKER));
+                if let (Some(_), Some(studio), false, false) =
+                    (cloud_run, self.studio.get(), v.cancelled, lost)
+                {
+                    let now = crate::system_time_to_ms(std::time::SystemTime::now());
+                    if let Some(hit) =
+                        cloud::limit_refusal(&report, v.failure_reason.as_deref(), now)
+                    {
+                        let (s, j) = (studio.clone(), v.name.clone());
+                        let owned = tokio::task::spawn_blocking(move || s.record_of_job(&j))
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some();
+                        if owned {
+                            return self.hold_for_limit(studio, v, hit, now).await;
+                        }
+                    }
+                }
                 // A capped cloud run only: reads the checkpoint and decides whether to continue,
                 // before the report below is rendered, so its lead line can say what happened.
                 let (lead_line, continued_as) = match cloud_run {
@@ -3778,6 +3817,59 @@ impl DevJobs {
             ann[cloud::ANN_CONTINUED_AS] = json!(id);
         }
         let patch = json!({ "metadata": { "annotations": ann } });
+        self.jobs()
+            .patch(&v.name, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .map_err(|e| format!("could not annotate the Job: {e}"))?;
+        self.tails
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&v.name);
+        if let Some(cm) = &v.config_map {
+            match self
+                .config_maps()
+                .delete(cm, &DeleteParams::default())
+                .await
+            {
+                Ok(_) => {}
+                Err(kube::Error::Api(s)) if s.code == 404 => {}
+                Err(e) => eprintln!(
+                    "jesse-bridge: devjob {}: could not delete {cm}: {e}",
+                    v.name
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// A cloud run's Job whose agent the account's usage limit refused ([`cloud::limit_refusal`]):
+    /// its run is held for the reset, not failed ([`crate::hostrun::HostRuns::cloud_held`]), with
+    /// the one "Cloud paused" push when the hold begins with it. No report is written; the Job
+    /// is marked reported with outcome [`cloud::OUTCOME_HELD`] so no pass reads it again, and its
+    /// prompt ConfigMap goes, as every reported Job's does (the next attempt makes its own). The
+    /// run's mailbox stays for that attempt.
+    async fn hold_for_limit(
+        &self,
+        studio: &std::sync::Arc<crate::hostrun::HostRuns>,
+        v: &JobView,
+        hit: crate::hostrun::stream::UsageLimit,
+        now: u64,
+    ) -> Result<(), String> {
+        let held = studio
+            .cloud_held_and_push(&v.name, hit.resets_at_ms, now)
+            .await;
+        eprintln!(
+            "jesse-bridge: devjob {}: refused by the cloud's usage limit{}",
+            v.name,
+            match &held {
+                Some(h) => format!(", held until {}", crate::hostrun::rfc(h.until_ms)),
+                None => " (its run was held already)".to_string(),
+            }
+        );
+        let patch = json!({ "metadata": { "annotations": {
+            ANN_REPORTED: "true",
+            ANN_OUTCOME: cloud::OUTCOME_HELD,
+        } } });
         self.jobs()
             .patch(&v.name, &PatchParams::default(), &Patch::Merge(&patch))
             .await
@@ -4616,7 +4708,8 @@ pub fn with_cloud(mut tools: Vec<Value>, max_timeout_minutes: u64) -> Vec<Value>
              bridge's default reviewers): its job opens the pull request as a draft and does not \
              merge, the bridge reviews the pushed branch, and a further job on the same branch \
              and pull request answers the findings, then merges as above. devjob_reply and \
-             devjob_review reach it the same way."
+             devjob_review reach it the same way. A cloud run refused by the Claude account's \
+             usage limit waits for the reset instead of failing."
         ));
         let props = &mut start["inputSchema"]["properties"];
         let hosts = match props.get("host") {

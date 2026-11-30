@@ -222,3 +222,121 @@ pub fn usage_limit(stream: &str) -> Option<UsageLimit> {
         resets_at_ms: from_error.or_else(from_event),
     })
 }
+
+/// The reset a refusal's own words name, in epoch milliseconds: what follows its `resets`, as
+/// the Claude CLI prints it on a refused cloud run (`resets Dec 3, 9am (UTC)`, `resets 8pm
+/// (UTC)`, `resets 6pm`). The zone in brackets is `UTC` or an IANA name; with none, the
+/// bridge's own zone, as [`usage_limit`]'s reading of the Studio's runs assumes. A time with no
+/// date is its next occurrence after `now_ms`; a date with no year is this year's, else next
+/// year's when this year's is more than two days gone. `None` when the text names no reset this reads.
+pub fn reset_in_text(text: &str, now_ms: u64) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    let at = lower.find("resets ")?;
+    let rest = text[at + "resets ".len()..]
+        .split(['·', '\n'])
+        .next()?
+        .trim();
+    let (when, zone) = match rest.split_once('(') {
+        Some((w, z)) => (w.trim(), z.split(')').next().map(str::trim)),
+        None => (rest, None),
+    };
+    let (month_day, clock) = parse_when(when)?;
+    match zone {
+        None | Some("") => resolve(&chrono::Local, month_day, clock, now_ms),
+        Some(z) if z.eq_ignore_ascii_case("utc") || z.eq_ignore_ascii_case("gmt") => {
+            resolve(&chrono::Utc, month_day, clock, now_ms)
+        }
+        Some(z) => match z.parse::<chrono_tz::Tz>() {
+            Ok(tz) => resolve(&tz, month_day, clock, now_ms),
+            Err(_) => resolve(&chrono::Local, month_day, clock, now_ms),
+        },
+    }
+}
+
+const MONTHS: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+
+/// A month and day, or an hour and minute.
+type Pair = (u32, u32);
+
+/// `Dec 3, 9am`, `9:30pm`, `18:00`: the optional month and day, then the hour and minute.
+fn parse_when(when: &str) -> Option<(Option<Pair>, Pair)> {
+    let words: Vec<String> = when
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case("at") && !w.eq_ignore_ascii_case("on"))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut rest = words.as_slice();
+    let mut month_day = None;
+    if let Some(first) = rest.first() {
+        let month = MONTHS
+            .iter()
+            .position(|m| first.starts_with(m) && first.chars().all(|c| c.is_ascii_alphabetic()));
+        if let Some(m) = month {
+            let day: u32 = rest.get(1)?.trim_end_matches('.').parse().ok()?;
+            month_day = Some((m as u32 + 1, day));
+            rest = &rest[2..];
+        }
+    }
+    let clock = rest.join("");
+    let clock = clock.trim_end_matches('.');
+    let (digits, half) = if let Some(d) = clock.strip_suffix("am") {
+        (d, Some(false))
+    } else if let Some(d) = clock.strip_suffix("pm") {
+        (d, Some(true))
+    } else {
+        (clock, None)
+    };
+    let (h, m) = match digits.split_once(':') {
+        Some((h, m)) => (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?),
+        None if half.is_some() => (digits.parse::<u32>().ok()?, 0),
+        None => return None,
+    };
+    let h = match half {
+        Some(pm) if (1..=12).contains(&h) => h % 12 + if pm { 12 } else { 0 },
+        Some(_) => return None,
+        None => h,
+    };
+    (h < 24 && m < 60).then_some((month_day, (h, m)))
+}
+
+/// The instant `clock` (on `month_day`, else its next occurrence) in `tz`, after `now_ms`.
+fn resolve<Tz: chrono::TimeZone>(
+    tz: &Tz,
+    month_day: Option<(u32, u32)>,
+    (h, m): (u32, u32),
+    now_ms: u64,
+) -> Option<u64> {
+    use chrono::Datelike;
+    let today = tz
+        .timestamp_millis_opt(now_ms as i64)
+        .single()?
+        .date_naive();
+    let at = |d: chrono::NaiveDate| -> Option<u64> {
+        let t = tz
+            .from_local_datetime(&d.and_hms_opt(h, m, 0)?)
+            .earliest()?;
+        u64::try_from(t.timestamp_millis()).ok()
+    };
+    match month_day {
+        None => {
+            let t = at(today)?;
+            if t > now_ms {
+                Some(t)
+            } else {
+                at(today.succ_opt()?)
+            }
+        }
+        Some((mo, d)) => {
+            let t = at(chrono::NaiveDate::from_ymd_opt(today.year(), mo, d)?)?;
+            // A reset just gone is kept (the caller then waits its usual hour); one long gone
+            // is next year's, as `Jan 2` read on Dec 30 is.
+            if t.saturating_add(2 * 24 * 60 * 60 * 1000) > now_ms {
+                Some(t)
+            } else {
+                at(chrono::NaiveDate::from_ymd_opt(today.year() + 1, mo, d)?)
+            }
+        }
+    }
+}

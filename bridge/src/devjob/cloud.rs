@@ -1418,13 +1418,17 @@ pub fn lost_worker_failure(worker: &str) -> String {
 }
 
 /// `workers` with every one a Job is resumed onto this pass (`resume`, as [`Placement::resume`])
-/// busy from now, so the same pass's plan never stops it.
-pub fn with_resumed_busy(workers: Vec<PoolWorker>, resume: &[(String, String)]) -> Vec<PoolWorker> {
+/// no longer idle, so the same pass's plan never stops it. Not busy either: a busy worker near
+/// its expiry is extended, against the cap, and this one's extensions are paid by the resume
+/// itself ([`Ledger::prepay`]), from the next pass on.
+pub fn with_resumed_not_idle(
+    workers: Vec<PoolWorker>,
+    resume: &[(String, String)],
+) -> Vec<PoolWorker> {
     workers
         .into_iter()
         .map(|mut w| {
             if resume.iter().any(|(_, n)| *n == w.name) {
-                w.busy = true;
                 w.idle_for = Duration::ZERO;
             }
             w
@@ -1559,15 +1563,19 @@ pub fn extension_hours(expires_in: Option<Duration>, deadline: Duration) -> u64 
 
 impl Ledger {
     /// Pay `hours` of extension for kc-burst run `run` now, against `day`'s cap.
-    /// Refused, paying nothing, when it would pass the cap. A new day keeps what was paid.
+    /// Hours the run already holds (a Job before this one on the same worker that ended early)
+    /// count: only the rest is bought. Refused, paying nothing, when it would pass the cap. A new
+    /// day keeps what was paid.
     pub fn prepay(&mut self, day: &str, run: &str, hours: u64, hourly: f64, cap: f64) -> bool {
-        if hours == 0 {
+        let held = self.prepaid.get(run).copied().unwrap_or(0);
+        let buy = hours.saturating_sub(held);
+        if buy == 0 {
             return true;
         }
-        if !self.try_commit(day, hours as f64 * hourly, cap) {
+        if !self.try_commit(day, buy as f64 * hourly, cap) {
             return false;
         }
-        *self.prepaid.entry(run.to_string()).or_default() += hours;
+        *self.prepaid.entry(run.to_string()).or_default() += buy;
         true
     }
 
@@ -2761,7 +2769,7 @@ impl DevJobs {
             unplaced,
             rt.settings.effective_worker_life_minutes(),
         );
-        let workers = with_resumed_busy(workers, &placement.resume);
+        let workers = with_resumed_not_idle(workers, &placement.resume);
         let plan = plan_pass(
             &workers,
             &placement.spent,

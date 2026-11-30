@@ -3072,9 +3072,55 @@ fn a_worker_a_job_is_resumed_onto_is_not_stopped_in_the_same_pass() {
         ["aaaaaa"],
         "without it, the resumed worker goes"
     );
-    let workers = with_resumed_busy(vec![a, b], &resume);
+    let workers = with_resumed_not_idle(vec![a, b], &resume);
     assert_eq!(
         plan_pass(&workers, &[], 0, 1, 2, Duration::from_secs(600)).down,
         ["bbbbbb"]
     );
+}
+
+/// A worker near its expiry that a Job is resumed onto is not extended in that pass, against
+/// the cap: the resume pays its extensions, counted from the expiry it has now, and the next
+/// pass draws them. One charge per hour needed, and the resume is not refused by its own
+/// worker's extension.
+#[test]
+fn a_near_expiry_worker_a_job_is_resumed_onto_is_not_extended_against_the_cap_in_that_pass() {
+    let w = worker("cccccc", false, 30, Some(20));
+    let resume = vec![("job".to_string(), w.name.clone())];
+    let plan = plan_pass(
+        &with_resumed_not_idle(vec![w], &resume),
+        &[],
+        0,
+        1,
+        2,
+        Duration::from_secs(600),
+    );
+    assert!(plan.extend.is_empty() && plan.down.is_empty(), "{plan:?}");
+    // Exactly the cap the Job's own extensions need: the resume is paid, once.
+    let hours = extension_hours(
+        Some(Duration::from_secs(20 * 60)),
+        Duration::from_secs(80 * 60),
+    );
+    assert_eq!(hours, 1);
+    let mut l = Ledger::default();
+    assert!(l.prepay("2026-11-30", "cccccc", hours, 0.25, 0.25));
+    assert!((l.committed_eur - 0.25).abs() < 1e-9);
+}
+
+/// A worker reused by a second Job keeps the hours the first one paid and did not use: the
+/// second buys only what it needs beyond them, so it resumes at the cap.
+#[test]
+fn a_second_job_on_a_worker_uses_the_hours_the_first_left() {
+    let mut l = Ledger::default();
+    assert!(l.prepay("2026-11-30", "dddddd", 8, 0.25, 2.0));
+    assert!(l.draw_prepaid("dddddd"));
+    assert!(l.draw_prepaid("dddddd"));
+    // Six hours left; the second Job needs seven: one more hour, which the cap still has room
+    // for only because the six are not bought again.
+    assert!(l.prepay("2026-11-30", "dddddd", 7, 0.25, 2.25));
+    assert!((l.committed_eur - 2.25).abs() < 1e-9);
+    assert_eq!(l.prepaid["dddddd"], 7);
+    // Needing no more than it holds buys nothing.
+    assert!(l.prepay("2026-11-30", "dddddd", 3, 0.25, 2.25));
+    assert!((l.committed_eur - 2.25).abs() < 1e-9);
 }

@@ -2856,3 +2856,54 @@ fn a_finished_or_queued_job_does_not_hold_its_worker() {
     let busy = busy_workers(&[pod_on(Some("kcb-c-1"), "Failed")], &[]);
     assert!(busy.is_empty());
 }
+
+// ---- DJ40: a resumed Job's worker is paid to its deadline up front --------------------------
+
+/// B292, B349 and B350: each was resumed onto a worker that lived 240 minutes, to be extended an
+/// hour at a time; the day's cap was reached by then, every extension was refused ("not
+/// extended: the daily cost cap is reached", about a hundred times each), and kc-burst reaped the
+/// worker mid run. The Job's own pod went with it, and its replacement waited, pinned to a node
+/// that was gone, until the deadline. The extensions a Job will need are paid when it is resumed,
+/// so the cap can refuse a resume but never a running Job's extension.
+#[test]
+fn a_resumed_jobs_extensions_are_paid_up_front_so_the_cap_never_refuses_them() {
+    // A 705 minute deadline on a worker expiring in 225 minutes: 8 extensions of an hour.
+    assert_eq!(
+        extension_hours(
+            Some(Duration::from_secs(225 * 60)),
+            Duration::from_secs(705 * 60)
+        ),
+        8
+    );
+    assert_eq!(
+        extension_hours(Some(Duration::from_secs(720 * 60)), Duration::from_secs(60)),
+        0
+    );
+    assert_eq!(extension_hours(None, Duration::from_secs(61 * 60)), 2);
+
+    let mut l = Ledger::default();
+    assert!(l.prepay("2026-11-29", "xhhpkd", 8, 0.23, 45.0));
+    assert!((l.committed_eur - 8.0 * 0.23).abs() < 1e-9);
+    // The rest of the day's cap goes to other workers.
+    assert!(l.try_commit("2026-11-29", 45.0 - 8.0 * 0.23, 45.0));
+    assert!(
+        !l.try_commit("2026-11-29", 0.23, 45.0),
+        "the cap is reached"
+    );
+    // Every one of the run's extensions is still had, past the cap and past midnight.
+    for _ in 0..4 {
+        assert!(l.draw_prepaid("xhhpkd"));
+    }
+    assert!(l.try_commit("2026-11-30", 0.0, 45.0));
+    for _ in 0..4 {
+        assert!(l.draw_prepaid("xhhpkd"));
+    }
+    assert!(!l.draw_prepaid("xhhpkd"), "only what was paid");
+    assert!(!l.draw_prepaid("other"));
+    // A resume the cap cannot pay for is refused, and pays nothing.
+    let mut full = Ledger::default();
+    assert!(full.try_commit("2026-11-29", 44.0, 45.0));
+    assert!(!full.prepay("2026-11-29", "qcsrvz", 8, 0.23, 45.0));
+    assert!((full.committed_eur - 44.0).abs() < 1e-9);
+    assert!(!full.draw_prepaid("qcsrvz"));
+}

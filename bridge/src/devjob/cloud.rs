@@ -1471,9 +1471,32 @@ pub struct Ledger {
     /// `YYYY-MM-DD`, local time.
     pub day: String,
     pub committed_eur: f64,
+    /// Hours of extension already paid for, per kc-burst run ([`Ledger::prepay`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prepaid: BTreeMap<String, u64>,
+}
+
+/// How many [`EXTEND_BY`] extensions a worker that expires in `expires_in` needs to outlive a
+/// Job resumed onto it now with `deadline`. With no expiry known, the whole deadline.
+pub fn extension_hours(expires_in: Option<Duration>, deadline: Duration) -> u64 {
+    let have = expires_in.unwrap_or(Duration::ZERO);
+    let need = deadline.saturating_sub(have).as_secs();
+    need.div_ceil(EXTEND_BY.as_secs())
 }
 
 impl Ledger {
+    /// Pay `hours` of extension for kc-burst run `run` now, against `day`'s cap.
+    pub fn prepay(&mut self, day: &str, run: &str, hours: u64, hourly: f64, cap: f64) -> bool {
+        let _ = (day, run, hours, hourly, cap);
+        true
+    }
+
+    /// Take one paid hour for `run`'s extension; `false` when none is left.
+    pub fn draw_prepaid(&mut self, run: &str) -> bool {
+        let _ = run;
+        false
+    }
+
     /// Commit `cost` for `day` if it keeps the day within `cap`. A new day starts at zero.
     pub fn try_commit(&mut self, day: &str, cost: f64, cap: f64) -> bool {
         if self.day != day {

@@ -59,6 +59,7 @@ fn job_of(
         merge_deny: String::new(),
         resources: dc::CloudSettings::default().job_resources(),
         services: false,
+        agent_idle_minutes: crate::devjob::cloud::DEFAULT_AGENT_IDLE_MINUTES,
         chain: run.chain.clone(),
         review: run.review,
     };

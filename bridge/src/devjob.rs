@@ -1486,6 +1486,9 @@ pub struct CloudJobExtras {
     pub resources: cloud::JobResources,
     /// `[devjob.cloud] services`: Postgres and Redis sidecars, their share out of the agent's.
     pub services: bool,
+    /// `[devjob.cloud] agent_idle_minutes`: the entrypoint's idle watchdog, as
+    /// `IDLE_WATCHDOG_SECONDS` (0 turns it off).
+    pub agent_idle_minutes: u64,
     /// Set only for a continuation: its `RUN_ID` and `CONTINUATION` envs, and its chain
     /// annotations, come from here instead of `run_id` and link 0.
     pub chain: Option<ChainExtras>,
@@ -1696,6 +1699,7 @@ pub fn build_cloud_job(
                             { "name": "PROMPT_FILE", "value": "/prompt/prompt.md" },
                             { "name": "AGENT_TIMEOUT_SECONDS", "value": spec.agent_timeout_secs().to_string() },
                             { "name": "JOB_DEADLINE_SECONDS", "value": deadline.to_string() },
+                            { "name": "IDLE_WATCHDOG_SECONDS", "value": (extras.agent_idle_minutes * 60).to_string() },
                             { "name": "JOB_UID", "valueFrom": { "fieldRef": {
                                 "fieldPath": "metadata.labels['batch.kubernetes.io/controller-uid']",
                             } } },

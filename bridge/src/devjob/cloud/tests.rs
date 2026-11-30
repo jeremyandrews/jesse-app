@@ -660,6 +660,7 @@ fn the_cloud_job_carries_the_merge_guard_and_the_pool_and_nothing_of_the_home_cl
         merge_deny: CloudSettings::default().merge_deny_env(),
         resources: CloudSettings::default().job_resources(),
         services: CloudSettings::default().services,
+        agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
         chain: None,
         review: None,
     };
@@ -1226,6 +1227,7 @@ fn the_cloud_job_takes_its_resources_from_config_and_never_literals() {
             cpu_request: 7,
         },
         services: false,
+        agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
         chain: None,
         review: None,
     };
@@ -1445,6 +1447,7 @@ fn trovato_job(services: bool) -> Value {
         merge_deny: CloudSettings::default().merge_deny_env(),
         resources: live_resources(),
         services,
+        agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
         chain: None,
         review: None,
     };
@@ -1643,6 +1646,7 @@ fn chain_spec(timeout_minutes: u64) -> (DevJobSpec, CloudJobExtras) {
         merge_deny: String::new(),
         resources: CloudSettings::default().job_resources(),
         services: false,
+        agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
         chain: None,
         review: None,
     };
@@ -2305,6 +2309,7 @@ fn job_deadline_seconds_always_equals_active_deadline_seconds() {
             merge_deny: CloudSettings::default().merge_deny_env(),
             resources: CloudSettings::default().job_resources(),
             services: CloudSettings::default().services,
+            agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
             chain: None,
             review: None,
         };
@@ -2481,6 +2486,7 @@ fn a_continuation_mounts_the_mailbox_of_the_chains_run() {
         merge_deny: CloudSettings::default().merge_deny_env(),
         resources: live_resources(),
         services: false,
+        agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
         chain: Some(ChainExtras {
             root: "DJ25".into(),
             link: 1,
@@ -2948,4 +2954,25 @@ fn a_released_job_pinned_to_a_worker_that_is_gone_is_lost() {
     );
     assert!(lost_worker_jobs(&[marked], &pods, &nodes).is_empty());
     assert!(lost_worker_failure("kcb-xbfnmc-1").starts_with("its worker kcb-xbfnmc-1 is gone"));
+}
+
+// ---- DJ40: the idle watchdog's setting reaches the entrypoint --------------------------------
+
+#[test]
+fn the_idle_watchdog_is_45_minutes_unless_configured_and_reaches_the_pod() {
+    assert_eq!(CloudSettings::default().agent_idle_minutes, 45);
+    let t: CloudToml = toml::from_str("agent_idle_minutes = 0").unwrap();
+    assert_eq!(
+        CloudSettings::from_toml(Some(t), "/h").agent_idle_minutes,
+        0
+    );
+    let v = trovato_job(true);
+    let agent = v["spec"]["template"]["spec"]["containers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "agent")
+        .unwrap()
+        .clone();
+    assert_eq!(env_of(&agent)["IDLE_WATCHDOG_SECONDS"], "2700");
 }

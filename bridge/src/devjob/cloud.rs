@@ -205,6 +205,9 @@ impl JobResources {
 
 /// A worker with no dev job pod for this long is stopped, unless a queued run wants it.
 pub const DEFAULT_IDLE_MINUTES: u64 = 10;
+/// The default `[devjob.cloud] agent_idle_minutes`: how long the entrypoint lets a run go with
+/// no output, no new checkpoint and an idle process tree before it ends it as failed.
+pub const DEFAULT_AGENT_IDLE_MINUTES: u64 = 45;
 /// The hard daily cap on what the workers this bridge starts may cost.
 pub const DEFAULT_DAILY_COST_CAP_EUR: f64 = 5.0;
 /// `s-4vcpu-8gb-intel` in fra1: $0.08333 an hour on 2026-10-28, at kc-burst's 0.92. Not yet
@@ -310,6 +313,8 @@ pub struct CloudToml {
     pub burst_size: Option<String>,
     pub burst_ttl_minutes: Option<u64>,
     pub idle_minutes: Option<u64>,
+    /// The entrypoint's idle watchdog, in minutes; 0 turns it off.
+    pub agent_idle_minutes: Option<u64>,
     pub daily_cost_cap_eur: Option<f64>,
     pub hourly_cost_eur: Option<f64>,
     pub job_memory_gi: Option<u32>,
@@ -364,6 +369,11 @@ pub struct CloudSettings {
     pub burst_size: String,
     pub burst_ttl_minutes: u64,
     pub idle_minutes: u64,
+    /// The entrypoint's idle watchdog ([`DEFAULT_AGENT_IDLE_MINUTES`]): a run whose agent or
+    /// test command has printed nothing, pushed no new checkpoint and used almost no CPU in its
+    /// whole process tree for this long is ended as failed, `idle N min`, with its process tree
+    /// in the report. 0 turns it off.
+    pub agent_idle_minutes: u64,
     pub daily_cost_cap_eur: f64,
     pub hourly_cost_eur: f64,
     /// The Job's memory limit and request, in GiB, and its CPU limit and request. Sized to
@@ -440,6 +450,7 @@ impl CloudSettings {
             burst_size,
             burst_ttl_minutes: t.burst_ttl_minutes.unwrap_or(DEFAULT_BURST_TTL_MINUTES),
             idle_minutes: t.idle_minutes.unwrap_or(DEFAULT_IDLE_MINUTES),
+            agent_idle_minutes: t.agent_idle_minutes.unwrap_or(DEFAULT_AGENT_IDLE_MINUTES),
             daily_cost_cap_eur: t.daily_cost_cap_eur.unwrap_or(DEFAULT_DAILY_COST_CAP_EUR),
             hourly_cost_eur: t.hourly_cost_eur.unwrap_or(DEFAULT_HOURLY_COST_EUR),
             job_memory_gi: t.job_memory_gi.unwrap_or(sized.memory_gi),
@@ -2314,6 +2325,7 @@ impl DevJobs {
             merge_deny: rt.settings.merge_deny_env(),
             resources: rt.settings.job_resources(),
             services: rt.settings.services,
+            agent_idle_minutes: rt.settings.agent_idle_minutes,
             chain: run.chain.clone(),
             review: run.review,
         };

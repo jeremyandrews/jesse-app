@@ -147,7 +147,9 @@ TTL) when it is made. A busy worker is extended once within 30 minutes of its ex
 ([`EXTEND_WITHIN`]), and `kc-burst extend` moves its expiry to now plus an hour, so each extend
 records the time it actually added (an hour less what the worker had left) at `hourly_cost_eur`,
 with no cap check, even when that takes the day past the cap (the log says `extended (over the
-daily cap)`). A worker with no Job on it is never extended.
+daily cap)`). An idle worker is never extended, and one busy only with a pod that outlived its
+Job (a node gone bad can keep it running for ever) is no Job's worker: its extension is checked
+against the cap, as before 0.235.0.
 
 Admission counts the worst case of what is already running. Each pass works out the **reserve**
 ([`reserve_secs`]): for every Job running on or pinned to a worker, the worker time extensions

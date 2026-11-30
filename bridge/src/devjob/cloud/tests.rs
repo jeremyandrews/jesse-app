@@ -3439,3 +3439,42 @@ fn a_worker_admitted_at_a_tight_cap_still_takes_its_job_once_booted() {
         .unwrap());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A worker busy only with a pod that outlived its Job (a node gone bad can keep it
+/// `Running` for ever) is no Job's worker: its extension is held to the cap, as before 0.235.0,
+/// so it cannot be extended hour after hour past it. A Job's worker beside it is still extended.
+#[tokio::test]
+async fn a_worker_busy_only_with_a_pod_that_outlived_its_job_is_extended_within_the_cap_only() {
+    let (jobs, _, base) = steer_rig(|_, _| status(500));
+    let ledger = base.join("ledger.json");
+    let burst = Arc::new(Extends::default());
+    let rt = CloudRuntime::new(cap_settings(&ledger, 1.0), burst.clone());
+    let stray = worker("stray", true, 0, Some(20));
+    let held = held_worker("held", 20, 300);
+    let both = [stray.clone(), held.clone()];
+    let plan = plan_pass(&both, &[], 0, 1, 2, IDLE);
+    assert_eq!(plan.extend, ["stray", "held"]);
+    let mut reserve = Reserve::of(&both);
+    // Room under the cap: both are extended, each 40 minutes (0.17 EUR).
+    jobs.carry_out(
+        &rt,
+        &plan,
+        (&both, tokio::time::Instant::now()),
+        &mut reserve,
+        0,
+    )
+    .await;
+    assert_eq!(*burst.0.lock().unwrap(), ["stray", "held"]);
+    // The cap reached: only the Job's worker is.
+    rt.charge(1.0).unwrap();
+    jobs.carry_out(
+        &rt,
+        &plan,
+        (&both, tokio::time::Instant::now()),
+        &mut reserve,
+        0,
+    )
+    .await;
+    assert_eq!(*burst.0.lock().unwrap(), ["stray", "held", "held"]);
+    let _ = std::fs::remove_dir_all(&base);
+}

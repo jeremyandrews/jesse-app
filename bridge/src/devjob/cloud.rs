@@ -1327,8 +1327,9 @@ pub struct PoolWorker {
     pub expires_in: Option<Duration>,
     /// How long since `kc-burst up` created it, when kc-burst knows it (`age_seconds`).
     pub age: Option<Duration>,
-    /// The time the Job on it has left to its deadline ([`job_time_left`]); zero for a worker
-    /// busy only with a pod still ending; `None` while nothing holds it.
+    /// The time the Job on it has left to its deadline ([`job_time_left`]); `None` while no
+    /// released, unfinished Job holds it (a worker busy only with a pod still ending, whose
+    /// extension the cap may refuse).
     pub job_left: Option<Duration>,
 }
 
@@ -1595,7 +1596,8 @@ pub fn extension_added_secs(expires_in: Option<Duration>) -> u64 {
 /// The worker time each worker holding a Job may still be extended by ([`extension_secs`], from
 /// [`PoolWorker::job_left`]), per kc-burst run: the reserve of the runs already admitted.
 /// Computed from what a pass sees, never stored, so a run that ends frees its reserve in the
-/// next pass. A worker with no Job on it reserves nothing, and none is extended.
+/// next pass. A worker with no Job on it reserves nothing: an idle one is never extended, and
+/// one busy only with a pod that outlived its Job is extended only within the cap.
 pub fn reserve_secs(workers: &[PoolWorker]) -> BTreeMap<String, u64> {
     workers
         .iter()
@@ -2782,12 +2784,7 @@ impl DevJobs {
                         .flatten()
                         .map(|e| Duration::from_secs(e.saturating_sub(now))),
                     age: ages.get(&name).copied().flatten().map(Duration::from_secs),
-                    // A busy worker no active Job is counted for (a pod still ending) has
-                    // only its pod's grace left.
-                    job_left: left
-                        .get(&name)
-                        .copied()
-                        .or(busy.contains(&name).then_some(Duration::ZERO)),
+                    job_left: left.get(&name).copied(),
                     ready: ready && !unschedulable,
                     name,
                     run,
@@ -2947,7 +2944,7 @@ impl DevJobs {
         let up_blocked = self
             .carry_out(rt, &plan, (&workers, seen), &mut reserve, up_secs)
             .await;
-        *lock(&rt.blocked) = up_blocked.or(resume_blocked);
+        *lock(&rt.blocked) = resume_blocked.or(up_blocked);
     }
 
     /// Start, stop and extend workers as `plan` says. An `up` is admitted only when its own
@@ -3023,21 +3020,45 @@ impl DevJobs {
                 me.notify_one();
             });
         }
-        // Every worker in `extend` holds a Job ([`plan_burst`] extends busy workers only), so
-        // none is refused for cost: the time it adds is recorded as spent, past the cap if need
-        // be. Its expiry is as `workers` saw it at `seen`, less the time taken since.
+        // A worker a Job holds is never refused for cost: the time its extension adds is
+        // recorded as spent, past the cap if need be. One busy only with a pod that outlived its
+        // Job (on a node gone bad, it may never end) is held to the cap, as any spend no
+        // admission reserved. Each expiry is as `workers` saw it at `seen`, less the time taken
+        // since.
+        let hourly = rt.settings.hourly_cost_eur;
         for run in &plan.extend {
+            let w = workers.iter().find(|w| w.run == *run);
             let added = extension_added_secs(
-                workers
-                    .iter()
-                    .find(|w| w.run == *run)
-                    .and_then(|w| w.expires_in)
+                w.and_then(|w| w.expires_in)
                     .map(|e| e.saturating_sub(seen.elapsed())),
             );
+            let cost = secs_eur(added, hourly);
+            let held = w.is_some_and(|w| w.job_left.is_some());
+            if !held {
+                match rt.admit(cost, &Reserve::default(), 0) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        eprintln!("jesse-bridge: devjob cloud: worker run {run} not extended: no Job holds it and the daily cost cap is reached");
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("jesse-bridge: devjob cloud: {e}");
+                        continue;
+                    }
+                }
+                match rt.burst.extend(run, EXTEND_BY).await {
+                    Ok(()) => eprintln!("jesse-bridge: devjob cloud: worker run {run} extended (no Job holds it; a pod is still ending)"),
+                    Err(e) => {
+                        eprintln!("jesse-bridge: devjob cloud: {e}");
+                        refund_in(&rt.ledger, &rt.settings, cost);
+                    }
+                }
+                continue;
+            }
             match rt.burst.extend(run, EXTEND_BY).await {
                 Ok(()) => {
                     reserve.extended(run, added);
-                    match rt.charge(secs_eur(added, rt.settings.hourly_cost_eur)) {
+                    match rt.charge(cost) {
                         Ok(true) => eprintln!(
                             "jesse-bridge: devjob cloud: worker run {run} extended (over the daily cap)"
                         ),

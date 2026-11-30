@@ -22,8 +22,9 @@ always extended to its deadline, and workers are paid hour by hour as they are u
 - A worker a Job is running on or pinned to is extended whenever it nears its expiry, and the
   time the extension actually adds is recorded as spent, even past the cap (`extended (over the
   daily cap)` in the log). `kc-burst extend` moves the expiry to now plus an hour, so an extend
-  30 minutes before expiry adds 30 minutes: it is charged that, not a whole hour. A worker with
-  no Job is never extended.
+  30 minutes before expiry adds 30 minutes: it is charged that, not a whole hour. An idle worker
+  is never extended; one busy only with a pod that outlived its Job is extended within the cap
+  only.
 - 0.234.0's prepaid extension hours are gone: a resume no longer charges extension hours up
   front, and hours a run did not use no longer stay charged to the day. A ledger file that still
   has a `prepaid` key loads, and the key is ignored.

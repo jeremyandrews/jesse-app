@@ -845,6 +845,9 @@ pub enum RunStatus {
     /// [`MERGE_CHECK_EVERY_MS`] and resumes the run in its session when it merges. Waits on
     /// Jeremy, like `needs_you`: a reply or a close ends the wait.
     AwaitingMerge,
+    /// Only ever a round's outcome, never a run's status: the cloud account's usage limit
+    /// refused the round's Job, and the run waits `queued` for the reset ([`CloudLimit`]).
+    Held,
 }
 
 impl RunStatus {
@@ -861,6 +864,7 @@ impl RunStatus {
             RunStatus::Closed => "closed",
             RunStatus::Reviewing => "reviewing",
             RunStatus::AwaitingMerge => "awaiting_merge",
+            RunStatus::Held => "held",
         }
     }
 
@@ -1253,6 +1257,65 @@ pub struct CloudPart {
     /// Every Job the run executed as, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<String>,
+    /// While the run is held for the cloud account's Claude usage limit ([`CloudLimit`]):
+    /// absent otherwise, so every other record is byte for byte what it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<CloudLimit>,
+    /// The Jobs the usage limit refused, oldest first. Kept out of `jobs`, so the attempt
+    /// after the hold is the Job a fresh launch of the same round would be.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limit_refused: Vec<String>,
+}
+
+/// A cloud run held for the cloud account's Claude usage limit (DJ42): its Job's agent was
+/// refused by the account's session, weekly, per model or spend limit, so the run went back to
+/// waiting for a cloud slot (`queued`, `waiting_for` [`WAITING_CLOUD_LIMIT`], `resume_at` the
+/// reset) instead of failing. The cloud's hold is on while any run is held
+/// ([`RunRecord::holds_cloud`]); it is the cloud's alone, apart from the Studio's own `paused`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudLimit {
+    /// When the limit first refused the run (RFC 3339).
+    pub since: String,
+    /// The run was released as the hold's probe: its Job finds out whether the limit passed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probe: bool,
+    /// When the probe's agent was first seen running (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_seen_at: Option<String>,
+    /// A reply released the run (the limit was raised): it is the next probe, ahead of every
+    /// other held run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub released: bool,
+}
+
+/// Why a queued cloud run waits while the cloud's usage limit hold is on.
+pub const WAITING_CLOUD_LIMIT: &str = "cloud limit";
+/// A probe whose agent has been running this long got past the usage limit: a refusal ends the
+/// agent seconds after it starts.
+pub const CLOUD_PROBE_PAST_MS: u64 = 5 * 60 * 1000;
+/// The push the first run held for the cloud's usage limit sends, once for the whole pause.
+pub const CLOUD_PAUSED_TITLE: &str = "Cloud paused";
+
+/// The body of the one "Cloud paused" push: `<n> cloud run(s) held for the Claude usage limit
+/// until <local time>`.
+pub fn cloud_paused_body(held: usize, until_ms: u64, now: u64) -> String {
+    format!(
+        "{held} cloud run(s) held for the Claude usage limit until {}",
+        local_clock(until_ms, now)
+    )
+}
+
+/// What [`HostRuns::cloud_held`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CloudHeld {
+    /// The run, held.
+    pub record: RunRecord,
+    /// The hold began with this run: the one push is due.
+    pub first: bool,
+    /// How many runs the hold holds now.
+    pub held: usize,
+    /// When the hold's probe may start (epoch milliseconds).
+    pub until_ms: u64,
 }
 
 /// The automatic round a cloud run gets when its Job hit its time limit and continues from its
@@ -1397,11 +1460,25 @@ impl RunRecord {
         }
     }
 
-    /// Whether the run owns the Job `job`.
+    /// Whether the run owns the Job `job`, one the usage limit refused included.
     pub fn owns_job(&self, job: &str) -> bool {
-        self.cloud
-            .as_ref()
-            .is_some_and(|c| c.job_name.as_deref() == Some(job) || c.jobs.iter().any(|j| j == job))
+        self.cloud.as_ref().is_some_and(|c| {
+            c.job_name.as_deref() == Some(job)
+                || c.jobs.iter().any(|j| j == job)
+                || c.limit_refused.iter().any(|j| j == job)
+        })
+    }
+
+    /// The run's hold for the cloud's usage limit, while it has one.
+    pub fn cloud_limit(&self) -> Option<&CloudLimit> {
+        self.cloud.as_ref().and_then(|c| c.limit.as_ref())
+    }
+
+    /// Whether the run keeps the cloud's usage limit hold on: held and waiting, or out as the
+    /// hold's probe. A held run cancelled meanwhile holds nothing.
+    pub fn holds_cloud(&self) -> bool {
+        self.cloud_limit().is_some()
+            && matches!(self.status, RunStatus::Queued | RunStatus::Running)
     }
 
     /// Whether a round that ended `status` is a reviewed run's implementing round, so the run
@@ -3169,6 +3246,28 @@ fn close_run(
     Ok(Some(rec))
 }
 
+/// Say why each queued run only the cloud may start waits: [`WAITING_CLOUD_LIMIT`] while the
+/// cloud's usage limit hold is on (`holding`), [`WAITING_CLOUD`] again once it is not. A run
+/// the Studio may start is left to the Studio's queue pass.
+fn mark_cloud_waits(runs: &[(PathBuf, RunRecord)], holding: bool) {
+    for (dir, r) in runs.iter().filter(|(_, r)| r.status == RunStatus::Queued) {
+        let want = if holding && r.is_cloud() {
+            WAITING_CLOUD_LIMIT
+        } else if r.waiting_for.as_deref() == Some(WAITING_CLOUD_LIMIT) {
+            WAITING_CLOUD
+        } else {
+            continue;
+        };
+        if r.waiting_for.as_deref() != Some(want) {
+            let _ = update_run(dir, |x| {
+                if x.status == RunStatus::Queued {
+                    x.waiting_for = Some(want.to_string());
+                }
+            });
+        }
+    }
+}
+
 /// Whether a free cloud slot may take this run ([`HostRuns::take_for_cloud`]), its draft aside:
 /// queued and waiting, never started, one round, a draft, a GitHub repository.
 pub fn drainable(r: &RunRecord) -> bool {
@@ -3559,6 +3658,9 @@ pub trait CloudJobs: Send + Sync {
     fn default_agent(&self) -> devjob::Agent {
         devjob::Agent::Claude
     }
+
+    /// Wake the cloud's watcher: a run it may take has changed (a hold lifted, a reply).
+    fn wake(&self) {}
 }
 
 /// What [`HostRuns::reply_to`] did.
@@ -4623,6 +4725,32 @@ impl HostRuns {
                 return Ok(out);
             }
         }
+        // Held for the cloud's usage limit: Jeremy raised it. The run starts now as the hold's
+        // probe; its round is the one the limit held, as it was, so the reply adds none.
+        if self
+            .get(run_id)
+            .is_some_and(|r| r.status == RunStatus::Queued && r.cloud_limit().is_some())
+        {
+            let now = rfc(now_ms());
+            let record = update_run(&self.settings.run_dir(run_id), |x| {
+                if x.status == RunStatus::Queued {
+                    if let Some(l) = x.cloud.as_mut().and_then(|c| c.limit.as_mut()) {
+                        l.released = true;
+                        x.resume_at = Some(now.clone());
+                    }
+                }
+            })
+            .map_err(Refusal::Internal)?;
+            eprintln!(
+                "jesse-bridge: hostrun {run_id}: released from the cloud's usage limit hold by a \
+                 reply"
+            );
+            return Ok(ReplyOutcome {
+                record,
+                message: None,
+                cloud_error: None,
+            });
+        }
         self.queue_round_locked(run_id, text, None)
             .map(|record| ReplyOutcome {
                 record,
@@ -5219,6 +5347,11 @@ impl HostRuns {
         let effects = self.pump_blocking().await;
         self.send_effects(effects).await;
         self.wake();
+        if out.record.on_cloud() {
+            if let Some(c) = self.cloud_jobs.get() {
+                c.wake();
+            }
+        }
         out.record = self
             .get(run_id)
             .ok_or_else(|| Refusal::NotFound(format!("no run {run_id:?}")))?;
@@ -5321,18 +5454,44 @@ impl HostRuns {
     /// ([`HostRuns::note_job`]) or gives it back ([`HostRuns::return_from_cloud`]). `None` when
     /// nothing qualifies.
     pub fn take_for_cloud(&self, notes_root: &Path) -> Option<RunRecord> {
+        self.take_for_cloud_at(notes_root, now_ms())
+    }
+
+    /// [`HostRuns::take_for_cloud`] at `now`.
+    ///
+    /// While the cloud's usage limit hold is on ([`CloudLimit`]) nothing new is taken: only one
+    /// held run whose `resume_at` has come, the first in [`queue_order`], as the hold's probe,
+    /// and none while a probe is out. A run the Studio may start waits for the Studio meanwhile.
+    pub fn take_for_cloud_at(&self, notes_root: &Path, now: u64) -> Option<RunRecord> {
         let _gate = lock(&self.gate);
-        let mut queued: Vec<(PathBuf, RunRecord)> = self
-            .runs()
+        let runs = self.runs();
+        let holding = runs.iter().any(|(_, r)| r.holds_cloud());
+        mark_cloud_waits(&runs, holding);
+        let probe_out = runs.iter().any(|(_, r)| {
+            r.status == RunStatus::Running && r.cloud_limit().is_some_and(|l| l.probe)
+        });
+        if holding && probe_out {
+            return None;
+        }
+        let mut queued: Vec<(PathBuf, RunRecord)> = runs
             .into_iter()
             .filter(|(_, r)| r.status == RunStatus::Queued)
             .collect();
         queued.sort_by(|a, b| queue_order(&a.1, &b.1));
+        let due = |r: &RunRecord| {
+            r.cloud_limit().is_some() && ms_opt(&r.resume_at).is_none_or(|t| t <= now)
+        };
+        let released = |r: &RunRecord| r.cloud_limit().is_some_and(|l| l.released);
+        // A run a reply released goes first, whichever other held runs are due too.
+        let prefer_released = holding && queued.iter().any(|(_, r)| due(r) && released(r));
         for (dir, r) in queued {
+            if holding && (!due(&r) || (prefer_released && !released(&r))) {
+                continue;
+            }
             if !cloud_may_take(&r, notes_root) {
                 continue;
             }
-            let now = rfc(now_ms());
+            let now = rfc(now);
             let mut took = false;
             let rec = update_run(&dir, |x| {
                 if x.status != RunStatus::Queued
@@ -5346,9 +5505,20 @@ impl HostRuns {
                 x.error = None;
                 if let Some(cur) = x.round_mut() {
                     cur.started_at = Some(now.clone());
+                    // The round the usage limit held, tried again.
+                    if cur.outcome == Some(RunStatus::Held) {
+                        cur.finished_at = None;
+                        cur.outcome = None;
+                    }
                 }
                 let part = x.cloud.get_or_insert_with(CloudPart::default);
                 part.taken_at = Some(now.clone());
+                if let Some(l) = part.limit.as_mut().filter(|_| holding) {
+                    l.probe = true;
+                    l.released = false;
+                    l.agent_seen_at = None;
+                    x.resume_at = None;
+                }
                 // A further round runs as a Job of its own, named once it is made.
                 part.job_name = None;
                 took = true;
@@ -5356,8 +5526,13 @@ impl HostRuns {
             .ok()?;
             if took {
                 eprintln!(
-                    "jesse-bridge: hostrun {}: taken by a cloud slot",
-                    rec.run_id
+                    "jesse-bridge: hostrun {}: taken by a cloud slot{}",
+                    rec.run_id,
+                    if holding {
+                        " as the probe of the cloud's usage limit"
+                    } else {
+                        ""
+                    }
                 );
                 return Some(rec);
             }
@@ -5494,6 +5669,7 @@ impl HostRuns {
         let now = rfc(now_ms());
         let mut changed = false;
         let mut reviewing = false;
+        let mut probe_past = false;
         let rec = update_run(&dir, |x| {
             if x.status != RunStatus::Running
                 || x.cloud.as_ref().and_then(|c| c.job_name.as_deref()) != Some(end.job.as_str())
@@ -5501,6 +5677,15 @@ impl HostRuns {
                 return;
             }
             changed = true;
+            // The usage limit hold's probe ended some other way than refused (that is
+            // [`HostRuns::cloud_held`]). Only a Job that reported (or ran to its time limit and
+            // continues) got past the limit; one that failed or was cancelled says nothing of
+            // it, so the next held run is the probe instead.
+            if let Some(c) = x.cloud.as_mut().filter(|c| c.limit.is_some()) {
+                c.limit = None;
+                probe_past = end.continued_as.is_some()
+                    || !matches!(end.status, RunStatus::Failed | RunStatus::Cancelled);
+            }
             // A reviewed run's implementing Job reported, its pull request still a draft: the
             // run goes `reviewing`, as a Studio round does.
             if end.continued_as.is_none() && x.starts_review(end.status) {
@@ -5565,10 +5750,230 @@ impl HostRuns {
                 }
             );
         }
+        if probe_past {
+            self.lift_cloud_limit_locked(&rec.run_id);
+        }
         if reviewing {
             self.wake();
         }
         Some(rec)
+    }
+
+    /// The cloud account's usage limit refused the agent of the Job `job` ([`CloudLimit`]): the
+    /// run that owns it is held, never failed. Its round ends with outcome `held` and no report;
+    /// the run goes back to waiting for a cloud slot (`queued`, `waiting_for`
+    /// [`WAITING_CLOUD_LIMIT`], `resume_at` the reset, else an hour from `now`) with its branch,
+    /// its checkpoint, its prompt and its place in the queue as they were; the refused Job is
+    /// set aside from `jobs`, so the next is the Job a fresh launch would make. Every run
+    /// already held waits for the same reset: the probe's new reset when it is the probe that
+    /// was refused again, else the later of the two. `Ok(None)` when no running run has `job`
+    /// as its Job (a retried pass, or a Job no record owns); `Err` when the run's record could
+    /// not be written, so the caller leaves the Job unreported and the next pass tries again.
+    pub fn cloud_held(
+        &self,
+        job: &str,
+        resets_at_ms: Option<u64>,
+        now: u64,
+    ) -> Result<Option<CloudHeld>, String> {
+        let _gate = lock(&self.gate);
+        let runs = self.runs();
+        let Some((dir, rec)) = runs.iter().find(|(_, r)| r.owns_job(job)).cloned() else {
+            return Ok(None);
+        };
+        if rec.status != RunStatus::Running
+            || rec.cloud.as_ref().and_then(|c| c.job_name.as_deref()) != Some(job)
+        {
+            return Ok(None);
+        }
+        let others: Vec<&(PathBuf, RunRecord)> = runs
+            .iter()
+            .filter(|(_, r)| r.run_id != rec.run_id && r.holds_cloud())
+            .collect();
+        let probe = rec.cloud_limit().is_some_and(|l| l.probe);
+        let own = resets_at_ms
+            .filter(|&t| t > now)
+            .unwrap_or(now.saturating_add(LIMIT_RETRY_MS));
+        let current = others
+            .iter()
+            .filter(|(_, r)| r.status == RunStatus::Queued)
+            .filter_map(|(_, r)| ms_opt(&r.resume_at))
+            .max();
+        let until = match current {
+            Some(c) if !probe => c.max(own),
+            _ => own,
+        };
+        let first = others.is_empty() && rec.cloud_limit().is_none();
+        let (at, resume) = (rfc(now), rfc(until));
+        let record = update_run(&dir, |x| {
+            x.status = RunStatus::Queued;
+            x.waiting_for = Some(WAITING_CLOUD_LIMIT.to_string());
+            x.resume_at = Some(resume.clone());
+            x.started_at = None;
+            x.stalled_since = None;
+            if let Some(cur) = x.round_mut() {
+                cur.finished_at = Some(at.clone());
+                cur.outcome = Some(RunStatus::Held);
+            }
+            if let Some(c) = x.cloud.as_mut() {
+                c.job_name = None;
+                c.jobs.retain(|j| j != job);
+                if !c.limit_refused.iter().any(|j| j == job) {
+                    c.limit_refused.push(job.to_string());
+                }
+                let since = c
+                    .limit
+                    .as_ref()
+                    .map_or_else(|| at.clone(), |l| l.since.clone());
+                c.limit = Some(CloudLimit {
+                    since,
+                    ..CloudLimit::default()
+                });
+            }
+        })
+        .map_err(|e| format!("{}: the hold could not be recorded: {e}", rec.run_id))?;
+        for (d, r) in &others {
+            if r.status == RunStatus::Queued && r.resume_at.as_deref() != Some(resume.as_str()) {
+                let _ = update_run(d, |x| {
+                    if x.status == RunStatus::Queued && x.cloud_limit().is_some() {
+                        x.resume_at = Some(resume.clone());
+                    }
+                });
+            }
+        }
+        eprintln!(
+            "jesse-bridge: hostrun {}: its Job {job} was refused by the cloud's usage limit; HELD \
+             until {resume}{}",
+            rec.run_id,
+            if probe {
+                " (the probe, refused again)"
+            } else {
+                ""
+            }
+        );
+        Ok(Some(CloudHeld {
+            record,
+            first,
+            held: others.len() + 1,
+            until_ms: until,
+        }))
+    }
+
+    /// [`HostRuns::cloud_held`], then the one "Cloud paused" push when the hold began with this
+    /// run ([`cloud_paused_body`]). A run that joins a hold already on, or a probe refused
+    /// again, pushes nothing.
+    pub async fn cloud_held_and_push(
+        self: &Arc<Self>,
+        job: &str,
+        resets_at_ms: Option<u64>,
+        now: u64,
+    ) -> Result<Option<CloudHeld>, String> {
+        let this = self.clone();
+        let j = job.to_string();
+        let held = tokio::task::spawn_blocking(move || this.cloud_held(&j, resets_at_ms, now))
+            .await
+            .map_err(|e| format!("the hold task failed: {e}"))??;
+        let Some(held) = held else {
+            return Ok(None);
+        };
+        if held.first {
+            self.send_effects(vec![Effect::Push {
+                title: CLOUD_PAUSED_TITLE.to_string(),
+                body: cloud_paused_body(held.held, held.until_ms, now),
+                run_id: held.record.run_id.clone(),
+            }])
+            .await;
+        }
+        self.wake();
+        Ok(Some(held))
+    }
+
+    /// The hold's probes: `None` while the cloud's usage limit hold is off, else the Jobs of
+    /// the runs out as its probe (none while it waits for the reset). Only those Jobs may be
+    /// released onto a worker while it is on; a Job made before the refusal waits.
+    pub fn cloud_hold_probes(&self) -> Option<HashSet<String>> {
+        let runs = self.runs();
+        runs.iter().any(|(_, r)| r.holds_cloud()).then(|| {
+            runs.iter()
+                .filter(|(_, r)| {
+                    r.status == RunStatus::Running && r.cloud_limit().is_some_and(|l| l.probe)
+                })
+                .filter_map(|(_, r)| r.cloud.as_ref().and_then(|c| c.job_name.clone()))
+                .collect()
+        })
+    }
+
+    /// The cloud's watcher read the running Job `job`'s log at `now`: whether its agent has
+    /// started (`agent_running`). When the Job is the hold's probe, the first such reading is
+    /// kept, and one [`CLOUD_PROBE_PAST_MS`] later the probe has got past the limit: the hold
+    /// lifts and every held run waits for a cloud slot as usual. Whether it lifted.
+    pub fn cloud_probe_seen(&self, job: &str, agent_running: bool, now: u64) -> bool {
+        if !agent_running {
+            return false;
+        }
+        let _gate = lock(&self.gate);
+        let runs = self.runs();
+        let Some((dir, rec)) = runs.iter().find(|(_, r)| {
+            r.status == RunStatus::Running
+                && r.cloud.as_ref().and_then(|c| c.job_name.as_deref()) == Some(job)
+                && r.cloud_limit().is_some_and(|l| l.probe)
+        }) else {
+            return false;
+        };
+        match rec.cloud_limit().and_then(|l| ms_opt(&l.agent_seen_at)) {
+            None => {
+                let _ = update_run(dir, |x| {
+                    if let Some(l) = x.cloud.as_mut().and_then(|c| c.limit.as_mut()) {
+                        l.agent_seen_at = Some(rfc(now));
+                    }
+                });
+                false
+            }
+            Some(seen) if now >= seen.saturating_add(CLOUD_PROBE_PAST_MS) => {
+                self.lift_cloud_limit_locked(&rec.run_id);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// Whether the cloud's usage limit hold is on: any run held, or out as its probe. Each
+    /// queued run only the cloud may start says so (`waiting_for` [`WAITING_CLOUD_LIMIT`])
+    /// while it is, and waits for a cloud slot again ([`WAITING_CLOUD`]) once it is not.
+    pub fn cloud_hold_pass(&self) -> bool {
+        let _gate = lock(&self.gate);
+        let runs = self.runs();
+        let holding = runs.iter().any(|(_, r)| r.holds_cloud());
+        mark_cloud_waits(&runs, holding);
+        holding
+    }
+
+    /// The hold is over (its probe got past the limit, `by`): every held run loses its hold and
+    /// its `resume_at`, and every queued run only the cloud may start waits for a cloud slot as
+    /// usual, under the usual slot and cost rules. The caller holds the gate.
+    fn lift_cloud_limit_locked(&self, by: &str) {
+        let runs = self.runs();
+        for (dir, r) in runs.iter().filter(|(_, r)| r.cloud_limit().is_some()) {
+            let _ = update_run(dir, |x| {
+                if let Some(c) = x.cloud.as_mut() {
+                    c.limit = None;
+                }
+                if x.status == RunStatus::Queued {
+                    x.resume_at = None;
+                }
+            });
+            eprintln!(
+                "jesse-bridge: hostrun {}: the cloud's usage limit hold is lifted",
+                r.run_id
+            );
+        }
+        mark_cloud_waits(&self.runs(), false);
+        eprintln!(
+            "jesse-bridge: hostrun {by} got past the cloud's usage limit; the hold is lifted"
+        );
+        self.wake.notify_one();
+        if let Some(c) = self.cloud_jobs.get() {
+            c.wake();
+        }
     }
 
     /// Who runs cloud Jobs for this bridge's cloud runs. Until it is attached a cloud run's

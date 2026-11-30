@@ -416,6 +416,67 @@ ends, unless that Job continues from its checkpoint, and when a Job cannot be ma
 checked live on codex-cli 0.169.0). For a Gemini run, or when kc1 refuses the patch, the answer
 says "queued for the next round only", and the message goes at the head of the next round.
 
+## The Claude usage limit (0.236.0)
+
+The cloud's agent runs on a Claude account of its own, with its own session, weekly, per model
+and spend limits. When that account refuses the agent, the pod exits about 3 seconds in with
+`failure: agent exited 1` and a last message such as `You've hit your individual spend limit ·
+… · your weekly limit resets Dec 3, 9am (UTC)` or `You've hit your session limit · your
+session limit resets 8pm (UTC)`. Before 0.236.0 the run failed and the next queued run started
+on the same exhausted account, and died the same way.
+
+**Detection.** `devjob::cloud::limit_refusal` reads the report: it failed, its agent is Claude,
+the agent itself exited non zero, the Job did not hit its own deadline, and the agent's last
+message opens with the CLI's refusal (its first line starts `You've hit your` and names a
+`limit`). Text that only quotes those words, another agent's failure and any other failure are
+reported as before, and so is a cancelled run or one whose worker was lost. A further round on a
+run whose pull request is already open is held like any other. The reset is read from the
+message's `resets …` (`Dec 3, 9am (UTC)`, `8pm (UTC)`, `6pm`; with no zone the bridge's own, as
+the Studio assumes); a message that names none waits an hour, as the Studio's pause does.
+
+**The hold.** A refused run is held, never failed. Its round ends with outcome `held` and no
+Inbox report; the run goes back to `queued`, `waiting_for: cloud limit`, `resume_at` the reset,
+its place in the queue, its branch, its checkpoint `-wip` ref and its prompt as they were. The
+refused Job is kept aside on the record (`cloud.limit_refused`), so the next attempt is the Job
+a fresh launch of the same round would make. The record's `cloud.limit` marks the hold
+(`since`, and `probe` while it is the probe). One push goes out for the whole pause, the first
+time a run is held: **Cloud paused**, `<n> cloud run(s) held for the Claude usage limit until
+<local time>`. A Job already running when the hold began that is refused too joins it, with no
+second push, and the hold waits for the later of the two resets.
+
+While the hold is on the cloud starts no new Job. Every queued run only the cloud may start
+shows `waiting_for: cloud limit`; a queued run whose draft says `devjob-host: any` and never
+started on the cloud may still start on a Studio slot. A Job already running is left alone. A
+Job made before the refusal and still suspended, waiting for a worker, stays suspended and
+holds no slot until the hold lifts: only the probe's Job is released or asks for a worker.
+
+**The release.** At `resume_at` exactly one held run starts, the first in the queue's order, as
+the probe; nothing else starts while it is out. Once its agent has been running for 5 minutes
+(the refusal comes seconds in), or its Job reports (or reaches its time limit and continues),
+the hold lifts: every held
+run waits for a cloud slot again (`waiting_for: cloud`) and starts under the usual slot rules
+and daily cost cap. A probe refused again goes back to the queue and the hold moves to the new
+reset, with no new push. A probe that fails for another reason (its clone, a lost worker) or is
+cancelled says nothing of the limit: the hold stays, and the next held run due is the probe. A
+`devjob_reply` on a held run (Jeremy raised the limit) releases it at once as the next probe,
+ahead of any other held run already due; its round stays the one the limit held, so the reply
+text adds no round. A bridge that stops between taking a probe and naming its Job never adopts
+the refused Job as the probe's.
+
+**Apart from the Studio.** The Studio's own pause (`paused`, its `limit` wait) counts only
+Studio runs, and the cloud's hold counts only the cloud's: a cloud refusal never holds a Studio
+run, and a Studio pause never holds a cloud run.
+
+| The run | `status` | `waiting_for` | `resume_at` |
+| --- | --- | --- | --- |
+| Held, waiting for the reset | `queued` | `cloud limit` | the reset |
+| Held, the reset passed, no probe out yet | `queued` | `cloud limit` | the reset |
+| The probe | `running` | none | none |
+| Another queued cloud run during the hold | `queued` | `cloud limit` | none |
+| After the hold lifts | `queued` | `cloud` | none |
+
+`devjob_list`, `devjob_status` and the Runs JSON show these as they are; the app needs no change.
+
 ## On the app's Runs page
 
 `GET /jesse/runs` lists a cloud run as the run it is: its record's row, with `host: "cloud"`
@@ -441,6 +502,7 @@ managed through Jesse". `src/hostrun/cloud.rs` has the details. Its status:
 | Finished, outcome `failed` | `failed` |
 | Finished, not yet reported | `failed` if the Job failed; `running` if it completed |
 | Finished, an outcome this build does not know | `reported` if the Job completed, else `failed` |
+| Finished, outcome `held` (refused by the usage limit) | never listed alone: only a run record's Job is held, and its run shows `queued`, `waiting_for: cloud limit` |
 
 ## Continuing a capped run
 

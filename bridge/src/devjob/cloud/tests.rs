@@ -3707,3 +3707,205 @@ fn an_extension_the_ledger_could_not_record_is_counted_and_recorded_with_the_nex
     assert!((rt.committed_today() - 1.75).abs() < 1e-9);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// ---- the cloud account's usage limit (DJ42) -------------------------------------------------
+
+/// Epoch milliseconds of a UTC wall clock time.
+fn utc_ms(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> u64 {
+    use chrono::TimeZone;
+    chrono::Utc
+        .with_ymd_and_hms(y, mo, d, h, mi, 0)
+        .unwrap()
+        .timestamp_millis() as u64
+}
+
+/// The two refusals seen on 2026-11-27 and 2026-11-30.
+const SPEND_LIMIT: &str = "You've hit your individual spend limit · ask your admin to raise it at \
+     claude.ai/admin-settings/usage · your weekly limit resets Dec 3, 9am (UTC)";
+const SESSION_LIMIT: &str = "You've hit your session limit · your session limit resets 8pm (UTC)";
+
+/// A cloud run's pod log whose agent exited 1 with `message` as its last word.
+fn refused_log(message: &str) -> String {
+    format!(
+        "==> input\nrepo=o/n agent=claude branch=jesse/x\n==> agent\n{message}\n\
+         JESSE-DEV-REPORT\nstatus: failed\nfailure: agent exited 1\nrepo: o/n\nagent: claude\n\
+         branch: jesse/x\npull_request: none\nagent_exit: 1\nwall_seconds: 3\n\
+         agent_final_message: |\n  {message}\nJESSE-DEV-REPORT-END\n"
+    )
+}
+
+#[test]
+fn the_two_real_limit_messages_parse_to_their_reset_times() {
+    let now = utc_ms(2026, 11, 30, 12, 0);
+    assert_eq!(
+        crate::hostrun::stream::reset_in_text(SPEND_LIMIT, now),
+        Some(utc_ms(2026, 12, 3, 9, 0))
+    );
+    assert_eq!(
+        crate::hostrun::stream::reset_in_text(SESSION_LIMIT, now),
+        Some(utc_ms(2026, 11, 30, 20, 0))
+    );
+    // Past today's 8pm, the next one.
+    let late = utc_ms(2026, 11, 30, 21, 0);
+    assert_eq!(
+        crate::hostrun::stream::reset_in_text(SESSION_LIMIT, late),
+        Some(utc_ms(2026, 12, 1, 20, 0))
+    );
+    // No zone: the bridge's own, as the Studio's reading assumes.
+    let local = {
+        use chrono::TimeZone;
+        let today = chrono::Local
+            .timestamp_millis_opt(now as i64)
+            .unwrap()
+            .date_naive();
+        let at = |d: chrono::NaiveDate| {
+            chrono::Local
+                .from_local_datetime(&d.and_hms_opt(18, 0, 0).unwrap())
+                .earliest()
+                .unwrap()
+                .timestamp_millis() as u64
+        };
+        let t = at(today);
+        if t > now {
+            t
+        } else {
+            at(today.succ_opt().unwrap())
+        }
+    };
+    assert_eq!(
+        crate::hostrun::stream::reset_in_text("your limit resets 6pm", now),
+        Some(local)
+    );
+    assert_eq!(
+        crate::hostrun::stream::reset_in_text("tests failed", now),
+        None
+    );
+
+    // The same, read from the report a refused pod writes.
+    for (msg, at) in [
+        (SPEND_LIMIT, utc_ms(2026, 12, 3, 9, 0)),
+        (SESSION_LIMIT, utc_ms(2026, 11, 30, 20, 0)),
+    ] {
+        let report = crate::devjob::parse_report(&refused_log(msg)).unwrap();
+        assert_eq!(
+            limit_refusal(
+                &report,
+                Some("BackoffLimitExceeded: Job has reached the specified backoff limit"),
+                now
+            ),
+            Some(crate::hostrun::stream::UsageLimit {
+                resets_at_ms: Some(at)
+            }),
+            "{msg}"
+        );
+    }
+}
+
+#[test]
+fn only_a_refusal_by_the_accounts_limit_matches() {
+    let now = utc_ms(2026, 11, 30, 12, 0);
+    let refused = crate::devjob::parse_report(&refused_log(SPEND_LIMIT)).unwrap();
+    assert!(limit_refusal(&refused, None, now).is_some());
+    // A refusal that names no reset is still one; the hold then waits an hour.
+    let bare = crate::devjob::parse_report(&refused_log("You've hit your usage limit")).unwrap();
+    assert_eq!(
+        limit_refusal(&bare, None, now),
+        Some(crate::hostrun::stream::UsageLimit { resets_at_ms: None })
+    );
+    // An ordinary failure is not.
+    let ordinary =
+        crate::devjob::parse_report(&refused_log("error: 3 tests failed in bridge/src/x.rs"))
+            .unwrap();
+    assert_eq!(limit_refusal(&ordinary, None, now), None);
+    // Nor a run that hit its own time limit, nor one that opened its pull request, nor one that
+    // finished.
+    assert_eq!(
+        limit_refusal(
+            &refused,
+            Some("DeadlineExceeded: Job was active longer"),
+            now
+        ),
+        None
+    );
+    // A further round on a run whose pull request is open is refused like any other.
+    let mut opened = refused.clone();
+    opened.pull_request = Some("https://github.com/o/n/pull/7".into());
+    assert!(limit_refusal(&opened, None, now).is_some());
+    // Only Claude's own refusal: another agent's words, and a failure that quotes them, are not.
+    let mut codex = refused.clone();
+    codex.agent = Some("codex".into());
+    assert_eq!(limit_refusal(&codex, None, now), None);
+    let quoting = crate::devjob::parse_report(&refused_log(
+        "3 tests failed: the test expected hit your rate limit · resets Dec 31, 9am (UTC)",
+    ))
+    .unwrap();
+    assert_eq!(limit_refusal(&quoting, None, now), None);
+    let later_line = crate::devjob::parse_report(&refused_log("Tests failed.")).unwrap();
+    let mut later_line = later_line;
+    later_line.agent_final_message = Some(format!("Tests failed.\n{SPEND_LIMIT}"));
+    assert_eq!(limit_refusal(&later_line, None, now), None);
+    // The CLI's typographic apostrophe reads the same.
+    let mut curly = refused.clone();
+    curly.agent_final_message = Some(SPEND_LIMIT.replace('\'', "\u{2019}"));
+    assert!(limit_refusal(&curly, None, now).is_some());
+    let mut ok = refused.clone();
+    ok.status = "ok".into();
+    ok.failure = None;
+    assert_eq!(limit_refusal(&ok, None, now), None);
+    // An agent that never ran (no exit) was not refused by the limit.
+    let mut not_run = refused.clone();
+    not_run.agent_exit = Some("not run".into());
+    not_run.failure = Some("OPENAI_API_KEY is not set".into());
+    assert_eq!(limit_refusal(&not_run, None, now), None);
+}
+
+#[test]
+fn while_the_hold_is_on_only_the_probes_suspended_job_counts_or_is_released() {
+    let mut early = view("agent-early-aaaaa", 1, true, None);
+    early.run_id = Some("E1".into());
+    let mut probe = view("agent-probe-bbbbb", 2, true, None);
+    probe.run_id = Some("P1".into());
+    let running = view("agent-run-ccccc", 0, false, None);
+    let all = vec![early.clone(), probe.clone(), running.clone()];
+    // Off: every Job.
+    assert_eq!(held_back(all.clone(), None), all);
+    // On, no probe out yet: the suspended Job made before the refusal neither starts nor holds
+    // a slot.
+    let none = std::collections::HashSet::new();
+    let kept = held_back(all.clone(), Some(&none));
+    assert_eq!(kept, vec![running.clone()]);
+    assert!(cloud_slot_free(&kept, 2));
+    assert!(crate::devjob::to_resume(&kept, 2).is_empty());
+    // On, the probe's Job made: it alone is released.
+    let probes = std::collections::HashSet::from([probe.name.clone()]);
+    let kept = held_back(all, Some(&probes));
+    assert_eq!(kept, vec![probe.clone(), running]);
+    assert_eq!(crate::devjob::to_resume(&kept, 2), vec![probe.name]);
+}
+
+#[test]
+fn an_unnamed_probe_never_adopts_the_job_the_limit_refused() {
+    let taken_ms = 1_796_040_000_000;
+    let rec = crate::hostrun::RunRecord {
+        run_id: "H1".into(),
+        cloud: Some(crate::hostrun::CloudPart {
+            taken_at: Some(crate::hostrun::rfc(taken_ms)),
+            limit_refused: vec!["agent-h1-aaaaa".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // The refused Job: same link id, made seconds before, already marked reported.
+    let mut refused = view("agent-h1-aaaaa", taken_ms - 10_000, false, Some(false));
+    refused.run_id = Some("H1".into());
+    refused.reported = true;
+    assert!(adopted_job(std::slice::from_ref(&refused), &rec).is_none());
+    // Not yet marked reported, it is still set aside by name.
+    refused.reported = false;
+    assert!(adopted_job(std::slice::from_ref(&refused), &rec).is_none());
+    // The probe's own Job is adopted.
+    let mut own = view("agent-h1-bbbbb", taken_ms + 1_000, true, None);
+    own.run_id = Some("H1".into());
+    let views = vec![refused, own];
+    assert_eq!(adopted_job(&views, &rec).unwrap().name, "agent-h1-bbbbb");
+}

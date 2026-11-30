@@ -959,6 +959,7 @@ image = "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:<amd64 digest>"   # requir
 # max_concurrent = 2
 # daily_cost_cap_eur = 5.0
 # idle_minutes = 10
+# agent_idle_minutes = 45                        # the entrypoint's idle watchdog; 0 turns it off
 # max_timeout_minutes = 555                      # the cloud's timeout_minutes cap
 # worker_life_minutes = 720                      # the burst system's own ceiling; raise that first to go higher
 # kc_burst_config = "~/.config/kc-burst/config.toml"  # read once at boot for its live max_ttl
@@ -1008,6 +1009,16 @@ continuations off. `terminationGracePeriodSeconds` is now 120s
 (`cloud::CHECKPOINT_GRACE_SECS`), not Kubernetes' default 30s, so the entrypoint's SIGTERM
 checkpoint push and its report have time to finish before Kubernetes kills the pod. See
 `docs/devjob-cloud.md`, "Continuing a capped run".
+
+**A cloud run finishes or fails fast, with its log (0.234.0).** A worker a released Job is pinned
+to is never stopped as idle; a resumed Job's worker extensions are paid when it is resumed, so the
+daily cap never reaps a running Job's worker; a Job whose pinned worker is gone anyway is ended
+within minutes, its failure `its worker <node> is gone`; each cloud pod's whole log is kept in
+its run record as `<root>/runs/<run_id>/agent-<pod>.log` while it runs, and a report whose pod is
+gone shows its end; and `agent_idle_minutes` (default 45) is the entrypoint's idle watchdog, which
+ends a run with no output, no new checkpoint and an idle process tree for that long as `failed`,
+`idle 45 min`, its process tree in the report. See `docs/devjob-cloud.md`, "A run that stops
+making progress".
 
 **The containment battery** registers a stand-in `devjob` (the same three tools, every call
 refused) when it runs with a config that sets `[gateway] enabled` and `[devjob] enabled`, so the

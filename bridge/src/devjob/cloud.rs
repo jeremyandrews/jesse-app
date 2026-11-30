@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{Node, Pod};
 use kube::api::{DeleteParams, ListParams, LogParams, Patch, PatchParams, PropagationPolicy};
 use kube::Api;
@@ -204,6 +205,9 @@ impl JobResources {
 
 /// A worker with no dev job pod for this long is stopped, unless a queued run wants it.
 pub const DEFAULT_IDLE_MINUTES: u64 = 10;
+/// The default `[devjob.cloud] agent_idle_minutes`: how long the entrypoint lets a run go with
+/// no output, no new checkpoint and an idle process tree before it ends it as failed.
+pub const DEFAULT_AGENT_IDLE_MINUTES: u64 = 45;
 /// The hard daily cap on what the workers this bridge starts may cost.
 pub const DEFAULT_DAILY_COST_CAP_EUR: f64 = 5.0;
 /// `s-4vcpu-8gb-intel` in fra1: $0.08333 an hour on 2026-10-28, at kc-burst's 0.92. Not yet
@@ -270,6 +274,12 @@ pub const ANN_MERGE: &str = "jesse.dev/merge";
 pub const ANN_REVIEW: &str = "jesse.dev/review";
 /// On a cloud Job a person cancelled.
 pub const ANN_CANCELLED: &str = "jesse.dev/cancelled";
+/// On a cloud Job the bridge ended because the worker it was pinned to is gone: that worker's
+/// node name ([`lost_worker_jobs`]).
+pub const ANN_LOST_WORKER: &str = "jesse.dev/lost-worker";
+/// How long a released Job's pinned worker must stay missing from the node list before the
+/// bridge ends the Job, so one odd listing cannot end a run.
+pub const LOST_WORKER_GRACE: Duration = Duration::from_secs(3 * 60);
 /// The draft key that asks a cloud run to merge at green.
 pub const MERGE_KEY: &str = "devjob-merge";
 /// Where the agent may write the pull request's title, inside the Job.
@@ -303,6 +313,8 @@ pub struct CloudToml {
     pub burst_size: Option<String>,
     pub burst_ttl_minutes: Option<u64>,
     pub idle_minutes: Option<u64>,
+    /// The entrypoint's idle watchdog, in minutes; 0 turns it off.
+    pub agent_idle_minutes: Option<u64>,
     pub daily_cost_cap_eur: Option<f64>,
     pub hourly_cost_eur: Option<f64>,
     pub job_memory_gi: Option<u32>,
@@ -357,6 +369,11 @@ pub struct CloudSettings {
     pub burst_size: String,
     pub burst_ttl_minutes: u64,
     pub idle_minutes: u64,
+    /// The entrypoint's idle watchdog ([`DEFAULT_AGENT_IDLE_MINUTES`]): a run whose agent or
+    /// test command has printed nothing, pushed no new checkpoint and used almost no CPU in its
+    /// whole process tree for this long is ended as failed, `idle N min`, with its process tree
+    /// in the report. 0 turns it off.
+    pub agent_idle_minutes: u64,
     pub daily_cost_cap_eur: f64,
     pub hourly_cost_eur: f64,
     /// The Job's memory limit and request, in GiB, and its CPU limit and request. Sized to
@@ -433,6 +450,7 @@ impl CloudSettings {
             burst_size,
             burst_ttl_minutes: t.burst_ttl_minutes.unwrap_or(DEFAULT_BURST_TTL_MINUTES),
             idle_minutes: t.idle_minutes.unwrap_or(DEFAULT_IDLE_MINUTES),
+            agent_idle_minutes: t.agent_idle_minutes.unwrap_or(DEFAULT_AGENT_IDLE_MINUTES),
             daily_cost_cap_eur: t.daily_cost_cap_eur.unwrap_or(DEFAULT_DAILY_COST_CAP_EUR),
             hourly_cost_eur: t.hourly_cost_eur.unwrap_or(DEFAULT_HOURLY_COST_EUR),
             job_memory_gi: t.job_memory_gi.unwrap_or(sized.memory_gi),
@@ -1310,6 +1328,114 @@ pub fn remaining_life(w: &PoolWorker, worker_life_minutes: u64) -> Duration {
     }
 }
 
+/// A pod that has not finished: it holds, or is about to hold, its worker.
+pub fn pod_live(p: &Pod) -> bool {
+    !matches!(
+        p.status.as_ref().and_then(|s| s.phase.as_deref()),
+        Some("Succeeded") | Some("Failed")
+    )
+}
+
+/// The worker (node name) a cloud Job's pod is pinned to by [`pin_to_worker`]: the single
+/// value of its pod template's required node affinity on `metadata.name`. `None` for a Job
+/// that was never resumed (or never pinned).
+pub fn pinned_worker(job: &Job) -> Option<String> {
+    job.spec
+        .as_ref()?
+        .template
+        .spec
+        .as_ref()?
+        .affinity
+        .as_ref()?
+        .node_affinity
+        .as_ref()?
+        .required_during_scheduling_ignored_during_execution
+        .as_ref()?
+        .node_selector_terms
+        .iter()
+        .flat_map(|t| t.match_fields.iter().flatten())
+        .find(|r| r.key == "metadata.name" && r.operator == "In")
+        .and_then(|r| r.values.as_ref()?.first().cloned())
+}
+
+/// The workers (node names) a pass must treat as taken: every one a live dev job pod is bound
+/// to, and every one a released, unfinished Job is pinned to ([`pinned_worker`]). The second is
+/// what keeps a worker alive between a resume and its pod being bound: the pod may wait on the
+/// quota or the scheduler for minutes, and the worker, idle since it joined, would otherwise
+/// look long idle and be stopped, leaving the pod pinned to a node that no longer exists until
+/// the Job's deadline (B347, B348, B326's continuation, 2026-11-28 to 30).
+pub fn busy_workers(pods: &[Pod], jobs: &[(Job, JobView)]) -> HashSet<String> {
+    pods.iter()
+        .filter(|p| pod_live(p))
+        .filter_map(|p| p.spec.as_ref().and_then(|s| s.node_name.clone()))
+        .chain(
+            jobs.iter()
+                .filter(|(_, v)| v.is_active())
+                .filter_map(|(j, _)| pinned_worker(j)),
+        )
+        .collect()
+}
+
+/// The released, unfinished Jobs pinned to a worker that is no longer a node (`nodes`), with no
+/// pod running: stopped as idle, or reaped by kc-burst at its TTL. Such a Job can never run
+/// again, since its pod may only go to that worker; left alone it waits for its deadline, hours
+/// later, with no pod and no log. Each as (Job name, worker).
+pub fn lost_worker_jobs(
+    jobs: &[(Job, JobView)],
+    pods: &[Pod],
+    nodes: &HashSet<String>,
+) -> Vec<(String, String)> {
+    jobs.iter()
+        .filter(|(_, v)| v.is_active() && !v.cancelled)
+        .filter(|(j, _)| {
+            j.metadata
+                .annotations
+                .as_ref()
+                .is_none_or(|a| !a.contains_key(ANN_LOST_WORKER))
+        })
+        .filter_map(|(j, v)| Some((v.name.clone(), pinned_worker(j)?)))
+        .filter(|(_, w)| !nodes.contains(w))
+        .filter(|(name, _)| {
+            !pods.iter().any(|p| {
+                pod_live(p)
+                    && p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running")
+                    && p.metadata
+                        .labels
+                        .as_ref()
+                        .and_then(|l| l.get(super::POD_JOB_LABEL))
+                        == Some(name)
+            })
+        })
+        .collect()
+}
+
+/// The failure line of a Job the bridge ended for a lost worker ([`ANN_LOST_WORKER`]).
+pub fn lost_worker_failure(worker: &str) -> String {
+    format!(
+        "its worker {worker} is gone (stopped or reaped by kc-burst) and its pod may run on no \
+         other, so the bridge ended the run instead of letting it wait for its deadline"
+    )
+}
+
+/// `workers` with every one a Job is resumed onto this pass (`resume`, as [`Placement::resume`])
+/// no longer idle, so the same pass's plan never stops it. Not busy either: a busy worker near
+/// its expiry is extended, against the cap, and this one's extensions are paid by the resume
+/// itself ([`Ledger::prepay`]), from the next pass on.
+pub fn with_resumed_not_idle(
+    workers: Vec<PoolWorker>,
+    resume: &[(String, String)],
+) -> Vec<PoolWorker> {
+    workers
+        .into_iter()
+        .map(|mut w| {
+            if resume.iter().any(|(_, n)| *n == w.name) {
+                w.idle_for = Duration::ZERO;
+            }
+            w
+        })
+        .collect()
+}
+
 /// What one pass asks kc-burst for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BurstPlan {
@@ -1422,9 +1548,58 @@ pub struct Ledger {
     /// `YYYY-MM-DD`, local time.
     pub day: String,
     pub committed_eur: f64,
+    /// Hours of extension already paid for, per kc-burst run ([`Ledger::prepay`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prepaid: BTreeMap<String, u64>,
+}
+
+/// How many [`EXTEND_BY`] extensions a worker that expires in `expires_in` needs to outlive a
+/// Job resumed onto it now with `deadline`. With no expiry known, the whole deadline.
+pub fn extension_hours(expires_in: Option<Duration>, deadline: Duration) -> u64 {
+    let have = expires_in.unwrap_or(Duration::ZERO);
+    let need = deadline.saturating_sub(have).as_secs();
+    need.div_ceil(EXTEND_BY.as_secs())
 }
 
 impl Ledger {
+    /// Pay `hours` of extension for kc-burst run `run` now, against `day`'s cap.
+    /// Hours the run already holds (a Job before this one on the same worker that ended early)
+    /// count: only the rest is bought. Refused, paying nothing, when it would pass the cap. A new
+    /// day keeps what was paid.
+    pub fn prepay(&mut self, day: &str, run: &str, hours: u64, hourly: f64, cap: f64) -> bool {
+        let held = self.prepaid.get(run).copied().unwrap_or(0);
+        let buy = hours.saturating_sub(held);
+        if buy == 0 {
+            return true;
+        }
+        if !self.try_commit(day, buy as f64 * hourly, cap) {
+            return false;
+        }
+        *self.prepaid.entry(run.to_string()).or_default() += buy;
+        true
+    }
+
+    /// Take one paid hour for `run`'s extension; `false` when none is left.
+    pub fn draw_prepaid(&mut self, run: &str) -> bool {
+        let Some(h) = self.prepaid.get_mut(run) else {
+            return false;
+        };
+        *h -= 1;
+        if *h == 0 {
+            self.prepaid.remove(run);
+        }
+        true
+    }
+
+    /// Forget the paid hours of every run not in `live` (a worker that is gone). Nothing is
+    /// refunded: they may have been paid on an earlier day, and the ledger counts the worst
+    /// case anyway. `true` when anything was forgotten.
+    pub fn release_prepaid(&mut self, live: &HashSet<String>) -> bool {
+        let before = self.prepaid.len();
+        self.prepaid.retain(|r, _| live.contains(r));
+        self.prepaid.len() != before
+    }
+
     /// Commit `cost` for `day` if it keeps the day within `cap`. A new day starts at zero.
     pub fn try_commit(&mut self, day: &str, cost: f64, cap: f64) -> bool {
         if self.day != day {
@@ -1614,6 +1789,8 @@ pub struct CloudRuntime {
     blocked: Mutex<Option<String>>,
     /// Serialises the ledger's read, commit and write.
     ledger: Arc<Mutex<()>>,
+    /// When each Job's pinned worker was first seen gone ([`lost_worker_jobs`]).
+    lost_since: Mutex<HashMap<String, tokio::time::Instant>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1635,6 +1812,7 @@ impl CloudRuntime {
             last_up_error: Arc::new(Mutex::new(None)),
             blocked: Mutex::new(None),
             ledger: Arc::new(Mutex::new(())),
+            lost_since: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1681,6 +1859,82 @@ fn commit_in(m: &Mutex<()>, settings: &CloudSettings, cost: f64) -> Result<bool,
     }
     l.save(&settings.ledger)?;
     Ok(true)
+}
+
+/// Run `f` on the ledger file under its lock, saving it when `f` says it changed something.
+fn with_ledger<T>(
+    m: &Mutex<()>,
+    settings: &CloudSettings,
+    f: impl FnOnce(&mut Ledger) -> (T, bool),
+) -> Result<T, String> {
+    let _held = lock(m);
+    let mut l = Ledger::load(&settings.ledger);
+    let (out, changed) = f(&mut l);
+    if changed {
+        l.save(&settings.ledger)?;
+    }
+    Ok(out)
+}
+
+impl CloudRuntime {
+    /// Pay `hours` of extension for kc-burst run `run` against today's cap
+    /// ([`Ledger::prepay`]). `Ok(false)` when the cap cannot take it.
+    pub fn prepay(&self, run: &str, hours: u64) -> Result<bool, String> {
+        let (hourly, cap) = (
+            self.settings.hourly_cost_eur,
+            self.settings.daily_cost_cap_eur,
+        );
+        with_ledger(&self.ledger, &self.settings, |l| {
+            let ok = l.prepay(&today(), run, hours, hourly, cap);
+            (ok, ok && hours > 0)
+        })
+    }
+
+    /// Give back `hours` paid for `run` that will not be used (a resume that failed), as paid
+    /// hours taken away and, the same day, refunded.
+    fn unprepay(&self, run: &str, hours: u64) {
+        let hourly = self.settings.hourly_cost_eur;
+        let r = with_ledger(&self.ledger, &self.settings, |l| {
+            let mut took = 0;
+            while took < hours && l.draw_prepaid(run) {
+                took += 1;
+            }
+            l.refund(&today(), took as f64 * hourly);
+            ((), took > 0)
+        });
+        if let Err(e) = r {
+            eprintln!("jesse-bridge: devjob cloud: {e}");
+        }
+    }
+
+    /// One paid hour of `run`'s extension, when one is left ([`Ledger::draw_prepaid`]).
+    fn draw_prepaid(&self, run: &str) -> Result<bool, String> {
+        with_ledger(&self.ledger, &self.settings, |l| {
+            let ok = l.draw_prepaid(run);
+            (ok, ok)
+        })
+    }
+
+    /// Put back one paid hour `run`'s extension took but did not use (the extend failed).
+    fn restore_prepaid(&self, run: &str) {
+        let r = with_ledger(&self.ledger, &self.settings, |l| {
+            *l.prepaid.entry(run.to_string()).or_default() += 1;
+            ((), true)
+        });
+        if let Err(e) = r {
+            eprintln!("jesse-bridge: devjob cloud: {e}");
+        }
+    }
+
+    /// Forget the paid hours of workers that are gone ([`Ledger::release_prepaid`]).
+    fn release_prepaid(&self, live: &HashSet<String>) {
+        let r = with_ledger(&self.ledger, &self.settings, |l| {
+            ((), l.release_prepaid(live))
+        });
+        if let Err(e) = r {
+            eprintln!("jesse-bridge: devjob cloud: {e}");
+        }
+    }
 }
 
 fn refund_in(m: &Mutex<()>, settings: &CloudSettings, cost: f64) {
@@ -2094,6 +2348,7 @@ impl DevJobs {
             merge_deny: rt.settings.merge_deny_env(),
             resources: rt.settings.job_resources(),
             services: rt.settings.services,
+            agent_idle_minutes: rt.settings.agent_idle_minutes,
             chain: run.chain.clone(),
             review: run.review,
         };
@@ -2335,18 +2590,15 @@ impl DevJobs {
             .list(&ListParams::default())
             .await
             .map_err(|e| format!("could not list the dev job pods: {e}"))?;
-        let live = |p: &&Pod| {
-            !matches!(
-                p.status.as_ref().and_then(|s| s.phase.as_deref()),
-                Some("Succeeded") | Some("Failed")
-            )
-        };
-        let busy: HashSet<String> = pods
+        let live = |p: &&Pod| pod_live(p);
+        let jobs = self.views().await?;
+        let busy = busy_workers(&pods.items, &jobs);
+        let node_names: HashSet<String> = list
             .items
             .iter()
-            .filter(live)
-            .filter_map(|p| p.spec.as_ref().and_then(|s| s.node_name.clone()))
+            .filter_map(|n| n.metadata.name.clone())
             .collect();
+        self.end_lost(rt, &jobs, &pods.items, &node_names).await;
         // Released Jobs whose pod is not on a node yet: each will take an idle worker.
         let placed_jobs: HashSet<String> = pods
             .items
@@ -2360,11 +2612,12 @@ impl DevJobs {
                     .and_then(|l| l.get(super::POD_JOB_LABEL).cloned())
             })
             .collect();
-        let unplaced = self
-            .views()
-            .await?
-            .into_iter()
-            .filter(|(_, v)| v.is_active() && !placed_jobs.contains(&v.name))
+        // A pinned Job already holds its own worker (busy above), so it takes no other.
+        let unplaced = jobs
+            .iter()
+            .filter(|(j, v)| {
+                v.is_active() && !placed_jobs.contains(&v.name) && pinned_worker(j).is_none()
+            })
             .count();
         // Expiries matter for a busy worker (to extend it) and an age for an idle ready one (to
         // place a Job onto it), so kc-burst (a provider API call) is asked only while there is a
@@ -2429,6 +2682,50 @@ impl DevJobs {
         Ok((workers, unplaced))
     }
 
+    /// End every released Job whose pinned worker has been gone [`LOST_WORKER_GRACE`]
+    /// ([`lost_worker_jobs`]): marked [`ANN_LOST_WORKER`] and stopped through its deadline, as a
+    /// cancel is, so it is reported failed now, with the reason, not hours later with none.
+    async fn end_lost(
+        &self,
+        rt: &CloudRuntime,
+        jobs: &[(Job, JobView)],
+        pods: &[Pod],
+        nodes: &HashSet<String>,
+    ) {
+        let lost = lost_worker_jobs(jobs, pods, nodes);
+        let now = tokio::time::Instant::now();
+        let due: Vec<(String, String)> = {
+            let mut since = lock(&rt.lost_since);
+            since.retain(|k, _| lost.iter().any(|(n, _)| n == k));
+            lost.into_iter()
+                .filter(|(n, _)| {
+                    now.saturating_duration_since(*since.entry(n.clone()).or_insert(now))
+                        >= LOST_WORKER_GRACE
+                })
+                .collect()
+        };
+        for (name, worker) in due {
+            let patch = json!({
+                "metadata": { "annotations": { ANN_LOST_WORKER: worker } },
+                "spec": { "activeDeadlineSeconds": 1 },
+            });
+            match self
+                .jobs()
+                .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+            {
+                Ok(_) => {
+                    lock(&rt.lost_since).remove(&name);
+                    eprintln!(
+                        "jesse-bridge: devjob LOST {name}: its worker {worker} is gone; ended"
+                    );
+                    self.wake.notify_one();
+                }
+                Err(e) => eprintln!("jesse-bridge: devjob {name}: could not end it: {e}"),
+            }
+        }
+    }
+
     /// One cloud pass, after the reports: take what the Studio's queue offers, plan the workers,
     /// and release queued Jobs onto idle ones.
     pub(super) async fn cloud_pass(&self, rt: &CloudRuntime) {
@@ -2472,6 +2769,7 @@ impl DevJobs {
             unplaced,
             rt.settings.effective_worker_life_minutes(),
         );
+        let workers = with_resumed_not_idle(workers, &placement.resume);
         let plan = plan_pass(
             &workers,
             &placement.spent,
@@ -2481,15 +2779,58 @@ impl DevJobs {
             Duration::from_secs(rt.settings.idle_minutes * 60),
         );
         self.carry_out(rt, &plan).await;
+        // Only a worker kc-burst lists can be extended; one that is not listed, but has paid
+        // hours, is gone. Nothing is forgotten while kc-burst could not be asked.
+        if !workers.is_empty() && workers.iter().all(|w| w.expires_in.is_some()) {
+            rt.release_prepaid(&workers.iter().map(|w| w.run.clone()).collect());
+        }
         for (name, worker) in placement.resume {
+            // The worker's extensions to this Job's deadline are paid now, so the daily cap can
+            // hold a Job back but never reap its worker under it mid run (B292, B349, B350).
+            let deadline = views
+                .iter()
+                .find(|v| v.name == name)
+                .and_then(|v| v.active_deadline_secs)
+                .unwrap_or(0)
+                .max(0) as u64;
+            let paid = workers.iter().find(|w| w.name == worker).map(|w| {
+                (
+                    w.run.clone(),
+                    extension_hours(w.expires_in, Duration::from_secs(deadline)),
+                )
+            });
+            if let Some((run, hours)) = &paid {
+                match rt.prepay(run, *hours) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        *lock(&rt.blocked) = Some(format!(
+                            "the daily cost cap ({:.2} EUR, [devjob.cloud] daily_cost_cap_eur) cannot pay a worker to the next run's deadline today ({hours} h of extension)",
+                            rt.settings.daily_cost_cap_eur
+                        ));
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("jesse-bridge: devjob cloud: {e}");
+                        continue;
+                    }
+                }
+            }
             let patch = pin_to_worker(&worker);
             match self
                 .jobs()
                 .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
                 .await
             {
-                Ok(_) => eprintln!("jesse-bridge: devjob RESUME {name} (cloud, on {worker})"),
-                Err(e) => eprintln!("jesse-bridge: devjob {name}: could not resume: {e}"),
+                Ok(_) => eprintln!(
+                    "jesse-bridge: devjob RESUME {name} (cloud, on {worker}, {} h of extension paid)",
+                    paid.as_ref().map(|(_, h)| *h).unwrap_or(0)
+                ),
+                Err(e) => {
+                    eprintln!("jesse-bridge: devjob {name}: could not resume: {e}");
+                    if let Some((run, hours)) = &paid {
+                        rt.unprepay(run, *hours);
+                    }
+                }
             }
         }
     }
@@ -2562,6 +2903,23 @@ impl DevJobs {
             });
         }
         for run in &plan.extend {
+            // Paid when its Job was resumed: no cap applies.
+            match rt.draw_prepaid(run) {
+                Ok(true) => {
+                    match rt.burst.extend(run, EXTEND_BY).await {
+                        Ok(()) => eprintln!(
+                            "jesse-bridge: devjob cloud: worker run {run} extended (paid at resume)"
+                        ),
+                        Err(e) => {
+                            eprintln!("jesse-bridge: devjob cloud: {e}");
+                            rt.restore_prepaid(run);
+                        }
+                    }
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => eprintln!("jesse-bridge: devjob cloud: {e}"),
+            }
             match rt.commit(rt.settings.extend_cost()) {
                 Ok(true) => match rt.burst.extend(run, EXTEND_BY).await {
                     Ok(()) => eprintln!("jesse-bridge: devjob cloud: worker run {run} extended"),

@@ -98,7 +98,10 @@ Each cloud pass ([`plan_burst`]):
 - **Start** `min(active + queued, max_concurrent) - (workers + starts in flight)` workers, one
   `up` each, never two in flight for one slot.
 - **Stop** a worker (`kc-burst down --run <run>`) that has had no dev job pod for
-  `idle_minutes` (default 10) while there are more workers than wanted.
+  `idle_minutes` (default 10) while there are more workers than wanted. A worker a released,
+  unfinished Job is pinned to counts as busy whether or not its pod is bound yet (0.234.0,
+  [`busy_workers`]): a pod can wait minutes on the quota or the scheduler after a resume, and
+  the worker, idle since it joined, used to be stopped under it.
 - **Extend** (`kc-burst extend --run <run> --ttl 60m`) a busy worker within 30 minutes of its
   expiry, so a running Job is not reaped. The burst system's own cap still holds — kc-burst's
   `max_ttl` and the reaper's `--max-age`, 8 hours as of 2026-11-26, 12 hours once a companion
@@ -140,9 +143,59 @@ request is reduced, either host's reply names the requested and the granted valu
 (`hourly_cost_eur` x TTL) and each `extend` one more hour against today's total in a ledger file
 (`ledger`, default `~/.jesse-bridge/devjob-cloud-ledger.json`), before the command runs. A start
 or extension that would pass the cap is not made: queued runs wait (`waiting_reason: daily cost
-cap`) until the next day, and a running Job whose worker cannot be extended is reaped at its TTL
-and reported failed. The ledger counts the worst case, so the real spend (`kc-burst status`) is
-at most the cap.
+cap`) until the next day. Since 0.234.0 a Job's extensions are paid when it is resumed: the
+hours its worker needs past its current expiry to outlive the Job's deadline
+([`extension_hours`]) are committed then, kept per kc-burst run in the ledger's `prepaid`, and
+each `extend` of that worker draws one of them with no cap check. So the cap can hold a Job in
+the queue (`waiting_reason` says the cap cannot pay a worker to its deadline) but never reap a
+running Job's worker. Paid hours a worker did not use are forgotten when it is gone, not
+refunded. The ledger counts the worst case, so the real spend (`kc-burst status`) is at most the
+cap.
+
+## A run that stops making progress (0.234.0)
+
+Until 0.234.0 a cloud run could sit for hours and then fail `DeadlineExceeded` with "the Job has
+no pod left to read a log from" and nothing else. B347, B348, B326's continuation, B292, B349 and
+B350 (2026-11-28 to 30) all did, and none of them was a hung agent: each lost its worker. The
+first three were resumed onto a fresh worker whose pod was not bound yet, and the next pass
+stopped that worker as idle; the other three ran for their worker's 240 minute TTL, every hourly
+extension was refused by the daily cost cap, and kc-burst reaped the worker mid run. Either way
+the replacement pod was pinned to a node that no longer existed and waited, Pending, for the
+Job's 705 minute deadline. Four rules now hold:
+
+- **A pinned worker is busy** (see "Burst workers"), and **a resumed Job's extensions are paid
+  up front** (see "Daily cost cap").
+- **A Job whose worker is gone ends now.** A released Job pinned to a worker that is no longer a
+  node, with no pod running, for 3 minutes ([`LOST_WORKER_GRACE`], [`lost_worker_jobs`]), is
+  marked `jesse.dev/lost-worker: <node>` and stopped through its deadline, as a cancel is. Its
+  report's failure begins `its worker <node> is gone (stopped or reaped by kc-burst)`. It is not
+  continued or retried.
+- **The whole log is kept.** Every watcher pass, the bridge reads each running cloud pod's whole
+  agent log and, when it has grown, writes it to the run record's directory as
+  `<root>/runs/<run_id>/agent-<pod>.log`, with anything shaped like a credential masked
+  ([`mask_credentials`]). If the log the API serves ever comes back shorter than the copy (the
+  kubelet rotated it at 10 MiB, or a restarted bridge reads less than the file on disk holds),
+  the copy is set aside as `agent-<pod>.log.<n>` first, so nothing already kept is overwritten.
+  The finished pod's log is read once more when the Job is reported, so the copy holds its last
+  lines too. When the pod is gone by then, the report shows the last 200 lines of that file: the
+  entrypoint's own report when the copy caught it (a SIGTERM's), else a failure that names the
+  path. The tail a report shows is masked the same way. This, not a longer
+  `ttlSecondsAfterFinished`, is what keeps the log: Kubernetes deletes a Job's pods the moment
+  its `activeDeadlineSeconds` passes, and a pod lost with its worker is gone whatever the Job's
+  retention, so only a copy taken while the pod ran survives both. A restart keeps it too, which
+  the in-memory tail did not.
+- **An idle run ends.** `[devjob.cloud] agent_idle_minutes` (default 45; 0 turns it off) reaches
+  the entrypoint as `IDLE_WATCHDOG_SECONDS`. Beside every agent turn and every test command the
+  entrypoint samples once a minute: the run is active while the turn's or the test's output
+  grows (for an agent turn, its session transcripts too), while a new checkpoint is pushed, or while its whole process tree uses at least 10% of
+  one CPU (`IDLE_CPU_PERCENT`, from `/proc`), so a long `cargo build` or test that prints
+  nothing but works is never ended. When none of the three has happened for the whole window it
+  writes the reason, the process tree and every process in the pod (command names only, never
+  arguments, which hold the prompt) to the log and to the report's final message,
+  stops that tree, takes the final checkpoint, and ends the run as `failed`, the failure
+  beginning `idle 45 min:`; the report's log section is the last 200 lines of the pod's log, as
+  always. This half is in `images/dev-agent/run.sh` in `jeremyandrews/k3s`; an image without it
+  ignores the variable.
 
 ## Postgres and Redis beside the agent
 
@@ -448,7 +501,8 @@ run exactly as if it had never retried (see "Continuing a capped run"): it may c
 | Quota (2 pods) | Cannot bite: a Job is resumed only onto an idle ready worker, at most `max_concurrent` |
 | Secret missing | The pod stops at `CreateContainerConfigError` (`secret "jesse-dev-agent-keys" not found`), which `devjob_status` shows as its waiting reason; the Job fails at its deadline and is reported, or is cancelled sooner |
 | kubeconfig missing or unreadable | The bridge refuses to boot with `[devjob.cloud] enabled` |
-| Worker reaped mid run | The pod leaves no exit code, so it retries once (see "A killed pod retries once"); if the retry also dies the Job fails and the report names both pods' own ends, with the log tail the bridge kept |
+| Worker reaped mid run | The pod leaves no exit code, so it retries once (see "A killed pod retries once"); the retry is pinned to the same worker, so with that worker gone the Job is ended within minutes, `its worker <node> is gone`, with the end of the full log the bridge kept (see "A run that stops making progress") |
+| Agent or test idle (no output, no checkpoint, idle CPU) for `agent_idle_minutes` | The entrypoint ends the run as `failed`, `idle 45 min: …`, with the process tree in the report |
 | Out of memory | The pod is `OOMKilled`; it retries once; a Job still `OOMKilled` after its retry has a failure line saying `killed at the N Gi memory limit (OOMKilled)` before the Job's `BackoffLimitExceeded` |
 | Rebase conflict, red CI, CI timeout | Pull request left open, not merged; the report's `merge:` line says why |
 
@@ -465,6 +519,7 @@ image = "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:<amd64 digest>"
 # burst_size = "g-4vcpu-16gb"
 # burst_ttl_minutes = 240
 # idle_minutes = 10
+# agent_idle_minutes = 45    # the entrypoint's idle watchdog; 0 turns it off
 # daily_cost_cap_eur = 5.0
 # hourly_cost_eur = 0.0767
 # job_memory_gi = 14          # the pod's memory limit; size it to burst_size

@@ -3837,6 +3837,15 @@ impl HostRuns {
         scan_runs(&self.settings.runs_dir()).0
     }
 
+    /// The directory of the run record that owns cloud Job `job` ([`RunRecord::owns_job`]), where
+    /// the cloud watcher keeps that Job's full log.
+    pub fn cloud_job_dir(&self, job: &str) -> Option<PathBuf> {
+        self.runs()
+            .into_iter()
+            .find(|(_, r)| r.owns_job(job))
+            .map(|(dir, _)| dir)
+    }
+
     /// One run's record.
     pub fn get(&self, run_id: &str) -> Option<RunRecord> {
         if !valid_run_id(run_id) {

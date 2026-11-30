@@ -660,6 +660,7 @@ fn the_cloud_job_carries_the_merge_guard_and_the_pool_and_nothing_of_the_home_cl
         merge_deny: CloudSettings::default().merge_deny_env(),
         resources: CloudSettings::default().job_resources(),
         services: CloudSettings::default().services,
+        agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
         chain: None,
         review: None,
     };
@@ -1226,6 +1227,7 @@ fn the_cloud_job_takes_its_resources_from_config_and_never_literals() {
             cpu_request: 7,
         },
         services: false,
+        agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
         chain: None,
         review: None,
     };
@@ -1445,6 +1447,7 @@ fn trovato_job(services: bool) -> Value {
         merge_deny: CloudSettings::default().merge_deny_env(),
         resources: live_resources(),
         services,
+        agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
         chain: None,
         review: None,
     };
@@ -1617,7 +1620,8 @@ fn a_cloud_pod_runs_postgres_and_redis_as_native_sidecars_before_the_agent() {
 fn with_services_off_the_cloud_job_is_byte_for_byte_the_single_container_pod() {
     // Rendered by bridge 0.222.0's build_cloud_job for the same spec and extras, updated for
     // DJ28's and DJ29's JOB_DEADLINE_SECONDS, CONTINUATION and terminationGracePeriodSeconds,
-    // and DJ33's mailbox (the optional `steer` ConfigMap mount and JESSE_RUN_MAILBOX).
+    // DJ33's mailbox (the optional `steer` ConfigMap mount and JESSE_RUN_MAILBOX), and DJ40's
+    // IDLE_WATCHDOG_SECONDS.
     let today = include_str!("../../../golden/cloud-job-single-container.json");
     let now = serde_json::to_string_pretty(&trovato_job(false)).unwrap() + "\n";
     assert_eq!(now, today);
@@ -1643,6 +1647,7 @@ fn chain_spec(timeout_minutes: u64) -> (DevJobSpec, CloudJobExtras) {
         merge_deny: String::new(),
         resources: CloudSettings::default().job_resources(),
         services: false,
+        agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
         chain: None,
         review: None,
     };
@@ -2305,6 +2310,7 @@ fn job_deadline_seconds_always_equals_active_deadline_seconds() {
             merge_deny: CloudSettings::default().merge_deny_env(),
             resources: CloudSettings::default().job_resources(),
             services: CloudSettings::default().services,
+            agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
             chain: None,
             review: None,
         };
@@ -2481,6 +2487,7 @@ fn a_continuation_mounts_the_mailbox_of_the_chains_run() {
         merge_deny: CloudSettings::default().merge_deny_env(),
         resources: live_resources(),
         services: false,
+        agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
         chain: Some(ChainExtras {
             root: "DJ25".into(),
             link: 1,
@@ -2652,6 +2659,8 @@ fn steer_rig(answer: fn(&str, &str) -> (u16, String)) -> (DevJobs, Seen, PathBuf
         client,
         sink: std::sync::OnceLock::new(),
         tails: Mutex::new(HashMap::new()),
+        full_logs: Mutex::new(HashMap::new()),
+        unowned_logs: Mutex::new(std::collections::HashSet::new()),
         wake: Arc::new(tokio::sync::Notify::new()),
         gate: tokio::sync::Mutex::new(()),
         studio: std::sync::OnceLock::new(),
@@ -2774,4 +2783,369 @@ fn the_delivery_read_starts_before_the_oldest_waiting_message() {
     assert_eq!(lp.tail_lines, None);
     assert_eq!(lp.limit_bytes, Some(STEER_LOG_BYTES));
     assert!(steer_log_params(&RunRecord::default(), now).is_none());
+}
+
+// ---- DJ40: a worker a Job is pinned to is never idle -----------------------------------
+
+/// A cloud Job as the bridge leaves it after [`pin_to_worker`]: released (or still queued) and
+/// pinned to `worker`, unfinished unless `finished` says so.
+fn pinned_job(name: &str, worker: Option<&str>, suspended: bool, finished: bool) -> (Job, JobView) {
+    let mut j = json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": { "name": name, "labels": { "jesse.dev/devjob": "true" } },
+        "spec": {
+            "suspend": suspended,
+            "template": { "spec": { "containers": [{ "name": "agent", "image": "x" }] } }
+        },
+    });
+    if let Some(w) = worker {
+        let pin = pin_to_worker(w);
+        j["spec"]["template"]["spec"]["affinity"] =
+            pin["spec"]["template"]["spec"]["affinity"].clone();
+    }
+    if finished {
+        j["status"] = json!({ "conditions": [{ "type": "Failed", "status": "True", "reason": "DeadlineExceeded" }] });
+    }
+    let job: Job = serde_json::from_value(j).unwrap();
+    let v = JobView::of(&job);
+    (job, v)
+}
+
+fn pod_on(node: Option<&str>, phase: &str) -> Pod {
+    let mut p = json!({
+        "metadata": { "name": "p" },
+        "spec": { "containers": [{ "name": "agent", "image": "x" }] },
+        "status": { "phase": phase },
+    });
+    if let Some(n) = node {
+        p["spec"]["nodeName"] = json!(n);
+    }
+    serde_json::from_value(p).unwrap()
+}
+
+/// B347, B348 and B326's continuation: resumed onto a fresh worker, whose pod was not bound yet
+/// (the quota refused it, or the scheduler had not run), so the next pass saw the worker with no
+/// pod, long idle since it joined, and stopped it; the pod pinned to it then waited for a node
+/// that no longer existed until the Job's deadline.
+#[test]
+fn a_worker_a_released_job_is_pinned_to_is_busy_before_its_pod_is_bound() {
+    let jobs = vec![pinned_job("agent-b347", Some("kcb-hegobx-1"), false, false)];
+    let pods = vec![pod_on(None, "Pending")];
+    let busy = busy_workers(&pods, &jobs);
+    assert!(busy.contains("kcb-hegobx-1"), "{busy:?}");
+    // So the pass never stops it as idle, however long it has been up.
+    let w = PoolWorker {
+        busy: busy.contains("kcb-hegobx-1"),
+        ..worker("hegobx", false, 120, Some(200))
+    };
+    let plan = plan_pass(
+        std::slice::from_ref(&w),
+        &[],
+        0,
+        0,
+        2,
+        Duration::from_secs(600),
+    );
+    assert!(plan.down.is_empty(), "{plan:?}");
+}
+
+#[test]
+fn a_finished_or_queued_job_does_not_hold_its_worker() {
+    let jobs = vec![
+        pinned_job("done", Some("kcb-a-1"), false, true),
+        pinned_job("queued", Some("kcb-b-1"), true, false),
+        pinned_job("unpinned", None, false, false),
+    ];
+    let busy = busy_workers(&[], &jobs);
+    assert!(busy.is_empty(), "{busy:?}");
+    // A live pod bound to a node still makes it busy, as before.
+    let busy = busy_workers(&[pod_on(Some("kcb-c-1"), "Running")], &[]);
+    assert!(busy.contains("kcb-c-1"));
+    let busy = busy_workers(&[pod_on(Some("kcb-c-1"), "Failed")], &[]);
+    assert!(busy.is_empty());
+}
+
+// ---- DJ40: a resumed Job's worker is paid to its deadline up front --------------------------
+
+/// B292, B349 and B350: each was resumed onto a worker that lived 240 minutes, to be extended an
+/// hour at a time; the day's cap was reached by then, every extension was refused ("not
+/// extended: the daily cost cap is reached", about a hundred times each), and kc-burst reaped the
+/// worker mid run. The Job's own pod went with it, and its replacement waited, pinned to a node
+/// that was gone, until the deadline. The extensions a Job will need are paid when it is resumed,
+/// so the cap can refuse a resume but never a running Job's extension.
+#[test]
+fn a_resumed_jobs_extensions_are_paid_up_front_so_the_cap_never_refuses_them() {
+    // A 705 minute deadline on a worker expiring in 225 minutes: 8 extensions of an hour.
+    assert_eq!(
+        extension_hours(
+            Some(Duration::from_secs(225 * 60)),
+            Duration::from_secs(705 * 60)
+        ),
+        8
+    );
+    assert_eq!(
+        extension_hours(Some(Duration::from_secs(720 * 60)), Duration::from_secs(60)),
+        0
+    );
+    assert_eq!(extension_hours(None, Duration::from_secs(61 * 60)), 2);
+
+    let mut l = Ledger::default();
+    assert!(l.prepay("2026-11-29", "xhhpkd", 8, 0.23, 45.0));
+    assert!((l.committed_eur - 8.0 * 0.23).abs() < 1e-9);
+    // The rest of the day's cap goes to other workers.
+    assert!(l.try_commit("2026-11-29", 45.0 - 8.0 * 0.23, 45.0));
+    assert!(
+        !l.try_commit("2026-11-29", 0.23, 45.0),
+        "the cap is reached"
+    );
+    // Every one of the run's extensions is still had, past the cap and past midnight.
+    for _ in 0..4 {
+        assert!(l.draw_prepaid("xhhpkd"));
+    }
+    assert!(l.try_commit("2026-11-30", 0.0, 45.0));
+    for _ in 0..4 {
+        assert!(l.draw_prepaid("xhhpkd"));
+    }
+    assert!(!l.draw_prepaid("xhhpkd"), "only what was paid");
+    assert!(!l.draw_prepaid("other"));
+    // A resume the cap cannot pay for is refused, and pays nothing.
+    let mut full = Ledger::default();
+    assert!(full.try_commit("2026-11-29", 44.0, 45.0));
+    assert!(!full.prepay("2026-11-29", "qcsrvz", 8, 0.23, 45.0));
+    assert!((full.committed_eur - 44.0).abs() < 1e-9);
+    assert!(!full.draw_prepaid("qcsrvz"));
+}
+
+// ---- DJ40: a Job whose worker is gone ends now, with the reason ------------------------------
+
+fn pod_of_job(job: &str, node: Option<&str>, phase: &str) -> Pod {
+    let mut p = pod_on(node, phase);
+    p.metadata.labels = Some(
+        [("batch.kubernetes.io/job-name".to_string(), job.to_string())]
+            .into_iter()
+            .collect(),
+    );
+    p
+}
+
+#[test]
+fn a_released_job_pinned_to_a_worker_that_is_gone_is_lost() {
+    let jobs = vec![
+        // B343's continuation today: its worker stopped, its new pod Pending on no node.
+        pinned_job("lost", Some("kcb-xbfnmc-1"), false, false),
+        pinned_job("alive", Some("kcb-udyelf-1"), false, false),
+        pinned_job("queued", Some("kcb-gone-1"), true, false),
+        pinned_job("done", Some("kcb-gone-1"), false, true),
+    ];
+    let pods = vec![pod_of_job("lost", None, "Pending")];
+    let nodes: HashSet<String> = ["kcb-udyelf-1".to_string()].into_iter().collect();
+    assert_eq!(
+        lost_worker_jobs(&jobs, &pods, &nodes),
+        [("lost".to_string(), "kcb-xbfnmc-1".to_string())]
+    );
+    // A pod still running there (the node object lags its droplet) is not lost yet.
+    let running = vec![pod_of_job("lost", Some("kcb-xbfnmc-1"), "Running")];
+    assert!(lost_worker_jobs(&jobs, &running, &nodes).is_empty());
+    // Once marked, it is not ended twice.
+    let mut marked = pinned_job("lost", Some("kcb-xbfnmc-1"), false, false);
+    marked.0.metadata.annotations = Some(
+        [(ANN_LOST_WORKER.to_string(), "kcb-xbfnmc-1".to_string())]
+            .into_iter()
+            .collect(),
+    );
+    assert!(lost_worker_jobs(&[marked], &pods, &nodes).is_empty());
+    assert!(lost_worker_failure("kcb-xbfnmc-1").starts_with("its worker kcb-xbfnmc-1 is gone"));
+}
+
+// ---- DJ40: the idle watchdog's setting reaches the entrypoint --------------------------------
+
+#[test]
+fn the_idle_watchdog_is_45_minutes_unless_configured_and_reaches_the_pod() {
+    assert_eq!(CloudSettings::default().agent_idle_minutes, 45);
+    let t: CloudToml = toml::from_str("agent_idle_minutes = 0").unwrap();
+    assert_eq!(
+        CloudSettings::from_toml(Some(t), "/h").agent_idle_minutes,
+        0
+    );
+    let v = trovato_job(true);
+    let agent = v["spec"]["template"]["spec"]["containers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "agent")
+        .unwrap()
+        .clone();
+    assert_eq!(env_of(&agent)["IDLE_WATCHDOG_SECONDS"], "2700");
+}
+
+// ---- DJ40: the wiring of the paid extensions and the kept log --------------------------------
+
+#[derive(Default)]
+struct Extends(Mutex<Vec<String>>);
+
+impl Burst for Extends {
+    fn up(&self, _: &str, _: u64) -> BurstFuture<'_, String> {
+        Box::pin(async { Err("no".into()) })
+    }
+    fn down(&self, _: &str) -> BurstFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn extend(&self, run: &str, _: Duration) -> BurstFuture<'_, ()> {
+        self.0.lock().unwrap().push(run.to_string());
+        Box::pin(async { Ok(()) })
+    }
+    fn status(&self) -> BurstFuture<'_, Vec<BurstWorker>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+#[tokio::test]
+async fn a_paid_worker_is_extended_at_the_cap_and_an_unpaid_one_is_not() {
+    let (jobs, _, base) = steer_rig(|_, _| status(500));
+    let ledger = base.join("ledger.json");
+    let settings = CloudSettings {
+        ledger: ledger.clone(),
+        daily_cost_cap_eur: 1.0,
+        hourly_cost_eur: 0.25,
+        ..CloudSettings::default()
+    };
+    let burst = Arc::new(Extends::default());
+    let rt = CloudRuntime::new(settings, burst.clone());
+    // The resume pays two hours for `paid`; the rest of the day goes elsewhere.
+    assert!(rt.prepay("paid", 2).unwrap());
+    assert!(rt.commit(0.5).unwrap());
+    assert!(!rt.commit(0.25).unwrap(), "the cap is reached");
+    let plan = BurstPlan {
+        extend: vec!["paid".into(), "unpaid".into()],
+        ..BurstPlan::default()
+    };
+    jobs.carry_out(&rt, &plan).await;
+    jobs.carry_out(&rt, &plan).await;
+    jobs.carry_out(&rt, &plan).await;
+    assert_eq!(*burst.0.lock().unwrap(), ["paid", "paid"]);
+    assert!(Ledger::load(&ledger).prepaid.is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn a_running_pods_whole_log_is_kept_in_its_run_record_and_never_overwritten_with_less() {
+    let (jobs, _, base) = steer_rig(|_, _| status(500));
+    let dir = base.join("root/runs/DJ33");
+    let mut log = String::new();
+    for i in 0..300 {
+        log.push_str(&format!("line {i}\n"));
+    }
+    jobs.keep_full_log("job-a", "job-a-x1y2z", &log).await;
+    let path = dir.join("agent-job-a-x1y2z.log");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), log);
+    // Rotated by the kubelet: the API now serves less. The longer copy is set aside.
+    jobs.keep_full_log("job-a", "job-a-x1y2z", "line 300\n")
+        .await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "line 300\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("agent-job-a-x1y2z.log.1")).unwrap(),
+        log
+    );
+    // Read back for a report, from what this bridge wrote and, after a restart, from the
+    // record directory.
+    let kept = jobs.kept_full_log("job-a", &[]).await.expect("kept");
+    assert_eq!(kept, (path.clone(), "line 300\n".to_string()));
+    jobs.full_logs.lock().unwrap().clear();
+    assert_eq!(jobs.kept_full_log("job-a", &[]).await, Some(kept));
+    // A Job no run record owns keeps nothing, and the records are searched for it once.
+    jobs.keep_full_log("job-b", "job-b-aaaaa", "x\n").await;
+    assert!(!dir.join("agent-job-b-aaaaa.log").exists());
+    assert!(jobs.unowned_logs.lock().unwrap().contains("job-b-aaaaa"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn a_kept_log_is_set_aside_not_overwritten_when_a_restarted_bridge_reads_less() {
+    // Kept before the restart; the kubelet has since rotated the log, so the API serves less,
+    // and this bridge remembers nothing about the copy.
+    let (jobs, _, base) = steer_rig(|_, _| status(500));
+    let dir = base.join("root/runs/DJ33");
+    let path = dir.join("agent-job-a-x1y2z.log");
+    crate::write_atomic(&path, b"line 1\nline 2\nline 3\n").unwrap();
+    jobs.keep_full_log("job-a", "job-a-x1y2z", "line 9\n").await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "line 9\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("agent-job-a-x1y2z.log.1")).unwrap(),
+        "line 1\nline 2\nline 3\n"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_worker_a_job_is_resumed_onto_is_not_stopped_in_the_same_pass() {
+    // Two long idle workers, one run: the plan wants one gone, and the longest idle is the one
+    // the run was just placed on.
+    let a = worker("aaaaaa", false, 30, Some(200));
+    let b = worker("bbbbbb", false, 20, Some(200));
+    let resume = vec![("job".to_string(), a.name.clone())];
+    assert_eq!(
+        plan_pass(
+            &[a.clone(), b.clone()],
+            &[],
+            0,
+            1,
+            2,
+            Duration::from_secs(600)
+        )
+        .down,
+        ["aaaaaa"],
+        "without it, the resumed worker goes"
+    );
+    let workers = with_resumed_not_idle(vec![a, b], &resume);
+    assert_eq!(
+        plan_pass(&workers, &[], 0, 1, 2, Duration::from_secs(600)).down,
+        ["bbbbbb"]
+    );
+}
+
+/// A worker near its expiry that a Job is resumed onto is not extended in that pass, against
+/// the cap: the resume pays its extensions, counted from the expiry it has now, and the next
+/// pass draws them. One charge per hour needed, and the resume is not refused by its own
+/// worker's extension.
+#[test]
+fn a_near_expiry_worker_a_job_is_resumed_onto_is_not_extended_against_the_cap_in_that_pass() {
+    let w = worker("cccccc", false, 30, Some(20));
+    let resume = vec![("job".to_string(), w.name.clone())];
+    let plan = plan_pass(
+        &with_resumed_not_idle(vec![w], &resume),
+        &[],
+        0,
+        1,
+        2,
+        Duration::from_secs(600),
+    );
+    assert!(plan.extend.is_empty() && plan.down.is_empty(), "{plan:?}");
+    // Exactly the cap the Job's own extensions need: the resume is paid, once.
+    let hours = extension_hours(
+        Some(Duration::from_secs(20 * 60)),
+        Duration::from_secs(80 * 60),
+    );
+    assert_eq!(hours, 1);
+    let mut l = Ledger::default();
+    assert!(l.prepay("2026-11-30", "cccccc", hours, 0.25, 0.25));
+    assert!((l.committed_eur - 0.25).abs() < 1e-9);
+}
+
+/// A worker reused by a second Job keeps the hours the first one paid and did not use: the
+/// second buys only what it needs beyond them, so it resumes at the cap.
+#[test]
+fn a_second_job_on_a_worker_uses_the_hours_the_first_left() {
+    let mut l = Ledger::default();
+    assert!(l.prepay("2026-11-30", "dddddd", 8, 0.25, 2.0));
+    assert!(l.draw_prepaid("dddddd"));
+    assert!(l.draw_prepaid("dddddd"));
+    // Six hours left; the second Job needs seven: one more hour, which the cap still has room
+    // for only because the six are not bought again.
+    assert!(l.prepay("2026-11-30", "dddddd", 7, 0.25, 2.25));
+    assert!((l.committed_eur - 2.25).abs() < 1e-9);
+    assert_eq!(l.prepaid["dddddd"], 7);
+    // Needing no more than it holds buys nothing.
+    assert!(l.prepay("2026-11-30", "dddddd", 3, 0.25, 2.25));
+    assert!((l.committed_eur - 2.25).abs() < 1e-9);
 }

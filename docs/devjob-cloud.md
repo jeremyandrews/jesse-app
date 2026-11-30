@@ -173,7 +173,9 @@ Job's 705 minute deadline. Four rules now hold:
 - **The whole log is kept.** Every watcher pass, the bridge reads each running cloud pod's whole
   agent log and, when it has grown, writes it to the run record's directory as
   `<root>/runs/<run_id>/agent-<pod>.log`, with anything shaped like a credential masked
-  ([`mask_credentials`]). When the pod is gone by the time the Job is reported, the report shows
+  ([`mask_credentials`]). If the log the API serves ever comes back shorter than the copy (the
+  kubelet rotated it at 10 MiB), the copy is set aside as `agent-<pod>.log.<n>` first, so nothing
+  already kept is overwritten. When the pod is gone by the time the Job is reported, the report shows
   the last 200 lines of that file and its failure names the path. This, not a longer
   `ttlSecondsAfterFinished`, is what keeps the log: Kubernetes deletes a Job's pods the moment
   its `activeDeadlineSeconds` passes, and a pod lost with its worker is gone whatever the Job's
@@ -182,10 +184,11 @@ Job's 705 minute deadline. Four rules now hold:
 - **An idle run ends.** `[devjob.cloud] agent_idle_minutes` (default 45; 0 turns it off) reaches
   the entrypoint as `IDLE_WATCHDOG_SECONDS`. Beside every agent turn and every test command the
   entrypoint samples once a minute: the run is active while the turn's or the test's output
-  grows, while a new checkpoint is pushed, or while its whole process tree uses at least 10% of
+  grows (for an agent turn, its session transcripts too), while a new checkpoint is pushed, or while its whole process tree uses at least 10% of
   one CPU (`IDLE_CPU_PERCENT`, from `/proc`), so a long `cargo build` or test that prints
   nothing but works is never ended. When none of the three has happened for the whole window it
-  writes the reason, the process tree and `ps -ef` to the log and to the report's final message,
+  writes the reason, the process tree and every process in the pod (command names only, never
+  arguments, which hold the prompt) to the log and to the report's final message,
   stops that tree, takes the final checkpoint, and ends the run as `failed`, the failure
   beginning `idle 45 min:`; the report's log section is the last 200 lines of the pod's log, as
   always. This half is in `images/dev-agent/run.sh` in `jeremyandrews/k3s`; an image without it

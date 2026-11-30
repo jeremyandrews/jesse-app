@@ -100,6 +100,10 @@
                 "value": "16200"
               },
               {
+                "name": "IDLE_WATCHDOG_SECONDS",
+                "value": "2700"
+              },
+              {
                 "name": "JOB_UID",
                 "valueFrom": {
                   "fieldRef": {

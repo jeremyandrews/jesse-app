@@ -1234,7 +1234,6 @@ pub fn parse_report(log: &str) -> Result<DevJobReport, String> {
     Ok(r)
 }
 
-/// The last `n` lines of `log`.
 /// A finished Job's report and the log tail it shows: from the pod's own log while the pod is
 /// there; else from the `full` log the bridge kept on disk while it ran, named in the failure
 /// (DJ40); else from the tail it `kept` in memory; else nothing, with why.
@@ -1265,20 +1264,34 @@ pub fn report_and_tail(
     }
 }
 
+/// Move a kept full log out of the way as `<path>.<n>`, the first `n` free.
+fn set_aside(path: &Path) -> std::io::Result<()> {
+    for n in 1.. {
+        let to = PathBuf::from(format!("{}.{n}", path.display()));
+        if !to.exists() {
+            return std::fs::rename(path, to);
+        }
+    }
+    Ok(())
+}
+
 /// Where a cloud pod's full log is kept in its run record's directory.
 pub fn full_log_path(dir: &Path, pod: &str) -> PathBuf {
     dir.join(format!("agent-{pod}.log"))
 }
 
-/// The most recently written `agent-*.log` in `dir`: the full log of a Job's newest pod.
-pub fn newest_full_log(dir: &Path) -> Option<(PathBuf, String)> {
+/// The most recently written full log of one of `job`'s pods in `dir` (`agent-<job>-*.log`): its
+/// newest pod's. Only that Job's: a continuation's record directory also holds the logs of the
+/// links before it.
+pub fn newest_full_log(dir: &Path, job: &str) -> Option<(PathBuf, String)> {
+    let prefix = format!("agent-{job}-");
     let newest = std::fs::read_dir(dir)
         .ok()?
         .filter_map(Result::ok)
         .filter(|e| {
             let n = e.file_name();
             let n = n.to_string_lossy();
-            n.starts_with("agent-") && n.ends_with(".log")
+            n.starts_with(&prefix) && n.ends_with(".log")
         })
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .max()?
@@ -1346,6 +1359,7 @@ pub fn mask_credentials(log: &str) -> String {
     out
 }
 
+/// The last `n` lines of `log`.
 pub fn tail_lines(log: &str, n: usize) -> Vec<String> {
     let lines: Vec<&str> = log.lines().collect();
     lines[lines.len().saturating_sub(n)..]
@@ -2981,6 +2995,9 @@ impl DevJobs {
             .unwrap_or_else(|e| e.into_inner())
             .get(pod)
             .cloned();
+        // Shorter than what was kept: the kubelet rotated the log. The copy is set aside, never
+        // overwritten with less.
+        let shrank = known.as_ref().is_some_and(|(_, len)| log.len() < *len);
         let dir = match known {
             Some((_, len)) if len == log.len() => return,
             Some((dir, _)) => dir,
@@ -3000,10 +3017,15 @@ impl DevJobs {
         let text = mask_credentials(log);
         let written = {
             let path = path.clone();
-            tokio::task::spawn_blocking(move || crate::write_atomic(&path, text.as_bytes()))
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))
-                .and_then(|r| r)
+            tokio::task::spawn_blocking(move || {
+                if shrank {
+                    set_aside(&path)?;
+                }
+                crate::write_atomic(&path, text.as_bytes())
+            })
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))
+            .and_then(|r| r)
         };
         match written {
             Ok(()) => {
@@ -3394,7 +3416,7 @@ impl DevJobs {
                         self.studio
                             .get()
                             .and_then(|s| s.cloud_job_dir(&v.name))
-                            .and_then(|dir| newest_full_log(&dir))
+                            .and_then(|dir| newest_full_log(&dir, &v.name))
                     }),
                     None => None,
                 };

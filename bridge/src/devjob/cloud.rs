@@ -2757,7 +2757,7 @@ impl DevJobs {
         self.carry_out(rt, &plan).await;
         // Only a worker kc-burst lists can be extended; one that is not listed, but has paid
         // hours, is gone. Nothing is forgotten while kc-burst could not be asked.
-        if workers.iter().all(|w| w.expires_in.is_some()) {
+        if !workers.is_empty() && workers.iter().all(|w| w.expires_in.is_some()) {
             rt.release_prepaid(&workers.iter().map(|w| w.run.clone()).collect());
         }
         for (name, worker) in placement.resume {

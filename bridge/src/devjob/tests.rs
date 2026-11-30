@@ -1341,7 +1341,10 @@ fn a_cloud_runs_log_survives_a_deadline_kill_from_the_copy_kept_on_disk() {
     log.push_str(&format!("GH_TOKEN={}{} Bearer abc.def\n", "ghp", "_abcdefghijklmnopqrstuvwxyz0123456789"));
     let path = full_log_path(&dir, "agent-b347-x-abcde");
     crate::write_atomic(&path, mask_credentials(&log).as_bytes()).unwrap();
-    let full = newest_full_log(&dir).expect("kept");
+    // An earlier link's log in the same record directory is not this Job's.
+    crate::write_atomic(&full_log_path(&dir, "agent-b347-w-zzzzz"), b"another Job").unwrap();
+    assert!(newest_full_log(&dir, "agent-b347-y").is_none());
+    let full = newest_full_log(&dir, "agent-b347-x").expect("kept");
     assert_eq!(full.0, path);
     assert!(
         !full.1.contains("_abcdefghijklmnop"),

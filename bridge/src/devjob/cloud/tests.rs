@@ -1620,7 +1620,8 @@ fn a_cloud_pod_runs_postgres_and_redis_as_native_sidecars_before_the_agent() {
 fn with_services_off_the_cloud_job_is_byte_for_byte_the_single_container_pod() {
     // Rendered by bridge 0.222.0's build_cloud_job for the same spec and extras, updated for
     // DJ28's and DJ29's JOB_DEADLINE_SECONDS, CONTINUATION and terminationGracePeriodSeconds,
-    // and DJ33's mailbox (the optional `steer` ConfigMap mount and JESSE_RUN_MAILBOX).
+    // DJ33's mailbox (the optional `steer` ConfigMap mount and JESSE_RUN_MAILBOX), and DJ40's
+    // IDLE_WATCHDOG_SECONDS.
     let today = include_str!("../../../golden/cloud-job-single-container.json");
     let now = serde_json::to_string_pretty(&trovato_job(false)).unwrap() + "\n";
     assert_eq!(now, today);
@@ -2975,4 +2976,78 @@ fn the_idle_watchdog_is_45_minutes_unless_configured_and_reaches_the_pod() {
         .unwrap()
         .clone();
     assert_eq!(env_of(&agent)["IDLE_WATCHDOG_SECONDS"], "2700");
+}
+
+// ---- DJ40: the wiring of the paid extensions and the kept log --------------------------------
+
+#[derive(Default)]
+struct Extends(Mutex<Vec<String>>);
+
+impl Burst for Extends {
+    fn up(&self, _: &str, _: u64) -> BurstFuture<'_, String> {
+        Box::pin(async { Err("no".into()) })
+    }
+    fn down(&self, _: &str) -> BurstFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn extend(&self, run: &str, _: Duration) -> BurstFuture<'_, ()> {
+        self.0.lock().unwrap().push(run.to_string());
+        Box::pin(async { Ok(()) })
+    }
+    fn status(&self) -> BurstFuture<'_, Vec<BurstWorker>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+#[tokio::test]
+async fn a_paid_worker_is_extended_at_the_cap_and_an_unpaid_one_is_not() {
+    let (jobs, _, base) = steer_rig(|_, _| status(500));
+    let ledger = base.join("ledger.json");
+    let settings = CloudSettings {
+        ledger: ledger.clone(),
+        daily_cost_cap_eur: 1.0,
+        hourly_cost_eur: 0.25,
+        ..CloudSettings::default()
+    };
+    let burst = Arc::new(Extends::default());
+    let rt = CloudRuntime::new(settings, burst.clone());
+    // The resume pays two hours for `paid`; the rest of the day goes elsewhere.
+    assert!(rt.prepay("paid", 2).unwrap());
+    assert!(rt.commit(0.5).unwrap());
+    assert!(!rt.commit(0.25).unwrap(), "the cap is reached");
+    let plan = BurstPlan {
+        extend: vec!["paid".into(), "unpaid".into()],
+        ..BurstPlan::default()
+    };
+    jobs.carry_out(&rt, &plan).await;
+    jobs.carry_out(&rt, &plan).await;
+    jobs.carry_out(&rt, &plan).await;
+    assert_eq!(*burst.0.lock().unwrap(), ["paid", "paid"]);
+    assert!(Ledger::load(&ledger).prepaid.is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn a_running_pods_whole_log_is_kept_in_its_run_record_and_never_overwritten_with_less() {
+    let (jobs, _, base) = steer_rig(|_, _| status(500));
+    let dir = base.join("root/runs/DJ33");
+    let mut log = String::new();
+    for i in 0..300 {
+        log.push_str(&format!("line {i}\n"));
+    }
+    jobs.keep_full_log("job-a", "job-a-x1y2z", &log).await;
+    let path = dir.join("agent-job-a-x1y2z.log");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), log);
+    // Rotated by the kubelet: the API now serves less. The longer copy is set aside.
+    jobs.keep_full_log("job-a", "job-a-x1y2z", "line 300\n")
+        .await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "line 300\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("agent-job-a-x1y2z.log.1")).unwrap(),
+        log
+    );
+    // A Job no run record owns keeps nothing.
+    jobs.keep_full_log("job-b", "job-b-aaaaa", "x\n").await;
+    assert!(!dir.join("agent-job-b-aaaaa.log").exists());
+    let _ = std::fs::remove_dir_all(&base);
 }

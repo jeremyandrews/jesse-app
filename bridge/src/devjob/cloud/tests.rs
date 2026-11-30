@@ -62,6 +62,7 @@ fn worker(name: &str, busy: bool, idle_min: u64, expires_min: Option<u64>) -> Po
         idle_for: Duration::from_secs(idle_min * 60),
         expires_in: expires_min.map(|m| Duration::from_secs(m * 60)),
         age: None,
+        job_left: None,
     }
 }
 
@@ -401,9 +402,8 @@ fn the_cloud_server_runs_with_kc1s_cluster_settings() {
     assert_eq!(s.max_concurrent, 2);
     assert_eq!(s.kubeconfig, c.kubeconfig);
     assert!(!s.cloud.enabled, "the cloud server has no cloud of its own");
-    // The costs the ledger commits: a 4 hour up, a 1 hour extension.
+    // What the ledger commits for an up: its 4 hour TTL.
     assert!((c.up_cost() - 0.0767 * 4.0).abs() < 1e-9);
-    assert!((c.extend_cost() - 0.0767).abs() < 1e-9);
 }
 
 #[test]
@@ -1019,11 +1019,16 @@ fn an_idle_worker_is_stopped_only_after_idle_minutes_and_only_when_nothing_wants
 
 #[test]
 fn a_busy_worker_near_its_expiry_is_extended_and_an_idle_one_is_not() {
+    // Each busy worker holds a Job with 300 minutes left.
+    let held = |w: PoolWorker| PoolWorker {
+        job_left: Some(Duration::from_secs(300 * 60)),
+        ..w
+    };
     let w = [
-        worker("aaaaaa", true, 0, Some(29)),
-        worker("bbbbbb", true, 0, Some(31)),
+        held(worker("aaaaaa", true, 0, Some(29))),
+        held(worker("bbbbbb", true, 0, Some(31))),
         worker("cccccc", false, 0, Some(5)),
-        worker("dddddd", true, 0, None),
+        held(worker("dddddd", true, 0, None)),
     ];
     assert_eq!(plan_burst(&w, 0, 3, 4, IDLE).extend, ["aaaaaa"]);
 }
@@ -1054,6 +1059,7 @@ async fn idle_time_runs_on_the_tokio_clock_and_resets_when_a_pod_lands() {
         idle_for: idle,
         expires_in: None,
         age: None,
+        job_left: None,
     }];
     assert_eq!(plan_burst(&w, 0, 0, 2, IDLE).down, ["aaaaaa"]);
     // A worker that is gone is forgotten.
@@ -2866,55 +2872,106 @@ fn a_finished_or_queued_job_does_not_hold_its_worker() {
     assert!(busy.is_empty());
 }
 
-// ---- DJ40: a resumed Job's worker is paid to its deadline up front --------------------------
+// ---- DJ41: the worker time a Job's extensions can add ----------------------------------------
 
-/// B292, B349 and B350: each was resumed onto a worker that lived 240 minutes, to be extended an
-/// hour at a time; the day's cap was reached by then, every extension was refused ("not
-/// extended: the daily cost cap is reached", about a hundred times each), and kc-burst reaped the
-/// worker mid run. The Job's own pod went with it, and its replacement waited, pinned to a node
-/// that was gone, until the deadline. The extensions a Job will need are paid when it is resumed,
-/// so the cap can refuse a resume but never a running Job's extension.
+/// A busy worker as `kc-burst` treats it, one watcher pass every 15 s: while its Job lasts (its
+/// deadline in `left_min`, then the pod's grace), [`plan_burst`] extends it once within
+/// [`EXTEND_WITHIN`] of its expiry, and `kc-burst extend` moves the expiry to now plus
+/// [`EXTEND_BY`]. Returns the worker time the extensions added ([`extension_added_secs`], what
+/// `carry_out` charges) and whether the worker expired under the Job.
+fn simulate_extensions(expires_min: u64, left_min: u64) -> (u64, bool) {
+    let end = left_min * 60 + CHECKPOINT_GRACE_SECS;
+    let mut expiry = expires_min * 60;
+    let mut added = 0;
+    let mut t = 0;
+    let reserved = extension_secs(
+        Some(Duration::from_secs(expiry)),
+        Duration::from_secs(left_min * 60),
+    );
+    while t < end {
+        // While the Job runs, what was charged and what is still reserved never pass what was
+        // reserved at the start: a run's reserve never grows. (In the pod's grace after the
+        // deadline a pass cannot tell how much grace is left, so it counts it whole; the total
+        // charged is still checked against the start below.)
+        let now_reserved = extension_secs(
+            Some(Duration::from_secs(expiry.saturating_sub(t))),
+            Duration::from_secs((left_min * 60).saturating_sub(t)),
+        );
+        assert!(
+            t >= left_min * 60 || added + now_reserved <= reserved,
+            "expires {expires_min} min, left {left_min} min, at {t} s: {added} + {now_reserved} > {reserved}"
+        );
+        if expiry <= t {
+            return (added, true);
+        }
+        let w = PoolWorker {
+            job_left: Some(Duration::from_secs((left_min * 60).saturating_sub(t))),
+            ..worker("sim", true, 0, None)
+        };
+        let w = PoolWorker {
+            expires_in: Some(Duration::from_secs(expiry - t)),
+            ..w
+        };
+        if !plan_burst(std::slice::from_ref(&w), 0, 1, 2, IDLE)
+            .extend
+            .is_empty()
+        {
+            added += extension_added_secs(w.expires_in);
+            expiry = t + EXTEND_BY.as_secs();
+        }
+        t += 15;
+    }
+    (added, false)
+}
+
+/// What extensions can add to a worker is reserved in full: for every expiry and deadline the
+/// simulated passes never charge more than [`extension_secs`] and never let the worker expire
+/// under its Job.
 #[test]
-fn a_resumed_jobs_extensions_are_paid_up_front_so_the_cap_never_refuses_them() {
-    // A 705 minute deadline on a worker expiring in 225 minutes: 8 extensions of an hour.
+fn the_reserve_covers_every_extension_kc_burst_makes_and_the_worker_outlives_its_job() {
+    for (expires, left) in [
+        (225, 705),
+        (240, 705),
+        (20, 400),
+        (165, 645),
+        (60, 30),
+        (30, 28),
+        (90, 58),
+        (200, 30),
+        (31, 0),
+        (5, 0),
+        (720, 1),
+    ] {
+        let (added, expired) = simulate_extensions(expires, left);
+        let reserved = extension_secs(
+            Some(Duration::from_secs(expires * 60)),
+            Duration::from_secs(left * 60),
+        );
+        assert!(!expired, "expires {expires} min, left {left} min");
+        assert!(
+            added <= reserved,
+            "expires {expires} min, left {left} min: added {added} s, reserved {reserved} s"
+        );
+    }
+    // A 705 minute Job on a worker 225 minutes from its expiry: its end (705 + 2 minutes of
+    // grace) plus the last hour plus 5 minutes of margin, less 225 minutes.
     assert_eq!(
-        extension_hours(
+        extension_secs(
             Some(Duration::from_secs(225 * 60)),
             Duration::from_secs(705 * 60)
         ),
-        8
+        547 * 60
     );
+    // A worker that already outlives its Job by the lead reserves nothing.
     assert_eq!(
-        extension_hours(Some(Duration::from_secs(720 * 60)), Duration::from_secs(60)),
+        extension_secs(Some(Duration::from_secs(720 * 60)), Duration::from_secs(60)),
         0
     );
-    assert_eq!(extension_hours(None, Duration::from_secs(61 * 60)), 2);
-
-    let mut l = Ledger::default();
-    assert!(l.prepay("2026-11-29", "xhhpkd", 8, 0.23, 45.0));
-    assert!((l.committed_eur - 8.0 * 0.23).abs() < 1e-9);
-    // The rest of the day's cap goes to other workers.
-    assert!(l.try_commit("2026-11-29", 45.0 - 8.0 * 0.23, 45.0));
-    assert!(
-        !l.try_commit("2026-11-29", 0.23, 45.0),
-        "the cap is reached"
+    // An extension at 20 minutes left adds 40.
+    assert_eq!(
+        extension_added_secs(Some(Duration::from_secs(20 * 60))),
+        40 * 60
     );
-    // Every one of the run's extensions is still had, past the cap and past midnight.
-    for _ in 0..4 {
-        assert!(l.draw_prepaid("xhhpkd"));
-    }
-    assert!(l.try_commit("2026-11-30", 0.0, 45.0));
-    for _ in 0..4 {
-        assert!(l.draw_prepaid("xhhpkd"));
-    }
-    assert!(!l.draw_prepaid("xhhpkd"), "only what was paid");
-    assert!(!l.draw_prepaid("other"));
-    // A resume the cap cannot pay for is refused, and pays nothing.
-    let mut full = Ledger::default();
-    assert!(full.try_commit("2026-11-29", 44.0, 45.0));
-    assert!(!full.prepay("2026-11-29", "qcsrvz", 8, 0.23, 45.0));
-    assert!((full.committed_eur - 44.0).abs() < 1e-9);
-    assert!(!full.draw_prepaid("qcsrvz"));
 }
 
 // ---- DJ40: a Job whose worker is gone ends now, with the reason ------------------------------
@@ -2986,6 +3043,7 @@ struct Extends(Mutex<Vec<String>>);
 
 impl Burst for Extends {
     fn up(&self, _: &str, _: u64) -> BurstFuture<'_, String> {
+        self.0.lock().unwrap().push("up".into());
         Box::pin(async { Err("no".into()) })
     }
     fn down(&self, _: &str) -> BurstFuture<'_, ()> {
@@ -2998,34 +3056,6 @@ impl Burst for Extends {
     fn status(&self) -> BurstFuture<'_, Vec<BurstWorker>> {
         Box::pin(async { Ok(Vec::new()) })
     }
-}
-
-#[tokio::test]
-async fn a_paid_worker_is_extended_at_the_cap_and_an_unpaid_one_is_not() {
-    let (jobs, _, base) = steer_rig(|_, _| status(500));
-    let ledger = base.join("ledger.json");
-    let settings = CloudSettings {
-        ledger: ledger.clone(),
-        daily_cost_cap_eur: 1.0,
-        hourly_cost_eur: 0.25,
-        ..CloudSettings::default()
-    };
-    let burst = Arc::new(Extends::default());
-    let rt = CloudRuntime::new(settings, burst.clone());
-    // The resume pays two hours for `paid`; the rest of the day goes elsewhere.
-    assert!(rt.prepay("paid", 2).unwrap());
-    assert!(rt.commit(0.5).unwrap());
-    assert!(!rt.commit(0.25).unwrap(), "the cap is reached");
-    let plan = BurstPlan {
-        extend: vec!["paid".into(), "unpaid".into()],
-        ..BurstPlan::default()
-    };
-    jobs.carry_out(&rt, &plan).await;
-    jobs.carry_out(&rt, &plan).await;
-    jobs.carry_out(&rt, &plan).await;
-    assert_eq!(*burst.0.lock().unwrap(), ["paid", "paid"]);
-    assert!(Ledger::load(&ledger).prepaid.is_empty());
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[tokio::test]
@@ -3104,12 +3134,11 @@ fn a_worker_a_job_is_resumed_onto_is_not_stopped_in_the_same_pass() {
     );
 }
 
-/// A worker near its expiry that a Job is resumed onto is not extended in that pass, against
-/// the cap: the resume pays its extensions, counted from the expiry it has now, and the next
-/// pass draws them. One charge per hour needed, and the resume is not refused by its own
-/// worker's extension.
+/// A worker near its expiry that a Job is resumed onto is not extended in that pass: the resume
+/// admitted its worst case, counted from the expiry it has now, and the next pass extends it,
+/// busy, like any other.
 #[test]
-fn a_near_expiry_worker_a_job_is_resumed_onto_is_not_extended_against_the_cap_in_that_pass() {
+fn a_near_expiry_worker_a_job_is_resumed_onto_is_not_extended_in_that_pass() {
     let w = worker("cccccc", false, 30, Some(20));
     let resume = vec![("job".to_string(), w.name.clone())];
     let plan = plan_pass(
@@ -3121,31 +3150,560 @@ fn a_near_expiry_worker_a_job_is_resumed_onto_is_not_extended_against_the_cap_in
         Duration::from_secs(600),
     );
     assert!(plan.extend.is_empty() && plan.down.is_empty(), "{plan:?}");
-    // Exactly the cap the Job's own extensions need: the resume is paid, once.
-    let hours = extension_hours(
-        Some(Duration::from_secs(20 * 60)),
-        Duration::from_secs(80 * 60),
-    );
-    assert_eq!(hours, 1);
-    let mut l = Ledger::default();
-    assert!(l.prepay("2026-11-30", "cccccc", hours, 0.25, 0.25));
-    assert!((l.committed_eur - 0.25).abs() < 1e-9);
 }
 
-/// A worker reused by a second Job keeps the hours the first one paid and did not use: the
-/// second buys only what it needs beyond them, so it resumes at the cap.
+// ---- DJ41: the cap gates starts only; a started run is extended to its deadline -------------
+
+/// The settings these tests use: an hour costs 0.25 EUR, a fresh worker lives 240 minutes (1 EUR
+/// up front), and the day's cap is `cap`.
+fn cap_settings(ledger: &Path, cap: f64) -> CloudSettings {
+    CloudSettings {
+        ledger: ledger.to_path_buf(),
+        daily_cost_cap_eur: cap,
+        hourly_cost_eur: 0.25,
+        burst_ttl_minutes: 240,
+        ..CloudSettings::default()
+    }
+}
+
+/// A released Job pinned to `worker`, started `ran_min` minutes before `now_ms`, with a
+/// `deadline_min` minute `activeDeadlineSeconds`.
+fn running_job(
+    name: &str,
+    worker: &str,
+    deadline_min: i64,
+    ran_min: u64,
+    now_ms: u64,
+) -> (Job, JobView) {
+    let (job, _) = pinned_job(name, Some(worker), false, false);
+    let mut j = serde_json::to_value(&job).unwrap();
+    j["spec"]["activeDeadlineSeconds"] = json!(deadline_min * 60);
+    let start = chrono::DateTime::from_timestamp_millis((now_ms - ran_min * 60_000) as i64)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    j["status"] = json!({ "startTime": start });
+    let job: Job = serde_json::from_value(j).unwrap();
+    let v = JobView::of(&job);
+    (job, v)
+}
+
+/// [`worker`] busy with a Job that has `left_min` minutes to its deadline.
+fn held_worker(name: &str, expires_min: u64, left_min: u64) -> PoolWorker {
+    PoolWorker {
+        job_left: Some(Duration::from_secs(left_min * 60)),
+        ..worker(name, true, 0, Some(expires_min))
+    }
+}
+
+/// B292, B349 and B350: each ran on a worker that lived 240 minutes, to be extended an hour at
+/// a time; the day's cap was reached by then, every extension was refused, and kc-burst reaped
+/// the worker mid run. A worker a Job holds is now always extended, and the time it adds is
+/// recorded as spent even past the cap.
+#[tokio::test]
+async fn a_worker_running_a_job_at_a_cap_already_reached_is_extended_and_the_spend_recorded() {
+    let (jobs, _, base) = steer_rig(|_, _| status(500));
+    let ledger = base.join("ledger.json");
+    let burst = Arc::new(Extends::default());
+    let rt = CloudRuntime::new(cap_settings(&ledger, 1.0), burst.clone());
+    rt.charge(1.0).unwrap();
+    let held = held_worker("xhhpkd", 20, 400);
+    let plan = plan_pass(std::slice::from_ref(&held), &[], 0, 1, 2, IDLE);
+    assert_eq!(plan.extend, ["xhhpkd"]);
+    let mut reserve = Reserve::of(std::slice::from_ref(&held));
+    // 402 minutes to its end, plus the last extension's hour and the margin, less the 20 it has.
+    assert_eq!(reserve.secs(), 447 * 60);
+    for _ in 0..3 {
+        jobs.carry_out(
+            &rt,
+            &plan,
+            (std::slice::from_ref(&held), tokio::time::Instant::now()),
+            &mut reserve,
+            0,
+        )
+        .await;
+    }
+    assert_eq!(*burst.0.lock().unwrap(), ["xhhpkd", "xhhpkd", "xhhpkd"]);
+    // Each extension at 20 minutes left adds 40 minutes: 3 x 40 min at 0.25 EUR an hour.
+    let spent = Ledger::load(&ledger).committed_eur;
+    assert!((spent - 1.5).abs() < 1e-9, "past the cap: {spent}");
+    // A worker no Job holds is never extended.
+    let idle = worker("idle", false, 0, Some(20));
+    assert!(plan_pass(&[idle], &[], 0, 1, 2, IDLE).extend.is_empty());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// [`running_job`], finished: Kubernetes marked it `Complete`.
+fn ended_job(job: (Job, JobView)) -> (Job, JobView) {
+    let mut j = serde_json::to_value(&job.0).unwrap();
+    j["status"]["conditions"] = json!([{ "type": "Complete", "status": "True" }]);
+    let job: Job = serde_json::from_value(j).unwrap();
+    let v = JobView::of(&job);
+    (job, v)
+}
+
+/// The reserve is what the Jobs running now can still cost, computed from them each pass: a Job
+/// that ends early frees its own at once, so a queued run is admitted the same day. Before, the
+/// hours paid at its resume stayed charged to the day and kept the next run queued.
 #[test]
-fn a_second_job_on_a_worker_uses_the_hours_the_first_left() {
-    let mut l = Ledger::default();
-    assert!(l.prepay("2026-11-30", "dddddd", 8, 0.25, 2.0));
-    assert!(l.draw_prepaid("dddddd"));
-    assert!(l.draw_prepaid("dddddd"));
-    // Six hours left; the second Job needs seven: one more hour, which the cap still has room
-    // for only because the six are not bought again.
-    assert!(l.prepay("2026-11-30", "dddddd", 7, 0.25, 2.25));
-    assert!((l.committed_eur - 2.25).abs() < 1e-9);
-    assert_eq!(l.prepaid["dddddd"], 7);
-    // Needing no more than it holds buys nothing.
-    assert!(l.prepay("2026-11-30", "dddddd", 3, 0.25, 2.25));
-    assert!((l.committed_eur - 2.25).abs() < 1e-9);
+fn a_run_that_ends_early_frees_its_reserve_so_a_queued_run_is_admitted_the_same_day() {
+    let base = std::env::temp_dir().join(format!("jesse-cloud-reserve-{}", random_hex()));
+    let ledger = base.join("ledger.json");
+    let rt = CloudRuntime::new(cap_settings(&ledger, 4.0), Arc::new(Extends::default()));
+    let now = 1_800_000_000_000;
+    // A 705 minute Job resumed 60 minutes ago onto a worker that now expires in 165 minutes.
+    let a_job = running_job("a", "kcb-aaaaaa-1", 705, 60, now);
+    let held_by = |jobs: &[(Job, JobView)], at: u64| PoolWorker {
+        job_left: job_time_left(jobs, &[], at).get("kcb-aaaaaa-1").copied(),
+        ..worker("aaaaaa", true, 0, Some(165))
+    };
+    let a = held_by(std::slice::from_ref(&a_job), now);
+    assert_eq!(a.job_left, Some(Duration::from_secs(645 * 60)));
+    // A second worker, idle, expiring in 225 minutes, and a queued 705 minute Job for it.
+    let b = worker("bbbbbb", false, 30, Some(225));
+    let need = extension_secs(b.expires_in, Duration::from_secs(705 * 60));
+    assert_eq!(need, 547 * 60);
+    rt.charge(1.0).unwrap();
+    // A's reserve is 547 minutes too (2.28 EUR): 1 + 2.28 + 2.28 does not fit 4.
+    let reserve = Reserve::of(&[a, b.clone()]);
+    assert_eq!(reserve.secs(), 547 * 60);
+    assert!(!rt.admit(0.0, &reserve, need).unwrap());
+    // An hour later A has ended, early, and is still listed, finished: the next pass admits B's
+    // Job.
+    let later = now + 3_600_000;
+    let a = held_by(&[ended_job(a_job)], later);
+    assert_eq!(a.job_left, None);
+    let reserve = Reserve::of(&[PoolWorker { busy: false, ..a }, b]);
+    assert_eq!(reserve.secs(), 0);
+    assert!(rt.admit(0.0, &reserve, need).unwrap());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A new run is admitted only when its whole worst case (a fresh worker's TTL and its own
+/// extensions to its deadline) fits beside the day's spend and the reserve of the runs already
+/// going; refused, it stays queued, and the reason names both amounts.
+#[tokio::test]
+async fn a_new_run_that_does_not_fit_beside_spend_and_reserve_stays_queued_and_says_why() {
+    let (jobs, _, base) = steer_rig(|_, _| status(500));
+    let ledger = base.join("ledger.json");
+    let burst = Arc::new(Extends::default());
+    let rt = CloudRuntime::new(cap_settings(&ledger, 6.0), burst.clone());
+    rt.charge(1.5).unwrap();
+    // One Job running, with 457 minutes of extension still possible (1.90 EUR).
+    let held = held_worker("aaaaaa", 210, 600);
+    let mut reserve = Reserve::of(std::slice::from_ref(&held));
+    assert_eq!(reserve.secs(), 457 * 60);
+    // A fresh worker: 1 EUR up front, then 547 minutes (2.28 EUR) for a 705 minute Job on what
+    // is left of its TTL once booted. Without the reserve it would fit (1.5 + 1 + 2.28 = 4.78);
+    // with it, it does not (6.68).
+    let up_secs = rt.fresh_worker_secs();
+    assert_eq!(up_secs, 547 * 60);
+    let plan = BurstPlan {
+        up: 1,
+        ..BurstPlan::default()
+    };
+    let why = jobs
+        .carry_out(
+            &rt,
+            &plan,
+            (std::slice::from_ref(&held), tokio::time::Instant::now()),
+            &mut reserve,
+            up_secs,
+        )
+        .await;
+    assert!(burst.0.lock().unwrap().is_empty(), "no worker started");
+    assert!((Ledger::load(&ledger).committed_eur - 1.5).abs() < 1e-9);
+    let why = why.expect("queued with a reason");
+    assert!(why.contains("1.50 EUR committed today"), "{why}");
+    assert!(why.contains("1.90 EUR reserved"), "{why}");
+    assert!(why.contains("6.00 EUR"), "{why}");
+    // The drain's own check agrees.
+    assert!(!rt.can_add_worker(&reserve));
+    assert!(rt.can_add_worker(&Reserve::default()));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The cap still bounds the day: runs are admitted on fresh workers until one does not fit, then
+/// every admitted run lasts to its deadline, every extension kc-burst makes charged with no
+/// check. The day's spend never passes the cap.
+#[test]
+fn admission_keeps_the_days_whole_worst_case_within_the_cap() {
+    let base = std::env::temp_dir().join(format!("jesse-cloud-bound-{}", random_hex()));
+    let ledger = base.join("ledger.json");
+    let rt = CloudRuntime::new(cap_settings(&ledger, 10.0), Arc::new(Extends::default()));
+    let mut reserve = Reserve::default();
+    let mut admitted = 0;
+    // Each run, as `carry_out` admits it: 1 EUR up front, then 547 minutes (2.28 EUR).
+    let up_secs = rt.fresh_worker_secs();
+    while rt.admit(rt.settings.up_cost(), &reserve, up_secs).unwrap() {
+        reserve.admit(up_secs);
+        admitted += 1;
+        assert!(admitted < 10);
+    }
+    assert_eq!(admitted, 3, "3 x 3.28 fits 10; a fourth does not");
+    // A resume onto an idle worker is held to the same check: 0.16 EUR, 38 minutes, are left.
+    assert!(!rt.admit(0.0, &reserve, 3600).unwrap());
+    assert!(rt.admit(0.0, &reserve, 30 * 60).unwrap());
+    // The resumed run spends its whole reserve too.
+    rt.charge(secs_eur(30 * 60, rt.settings.hourly_cost_eur))
+        .unwrap();
+    // Every admitted run lasts its whole 705 minute deadline on its worker, booted with 225
+    // minutes left, and each extension kc-burst makes is charged, unchecked.
+    let (added, expired) = simulate_extensions(225, 705);
+    assert!(!expired);
+    for _ in 0..admitted {
+        rt.charge(secs_eur(added, rt.settings.hourly_cost_eur))
+            .unwrap();
+    }
+    let spent = Ledger::load(&ledger).committed_eur;
+    assert!(spent <= 10.0 + 1e-9, "{spent}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Where each worker's Job stands: a Job not started yet has its whole deadline, one never
+/// pinned is found by its pod, a worker with two keeps the longer, and a finished Job holds
+/// nothing.
+#[test]
+fn job_time_left_finds_each_workers_job_and_its_time() {
+    let now = 1_800_000_000_000;
+    let (mut unstarted, _) = pinned_job("u", Some("kcb-u-1"), false, false);
+    unstarted.spec.as_mut().unwrap().active_deadline_seconds = Some(600);
+    let unstarted = (unstarted.clone(), JobView::of(&unstarted));
+    let (mut unpinned, _) = pinned_job("p", None, false, false);
+    unpinned.spec.as_mut().unwrap().active_deadline_seconds = Some(1200);
+    let unpinned = (unpinned.clone(), JobView::of(&unpinned));
+    let jobs = vec![
+        unstarted,
+        unpinned,
+        running_job("x", "kcb-two-1", 100, 50, now),
+        running_job("y", "kcb-two-1", 300, 50, now),
+        ended_job(running_job("z", "kcb-done-1", 300, 10, now)),
+    ];
+    let pods = vec![pod_of_job("p", Some("kcb-p-1"), "Running")];
+    let left = job_time_left(&jobs, &pods, now);
+    assert_eq!(left["kcb-u-1"], Duration::from_secs(600));
+    assert_eq!(left["kcb-p-1"], Duration::from_secs(1200));
+    assert_eq!(left["kcb-two-1"], Duration::from_secs(250 * 60));
+    assert!(!left.contains_key("kcb-done-1"));
+}
+
+/// A ledger 0.234.0 wrote, with the `prepaid` map, loads: the map is ignored.
+#[test]
+fn a_ledger_file_with_a_prepaid_key_loads() {
+    let dir = std::env::temp_dir().join(format!("jesse-cloud-ledger-{}", random_hex()));
+    let path = dir.join("ledger.json");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        &path,
+        r#"{"day":"2026-11-30","committed_eur":12.5,"prepaid":{"xhhpkd":8,"qcsrvz":3}}"#,
+    )
+    .unwrap();
+    let l = Ledger::load(&path);
+    assert_eq!(l.day, "2026-11-30");
+    assert!((l.committed_eur - 12.5).abs() < 1e-9);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An `up` admitted at a tight cap is not undone by its sibling's extensions or its own boot:
+/// once booted, its Job's resume still fits, because a running Job's reserve only shrinks as
+/// it is charged and the `up` was held to the booted worker's expiry.
+#[test]
+fn a_worker_admitted_at_a_tight_cap_still_takes_its_job_once_booted() {
+    let base = std::env::temp_dir().join(format!("jesse-cloud-tight-{}", random_hex()));
+    let ledger = base.join("ledger.json");
+    let hourly = 0.25;
+    // A sibling running, 40 minutes from its expiry, 300 minutes left; the cap leaves room for
+    // exactly one more run.
+    let sibling = held_worker("ssssss", 40, 300);
+    let fresh = extension_secs(
+        Some(Duration::from_secs(225 * 60)),
+        Duration::from_secs(705 * 60),
+    );
+    let cap =
+        2.0 + secs_eur(
+            extension_secs(sibling.expires_in, sibling.job_left.unwrap()),
+            hourly,
+        ) + 1.0
+            + secs_eur(fresh, hourly);
+    let rt = CloudRuntime::new(cap_settings(&ledger, cap), Arc::new(Extends::default()));
+    rt.charge(2.0).unwrap();
+    assert_eq!(rt.fresh_worker_secs(), fresh);
+    let reserve = Reserve::of(std::slice::from_ref(&sibling));
+    assert!(rt.admit(rt.settings.up_cost(), &reserve, fresh).unwrap());
+    // Ten minutes later the sibling, at 30 minutes left, is extended: 30 minutes charged.
+    rt.charge(secs_eur(30 * 60, hourly)).unwrap();
+    let sibling = PoolWorker {
+        expires_in: Some(EXTEND_BY),
+        job_left: Some(Duration::from_secs(290 * 60)),
+        ..sibling
+    };
+    // The new worker joins with 225 minutes left; its Job's resume fits.
+    let booted = worker("nnnnnn", false, 0, Some(225));
+    let need = extension_secs(booted.expires_in, Duration::from_secs(705 * 60));
+    assert!(rt
+        .admit(0.0, &Reserve::of(&[sibling, booted]), need)
+        .unwrap());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A worker busy only with a pod that outlived its Job (a node gone bad can keep it `Running`
+/// for ever) is no Job's worker: it is never extended, so it cannot spend, hour after hour, what
+/// the cap holds for the runs admitted. A Job's worker beside it still is.
+#[test]
+fn a_worker_busy_only_with_a_pod_that_outlived_its_job_is_never_extended() {
+    let stray = worker("stray", true, 0, Some(20));
+    let held = held_worker("held", 20, 300);
+    let plan = plan_pass(&[stray.clone(), held], &[], 0, 1, 2, IDLE);
+    assert_eq!(plan.extend, ["held"]);
+    assert!(plan.down.is_empty(), "a busy worker is not stopped either");
+    assert_eq!(Reserve::of(&[stray]).secs(), 0);
+}
+
+/// A worker run's expiry and age as a fake `kc-burst status` reports them, from now.
+struct PoolBurst {
+    /// (node name, kc-burst run, seconds to expiry, age in seconds)
+    workers: Vec<(&'static str, &'static str, u64, u64)>,
+    /// How long `status` takes, on tokio's clock.
+    delay: Duration,
+    extended: Mutex<Vec<String>>,
+}
+
+impl Burst for PoolBurst {
+    fn up(&self, _: &str, _: u64) -> BurstFuture<'_, String> {
+        Box::pin(async { Err("no".into()) })
+    }
+    fn down(&self, _: &str) -> BurstFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn extend(&self, run: &str, _: Duration) -> BurstFuture<'_, ()> {
+        self.extended.lock().unwrap().push(run.to_string());
+        Box::pin(async { Ok(()) })
+    }
+    fn status(&self) -> BurstFuture<'_, Vec<BurstWorker>> {
+        Box::pin(async move {
+            tokio::time::sleep(self.delay).await;
+            let now = crate::system_time_to_ms(std::time::SystemTime::now()) / 1000;
+            Ok(self
+                .workers
+                .iter()
+                .map(|(name, run, left, age)| BurstWorker {
+                    name: name.to_string(),
+                    run: run.to_string(),
+                    expires: Some(now + left),
+                    age_seconds: Some(*age),
+                    cost_so_far_eur: 0.0,
+                })
+                .collect())
+        })
+    }
+}
+
+/// A list of the kind `kind`, as the API serves it.
+fn kube_list(kind: &str, items: Vec<Value>) -> String {
+    json!({ "apiVersion": "v1", "kind": kind, "metadata": {}, "items": items }).to_string()
+}
+
+/// A ready dev job worker node.
+fn pool_node(name: &str, run: &str) -> Value {
+    json!({
+        "metadata": { "name": name, "labels": { POOL_LABEL: POOL_VALUE, RUN_LABEL: run } },
+        "status": { "conditions": [{ "type": "Ready", "status": "True" }] },
+    })
+}
+
+fn now_ms() -> u64 {
+    crate::system_time_to_ms(std::time::SystemTime::now())
+}
+
+/// A queued 705 minute Job, `b`, made a minute ago.
+fn queued_b() -> Value {
+    let (job, _) = pinned_job("b", None, true, false);
+    let mut j = serde_json::to_value(&job).unwrap();
+    j["spec"]["activeDeadlineSeconds"] = json!(705 * 60);
+    j
+}
+
+/// Phase 0: Job `a` running on worker `aaaaaa`, `b` queued. Phase 1: `a` has ended, early.
+static EARLY_END_PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn early_end_kube(method: &str, path: &str) -> (u16, String) {
+    let phase = EARLY_END_PHASE.load(Ordering::SeqCst);
+    let a = running_job("a", "kcb-aaaaaa-1", 705, 60, now_ms());
+    match (method, path) {
+        ("GET", "/api/v1/nodes") => (
+            200,
+            kube_list(
+                "NodeList",
+                vec![
+                    pool_node("kcb-aaaaaa-1", "aaaaaa"),
+                    pool_node("kcb-bbbbbb-1", "bbbbbb"),
+                ],
+            ),
+        ),
+        ("GET", "/api/v1/namespaces/jesse-dev/pods") => {
+            let pods = if phase == 0 {
+                vec![
+                    serde_json::to_value(pod_of_job("a", Some("kcb-aaaaaa-1"), "Running")).unwrap(),
+                ]
+            } else {
+                Vec::new()
+            };
+            (200, kube_list("PodList", pods))
+        }
+        ("GET", "/apis/batch/v1/namespaces/jesse-dev/jobs") => {
+            let a = if phase == 0 { a } else { ended_job(a) };
+            (
+                200,
+                kube_list(
+                    "JobList",
+                    vec![serde_json::to_value(&a.0).unwrap(), queued_b()],
+                ),
+            )
+        }
+        ("PATCH", "/apis/batch/v1/namespaces/jesse-dev/jobs/b") => (200, queued_b().to_string()),
+        _ => status(404),
+    }
+}
+
+/// The watcher itself: while Job `a` runs, its reserve keeps queued Job `b` off the idle worker
+/// at the cap, and `b` says why; the pass after `a` ends early, the same day, `b` is resumed.
+#[tokio::test]
+async fn the_watcher_resumes_a_queued_job_the_pass_after_a_running_one_ends_early() {
+    let (jobs, seen, base) = steer_rig(early_end_kube);
+    let ledger = base.join("ledger.json");
+    let burst = Arc::new(PoolBurst {
+        // `a`'s worker, old, expires in 165 minutes; `b`'s, 10 minutes old, in 225.
+        workers: vec![
+            ("kcb-aaaaaa-1", "aaaaaa", 165 * 60, 300 * 60),
+            ("kcb-bbbbbb-1", "bbbbbb", 225 * 60, 10 * 60),
+        ],
+        delay: Duration::ZERO,
+        extended: Mutex::new(Vec::new()),
+    });
+    let rt = CloudRuntime::new(cap_settings(&ledger, 4.0), burst.clone());
+    rt.charge(1.0).unwrap();
+    let resumed = |seen: &Seen| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("PATCH /apis/batch/v1/namespaces/jesse-dev/jobs/b"))
+    };
+    jobs.cloud_pass(&rt).await;
+    assert!(!resumed(&seen), "{:?}", seen.lock().unwrap());
+    let why = rt.queued_reason();
+    assert!(why.contains("1.00 EUR committed today"), "{why}");
+    assert!(why.contains("2.28 EUR reserved"), "{why}");
+    EARLY_END_PHASE.store(1, Ordering::SeqCst);
+    jobs.cloud_pass(&rt).await;
+    assert!(resumed(&seen), "{:?}", seen.lock().unwrap());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn slow_status_kube(method: &str, path: &str) -> (u16, String) {
+    let a = running_job("a", "kcb-aaaaaa-1", 705, 10, now_ms());
+    match (method, path) {
+        ("GET", "/api/v1/nodes") => (
+            200,
+            kube_list("NodeList", vec![pool_node("kcb-aaaaaa-1", "aaaaaa")]),
+        ),
+        ("GET", "/api/v1/namespaces/jesse-dev/pods") => (
+            200,
+            kube_list(
+                "PodList",
+                vec![
+                    serde_json::to_value(pod_of_job("a", Some("kcb-aaaaaa-1"), "Running")).unwrap(),
+                ],
+            ),
+        ),
+        ("GET", "/apis/batch/v1/namespaces/jesse-dev/jobs") => (
+            200,
+            kube_list("JobList", vec![serde_json::to_value(&a.0).unwrap()]),
+        ),
+        _ => status(404),
+    }
+}
+
+/// An extension is charged the time it adds, from the expiry the pass worked out after asking
+/// kc-burst: a slow `kc-burst status` is not counted against the worker's time left as well.
+#[tokio::test(start_paused = true)]
+async fn the_watcher_charges_an_extension_the_time_it_adds_however_slow_kc_burst_answers() {
+    let (jobs, _, base) = steer_rig(slow_status_kube);
+    let ledger = base.join("ledger.json");
+    let burst = Arc::new(PoolBurst {
+        workers: vec![("kcb-aaaaaa-1", "aaaaaa", 20 * 60, 10 * 60)],
+        delay: Duration::from_secs(90),
+        extended: Mutex::new(Vec::new()),
+    });
+    let rt = CloudRuntime::new(cap_settings(&ledger, 10.0), burst.clone());
+    jobs.cloud_pass(&rt).await;
+    assert_eq!(*burst.extended.lock().unwrap(), ["aaaaaa"]);
+    // 20 minutes left, so 40 added (a second either way for the clock between the two reads).
+    let added = Ledger::load(&ledger).committed_eur / 0.25 * 3600.0;
+    assert!((added - 2400.0).abs() <= 2.0, "{added} s charged");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A short queued run is priced at its own deadline, not the longest a cloud run can have: a
+/// 90 minute Job needs no extension on a fresh worker, so a start fits a cap a 705 minute Job's
+/// does not.
+#[test]
+fn an_up_for_a_short_queued_run_is_priced_at_its_own_deadline() {
+    let base = std::env::temp_dir().join(format!("jesse-cloud-short-{}", random_hex()));
+    let ledger = base.join("ledger.json");
+    let rt = CloudRuntime::new(cap_settings(&ledger, 2.0), Arc::new(Extends::default()));
+    rt.charge(1.0).unwrap();
+    let short = JobView {
+        active_deadline_secs: Some(90 * 60),
+        ..view("short", 1, true, None)
+    };
+    let long = JobView {
+        active_deadline_secs: Some(705 * 60),
+        ..view("long", 2, true, None)
+    };
+    assert_eq!(rt.queued_worker_secs(std::slice::from_ref(&short)), 0);
+    assert_eq!(
+        rt.queued_worker_secs(&[short.clone(), long.clone()]),
+        547 * 60
+    );
+    assert_eq!(rt.queued_worker_secs(&[]), 0);
+    let up = rt.settings.up_cost();
+    let none = Reserve::default();
+    assert!(rt
+        .admit(
+            up,
+            &none,
+            rt.queued_worker_secs(std::slice::from_ref(&short))
+        )
+        .unwrap());
+    assert!(!rt
+        .admit(
+            up,
+            &none,
+            rt.queued_worker_secs(std::slice::from_ref(&long))
+        )
+        .unwrap());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// An extension whose cost the ledger file could not take is still spent: every admission
+/// counts it, and the next charge that can be written records it.
+#[test]
+fn an_extension_the_ledger_could_not_record_is_counted_and_recorded_with_the_next() {
+    let base = std::env::temp_dir().join(format!("jesse-cloud-unrecorded-{}", random_hex()));
+    std::fs::create_dir_all(&base).unwrap();
+    // The ledger's directory is a file: no write can succeed.
+    let blocker = base.join("ledger");
+    std::fs::write(&blocker, b"").unwrap();
+    let ledger = blocker.join("ledger.json");
+    let rt = CloudRuntime::new(cap_settings(&ledger, 2.0), Arc::new(Extends::default()));
+    assert!(rt.charge(1.5).is_err());
+    assert!((rt.committed_today() - 1.5).abs() < 1e-9);
+    // Admission sees it: 1.5 spent leaves no room for a 1 EUR start.
+    let none = Reserve::default();
+    assert!(!rt.admit(0.0, &none, 3 * 3600).unwrap_or(false));
+    // Writable again: the next charge records both.
+    std::fs::remove_file(&blocker).unwrap();
+    rt.charge(0.25).unwrap();
+    assert!((Ledger::load(&ledger).committed_eur - 1.75).abs() < 1e-9);
+    assert!((rt.committed_today() - 1.75).abs() < 1e-9);
+    let _ = std::fs::remove_dir_all(&base);
 }

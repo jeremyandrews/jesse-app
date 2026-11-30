@@ -925,7 +925,11 @@ does not write a second one.
 **The cloud host (`[devjob.cloud]`, 0.214.0).** `devjob_start` with `host: "cloud"` runs the
 same kind of Job on kc1, in namespace `jesse-dev`, two at a time, on DigitalOcean burst workers
 the bridge starts (`kc-burst up 1 --label kc.pozza/pool=devjob`) when a cloud run waits and stops
-once idle, under a hard daily cost cap. A cloud run is launched like a Studio run (strand and
+once idle, under a daily cost cap that gates starts only: a run is started only when its worst
+case fits beside the day's spend and the reserve of the runs already going, and a started run is
+always extended to its deadline, so spend stays within the cap, and passes it only when runs
+already going outgrow it, by at most their reserve (0.235.0). A
+cloud run is launched like a Studio run (strand and
 item, a draft, or a free prompt), is reported to `Inbox/<date>-run-<run_id>.md`, appears in
 `devjob_status`, `devjob_list` (under `cloud`) and `devjob_cancel`, and merges its pull request
 only when asked (`merge`, or `devjob-merge: true` in the draft), once every CI run on its exact
@@ -957,7 +961,7 @@ enabled = true                                   # default false; needs [devjob]
 kubeconfig = "~/.kube/kc1-devjob.yaml"           # the default: the jesse:devjob ServiceAccount
 image = "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:<amd64 digest>"   # required, no default
 # max_concurrent = 2
-# daily_cost_cap_eur = 5.0
+# daily_cost_cap_eur = 5.0                      # gates starts; a started run is always extended
 # idle_minutes = 10
 # agent_idle_minutes = 45                        # the entrypoint's idle watchdog; 0 turns it off
 # max_timeout_minutes = 555                      # the cloud's timeout_minutes cap

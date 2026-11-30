@@ -14,6 +14,34 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.235.0] - 2026-11-30
+
+**The daily cost cap decides only whether a new cloud run may start; a run that has started is
+always extended to its deadline, and workers are paid hour by hour as they are used.**
+
+- A worker a Job is running on or pinned to is extended whenever it nears its expiry, and the
+  time the extension actually adds is recorded as spent, even past the cap (`extended (over the
+  daily cap)` in the log). `kc-burst extend` moves the expiry to now plus an hour, so an extend
+  30 minutes before expiry adds 30 minutes: it is charged that, not a whole hour. A charge the
+  ledger file cannot take is kept in memory, counted by every admission, and written with the
+  next. A worker with no Job on it is never extended, including one busy only with a pod that
+  outlived its Job.
+- 0.234.0's prepaid extension hours are gone: a resume no longer charges extension hours up
+  front, and hours a run did not use no longer stay charged to the day. A ledger file that still
+  has a `prepaid` key loads, and the key is ignored.
+- Admission counts the worst case of what is already running: each pass works out the reserve,
+  the worker time extensions can still add before every running or pinned Job ends (its
+  deadline, the pod's grace, a 5 minute margin and the last extension's hour, less the worker's
+  remaining TTL; a fresh worker's TTL less its boot allowance), at `hourly_cost_eur`, plus a
+  fresh worker's worst case for each one still starting, fresh from the Jobs and workers and never
+  stored, so a run that ends frees it at once. A worker is started, or a queued Job resumed onto
+  an idle one, only when the day's spend, the reserve and the run's own worst case fit within
+  `daily_cost_cap_eur`; an `up` is priced at the longest queued deadline, so a short run is not
+  priced as the longest possible one. Refused, the run stays queued, and its waiting reason names the EUR
+  committed today and the EUR reserved.
+- Spend stays within the cap; it can pass it only when runs already going outgrow it (a lowered
+  cap, runs started before 0.235.0), and then by at most their reserve.
+
 ## [bridge 0.234.0] - 2026-11-30
 
 **A cloud run either finishes inside its deadline or fails fast with a log that says why: none

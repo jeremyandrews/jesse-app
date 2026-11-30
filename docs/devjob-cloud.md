@@ -139,18 +139,51 @@ never logged; only its path, the parsed `max_ttl` in minutes, or why it could no
 request is reduced, either host's reply names the requested and the granted value in
 `timeout_note`.
 
-**Daily cost cap.** `daily_cost_cap_eur` (default 5) is hard. Each `up` commits its whole TTL
-(`hourly_cost_eur` x TTL) and each `extend` one more hour against today's total in a ledger file
-(`ledger`, default `~/.jesse-bridge/devjob-cloud-ledger.json`), before the command runs. A start
-or extension that would pass the cap is not made: queued runs wait (`waiting_reason: daily cost
-cap`) until the next day. Since 0.234.0 a Job's extensions are paid when it is resumed: the
-hours its worker needs past its current expiry to outlive the Job's deadline
-([`extension_hours`]) are committed then, kept per kc-burst run in the ledger's `prepaid`, and
-each `extend` of that worker draws one of them with no cap check. So the cap can hold a Job in
-the queue (`waiting_reason` says the cap cannot pay a worker to its deadline) but never reap a
-running Job's worker. Paid hours a worker did not use are forgotten when it is gone, not
-refunded. The ledger counts the worst case, so the real spend (`kc-burst status`) is at most the
-cap.
+**Daily cost cap.** `daily_cost_cap_eur` (default 5) gates starts only: it decides whether a new
+run may begin, and a run that has begun is always extended to its deadline (0.235.0). Spend is
+kept against today's total in a ledger file (`ledger`, default
+`~/.jesse-bridge/devjob-cloud-ledger.json`). Each `up` commits its whole TTL (`hourly_cost_eur` x
+TTL) when it is made. A worker a Job holds is extended once within 30 minutes of its expiry
+([`EXTEND_WITHIN`]), and `kc-burst extend` moves its expiry to now plus an hour, so each extend
+records the time it actually added (an hour less what the worker had left) at `hourly_cost_eur`,
+with no cap check, even when that takes the day past the cap (the log says `extended (over the
+daily cap)`). When the ledger file cannot be written, that spend is kept in memory, counted by
+every admission, and written with the next extension. A worker with no Job on it is never
+extended: neither an idle one nor one busy only with a pod that outlived its Job (a node gone bad
+can keep such a pod running for ever).
+
+Admission counts the worst case of what is already running. Each pass works out the **reserve**
+([`reserve_secs`]): for every Job running on or pinned to a worker, the worker time extensions
+can still add before the Job ends ([`extension_secs`]: the time to its deadline plus the pod's 2
+minute termination grace and a 5 minute margin for pass lag ([`EXTEND_MARGIN`]), plus the hour
+the last extension adds, less the worker's remaining TTL; nothing when the worker already
+outlives that end by 30 minutes), at `hourly_cost_eur`, plus a fresh worker's worst case for
+each `up` still starting. It is computed fresh from the Jobs and workers each pass and never
+stored, so a run that ends early frees its reserve in the next pass. It is not rounded, so once a
+Job's deadline clock runs, each extension lowers its reserve by exactly what it charges and the
+reserve does not grow. (In the seconds between a resume and Kubernetes starting the Job's clock,
+the whole deadline counts while the worker's TTL runs down, so it can grow by those seconds.)
+
+Starting a worker, or resuming a queued Job onto an idle one, is allowed only when the day's
+spend, the reserve and the run's own worst case fit within the cap. A resume's worst case is its
+own extensions to its deadline on that worker. An `up`'s is its cost plus a fresh worker's
+extensions (its TTL less the 15 minute boot allowance) to the longest deadline among the queued
+Jobs, so a short run is not priced as the longest possible one; a worker still starting is held
+to the same. A worker that boots within the allowance therefore still takes its Job at a tight
+cap; one that boots slower may find its Job's resume refused, which leaves the worker idle but
+never passes the cap. A refused run stays queued and its `waiting_reason` says the cap is
+reached, naming the EUR committed today and the EUR reserved. The Studio drain takes a run into
+the cloud queue when an idle worker is free for it, or when a fresh worker's worst case for the
+longest possible run fits; the run's resume is then admitted, or not, as above. A new day starts
+the ledger at zero; extensions made after midnight count against the new day, and the reserve is
+worked out against it.
+
+So spend stays within the cap. It can pass it only when runs already going outgrow it (a cap
+lowered in the config, runs started before 0.235.0, a day whose ledger already held 0.234.0's
+prepaid hours), and then by at most the reserve of the runs that were admitted, since their
+extensions are never refused. With `max_concurrent = 2` and the 705 minute longest deadline that
+reserve is at most 772 minutes a run (a Job resumed onto a worker about to expire; 547 minutes
+on a freshly booted 240 minute worker), at `hourly_cost_eur`.
 
 ## A run that stops making progress (0.234.0)
 
@@ -163,8 +196,8 @@ extension was refused by the daily cost cap, and kc-burst reaped the worker mid 
 the replacement pod was pinned to a node that no longer existed and waited, Pending, for the
 Job's 705 minute deadline. Four rules now hold:
 
-- **A pinned worker is busy** (see "Burst workers"), and **a resumed Job's extensions are paid
-  up front** (see "Daily cost cap").
+- **A pinned worker is busy** (see "Burst workers"), and **a running Job's worker is always
+  extended**, past the daily cap if need be (see "Daily cost cap", 0.235.0).
 - **A Job whose worker is gone ends now.** A released Job pinned to a worker that is no longer a
   node, with no pod running, for 3 minutes ([`LOST_WORKER_GRACE`], [`lost_worker_jobs`]), is
   marked `jesse.dev/lost-worker: <node>` and stopped through its deadline, as a cancel is. Its
@@ -497,7 +530,7 @@ run exactly as if it had never retried (see "Continuing a capped run"): it may c
 | What | What happens |
 | --- | --- |
 | `kc-burst up` refused (caps, fra1 out of the size, Tailscale) | The Jobs stay queued; `waiting_reason` names the error; the next `up` is tried after 5 minutes |
-| Daily cost cap reached | No `up` or `extend`; queued Jobs wait, with that reason |
+| Daily cost cap reached | No `up`, and no resume onto an idle worker; queued Jobs wait, with that reason and the EUR committed and reserved. A running Job's worker is still extended |
 | Quota (2 pods) | Cannot bite: a Job is resumed only onto an idle ready worker, at most `max_concurrent` |
 | Secret missing | The pod stops at `CreateContainerConfigError` (`secret "jesse-dev-agent-keys" not found`), which `devjob_status` shows as its waiting reason; the Job fails at its deadline and is reported, or is cancelled sooner |
 | kubeconfig missing or unreadable | The bridge refuses to boot with `[devjob.cloud] enabled` |

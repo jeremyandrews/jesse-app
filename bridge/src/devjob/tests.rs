@@ -1384,6 +1384,17 @@ fn a_cloud_runs_log_survives_a_deadline_kill_from_the_copy_kept_on_disk() {
 }
 
 #[test]
+fn the_tail_a_report_shows_is_masked_from_a_live_log_and_from_the_tail_kept_in_memory() {
+    let secret = format!("{}{}", "ghp", "_abcdefghijklmnopqrstuvwxyz0123456789");
+    let line = format!("push with {secret}");
+    let (_, tail) = report_and_tail(&Ok(format!("{line}\n")), None, None);
+    assert_eq!(tail, ["push with ghp_[masked]"]);
+    let gone: Result<String, String> = Err("gone".into());
+    let (_, tail) = report_and_tail(&gone, None, Some(&vec![line]));
+    assert_eq!(tail, ["push with ghp_[masked]"]);
+}
+
+#[test]
 fn credentials_are_masked_and_ordinary_text_is_not() {
     let plain = "cargo test: 12 passed; sk-learn is a word; skip=3 token: present";
     assert_eq!(mask_credentials(plain), plain);
@@ -1397,6 +1408,14 @@ fn credentials_are_masked_and_ordinary_text_is_not() {
     assert_eq!(
         mask_credentials("url?token=s3cr3t&x=1 password=hunter2"),
         "url?token=[masked]&x=1 password=[masked]"
+    );
+    assert_eq!(
+        mask_credentials("password=\"correct horse\" ok, secret='a b' too"),
+        "password=[masked] ok, secret=[masked] too"
+    );
+    assert_eq!(
+        mask_credentials("token=\"never closed\nnext line"),
+        "token=[masked]\nnext line"
     );
     assert_eq!(mask_credentials("é ghp_short ok"), "é ghp_short ok");
     // Multi-byte text where a key's length lands inside a character: never a panic.

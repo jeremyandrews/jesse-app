@@ -37,7 +37,10 @@ pod replacing its own was pinned to a node that no longer existed and waited for
   not continued.
 - The bridge keeps each running cloud pod's whole log in its run record,
   `<root>/runs/<run_id>/agent-<pod>.log`, credential shaped text masked, rewritten each pass it
-  grows; a report whose pod is gone shows its last 200 lines and names the file.
+  grows and read once more as the Job is reported; a longer copy is set aside, never overwritten,
+  after a restart too. A report whose pod is gone shows its last 200 lines and, when they hold no
+  entrypoint report, names the file. Every tail a report shows is masked the same way, and a
+  quoted `password="..."` is masked whole.
 - `[devjob.cloud] agent_idle_minutes` (default 45, 0 off) reaches the pod as
   `IDLE_WATCHDOG_SECONDS`, for the entrypoint's idle watchdog (a companion change to
   `images/dev-agent/run.sh` in `jeremyandrews/k3s`): no output, no new checkpoint and under 10%

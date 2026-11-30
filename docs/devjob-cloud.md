@@ -174,9 +174,12 @@ Job's 705 minute deadline. Four rules now hold:
   agent log and, when it has grown, writes it to the run record's directory as
   `<root>/runs/<run_id>/agent-<pod>.log`, with anything shaped like a credential masked
   ([`mask_credentials`]). If the log the API serves ever comes back shorter than the copy (the
-  kubelet rotated it at 10 MiB), the copy is set aside as `agent-<pod>.log.<n>` first, so nothing
-  already kept is overwritten. When the pod is gone by the time the Job is reported, the report shows
-  the last 200 lines of that file and its failure names the path. This, not a longer
+  kubelet rotated it at 10 MiB, or a restarted bridge reads less than the file on disk holds),
+  the copy is set aside as `agent-<pod>.log.<n>` first, so nothing already kept is overwritten.
+  The finished pod's log is read once more when the Job is reported, so the copy holds its last
+  lines too. When the pod is gone by then, the report shows the last 200 lines of that file: the
+  entrypoint's own report when the copy caught it (a SIGTERM's), else a failure that names the
+  path. The tail a report shows is masked the same way. This, not a longer
   `ttlSecondsAfterFinished`, is what keeps the log: Kubernetes deletes a Job's pods the moment
   its `activeDeadlineSeconds` passes, and a pod lost with its worker is gone whatever the Job's
   retention, so only a copy taken while the pod ran survives both. A restart keeps it too, which

@@ -2660,6 +2660,7 @@ fn steer_rig(answer: fn(&str, &str) -> (u16, String)) -> (DevJobs, Seen, PathBuf
         sink: std::sync::OnceLock::new(),
         tails: Mutex::new(HashMap::new()),
         full_logs: Mutex::new(HashMap::new()),
+        unowned_logs: Mutex::new(std::collections::HashSet::new()),
         wake: Arc::new(tokio::sync::Notify::new()),
         gate: tokio::sync::Mutex::new(()),
         studio: std::sync::OnceLock::new(),
@@ -3046,9 +3047,33 @@ async fn a_running_pods_whole_log_is_kept_in_its_run_record_and_never_overwritte
         std::fs::read_to_string(dir.join("agent-job-a-x1y2z.log.1")).unwrap(),
         log
     );
-    // A Job no run record owns keeps nothing.
+    // Read back for a report, from what this bridge wrote and, after a restart, from the
+    // record directory.
+    let kept = jobs.kept_full_log("job-a", &[]).await.expect("kept");
+    assert_eq!(kept, (path.clone(), "line 300\n".to_string()));
+    jobs.full_logs.lock().unwrap().clear();
+    assert_eq!(jobs.kept_full_log("job-a", &[]).await, Some(kept));
+    // A Job no run record owns keeps nothing, and the records are searched for it once.
     jobs.keep_full_log("job-b", "job-b-aaaaa", "x\n").await;
     assert!(!dir.join("agent-job-b-aaaaa.log").exists());
+    assert!(jobs.unowned_logs.lock().unwrap().contains("job-b-aaaaa"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn a_kept_log_is_set_aside_not_overwritten_when_a_restarted_bridge_reads_less() {
+    // Kept before the restart; the kubelet has since rotated the log, so the API serves less,
+    // and this bridge remembers nothing about the copy.
+    let (jobs, _, base) = steer_rig(|_, _| status(500));
+    let dir = base.join("root/runs/DJ33");
+    let path = dir.join("agent-job-a-x1y2z.log");
+    crate::write_atomic(&path, b"line 1\nline 2\nline 3\n").unwrap();
+    jobs.keep_full_log("job-a", "job-a-x1y2z", "line 9\n").await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "line 9\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("agent-job-a-x1y2z.log.1")).unwrap(),
+        "line 1\nline 2\nline 3\n"
+    );
     let _ = std::fs::remove_dir_all(&base);
 }
 

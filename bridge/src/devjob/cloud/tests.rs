@@ -2880,7 +2880,23 @@ fn simulate_extensions(expires_min: u64, left_min: u64) -> (u64, bool) {
     let mut expiry = expires_min * 60;
     let mut added = 0;
     let mut t = 0;
+    let reserved = extension_secs(
+        Some(Duration::from_secs(expiry)),
+        Duration::from_secs(left_min * 60),
+    );
     while t < end {
+        // While the Job runs, what was charged and what is still reserved never pass what was
+        // reserved at the start: a run's reserve never grows. (In the pod's grace after the
+        // deadline a pass cannot tell how much grace is left, so it counts it whole; the total
+        // charged is still checked against the start below.)
+        let now_reserved = extension_secs(
+            Some(Duration::from_secs(expiry.saturating_sub(t))),
+            Duration::from_secs((left_min * 60).saturating_sub(t)),
+        );
+        assert!(
+            t >= left_min * 60 || added + now_reserved <= reserved,
+            "expires {expires_min} min, left {left_min} min, at {t} s: {added} + {now_reserved} > {reserved}"
+        );
         if expiry <= t {
             return (added, true);
         }
@@ -2932,15 +2948,15 @@ fn the_reserve_covers_every_extension_kc_burst_makes_and_the_worker_outlives_its
             added <= reserved,
             "expires {expires} min, left {left} min: added {added} s, reserved {reserved} s"
         );
-        assert_eq!(reserved % 3600, 0, "whole hours");
     }
-    // A 705 minute Job on a fresh 240 minute worker: 527 minutes past its expiry, 9 hours.
+    // A 705 minute Job on a worker 225 minutes from its expiry: its end (705 + 2 minutes of
+    // grace) plus the last hour plus 5 minutes of margin, less 225 minutes.
     assert_eq!(
         extension_secs(
-            Some(Duration::from_secs(240 * 60)),
+            Some(Duration::from_secs(225 * 60)),
             Duration::from_secs(705 * 60)
         ),
-        9 * 3600
+        547 * 60
     );
     // A worker that already outlives its Job by the lead reserves nothing.
     assert_eq!(
@@ -3190,18 +3206,24 @@ async fn a_worker_running_a_job_at_a_cap_already_reached_is_extended_and_the_spe
     let plan = plan_pass(std::slice::from_ref(&held), &[], 0, 1, 2, IDLE);
     assert_eq!(plan.extend, ["xhhpkd"]);
     let mut reserve = Reserve::of(std::slice::from_ref(&held));
-    // 402 minutes to its end, plus the hour of the last extension, less the 20 it has: 8 hours.
-    assert_eq!(reserve.secs(), 8 * 3600);
+    // 402 minutes to its end, plus the last extension's hour and the margin, less the 20 it has.
+    assert_eq!(reserve.secs(), 447 * 60);
     for _ in 0..3 {
-        jobs.carry_out(&rt, &plan, std::slice::from_ref(&held), &mut reserve, 0)
-            .await;
+        jobs.carry_out(
+            &rt,
+            &plan,
+            (std::slice::from_ref(&held), tokio::time::Instant::now()),
+            &mut reserve,
+            0,
+        )
+        .await;
     }
     assert_eq!(*burst.0.lock().unwrap(), ["xhhpkd", "xhhpkd", "xhhpkd"]);
     // Each extension at 20 minutes left adds 40 minutes: 3 x 40 min at 0.25 EUR an hour.
     let spent = Ledger::load(&ledger).committed_eur;
     assert!((spent - 1.5).abs() < 1e-9, "past the cap: {spent}");
     // What was charged is spend now, not reserve.
-    assert_eq!(reserve.secs(), 8 * 3600 - 3 * 40 * 60);
+    assert_eq!(reserve.secs(), (447 - 3 * 40) * 60);
     // A worker no Job holds is never extended.
     let idle = worker("idle", false, 0, Some(20));
     assert!(plan_pass(&[idle], &[], 0, 1, 2, IDLE).extend.is_empty());
@@ -3237,11 +3259,11 @@ fn a_run_that_ends_early_frees_its_reserve_so_a_queued_run_is_admitted_the_same_
     // A second worker, idle, expiring in 225 minutes, and a queued 705 minute Job for it.
     let b = worker("bbbbbb", false, 30, Some(225));
     let need = extension_secs(b.expires_in, Duration::from_secs(705 * 60));
-    assert_eq!(need, 10 * 3600);
+    assert_eq!(need, 547 * 60);
     rt.charge(1.0).unwrap();
-    // A's reserve is 10 hours (2.50 EUR): 1 + 2.50 + 2.50 does not fit 4.
+    // A's reserve is 547 minutes too (2.28 EUR): 1 + 2.28 + 2.28 does not fit 4.
     let reserve = Reserve::of(&[a, b.clone()]);
-    assert_eq!(reserve.secs(), 10 * 3600);
+    assert_eq!(reserve.secs(), 547 * 60);
     assert!(!rt.admit(0.0, &reserve, need).unwrap());
     // An hour later A has ended, early, and is still listed, finished: the next pass admits B's
     // Job.
@@ -3264,14 +3286,15 @@ async fn a_new_run_that_does_not_fit_beside_spend_and_reserve_stays_queued_and_s
     let burst = Arc::new(Extends::default());
     let rt = CloudRuntime::new(cap_settings(&ledger, 6.0), burst.clone());
     rt.charge(1.5).unwrap();
-    // One Job running, with 8 hours of extension still possible (2.00 EUR).
+    // One Job running, with 457 minutes of extension still possible (1.90 EUR).
     let held = held_worker("aaaaaa", 210, 600);
     let mut reserve = Reserve::of(std::slice::from_ref(&held));
-    assert_eq!(reserve.secs(), 8 * 3600);
-    // A fresh worker: 1 EUR up front, then 9 hours (2.25 EUR) for a 705 minute Job. Without the
-    // reserve it would fit (1.5 + 1 + 2.25 = 4.75); with it, it does not (6.75).
+    assert_eq!(reserve.secs(), 457 * 60);
+    // A fresh worker: 1 EUR up front, then 547 minutes (2.28 EUR) for a 705 minute Job on what
+    // is left of its TTL once booted. Without the reserve it would fit (1.5 + 1 + 2.28 = 4.78);
+    // with it, it does not (6.68).
     let up_secs = rt.fresh_worker_secs();
-    assert_eq!(up_secs, 9 * 3600);
+    assert_eq!(up_secs, 547 * 60);
     let plan = BurstPlan {
         up: 1,
         ..BurstPlan::default()
@@ -3280,7 +3303,7 @@ async fn a_new_run_that_does_not_fit_beside_spend_and_reserve_stays_queued_and_s
         .carry_out(
             &rt,
             &plan,
-            std::slice::from_ref(&held),
+            (std::slice::from_ref(&held), tokio::time::Instant::now()),
             &mut reserve,
             up_secs,
         )
@@ -3289,7 +3312,7 @@ async fn a_new_run_that_does_not_fit_beside_spend_and_reserve_stays_queued_and_s
     assert!((Ledger::load(&ledger).committed_eur - 1.5).abs() < 1e-9);
     let why = why.expect("queued with a reason");
     assert!(why.contains("1.50 EUR committed today"), "{why}");
-    assert!(why.contains("2.00 EUR reserved"), "{why}");
+    assert!(why.contains("1.90 EUR reserved"), "{why}");
     assert!(why.contains("6.00 EUR"), "{why}");
     // The drain's own check agrees.
     assert!(!rt.can_add_worker(&reserve));
@@ -3307,20 +3330,20 @@ fn admission_keeps_the_days_whole_worst_case_within_the_cap() {
     let rt = CloudRuntime::new(cap_settings(&ledger, 10.0), Arc::new(Extends::default()));
     let mut reserve = Reserve::default();
     let mut admitted = 0;
-    // Each run, as `carry_out` admits it: 1 EUR up front, then 9 hours (2.25 EUR).
+    // Each run, as `carry_out` admits it: 1 EUR up front, then 547 minutes (2.28 EUR).
     let up_secs = rt.fresh_worker_secs();
     while rt.admit(rt.settings.up_cost(), &reserve, up_secs).unwrap() {
         reserve.admit(up_secs);
         admitted += 1;
         assert!(admitted < 10);
     }
-    assert_eq!(admitted, 3, "3 x 3.25 fits 10; a fourth does not");
-    // A resume onto an idle worker is held to the same check.
-    assert!(!rt.admit(0.0, &reserve, 2 * 3600).unwrap());
-    assert!(rt.admit(0.0, &reserve, 3600).unwrap());
-    // Every admitted run lasts its whole 705 minute deadline on its 240 minute worker, and each
-    // extension kc-burst makes is charged, unchecked.
-    let (added, expired) = simulate_extensions(240, 705);
+    assert_eq!(admitted, 3, "3 x 3.28 fits 10; a fourth does not");
+    // A resume onto an idle worker is held to the same check: 0.16 EUR, 38 minutes, are left.
+    assert!(!rt.admit(0.0, &reserve, 3600).unwrap());
+    assert!(rt.admit(0.0, &reserve, 30 * 60).unwrap());
+    // Every admitted run lasts its whole 705 minute deadline on its worker, booted with 225
+    // minutes left, and each extension kc-burst makes is charged, unchecked.
+    let (added, expired) = simulate_extensions(225, 705);
     assert!(!expired);
     for _ in 0..admitted {
         rt.charge(secs_eur(added, rt.settings.hourly_cost_eur))
@@ -3373,4 +3396,46 @@ fn a_ledger_file_with_a_prepaid_key_loads() {
     assert_eq!(l.day, "2026-11-30");
     assert!((l.committed_eur - 12.5).abs() < 1e-9);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An `up` admitted at a tight cap is not undone by its sibling's extensions or its own boot:
+/// once booted, its Job's resume still fits, because a running Job's reserve only shrinks as
+/// it is charged and the `up` was held to the booted worker's expiry.
+#[test]
+fn a_worker_admitted_at_a_tight_cap_still_takes_its_job_once_booted() {
+    let base = std::env::temp_dir().join(format!("jesse-cloud-tight-{}", random_hex()));
+    let ledger = base.join("ledger.json");
+    let hourly = 0.25;
+    // A sibling running, 40 minutes from its expiry, 300 minutes left; the cap leaves room for
+    // exactly one more run.
+    let sibling = held_worker("ssssss", 40, 300);
+    let fresh = extension_secs(
+        Some(Duration::from_secs(225 * 60)),
+        Duration::from_secs(705 * 60),
+    );
+    let cap =
+        2.0 + secs_eur(
+            extension_secs(sibling.expires_in, sibling.job_left.unwrap()),
+            hourly,
+        ) + 1.0
+            + secs_eur(fresh, hourly);
+    let rt = CloudRuntime::new(cap_settings(&ledger, cap), Arc::new(Extends::default()));
+    rt.charge(2.0).unwrap();
+    assert_eq!(rt.fresh_worker_secs(), fresh);
+    let reserve = Reserve::of(std::slice::from_ref(&sibling));
+    assert!(rt.admit(rt.settings.up_cost(), &reserve, fresh).unwrap());
+    // Ten minutes later the sibling, at 30 minutes left, is extended: 30 minutes charged.
+    rt.charge(secs_eur(30 * 60, hourly)).unwrap();
+    let sibling = PoolWorker {
+        expires_in: Some(EXTEND_BY),
+        job_left: Some(Duration::from_secs(290 * 60)),
+        ..sibling
+    };
+    // The new worker joins with 225 minutes left; its Job's resume fits.
+    let booted = worker("nnnnnn", false, 0, Some(225));
+    let need = extension_secs(booted.expires_in, Duration::from_secs(705 * 60));
+    assert!(rt
+        .admit(0.0, &Reserve::of(&[sibling, booted]), need)
+        .unwrap());
+    let _ = std::fs::remove_dir_all(&base);
 }

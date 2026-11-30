@@ -263,6 +263,9 @@ pub const RUN_LABEL: &str = "kc.pozza/run";
 /// A busy worker this close to its expiry is extended by [`EXTEND_BY`].
 pub const EXTEND_WITHIN: Duration = Duration::from_secs(30 * 60);
 pub const EXTEND_BY: Duration = Duration::from_secs(60 * 60);
+/// What [`extension_secs`] adds for the lag of a pass, of `kc-burst status` and of the Job
+/// controller behind the time they report.
+pub const EXTEND_MARGIN: Duration = Duration::from_secs(5 * 60);
 /// After a refused `kc-burst up`, the next is tried this much later.
 pub const UP_RETRY: Duration = Duration::from_secs(5 * 60);
 
@@ -1568,16 +1571,17 @@ pub struct Ledger {
 /// [`EXTEND_WITHIN`] of its expiry, so the last extension comes before the Job's end (its
 /// deadline plus the pod's [`CHECKPOINT_GRACE_SECS`]) and the worker's final expiry is before
 /// that end plus [`EXTEND_BY`]. What extensions add is at most that final expiry less the one
-/// it has now, rounded up to whole [`EXTEND_BY`]s; none at all when it already expires
-/// [`EXTEND_WITHIN`] after the end. With no expiry known, from now.
+/// it has now, plus [`EXTEND_MARGIN`]; none at all when it already expires [`EXTEND_WITHIN`]
+/// and the margin after the end. Not rounded: an extension that adds `x` lowers it by exactly
+/// `x`, and time passing leaves it as it is, so a run's reserve never grows. With no expiry
+/// known, from now.
 pub fn extension_secs(expires_in: Option<Duration>, left: Duration) -> u64 {
-    let end = left + Duration::from_secs(CHECKPOINT_GRACE_SECS);
+    let end = left + Duration::from_secs(CHECKPOINT_GRACE_SECS) + EXTEND_MARGIN;
     let have = expires_in.unwrap_or(Duration::ZERO);
     if have >= end + EXTEND_WITHIN {
         return 0;
     }
-    let need = (end + EXTEND_BY).saturating_sub(have).as_secs();
-    need.div_ceil(EXTEND_BY.as_secs()) * EXTEND_BY.as_secs()
+    (end + EXTEND_BY).saturating_sub(have).as_secs()
 }
 
 /// What one extension of a worker that expires in `expires_in` adds: `kc-burst extend` moves
@@ -1955,11 +1959,16 @@ impl CloudRuntime {
         Ledger::load(&self.settings.ledger).committed_on(&today())
     }
 
-    /// The worst case extension of a run on a fresh worker ([`extension_secs`]): its whole TTL,
-    /// then the longest deadline a cloud run can have.
+    /// The worst case extension of a run on a fresh worker ([`extension_secs`]): its TTL less
+    /// the boot allowance, then the longest deadline a cloud run can have.
     pub fn fresh_worker_secs(&self) -> u64 {
         extension_secs(
-            Some(Duration::from_secs(self.settings.burst_ttl_minutes * 60)),
+            Some(Duration::from_secs(
+                self.settings
+                    .burst_ttl_minutes
+                    .saturating_sub(BOOT_ALLOWANCE_MINUTES)
+                    * 60,
+            )),
             Duration::from_secs(self.settings.max_deadline_secs()),
         )
     }
@@ -2846,6 +2855,7 @@ impl DevJobs {
         self.drain_studio(rt, idle_ready, &rt.reserve_of(&workers))
             .await;
         let _gate = self.gate.lock().await;
+        let seen = tokio::time::Instant::now();
         let (workers, unplaced) = match self.pool(rt).await {
             Ok(p) => p,
             Err(e) => {
@@ -2932,21 +2942,10 @@ impl DevJobs {
                 Err(e) => eprintln!("jesse-bridge: devjob {name}: could not resume: {e}"),
             }
         }
-        // A fresh worker is for a queued Job no idle worker takes: its worst case is the
-        // longest deadline among those.
-        let up_deadline = views
-            .iter()
-            .filter(|v| v.is_queued())
-            .filter_map(|v| v.active_deadline_secs)
-            .max()
-            .unwrap_or(0)
-            .max(0) as u64;
-        let up_secs = extension_secs(
-            Some(Duration::from_secs(rt.settings.burst_ttl_minutes * 60)),
-            Duration::from_secs(up_deadline),
-        );
+        // A fresh worker's worst case is the one a still starting worker is held to.
+        let up_secs = rt.fresh_worker_secs();
         let up_blocked = self
-            .carry_out(rt, &plan, &workers, &mut reserve, up_secs)
+            .carry_out(rt, &plan, (&workers, seen), &mut reserve, up_secs)
             .await;
         *lock(&rt.blocked) = up_blocked.or(resume_blocked);
     }
@@ -2954,13 +2953,13 @@ impl DevJobs {
     /// Start, stop and extend workers as `plan` says. An `up` is admitted only when its own
     /// worst case (its TTL, then `up_secs` of extension) fits beside today's spend and
     /// `reserve`; a busy worker's extension is never refused, and the time it adds (from its
-    /// expiry in `workers`) is recorded as spent even past the cap. `up` and `down` take minutes, so each runs as a task of its own and wakes the
+    /// expiry in `workers`, as listed at `seen`) is recorded as spent even past the cap. `up` and `down` take minutes, so each runs as a task of its own and wakes the
     /// watcher when it is done. Returns why a queued run is still waiting, if it is.
     async fn carry_out(
         &self,
         rt: &CloudRuntime,
         plan: &BurstPlan,
-        workers: &[PoolWorker],
+        (workers, seen): (&[PoolWorker], tokio::time::Instant),
         reserve: &mut Reserve,
         up_secs: u64,
     ) -> Option<String> {
@@ -3026,13 +3025,14 @@ impl DevJobs {
         }
         // Every worker in `extend` holds a Job ([`plan_burst`] extends busy workers only), so
         // none is refused for cost: the time it adds is recorded as spent, past the cap if need
-        // be.
+        // be. Its expiry is as `workers` saw it at `seen`, less the time taken since.
         for run in &plan.extend {
             let added = extension_added_secs(
                 workers
                     .iter()
                     .find(|w| w.run == *run)
-                    .and_then(|w| w.expires_in),
+                    .and_then(|w| w.expires_in)
+                    .map(|e| e.saturating_sub(seen.elapsed())),
             );
             match rt.burst.extend(run, EXTEND_BY).await {
                 Ok(()) => {

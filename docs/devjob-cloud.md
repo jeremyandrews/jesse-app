@@ -152,9 +152,13 @@ daily cap)`). A worker with no Job on it is never extended.
 Admission counts the worst case of what is already running. Each pass works out the **reserve**
 ([`reserve_secs`]): for every Job running on or pinned to a worker, the worker time extensions
 can still add before the Job ends ([`extension_secs`]: the time to its deadline plus the pod's 2
-minute termination grace, plus the hour the last extension adds, less the worker's remaining
-TTL, rounded up to whole hours; nothing when the worker already outlives that end by 30
-minutes), at `hourly_cost_eur`, plus a fresh worker's worst case for each `up` still starting.
+minute termination grace and a 5 minute margin for pass lag ([`EXTEND_MARGIN`]), plus the hour
+the last extension adds, less the worker's remaining TTL; nothing when the worker already
+outlives that end by 30 minutes), at `hourly_cost_eur`, plus a fresh worker's worst case for
+each `up` still starting. It is not rounded, so each extension lowers a run's reserve by exactly
+what it charges and the reserve never grows while the Job runs. A fresh worker's worst case
+counts its TTL less the 15 minute boot allowance, so a worker admitted at a tight cap still
+takes its Job once booted.
 It is computed fresh from the Jobs and workers each pass and never stored, so a run that ends
 early frees its reserve in the next pass. Starting a worker, or resuming a queued Job onto an
 idle one, is allowed only when the day's spend, the reserve and the run's own worst case (`up`
@@ -168,8 +172,8 @@ So spend stays within the cap. It can pass it only when runs already going outgr
 lowered in the config, runs started before 0.235.0, a day whose ledger already held 0.234.0's
 prepaid hours), and then by at most the reserve of the runs that were admitted, since their
 extensions are never refused. With `max_concurrent = 2` and the 705 minute longest deadline that
-reserve is at most 13 hours a run (a Job resumed onto a worker about to expire; 9 hours on a
-fresh 240 minute worker), at `hourly_cost_eur`.
+reserve is at most 772 minutes a run (a Job resumed onto a worker about to expire; 547 minutes
+on a freshly booted 240 minute worker), at `hourly_cost_eur`.
 
 ## A run that stops making progress (0.234.0)
 

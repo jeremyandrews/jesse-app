@@ -29,8 +29,9 @@ always extended to its deadline, and workers are paid hour by hour as they are u
   has a `prepaid` key loads, and the key is ignored.
 - Admission counts the worst case of what is already running: each pass works out the reserve,
   the worker time extensions can still add before every running or pinned Job ends (its
-  deadline, the pod's grace and the last extension's hour, less the worker's remaining TTL,
-  rounded up to whole hours), at `hourly_cost_eur`, fresh from the Jobs and workers and never
+  deadline, the pod's grace, a 5 minute margin and the last extension's hour, less the worker's
+  remaining TTL; a fresh worker's TTL less its boot allowance), at `hourly_cost_eur`, plus a
+  fresh worker's worst case for each one still starting, fresh from the Jobs and workers and never
   stored, so a run that ends frees it at once. A worker is started, or a queued Job resumed onto
   an idle one, only when the day's spend, the reserve and the run's own worst case fit within
   `daily_cost_cap_eur`. Refused, the run stays queued, and its waiting reason names the EUR

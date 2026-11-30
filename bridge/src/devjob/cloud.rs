@@ -1324,8 +1324,8 @@ pub struct PoolWorker {
     pub expires_in: Option<Duration>,
     /// How long since `kc-burst up` created it, when kc-burst knows it (`age_seconds`).
     pub age: Option<Duration>,
-    /// The time the Job on it has left to its deadline ([`job_time_left`]); `None` while no
-    /// released, unfinished Job holds it.
+    /// The time the Job on it has left to its deadline ([`job_time_left`]); zero for a worker
+    /// busy only with a pod still ending; `None` while nothing holds it.
     pub job_left: Option<Duration>,
 }
 
@@ -1562,36 +1562,49 @@ pub struct Ledger {
     pub committed_eur: f64,
 }
 
-/// How many [`EXTEND_BY`] extensions a worker that expires in `expires_in` can still be given
-/// while a Job with `left` to its deadline runs on it: a busy worker is extended once it is
-/// within [`EXTEND_WITHIN`] of its expiry, so the last extension can come that long before the
-/// deadline, and the count is of the time to the deadline plus that lead, past the expiry,
-/// rounded up. With no expiry known, from now.
-pub fn extension_hours(expires_in: Option<Duration>, left: Duration) -> u64 {
-    if left.is_zero() {
+/// The worker time, in seconds, that extensions can still add to a worker that expires in
+/// `expires_in` while a Job with `left` to its deadline holds it. `kc-burst extend` moves the
+/// expiry to now plus [`EXTEND_BY`], and a busy worker is extended once within
+/// [`EXTEND_WITHIN`] of its expiry, so the last extension comes before the Job's end (its
+/// deadline plus the pod's [`CHECKPOINT_GRACE_SECS`]) and the worker's final expiry is before
+/// that end plus [`EXTEND_BY`]. What extensions add is at most that final expiry less the one
+/// it has now, rounded up to whole [`EXTEND_BY`]s; none at all when it already expires
+/// [`EXTEND_WITHIN`] after the end. With no expiry known, from now.
+pub fn extension_secs(expires_in: Option<Duration>, left: Duration) -> u64 {
+    let end = left + Duration::from_secs(CHECKPOINT_GRACE_SECS);
+    let have = expires_in.unwrap_or(Duration::ZERO);
+    if have >= end + EXTEND_WITHIN {
         return 0;
     }
-    let have = expires_in.unwrap_or(Duration::ZERO);
-    let need = (left + EXTEND_WITHIN).saturating_sub(have).as_secs();
-    need.div_ceil(EXTEND_BY.as_secs())
+    let need = (end + EXTEND_BY).saturating_sub(have).as_secs();
+    need.div_ceil(EXTEND_BY.as_secs()) * EXTEND_BY.as_secs()
 }
 
-/// The extension hours each worker holding a Job may still need ([`extension_hours`], from
+/// What one extension of a worker that expires in `expires_in` adds: `kc-burst extend` moves
+/// its expiry to now plus [`EXTEND_BY`]. With no expiry known, a whole [`EXTEND_BY`].
+pub fn extension_added_secs(expires_in: Option<Duration>) -> u64 {
+    EXTEND_BY
+        .saturating_sub(expires_in.unwrap_or(Duration::ZERO))
+        .as_secs()
+}
+
+/// The worker time each worker holding a Job may still be extended by ([`extension_secs`], from
 /// [`PoolWorker::job_left`]), per kc-burst run: the reserve of the runs already admitted.
 /// Computed from what a pass sees, never stored, so a run that ends frees its reserve in the
 /// next pass. A worker with no Job on it reserves nothing, and none is extended.
-pub fn reserve_hours(workers: &[PoolWorker]) -> BTreeMap<String, u64> {
+pub fn reserve_secs(workers: &[PoolWorker]) -> BTreeMap<String, u64> {
     workers
         .iter()
         .filter_map(|w| {
-            let h = extension_hours(w.expires_in, w.job_left?);
-            (h > 0).then(|| (w.run.clone(), h))
+            let s = extension_secs(w.expires_in, w.job_left?);
+            (s > 0).then(|| (w.run.clone(), s))
         })
         .collect()
 }
 
-/// The reserve a pass admits against: [`reserve_hours`] of the running and pinned Jobs, less
-/// each extension the pass charges, plus the worst case of each run the pass admits.
+/// The reserve a pass admits against, in worker seconds: [`reserve_secs`] of the running and
+/// pinned Jobs, less what each extension the pass charges added, plus the worst case of each
+/// run admitted since (this pass, or a worker still starting).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reserve {
     by_run: BTreeMap<String, u64>,
@@ -1601,31 +1614,36 @@ pub struct Reserve {
 impl Reserve {
     pub fn of(workers: &[PoolWorker]) -> Reserve {
         Reserve {
-            by_run: reserve_hours(workers),
+            by_run: reserve_secs(workers),
             admitted: 0,
         }
     }
 
-    pub fn hours(&self) -> u64 {
+    pub fn secs(&self) -> u64 {
         self.by_run.values().sum::<u64>() + self.admitted
     }
 
-    /// In EUR, at `extend_cost` an hour ([`CloudSettings::extend_cost`]).
-    pub fn eur(&self, extend_cost: f64) -> f64 {
-        self.hours() as f64 * extend_cost
+    /// In EUR, at `hourly` ([`CloudSettings::hourly_cost_eur`]).
+    pub fn eur(&self, hourly: f64) -> f64 {
+        secs_eur(self.secs(), hourly)
     }
 
-    /// A run admitted this pass, which may need `hours` of extension.
-    pub fn admit(&mut self, hours: u64) {
-        self.admitted += hours;
+    /// A run admitted, which may need `secs` of extension.
+    pub fn admit(&mut self, secs: u64) {
+        self.admitted += secs;
     }
 
-    /// One of kc-burst run `run`'s hours was charged: it is spend now, not reserve.
-    pub fn extended(&mut self, run: &str) {
+    /// kc-burst run `run` was extended by `secs`: spend now, not reserve.
+    pub fn extended(&mut self, run: &str, secs: u64) {
         if let Some(h) = self.by_run.get_mut(run) {
-            *h = h.saturating_sub(1);
+            *h = h.saturating_sub(secs);
         }
     }
+}
+
+/// `secs` of one worker at `hourly`, in EUR.
+pub fn secs_eur(secs: u64, hourly: f64) -> f64 {
+    secs as f64 * hourly / 3600.0
 }
 
 /// The time each worker's Job has left to its deadline, by worker (node) name: every released,
@@ -1937,21 +1955,30 @@ impl CloudRuntime {
         Ledger::load(&self.settings.ledger).committed_on(&today())
     }
 
-    /// The worst case extension hours of a run on a fresh worker: its whole TTL, then the
-    /// longest deadline a cloud run can have.
-    pub fn fresh_worker_hours(&self) -> u64 {
-        extension_hours(
+    /// The worst case extension of a run on a fresh worker ([`extension_secs`]): its whole TTL,
+    /// then the longest deadline a cloud run can have.
+    pub fn fresh_worker_secs(&self) -> u64 {
+        extension_secs(
             Some(Duration::from_secs(self.settings.burst_ttl_minutes * 60)),
             Duration::from_secs(self.settings.max_deadline_secs()),
         )
     }
 
-    /// Admit a run whose own worst case is `cost` committed now plus `hours` of extension,
+    /// The reserve this pass admits against: [`Reserve::of`] the workers, plus a fresh worker's
+    /// worst case ([`Self::fresh_worker_secs`]) for each `up` still starting, whose Job is not
+    /// on a worker yet.
+    pub fn reserve_of(&self, workers: &[PoolWorker]) -> Reserve {
+        let mut r = Reserve::of(workers);
+        r.admit(self.starting.load(Ordering::SeqCst) as u64 * self.fresh_worker_secs());
+        r
+    }
+
+    /// Admit a run whose own worst case is `cost` committed now plus `secs` of extension,
     /// beside today's spend and `reserve`, against the cap ([`Ledger::admit`]). `Ok(false)`
     /// when it does not fit, committing nothing.
-    pub fn admit(&self, cost: f64, reserve: &Reserve, hours: u64) -> Result<bool, String> {
-        let ext = self.settings.extend_cost();
-        let worst = reserve.eur(ext) + hours as f64 * ext;
+    pub fn admit(&self, cost: f64, reserve: &Reserve, secs: u64) -> Result<bool, String> {
+        let hourly = self.settings.hourly_cost_eur;
+        let worst = reserve.eur(hourly) + secs_eur(secs, hourly);
         let cap = self.settings.daily_cost_cap_eur;
         with_ledger(&self.ledger, &self.settings, |l| {
             let ok = l.admit(&today(), cost, worst, cap);
@@ -1965,11 +1992,11 @@ impl CloudRuntime {
             "the daily cost cap ({:.2} EUR, [devjob.cloud] daily_cost_cap_eur) is reached: {:.2} EUR committed today and {:.2} EUR reserved for the runs already admitted leave no room for this run's worst case",
             self.settings.daily_cost_cap_eur,
             self.committed_today(),
-            reserve.eur(self.settings.extend_cost()),
+            reserve.eur(self.settings.hourly_cost_eur),
         )
     }
 
-    /// Record one extension's cost as spent today, with no cap check ([`Ledger::charge`]).
+    /// Record an extension's cost as spent today, with no cap check ([`Ledger::charge`]).
     /// `Ok(true)` when the day is now past the cap.
     fn charge(&self, cost: f64) -> Result<bool, String> {
         let cap = self.settings.daily_cost_cap_eur;
@@ -1984,11 +2011,11 @@ impl CloudRuntime {
         if self.up_backoff().is_some() {
             return false;
         }
-        let ext = self.settings.extend_cost();
+        let hourly = self.settings.hourly_cost_eur;
         self.committed_today()
-            + reserve.eur(ext)
+            + reserve.eur(hourly)
             + self.settings.up_cost()
-            + self.fresh_worker_hours() as f64 * ext
+            + secs_eur(self.fresh_worker_secs(), hourly)
             <= self.settings.daily_cost_cap_eur + 1e-9
     }
 }
@@ -2746,7 +2773,12 @@ impl DevJobs {
                         .flatten()
                         .map(|e| Duration::from_secs(e.saturating_sub(now))),
                     age: ages.get(&name).copied().flatten().map(Duration::from_secs),
-                    job_left: left.get(&name).copied(),
+                    // A busy worker no active Job is counted for (a pod still ending) has
+                    // only its pod's grace left.
+                    job_left: left
+                        .get(&name)
+                        .copied()
+                        .or(busy.contains(&name).then_some(Duration::ZERO)),
                     ready: ready && !unschedulable,
                     name,
                     run,
@@ -2811,7 +2843,7 @@ impl DevJobs {
             }
         };
         let idle_ready = workers.iter().filter(|w| w.ready && !w.busy).count();
-        self.drain_studio(rt, idle_ready, &Reserve::of(&workers))
+        self.drain_studio(rt, idle_ready, &rt.reserve_of(&workers))
             .await;
         let _gate = self.gate.lock().await;
         let (workers, unplaced) = match self.pool(rt).await {
@@ -2855,7 +2887,7 @@ impl DevJobs {
         );
         // The reserve of every run already going, fresh from this pass: a run that ended frees
         // its own at once.
-        let mut reserve = Reserve::of(&workers);
+        let mut reserve = rt.reserve_of(&workers);
         // Resumes first: their workers are already paid for, so they take the room before a
         // fresh worker does.
         let mut resume_blocked = None;
@@ -2866,14 +2898,14 @@ impl DevJobs {
                 .and_then(|v| v.active_deadline_secs)
                 .unwrap_or(0)
                 .max(0) as u64;
-            let hours = extension_hours(
+            let secs = extension_secs(
                 workers
                     .iter()
                     .find(|w| w.name == worker)
                     .and_then(|w| w.expires_in),
                 Duration::from_secs(deadline),
             );
-            match rt.admit(0.0, &reserve, hours) {
+            match rt.admit(0.0, &reserve, secs) {
                 Ok(true) => {}
                 Ok(false) => {
                     resume_blocked = Some(rt.cap_reason(&reserve));
@@ -2891,9 +2923,10 @@ impl DevJobs {
                 .await
             {
                 Ok(_) => {
-                    reserve.admit(hours);
+                    reserve.admit(secs);
                     eprintln!(
-                        "jesse-bridge: devjob RESUME {name} (cloud, on {worker}, up to {hours} h of extension reserved)"
+                        "jesse-bridge: devjob RESUME {name} (cloud, on {worker}, up to {} min of extension reserved)",
+                        secs / 60
                     )
                 }
                 Err(e) => eprintln!("jesse-bridge: devjob {name}: could not resume: {e}"),
@@ -2908,25 +2941,28 @@ impl DevJobs {
             .max()
             .unwrap_or(0)
             .max(0) as u64;
-        let up_hours = extension_hours(
+        let up_secs = extension_secs(
             Some(Duration::from_secs(rt.settings.burst_ttl_minutes * 60)),
             Duration::from_secs(up_deadline),
         );
-        let up_blocked = self.carry_out(rt, &plan, &mut reserve, up_hours).await;
+        let up_blocked = self
+            .carry_out(rt, &plan, &workers, &mut reserve, up_secs)
+            .await;
         *lock(&rt.blocked) = up_blocked.or(resume_blocked);
     }
 
     /// Start, stop and extend workers as `plan` says. An `up` is admitted only when its own
-    /// worst case (its TTL, then `up_hours` of extension) fits beside today's spend and
-    /// `reserve`; a busy worker's extension is never refused, and is recorded as spent even past
-    /// the cap. `up` and `down` take minutes, so each runs as a task of its own and wakes the
+    /// worst case (its TTL, then `up_secs` of extension) fits beside today's spend and
+    /// `reserve`; a busy worker's extension is never refused, and the time it adds (from its
+    /// expiry in `workers`) is recorded as spent even past the cap. `up` and `down` take minutes, so each runs as a task of its own and wakes the
     /// watcher when it is done. Returns why a queued run is still waiting, if it is.
     async fn carry_out(
         &self,
         rt: &CloudRuntime,
         plan: &BurstPlan,
+        workers: &[PoolWorker],
         reserve: &mut Reserve,
-        up_hours: u64,
+        up_secs: u64,
     ) -> Option<String> {
         let mut blocked = None;
         for _ in 0..plan.up {
@@ -2937,8 +2973,8 @@ impl DevJobs {
                 break;
             }
             let cost = rt.settings.up_cost();
-            match rt.admit(cost, reserve, up_hours) {
-                Ok(true) => reserve.admit(up_hours),
+            match rt.admit(cost, reserve, up_secs) {
+                Ok(true) => reserve.admit(up_secs),
                 Ok(false) => {
                     blocked = Some(rt.cap_reason(reserve));
                     break;
@@ -2989,13 +3025,19 @@ impl DevJobs {
             });
         }
         // Every worker in `extend` holds a Job ([`plan_burst`] extends busy workers only), so
-        // none is refused for cost: its hour is recorded as spent, past the cap if need be.
-        let cost = rt.settings.extend_cost();
+        // none is refused for cost: the time it adds is recorded as spent, past the cap if need
+        // be.
         for run in &plan.extend {
+            let added = extension_added_secs(
+                workers
+                    .iter()
+                    .find(|w| w.run == *run)
+                    .and_then(|w| w.expires_in),
+            );
             match rt.burst.extend(run, EXTEND_BY).await {
                 Ok(()) => {
-                    reserve.extended(run);
-                    match rt.charge(cost) {
+                    reserve.extended(run, added);
+                    match rt.charge(secs_eur(added, rt.settings.hourly_cost_eur)) {
                         Ok(true) => eprintln!(
                             "jesse-bridge: devjob cloud: worker run {run} extended (over the daily cap)"
                         ),

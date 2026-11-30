@@ -20,19 +20,23 @@ CI both run it). See the "Versioning" section of `bridge/README.md`.
 always extended to its deadline, and workers are paid hour by hour as they are used.**
 
 - A worker a Job is running on or pinned to is extended whenever it nears its expiry, and the
-  hour is recorded as spent even past the cap (`extended (over the daily cap)` in the log). A
-  worker with no Job is never extended.
-- 0.234.0's prepaid extension hours are gone: a resume no longer charges every hour to the Job's
-  deadline up front, and hours a run did not use no longer stay charged to the day. A ledger file
-  that still has a `prepaid` key loads, and the key is ignored.
+  time the extension actually adds is recorded as spent, even past the cap (`extended (over the
+  daily cap)` in the log). `kc-burst extend` moves the expiry to now plus an hour, so an extend
+  30 minutes before expiry adds 30 minutes: it is charged that, not a whole hour. A worker with
+  no Job is never extended.
+- 0.234.0's prepaid extension hours are gone: a resume no longer charges extension hours up
+  front, and hours a run did not use no longer stay charged to the day. A ledger file that still
+  has a `prepaid` key loads, and the key is ignored.
 - Admission counts the worst case of what is already running: each pass works out the reserve,
-  the extension hours every running or pinned Job's worker can still need to its deadline, at
-  `hourly_cost_eur`, fresh from the Jobs and workers and never stored, so a run that ends frees
-  it at once. A worker is started, or a queued Job resumed onto an idle one, only when the day's
-  spend, the reserve and the run's own worst case fit within `daily_cost_cap_eur`. Refused, the
-  run stays queued, and its waiting reason names the EUR committed today and the EUR reserved.
-  The Studio drain uses the same check.
-- The most a day can overrun the cap is the reserve of the runs it admitted.
+  the worker time extensions can still add before every running or pinned Job ends (its
+  deadline, the pod's grace and the last extension's hour, less the worker's remaining TTL,
+  rounded up to whole hours), at `hourly_cost_eur`, fresh from the Jobs and workers and never
+  stored, so a run that ends frees it at once. A worker is started, or a queued Job resumed onto
+  an idle one, only when the day's spend, the reserve and the run's own worst case fit within
+  `daily_cost_cap_eur`. Refused, the run stays queued, and its waiting reason names the EUR
+  committed today and the EUR reserved. The Studio drain uses the same check.
+- Spend stays within the cap; it can pass it only when runs already going outgrow it (a lowered
+  cap, runs started before 0.235.0), and then by at most their reserve.
 
 ## [bridge 0.234.0] - 2026-11-30
 

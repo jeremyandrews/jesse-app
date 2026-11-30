@@ -927,7 +927,8 @@ same kind of Job on kc1, in namespace `jesse-dev`, two at a time, on DigitalOcea
 the bridge starts (`kc-burst up 1 --label kc.pozza/pool=devjob`) when a cloud run waits and stops
 once idle, under a daily cost cap that gates starts only: a run is started only when its worst
 case fits beside the day's spend and the reserve of the runs already going, and a started run is
-always extended to its deadline, so the most a day overruns the cap is that reserve (0.235.0). A
+always extended to its deadline, so spend stays within the cap, and passes it only when runs
+already going outgrow it, by at most their reserve (0.235.0). A
 cloud run is launched like a Studio run (strand and
 item, a draft, or a free prompt), is reported to `Inbox/<date>-run-<run_id>.md`, appears in
 `devjob_status`, `devjob_list` (under `cloud`) and `devjob_cancel`, and merges its pull request

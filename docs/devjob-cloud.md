@@ -142,28 +142,34 @@ request is reduced, either host's reply names the requested and the granted valu
 **Daily cost cap.** `daily_cost_cap_eur` (default 5) gates starts only: it decides whether a new
 run may begin, and a run that has begun is always extended to its deadline (0.235.0). Spend is
 kept against today's total in a ledger file (`ledger`, default
-`~/.jesse-bridge/devjob-cloud-ledger.json`): each `up` commits its whole TTL (`hourly_cost_eur` x
-TTL) when it is made, and each `extend` of a worker a Job holds records one more hour after it is
-made, with no cap check, even when that takes the day past the cap (the log says `extended (over
-the daily cap)`). A worker with no Job on it is never extended.
+`~/.jesse-bridge/devjob-cloud-ledger.json`). Each `up` commits its whole TTL (`hourly_cost_eur` x
+TTL) when it is made. A busy worker is extended once within 30 minutes of its expiry
+([`EXTEND_WITHIN`]), and `kc-burst extend` moves its expiry to now plus an hour, so each extend
+records the time it actually added (an hour less what the worker had left) at `hourly_cost_eur`,
+with no cap check, even when that takes the day past the cap (the log says `extended (over the
+daily cap)`). A worker with no Job on it is never extended.
 
 Admission counts the worst case of what is already running. Each pass works out the **reserve**
-([`reserve_hours`]): for every Job running on or pinned to a worker, the extension hours that
-worker can still be given before the Job's deadline ([`extension_hours`]: the time to the
-deadline plus the 30 minute lead an extension is made with ([`EXTEND_WITHIN`]), less the worker's
-remaining TTL, rounded up to whole hours), at `hourly_cost_eur`. It is computed fresh from the
-Jobs and workers each pass and never stored, so a run that ends early frees its reserve in the
-next pass. Starting a worker, or resuming a queued Job onto an idle one, is allowed only when the
-day's spend, the reserve and the run's own worst case (`up` cost for a new worker, plus its own
-extension hours to its deadline) fit within the cap. Otherwise the run stays queued and its
-`waiting_reason` says the cap is reached, naming the EUR committed today and the EUR reserved.
-The Studio drain takes a run into the cloud queue under the same check. A new day starts the
-ledger at zero; extensions made after midnight count against the new day, and the reserve is
-worked out against it.
+([`reserve_secs`]): for every Job running on or pinned to a worker, the worker time extensions
+can still add before the Job ends ([`extension_secs`]: the time to its deadline plus the pod's 2
+minute termination grace, plus the hour the last extension adds, less the worker's remaining
+TTL, rounded up to whole hours; nothing when the worker already outlives that end by 30
+minutes), at `hourly_cost_eur`, plus a fresh worker's worst case for each `up` still starting.
+It is computed fresh from the Jobs and workers each pass and never stored, so a run that ends
+early frees its reserve in the next pass. Starting a worker, or resuming a queued Job onto an
+idle one, is allowed only when the day's spend, the reserve and the run's own worst case (`up`
+cost for a new worker, plus its own extensions to its deadline) fit within the cap. Otherwise
+the run stays queued and its `waiting_reason` says the cap is reached, naming the EUR committed
+today and the EUR reserved. The Studio drain takes a run into the cloud queue under the same
+check. A new day starts the ledger at zero; extensions made after midnight count against the new
+day, and the reserve is worked out against it.
 
-So the cap still bounds what a day admits, and the most a day can overrun it is the reserve of
-the runs that were admitted: their extensions are never refused. With `max_concurrent = 2`, a
-240 minute TTL and the 705 minute longest deadline, that is 2 x 9 hours at `hourly_cost_eur`.
+So spend stays within the cap. It can pass it only when runs already going outgrow it (a cap
+lowered in the config, runs started before 0.235.0, a day whose ledger already held 0.234.0's
+prepaid hours), and then by at most the reserve of the runs that were admitted, since their
+extensions are never refused. With `max_concurrent = 2` and the 705 minute longest deadline that
+reserve is at most 13 hours a run (a Job resumed onto a worker about to expire; 9 hours on a
+fresh 240 minute worker), at `hourly_cost_eur`.
 
 ## A run that stops making progress (0.234.0)
 

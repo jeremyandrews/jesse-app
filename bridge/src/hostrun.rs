@@ -50,6 +50,7 @@
 //! worktree whose save fails is kept. A round that stops saves the same way, and a reply to a run
 //! whose worktree is gone restores it from that saved work ([`git::restore_worktree`]).
 
+pub mod author;
 pub mod cloud;
 pub mod disk;
 pub mod git;
@@ -1170,6 +1171,22 @@ pub struct RunRecord {
     /// held, or a start with `again`. Cleared once the run starts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pace_override: bool,
+    /// What the start or the draft's `devjob-agent:` asked to author the run
+    /// ([`author::AgentChoice`]). Absent is `any`, the default, so a record from before 0.238.0
+    /// reads as it always behaved until its first start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<author::AgentChoice>,
+    /// Who authors the run, fixed at its first start and never changed ([`author::Author`]).
+    /// Written only when not Claude, so a Claude run is byte for byte what it was; a run that
+    /// has started with none is Claude's ([`RunRecord::author`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<author::Author>,
+    /// What the runner starts a Codex or Kimi author with. Never a key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_launch: Option<author::AuthorLaunch>,
+    /// Why an `any` run started on an overflow agent: what held Claude then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow: Option<String>,
 }
 
 /// One message to a running run ([`RunRecord::messages`]).
@@ -1448,6 +1465,32 @@ pub fn merge_push_body(rec: &RunRecord, w: &MergeWait) -> String {
 
 impl RunRecord {
     /// Whether a cloud slot has taken the run: its Job, not a Studio runner, executes it.
+    /// Who authors the run: its recorded author, else Claude ([`RunRecord::author`]).
+    pub fn author(&self) -> author::Author {
+        self.author.unwrap_or(author::Author::Claude)
+    }
+
+    /// The author once it is fixed: recorded, asked for by name, or Claude's for a run that
+    /// has started without one. `None` for an `any` run that has not started yet.
+    pub fn fixed_author(&self) -> Option<author::Author> {
+        self.author
+            .or_else(|| self.agent.and_then(author::AgentChoice::fixed))
+            .or_else(|| self.started_at.is_some().then_some(author::Author::Claude))
+    }
+
+    /// The author's model as served: the recorded slug, else the run's `model`, else the
+    /// author's default.
+    pub fn author_model(&self) -> Option<String> {
+        self.author_launch
+            .as_ref()
+            .and_then(|l| l.model.clone())
+            .or_else(|| {
+                (self.author() == author::Author::Claude)
+                    .then(|| self.model.clone())
+                    .flatten()
+            })
+    }
+
     pub fn on_cloud(&self) -> bool {
         self.cloud.as_ref().is_some_and(|c| c.taken_at.is_some())
     }
@@ -1619,6 +1662,24 @@ impl RunRecord {
         if self.source_of_reviewers() == review::SOURCE_DEFAULT {
             self.reviewers_source = Some(review::SOURCE_FALLBACK.into());
         }
+    }
+
+    /// The reviewer `sk` names taken off the run, and why recorded ([`RunRecord::reviewers_skipped`]).
+    fn drop_reviewer(&mut self, sk: review::Skipped) {
+        let ids = self.reviewer_ids();
+        let mut kept_ids = Vec::new();
+        let mut kept_labels = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            if *id != sk.reviewer {
+                kept_ids.push(id.clone());
+                kept_labels.push(self.reviewer_label_of(i));
+            }
+        }
+        self.reviewer = kept_ids.first().cloned();
+        self.reviewer_label = (!kept_labels.is_empty()).then(|| kept_labels.join(" + "));
+        self.reviewers = kept_ids;
+        self.reviewer_labels = kept_labels;
+        self.reviewers_skipped.push(sk);
     }
 
     /// [`RunRecord::reviewers_source`], or for a record before 0.213.0 what it must have been.
@@ -2950,8 +3011,19 @@ pub fn render_inbox_with(
             rec.prompt_path.as_deref().unwrap_or("")
         ));
     }
+    s.push_str("host: studio\n");
+    // A Codex or Kimi run names its author; a Claude run's report is what it always was.
+    if let Some(a) = rec.author.filter(|a| *a != author::Author::Claude) {
+        s.push_str(&format!("author: {}\n", a.id()));
+        if let Some(m) = rec.author_model() {
+            s.push_str(&format!("author-model: {m}\n"));
+        }
+        if let Some(w) = &rec.overflow {
+            s.push_str(&format!("overflow: {}\n", w.replace('\n', " ")));
+        }
+    }
     s.push_str(&format!(
-        "host: studio\nsession: {}\nbranch: {}\nround: {round}\n---\n\n",
+        "session: {}\nbranch: {}\nround: {round}\n---\n\n",
         rec.session_id.as_deref().unwrap_or(""),
         rec.branch
     ));
@@ -3641,6 +3713,11 @@ pub struct HostRuns {
     /// Held runs a reactive hold's lift let go since the last pass: one "Runs resumed" push
     /// says how many.
     resumed: Mutex<Vec<String>>,
+    /// Where Codex and Kimi authors get their launch material ([`HostRuns::attach_authors`]).
+    /// Until it is attached nothing overflows and a `codex` or `kimi` start is refused.
+    authors: OnceLock<Arc<dyn author::Authors>>,
+    /// `[devjob] overflow_agents`, in order.
+    overflow_agents: Mutex<Vec<author::Author>>,
 }
 
 /// How a cloud run's Job was stopped ([`CloudJobs::cancel`]).
@@ -3842,7 +3919,19 @@ impl HostRuns {
             pace: Mutex::new(PaceState::default()),
             pace_flight: tokio::sync::Mutex::new(()),
             resumed: Mutex::new(Vec::new()),
+            authors: OnceLock::new(),
+            overflow_agents: Mutex::new(vec![author::Author::Codex, author::Author::Kimi]),
         }
+    }
+
+    /// Where Codex and Kimi authors get their launch material. Once; a later call is ignored.
+    pub fn attach_authors(&self, a: Arc<dyn author::Authors>) {
+        let _ = self.authors.set(a);
+    }
+
+    /// `[devjob] overflow_agents`.
+    pub fn set_overflow_agents(&self, agents: Vec<author::Author>) {
+        *lock(&self.overflow_agents) = agents;
     }
 
     /// Who runs `docker` and `lsof` ([`disk::Commands`]). Once; a later call is ignored.
@@ -4012,6 +4101,18 @@ impl HostRuns {
         req: &StartRequest,
         cloud: Option<CloudPart>,
     ) -> Result<StartedRun, Refusal> {
+        self.create_as(req, cloud, None)
+    }
+
+    /// [`HostRuns::create_on`], with the agent the start asked to author the run (`agent` on
+    /// `devjob_start`); `None` leaves it to the draft's `devjob-agent:`, else `any`. A Studio
+    /// run only: a cloud run's agent is the cloud's own.
+    pub fn create_as(
+        &self,
+        req: &StartRequest,
+        cloud: Option<CloudPart>,
+        agent: Option<author::AgentChoice>,
+    ) -> Result<StartedRun, Refusal> {
         let claude = self
             .settings
             .claude_path()
@@ -4136,11 +4237,51 @@ impl HostRuns {
             )
             .map_err(Refusal::Invalid)?;
         }
+        // Who authors it ([`author`]): the start's `agent`, else the draft's `devjob-agent:`,
+        // else `any`. The cloud's runs keep the cloud's own agent.
+        let agent = match (&cloud, agent) {
+            (Some(_), _) => None,
+            (None, Some(a)) => Some(a),
+            (None, None) => match (&prompt_path, &draft_host) {
+                (Some(p), Some((_, src))) => {
+                    author::draft_agent(p, src).map_err(Refusal::Invalid)?
+                }
+                _ => None,
+            },
+        };
+        let fixed = agent.and_then(author::AgentChoice::fixed);
+        if let Some(a) = fixed.filter(|a| *a != author::Author::Claude) {
+            let kits = self.authors.get().ok_or_else(|| {
+                Refusal::Invalid(format!(
+                    "agent {}: this bridge has no author agents attached",
+                    a.id()
+                ))
+            })?;
+            kits.kit(a)
+                .map_err(|e| Refusal::Invalid(format!("agent {}: {e}", a.id())))?;
+        }
         // A REVIEWED run: the reviewers are resolved and checked now, before anything is
         // created ([`HostRuns::resolve_reviewers`]).
         let focus = review::checked_focus(req.review_focus.as_deref())
             .map_err(|e| Refusal::Invalid(format!("review_{e}")))?;
         let picked = self.resolve_reviewers(req.reviewer.as_ref(), draft_reviewer.as_ref())?;
+        // An author never reviews its own run: naming it is refused.
+        if let Some(a) = fixed.filter(|a| *a != author::Author::Claude) {
+            if picked.source == review::SOURCE_EXPLICIT {
+                if let Some(me) = picked
+                    .infos
+                    .iter()
+                    .find(|i| author::author_of_reviewer(&i.id, &i.harness) == Some(a))
+                {
+                    return Err(Refusal::Invalid(format!(
+                        "reviewer {:?} is {}, the run's own author: an author never reviews its \
+                         own run. Name another reviewer, or another agent",
+                        me.id,
+                        a.label()
+                    )));
+                }
+            }
+        }
         if picked.infos.is_empty() && picked.skipped.is_empty() && focus.is_some() {
             return Err(Refusal::Invalid(
                 "review_focus needs a reviewer: pass reviewer too".into(),
@@ -4229,6 +4370,7 @@ impl HostRuns {
             priority: req.priority.or(draft_priority).unwrap_or_default(),
             // A start with `again` is Jeremy asking for it now: pacing does not hold it.
             pace_override: req.again,
+            agent: agent.filter(|a| *a != author::AgentChoice::Any),
             ..RunRecord::default()
         };
         // `prompt.md` is rendered when the first round starts, once the worktree names the
@@ -4319,8 +4461,18 @@ impl HostRuns {
         req: StartRequest,
         cloud: Option<CloudPart>,
     ) -> Result<StartedRun, Refusal> {
+        self.start_as(req, cloud, None).await
+    }
+
+    /// [`HostRuns::start_on`], with the agent the start asked for ([`HostRuns::create_as`]).
+    pub async fn start_as(
+        self: &Arc<Self>,
+        req: StartRequest,
+        cloud: Option<CloudPart>,
+        agent: Option<author::AgentChoice>,
+    ) -> Result<StartedRun, Refusal> {
         let this = self.clone();
-        let created = tokio::task::spawn_blocking(move || this.create_on(&req, cloud))
+        let created = tokio::task::spawn_blocking(move || this.create_as(&req, cloud, agent))
             .await
             .map_err(|e| Refusal::Internal(format!("the start task failed: {e}")))??;
         if let Some((strand, item)) = &created.step {
@@ -4425,10 +4577,28 @@ impl HostRuns {
         let mut disk_checked: Option<bool> = None;
         for (dir, r) in queued {
             let probe = r.round().and_then(|x| x.auto.as_deref()) == Some(AUTO_LIMIT);
-            let waiting = if limit_hold && !probe {
-                Some("limit".to_string())
+            // What holds Claude for this run, if anything.
+            let claude_hold = if limit_hold && !probe {
+                Some("limit")
             } else if paced.is_some() && !r.pace_override {
-                Some(WAITING_PACING.to_string())
+                Some(WAITING_PACING)
+            } else {
+                None
+            };
+            // Only a Claude run waits on Claude ([`author`]): a Codex or Kimi run never does, and
+            // an `any` run not yet started overflows to the first healthy overflow agent when
+            // one can take it, else waits as a Claude run does.
+            let mut overflow_to: Option<author::Author> = None;
+            let held = match r.fixed_author() {
+                Some(author::Author::Claude) => claude_hold,
+                Some(_) => None,
+                None => claude_hold.filter(|_| {
+                    overflow_to = self.pick_overflow(r);
+                    overflow_to.is_none()
+                }),
+            };
+            let waiting = if let Some(h) = held {
+                Some(h.to_string())
             } else if running_total >= self.settings.max_concurrent {
                 Some("slot".to_string())
             } else if per_repo.get(&r.repo).copied().unwrap_or(0) >= self.settings.repo_cap(&r.repo)
@@ -4513,7 +4683,32 @@ impl HostRuns {
                             }
                         });
                     }
-                    self.launch(dir, r, now);
+                    // A Codex or Kimi run's author is fixed at its first start: its launch
+                    // material recorded, and its own reviewer stood down.
+                    let first_as = match (r.fixed_author(), overflow_to) {
+                        (_, Some(a)) => Some(a),
+                        (Some(a), None)
+                            if a != author::Author::Claude && r.author_launch.is_none() =>
+                        {
+                            Some(a)
+                        }
+                        _ => None,
+                    };
+                    let why = overflow_to
+                        .map(|_| self.claude_held_text(claude_hold, paced.as_ref(), now));
+                    let started = match first_as {
+                        Some(a) => {
+                            let rec = self.fix_author(dir, a, why.clone(), claude_hold.is_some());
+                            effects.push(Effect::Push {
+                                title: format!("Run started on {}", a.label()),
+                                body: started_on_body(&rec, why.as_deref()),
+                                run_id: rec.run_id.clone(),
+                            });
+                            rec
+                        }
+                        None => r.clone(),
+                    };
+                    self.launch(dir, &started, now);
                     running_total += 1;
                     *per_repo.entry(r.repo.clone()).or_default() += 1;
                 }
@@ -4657,11 +4852,26 @@ impl HostRuns {
                     a.to_string_lossy().into_owned(),
                 ));
             }
+            // A Codex or Kimi author's launch material, and Kimi's key for this round: in the
+            // job's environment only, for the runner to hand the agent.
+            let secret = self.author_secret(rec)?;
             let plist = sys::render_plist(&label, &runner, dir, &dir.join(RUNNER_LOG), &env);
-            write_atomic(&dir.join(JOB_PLIST), plist.as_bytes())
+            let Some(token) = secret else {
+                write_atomic(&dir.join(JOB_PLIST), plist.as_bytes())
+                    .map_err(|e| format!("could not write job.plist: {e}"))?;
+                let _ = self.launcher.bootout(&label);
+                return self.launcher.bootstrap(&dir.join(JOB_PLIST), &label);
+            };
+            let mut with_key = env.clone();
+            with_key.push((author::AUTHOR_TOKEN_ENV.to_string(), token));
+            let keyed = sys::render_plist(&label, &runner, dir, &dir.join(RUNNER_LOG), &with_key);
+            write_atomic(&dir.join(JOB_PLIST), keyed.as_bytes())
                 .map_err(|e| format!("could not write job.plist: {e}"))?;
             let _ = self.launcher.bootout(&label);
-            self.launcher.bootstrap(&dir.join(JOB_PLIST), &label)
+            let booted = self.launcher.bootstrap(&dir.join(JOB_PLIST), &label);
+            // launchd has read it: the file on disk keeps no key.
+            let _ = write_atomic(&dir.join(JOB_PLIST), plist.as_bytes());
+            booted
         });
         match outcome {
             Ok(()) => {
@@ -4705,6 +4915,186 @@ impl HostRuns {
                 let _ = update_run(dir, |r| r.error = Some(e.clone()));
             }
         }
+    }
+
+    /// The first of `[devjob] overflow_agents` that can author `r` now: healthy by the
+    /// reviewer's own check of its registry entry, its launch material at hand, and not one of
+    /// the reviewers the run named (an author never reviews its own run). `None` with no author
+    /// agents attached.
+    fn pick_overflow(&self, r: &RunRecord) -> Option<author::Author> {
+        let kits = self.authors.get()?;
+        let named: Vec<author::Author> = if r.source_of_reviewers() == review::SOURCE_EXPLICIT {
+            r.reviewer_ids()
+                .iter()
+                .filter_map(|id| self.reviewer_author(id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let agents = lock(&self.overflow_agents).clone();
+        agents.into_iter().find(|a| {
+            !named.contains(a)
+                && a.registry_id()
+                    .is_some_and(|id| self.check_reviewer(id).is_ok())
+                && kits.kit(*a).is_ok()
+        })
+    }
+
+    /// Which author the reviewer `id` is ([`author::author_of_reviewer`]); by its id alone when
+    /// the registry cannot say now.
+    fn reviewer_author(&self, id: &str) -> Option<author::Author> {
+        match self.check_reviewer(id) {
+            Ok(i) => author::author_of_reviewer(&i.id, &i.harness),
+            Err(_) => [author::Author::Codex, author::Author::Kimi]
+                .into_iter()
+                .find(|a| a.registry_id() == Some(id.trim())),
+        }
+    }
+
+    /// Why Claude held a run that overflowed, for its record and its push.
+    fn claude_held_text(&self, hold: Option<&str>, paced: Option<&PaceHold>, now: u64) -> String {
+        match (hold, paced) {
+            (Some(WAITING_PACING), Some(h)) => format!(
+                "Claude is paced ({} at {:.0}%) until {}",
+                h.window,
+                h.used_percent,
+                local_clock(h.until_ms, now)
+            ),
+            _ => "Claude is paused for the usage limit".to_string(),
+        }
+    }
+
+    /// Fix `a` as the author of the run in `dir` at its first start: its launch material, why it
+    /// overflowed, and a reviewer that is the author replaced ([`HostRuns::stand_down_author`]).
+    /// The record as written. Launch material that cannot be had is left absent, and the round
+    /// fails saying why.
+    fn fix_author(
+        &self,
+        dir: &Path,
+        a: author::Author,
+        why: Option<String>,
+        claude_held: bool,
+    ) -> RunRecord {
+        let launch = match self.authors.get().map(|k| k.kit(a)) {
+            Some(Ok(kit)) => Some(kit.launch),
+            Some(Err(e)) => {
+                eprintln!(
+                    "jesse-bridge: hostrun {}: no launch material: {e}",
+                    a.label()
+                );
+                None
+            }
+            None => None,
+        };
+        let subs = match read_run(dir) {
+            Ok(r) => self.stand_down_author(&r, a, claude_held),
+            Err(_) => Vec::new(),
+        };
+        match update_run(dir, |r| {
+            r.author = (a != author::Author::Claude).then_some(a);
+            r.author_launch = launch.clone();
+            r.overflow = why.clone();
+            for (sub, label) in &subs {
+                match sub {
+                    Ok(s) => r.substitute_reviewer(s, label),
+                    Err(sk) => r.drop_reviewer(sk.clone()),
+                }
+            }
+        }) {
+            Ok(rec) => {
+                eprintln!(
+                    "jesse-bridge: hostrun {} AUTHOR {}{}",
+                    rec.run_id,
+                    a.id(),
+                    why.as_deref()
+                        .map(|w| format!(" (overflow: {w})"))
+                        .unwrap_or_default()
+                );
+                rec
+            }
+            Err(e) => {
+                eprintln!("jesse-bridge: hostrun: could not record the author: {e}");
+                read_run(dir).unwrap_or_default()
+            }
+        }
+    }
+
+    /// Each of `r`'s reviewers that is the author `a`, and who reviews in its place: the first
+    /// of [`author::Author::stand_in_reviewers`] that can review and is not on the run already
+    /// (with its label), else nobody (`Err`, the reviewer skipped).
+    #[allow(clippy::type_complexity)]
+    fn stand_down_author(
+        &self,
+        r: &RunRecord,
+        a: author::Author,
+        claude_held: bool,
+    ) -> Vec<(Result<review::Substitution, review::Skipped>, String)> {
+        let mut on: Vec<String> = r.reviewer_ids();
+        let mut out = Vec::new();
+        for id in r.reviewer_ids() {
+            if self.reviewer_author(&id) != Some(a) {
+                continue;
+            }
+            let reason = format!(
+                "{} authors the run, and an author never reviews its own run",
+                a.label()
+            );
+            let stand_in = a.stand_in_reviewers(claude_held).into_iter().find_map(|c| {
+                if on.iter().any(|x| x == c) {
+                    return None;
+                }
+                let info = self.check_reviewer(c).ok()?;
+                (author::author_of_reviewer(&info.id, &info.harness) != Some(a)).then_some(info)
+            });
+            match stand_in {
+                Some(info) => {
+                    on.push(info.id.clone());
+                    out.push((
+                        Ok(review::Substitution {
+                            from: id.clone(),
+                            to: info.id.clone(),
+                            reason,
+                        }),
+                        info.label,
+                    ));
+                }
+                None => out.push((
+                    Err(review::Skipped {
+                        reviewer: id.clone(),
+                        reason: format!("{reason}, and no other reviewer could stand in"),
+                    }),
+                    String::new(),
+                )),
+            }
+        }
+        out
+    }
+
+    /// What a round of `rec`'s author needs from the bridge beyond its record: nothing for
+    /// Claude and Codex (Codex logs in from its own home), Kimi's key for Kimi. `Err` when a
+    /// Codex or Kimi run has no launch material, or Kimi's key cannot be had now.
+    fn author_secret(&self, rec: &RunRecord) -> Result<Option<String>, String> {
+        let a = rec.author();
+        if a == author::Author::Claude {
+            return Ok(None);
+        }
+        if rec.author_launch.is_none() {
+            return Err(format!(
+                "{} cannot author runs on this bridge: it has no launch material",
+                a.label()
+            ));
+        }
+        if a != author::Author::Kimi {
+            return Ok(None);
+        }
+        let kits = self
+            .authors
+            .get()
+            .ok_or_else(|| "this bridge has no author agents attached".to_string())?;
+        kits.kit(a)?
+            .token
+            .map(Some)
+            .ok_or_else(|| "Kimi has no key on this bridge".to_string())
     }
 
     /// The [`disk::CARGO_TARGET_DIR_ENV`] and [`disk::TMPDIR_ENV`] the run's draft names in its
@@ -4842,8 +5232,9 @@ impl HostRuns {
     /// A cloud run this bridge cannot reach the cloud for gets its messages next round.
     pub fn takes_messages(&self, rec: &RunRecord) -> bool {
         if !rec.is_cloud() {
-            // The runner wires the hook only when `jesse-hook` sits beside it.
-            return self.settings.steer_hook().is_some();
+            // The runner wires the hook only when `jesse-hook` sits beside it, and only into
+            // Claude Code: a Codex author's messages wait for its next round.
+            return rec.author() != author::Author::Codex && self.settings.steer_hook().is_some();
         }
         let Some(cloud) = self.cloud_jobs.get() else {
             return false;
@@ -6488,7 +6879,9 @@ impl HostRuns {
             rec.rounds.len(),
             rec.reviewer_ids().join(", ")
         );
-        self.lift_limit(now_ms());
+        if rec.author() == author::Author::Claude {
+            self.lift_limit(now_ms());
+        }
         self.wake();
         Ok(())
     }
@@ -7728,7 +8121,8 @@ impl HostRuns {
         let Some(exit) = read_exit(&dir).filter(|e| e.round == round.n) else {
             return Ok(());
         };
-        if round.cancel_requested_at.is_none() {
+        // Only Claude's account pauses a run: a Codex or Kimi round is never Claude's limit.
+        if round.cancel_requested_at.is_none() && rec.author() == author::Author::Claude {
             let events = stream::read_stream_from(&dir, round.stream_offset);
             if let Some(hit) = stream::usage_limit(&events) {
                 return self.pause_for_limit(&dir, &rec, &exit, hit, &sink).await;
@@ -7876,7 +8270,8 @@ impl HostRuns {
         if matches!(
             status,
             RunStatus::Reported | RunStatus::NeedsYou | RunStatus::AwaitingMerge
-        ) {
+        ) && rec.author() == author::Author::Claude
+        {
             self.lift_limit(now_ms());
         }
         if rec.round().is_some_and(|r| r.notified) {
@@ -9241,6 +9636,18 @@ pub fn run_json(r: &RunRecord) -> Value {
                 .filter_map(|x| x.report_path.clone())
                 .collect::<Vec<_>>()),
         );
+        // Who authors it ([`author`]): what was asked, who took it (none yet for an `any` run
+        // still queued), its model and, for an overflow, what held Claude.
+        // Only on a run that asked for an agent or was authored by Codex or Kimi, so a Claude
+        // run's JSON is what the app has always decoded.
+        if r.agent.is_some() || r.author.is_some() {
+            o.insert(
+                "agent".into(),
+                json!(r.agent.unwrap_or(author::AgentChoice::Any)),
+            );
+            o.insert("author".into(), json!(r.fixed_author()));
+            o.insert("author_model".into(), json!(r.author_model()));
+        }
         // Who reviews it and why: every run says, a 0.211.0 record as it must have been.
         o.insert("reviewers".into(), json!(r.reviewer_ids()));
         o.insert("reviewers_source".into(), json!(r.source_of_reviewers()));
@@ -9250,6 +9657,17 @@ pub fn run_json(r: &RunRecord) -> Value {
         }
     }
     v
+}
+
+/// Who authors a run, as `devjob_start` answers it: what was asked, who took it (`null` while an
+/// `any` run waits), the model, and why it overflowed.
+pub fn served_agent(r: &RunRecord) -> Value {
+    json!({
+        "asked": r.agent.unwrap_or(author::AgentChoice::Any),
+        "author": r.fixed_author(),
+        "model": r.author_model(),
+        "overflow": r.overflow,
+    })
 }
 
 /// What `POST /jesse/runs` answers: the run, its status and why it waits, if it does.
@@ -9264,6 +9682,23 @@ pub fn log_json(run_id: &str, lines: Vec<String>) -> Value {
 
 /// The "Runs resumed" push's body: how many held runs are back in the queue, where they start
 /// under its usual slot, repository and cost rules.
+/// The push when a run starts on Codex or Kimi: which agent and model took it, and for an
+/// overflow, what held Claude.
+pub fn started_on_body(rec: &RunRecord, why: Option<&str>) -> String {
+    let model = rec
+        .author_model()
+        .map(|m| format!(" ({m})"))
+        .unwrap_or_default();
+    match why {
+        Some(w) => format!(
+            "{} started on {}{model}: {w}",
+            rec.run_id,
+            rec.author().label()
+        ),
+        None => format!("{} started on {}{model}", rec.run_id, rec.author().label()),
+    }
+}
+
 pub fn resumed_body(n: usize) -> String {
     if n == 1 {
         "1 held run is back in the queue".to_string()

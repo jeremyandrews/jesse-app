@@ -14,6 +14,34 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.238.0] - 2026-12-01
+
+**While Claude is held, queued Studio runs start on Codex or Kimi instead of waiting.**
+
+- **The author.** A Studio run records who writes its code (`src/hostrun/author.rs`): `claude`
+  (as every run was), `codex` (`codex exec --json` in the run's worktree, on the bridge's Codex
+  login copied into the run's own `CODEX_HOME`, resuming its thread each round) or `kimi` (Claude
+  Code against Fireworks with the `kimi` entry's base URL, key and model, as the Kimi reviewer
+  runs). `devjob_start` on the Studio takes `agent: claude | codex | kimi | any` (gemini is refused
+  there) and a draft may say `devjob-agent:`; the default is `any`.
+- **Overflow.** An `any` run that would wait only because Claude is held (a run paused for the
+  usage limit, or pacing) starts on the first healthy of `[devjob] overflow_agents` (default
+  `["codex", "kimi"]`), health being the reviewer's own check of `codex-write` and `kimi`. With
+  none healthy it waits as before. Slots, repository caps, priority, disk and the cost cap are
+  unchanged. The author is fixed at the first start: a Codex run finishes on Codex, and a Claude
+  run that is later paused stays on Claude. A Codex or Kimi round never pauses for, lifts, or
+  waits on Claude's limit.
+- **Reviews.** An author never reviews its own run: a Codex run is reviewed by Claude when Claude
+  is not held, else by Kimi; a Kimi run by Codex. A default reviewer that is the author is
+  replaced at the first start; naming the author as reviewer is refused.
+- **Visibility.** `devjob_list`, `devjob_status`, the Runs JSON and the Inbox report's front
+  matter name the author and its model (`agent`, `author`, `author_model`, `overflow`); a run
+  that starts on Codex or Kimi pushes **Run started on Codex** (or Kimi), saying what held Claude
+  for an overflow. The readable log and the report fallback read Codex's events.
+- **Secrets.** Kimi's key reaches the round's launchd job only, and the job file is rewritten
+  without it once launchd has read it. A Claude run's record and its behaviour are unchanged.
+- **Cloud runs** keep their own agent; overflow is the Studio's only.
+
 ## [bridge 0.237.0] - 2026-12-01
 
 **Runs wait before a Claude account's usage limit instead of finding it mid round, and a cloud

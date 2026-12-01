@@ -15,6 +15,10 @@ use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use super::author::{
+    codex_args, codex_posture_args, codex_thread_of, kimi_env, seed_codex_home, Author,
+    AUTHOR_TOKEN_ENV, CODEX_HOME_DIR,
+};
 use super::disk::{CARGO_TARGET_DIR_ENV, RUN_TMP_DIR, TMPDIR_ENV};
 use super::{
     mailbox, now_ms, read_env_file, read_run, rfc, update_run, write_exit, ExitInfo, RunRecord,
@@ -227,6 +231,30 @@ pub fn desk_command(dir: &Path, claude: &str, session: &str) -> String {
     )
 }
 
+/// The desk command of a Codex run: take its thread over in Terminal, in its own home.
+pub fn codex_desk_command(dir: &Path, codex: &str, thread: &str) -> String {
+    format!(
+        "cd {} && CODEX_HOME={} {codex} resume {thread}",
+        shell_quote(&dir.join(WORKTREE_DIR).to_string_lossy()),
+        shell_quote(&dir.join(CODEX_HOME_DIR).to_string_lossy())
+    )
+}
+
+/// The repository's shared git directory, which a worktree's commits write to.
+fn git_common_dir(worktree: &Path) -> Option<std::path::PathBuf> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 fn shell_quote(s: &str) -> String {
     if s.chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
@@ -307,21 +335,36 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
         .round()
         .cloned()
         .ok_or_else(|| "run.json has no round".to_string())?;
+    let author = rec.author();
+    let codex = author == Author::Codex;
     let first = round.n == 1 && rec.session_id.is_none();
-    let session = match &rec.session_id {
-        Some(s) => s.clone(),
-        None => {
+    // Claude Code (Claude or Kimi) is told its session id; Codex names its own thread on its
+    // stream, read below.
+    let session = match (&rec.session_id, codex) {
+        (Some(s), _) => Some(s.clone()),
+        (None, true) => None,
+        (None, false) => {
             let s = uuid::Uuid::new_v4().to_string();
-            let desk = desk_command(dir, &rec.claude, &s);
+            // Kimi's session needs its key to be taken over, so it gets no desk command.
+            let desk = (author == Author::Claude).then(|| desk_command(dir, &rec.claude, &s));
             let s2 = s.clone();
             update_run(dir, |r| {
                 r.session_id = Some(s2.clone());
-                r.desk_command = Some(desk.clone());
+                r.desk_command = desk.clone();
             })?;
-            s
+            Some(s)
         }
     };
     let input = match &round.text {
+        // A Codex run with no thread to resume starts a new one, given the first prompt and
+        // what the last round reported.
+        Some(t) if round.n > 1 && codex && session.is_none() => {
+            let prompt = std::fs::read_to_string(dir.join(PROMPT_MD))
+                .map_err(|e| format!("could not read prompt.md: {e}"))?;
+            let last =
+                std::fs::read_to_string(dir.join(format!("report-r{}.md", round.n - 1))).ok();
+            super::author::fresh_round_text(&prompt, last.as_deref(), t)
+        }
         Some(t) if round.n > 1 => t.clone(),
         _ => std::fs::read_to_string(dir.join(PROMPT_MD))
             .map_err(|e| format!("could not read prompt.md: {e}"))?,
@@ -351,8 +394,9 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
     }
     // The run's own settings file: the attribution settings, and the steer hook that hands the
     // agent Jeremy's messages after each tool call. Rewritten every round, like the hooks.
+    // Claude Code's own: Codex reads no such file, and its git still runs the hooks.
     let settings = match agent_settings(attribution.is_some(), sibling_hook().as_deref()) {
-        Some(doc) => {
+        Some(doc) if !codex => {
             let path = dir.join(AGENT_SETTINGS);
             let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
             crate::write_atomic(&path, &bytes)
@@ -361,17 +405,72 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
                 .map_err(|e| format!("could not create the mailbox: {e}"))?;
             Some(path)
         }
-        None => None,
+        _ => None,
     };
     let hooks = attribution
         .as_ref()
         .map(|a| a.join(crate::attribution::HOOKS_DIR));
-    let args = claude_args_with(&rec, first, &session, settings.as_deref());
+    let (program, args, extra_env) = match author {
+        Author::Claude => (
+            rec.claude.clone(),
+            claude_args_with(
+                &rec,
+                first,
+                session.as_deref().unwrap_or(""),
+                settings.as_deref(),
+            ),
+            Vec::new(),
+        ),
+        Author::Kimi => {
+            let launch = rec
+                .author_launch
+                .clone()
+                .ok_or_else(|| "the run records no Kimi launch".to_string())?;
+            let token = std::env::var(AUTHOR_TOKEN_ENV)
+                .ok()
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| "the bridge handed this round no Kimi key".to_string())?;
+            // The model is Kimi's, from the environment; the draft's Claude model does not
+            // apply.
+            let kimi = RunRecord {
+                model: None,
+                ..rec.clone()
+            };
+            (
+                launch.program.clone(),
+                claude_args_with(
+                    &kimi,
+                    first,
+                    session.as_deref().unwrap_or(""),
+                    settings.as_deref(),
+                ),
+                kimi_env(&launch, &token),
+            )
+        }
+        Author::Codex => {
+            let launch = rec
+                .author_launch
+                .clone()
+                .ok_or_else(|| "the run records no Codex launch".to_string())?;
+            let home = seed_codex_home(dir, launch.codex_login_home.as_deref())
+                .map_err(|e| format!("could not prepare the Codex home: {e}"))?;
+            let git_dir = git_common_dir(&worktree);
+            let posture = codex_posture_args(&rec.permission_mode, dir, git_dir.as_deref());
+            (
+                launch.program.clone(),
+                codex_args(&launch, &posture, &worktree, session.as_deref()),
+                vec![(
+                    "CODEX_HOME".to_string(),
+                    home.to_string_lossy().into_owned(),
+                )],
+            )
+        }
+    };
     eprintln!(
         "jesse-runner: {} round {}: {} {}",
         rec.run_id,
         round.n,
-        rec.claude,
+        program,
         args.join(" ")
     );
     // The run's one temp folder exists before the agent is pointed at it.
@@ -380,14 +479,15 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
             std::fs::create_dir_all(&v).map_err(|e| format!("could not create {v}: {e}"))?;
         }
     }
-    let env = agent_env_for(
+    let mut env = agent_env_for(
         dir,
         &rec.run_id,
         |k| std::env::var(k).ok(),
         file_env,
         &rec.agent_env,
     );
-    let mut cmd = Command::new(&rec.claude);
+    env.extend(extra_env);
+    let mut cmd = Command::new(&program);
     cmd.args(&args)
         .current_dir(&worktree)
         .env_clear()
@@ -398,7 +498,7 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
         .process_group(0);
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("could not start {}: {e}", rec.claude))?;
+        .map_err(|e| format!("could not start {program}: {e}"))?;
     let pgid = child.id() as i32;
     update_run(dir, |r| r.pgid = Some(pgid))?;
     // On its own thread, so a large prompt can never deadlock against the stream.
@@ -414,11 +514,23 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
         .map_err(|e| format!("could not open stream.jsonl: {e}"))?;
     let mut last_write = 0u64;
     let mut pending = false;
+    let mut thread_unknown = session.is_none();
     if let Some(out) = child.stdout.take() {
         for line in BufReader::new(out).split(b'\n') {
             let Ok(mut line) = line else {
                 break;
             };
+            // Codex names its thread on the stream: the session later rounds resume.
+            if codex && thread_unknown {
+                if let Some(t) = codex_thread_of(&String::from_utf8_lossy(&line)) {
+                    let desk = codex_desk_command(dir, &program, &t);
+                    let _ = update_run(dir, |r| {
+                        r.session_id = Some(t.clone());
+                        r.desk_command = Some(desk.clone());
+                    });
+                    thread_unknown = false;
+                }
+            }
             line.push(b'\n');
             let _ = stream.write_all(&line);
             let _ = stream.flush();

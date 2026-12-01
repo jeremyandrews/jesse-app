@@ -526,6 +526,20 @@ async fn main() {
         // agent's token lives in a cluster Secret this bridge never reads, so the cloud's
         // account has no reader and is not paced.
         h.set_pace_settings(state.cfg.devjob.pace);
+        // Who authors a Studio run besides Claude ([`jesse_bridge::hostrun::author`]): Codex on
+        // the bridge's Codex login, Kimi on Fireworks with its own key, and while Claude is
+        // held, the overflow agents in order.
+        h.set_overflow_agents(state.cfg.devjob.overflow());
+        h.attach_authors(std::sync::Arc::new(
+            jesse_bridge::hostrun::author::AppAuthors {
+                cfg: state.cfg.clone(),
+                claude: h
+                    .settings
+                    .claude_path()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| h.settings.claude.clone()),
+            },
+        ));
         h.attach_usage(
             jesse_bridge::hostrun::pace::PaceAccount::Studio,
             std::sync::Arc::new(jesse_bridge::hostrun::pace::StudioUsage {

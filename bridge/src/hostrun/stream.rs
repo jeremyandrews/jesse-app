@@ -43,7 +43,8 @@ pub fn read_stream_from(run_dir: &Path, offset: u64) -> String {
     all[at..].to_string()
 }
 
-/// The text of the last `result` event, when it has one.
+/// The text of the last `result` event, when it has one; on a Codex author's stream
+/// (`codex exec --json`), its last agent message.
 pub fn last_result(stream: &str) -> Option<String> {
     stream
         .lines()
@@ -52,6 +53,42 @@ pub fn last_result(stream: &str) -> Option<String> {
         .filter(|v| v.get("type").and_then(Value::as_str) == Some("result"))
         .filter_map(|v| v.get("result").and_then(Value::as_str).map(str::to_string))
         .find(|s| !s.trim().is_empty())
+        .or_else(|| {
+            stream
+                .lines()
+                .rev()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter_map(|v| {
+                    codex_item(&v)
+                        .filter(|(k, _)| *k == "agent_message")
+                        .map(|(_, t)| t)
+                })
+                .find(|s| !s.trim().is_empty())
+        })
+}
+
+/// A Codex `item.completed` event: its item type, and its text (an agent message), command (a
+/// command) or first changed path (a file change).
+fn codex_item(v: &Value) -> Option<(&str, String)> {
+    if v.get("type").and_then(Value::as_str) != Some("item.completed") {
+        return None;
+    }
+    let item = v.get("item")?;
+    let kind = item.get("type").and_then(Value::as_str)?;
+    let s = |k: &str| item.get(k).and_then(Value::as_str).map(str::to_string);
+    let detail = match kind {
+        "agent_message" => s("text"),
+        "command_execution" => s("command"),
+        "file_change" => item
+            .get("changes")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("path"))
+            .and_then(Value::as_str)
+            .map(short_path),
+        _ => None,
+    }?;
+    Some((kind, detail))
 }
 
 /// The session id the stream's `init` event names, if any.
@@ -106,6 +143,22 @@ pub fn readable_lines(stream: &str) -> Vec<String> {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        // A Codex author's events, in the same shape: its text, and one line per command or
+        // edit.
+        if let Some((kind, d)) = codex_item(&v) {
+            match kind {
+                "agent_message" => out.extend(
+                    d.lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .map(str::to_string),
+                ),
+                "command_execution" => {
+                    out.push(tool_line("Bash", &serde_json::json!({ "command": d })))
+                }
+                _ => out.push(format!("Edit: {d}")),
+            }
+            continue;
+        }
         if v.get("type").and_then(Value::as_str) != Some("assistant") {
             continue;
         }

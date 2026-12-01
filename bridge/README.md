@@ -877,6 +877,7 @@ kubeconfig = "~/.kube/ks-jesse.yaml"        # the default; read by the bridge pr
 # default_agent = "claude"                  # claude | codex | gemini
 # pace_five_hour_pct = 85                   # pacing (0.237.0): no new start at or above this
 # pace_seven_day_pct = 95                   # share of a Claude account's window, until it resets
+# overflow_agents = ["codex", "kimi"]       # 0.238.0: who takes a held Studio run; [] turns it off
 ```
 
 **Boot refusals, by name:** `enabled` without `[gateway] enabled`; a kubeconfig that cannot be
@@ -1226,6 +1227,52 @@ Claude account, and their words differ so neither lifts the other.
 | Paused by the account's refusal | `paused` | none | the reset |
 | Queued while a run is paused | `queued` | `limit` | none |
 | Queued while pacing holds the account | `queued` | `limit (pacing)` | the reset |
+
+**Who writes the code: the author, and overflow (0.238.0, `src/hostrun/author.rs`).** A Studio
+run records the agent that authors it: `claude` (the Studio's own Claude Code login, as every run
+was before), `codex` (`codex exec` on the bridge's Codex login) or `kimi` (Claude Code pointed at
+Fireworks' `/v1/messages` with the `kimi` entry's base URL, key and model, exactly as the Kimi
+reviewer runs).
+
+- **Asking for one.** `devjob_start` with `host: "studio"` takes `agent`: `claude`, `codex`,
+  `kimi` or `any` (`gemini` is refused on the Studio; it runs on the cluster only). A draft may
+  say the same as `devjob-agent:`. The start wins over the draft; with neither, `any`. A draft
+  that must stay on Claude says `devjob-agent: claude`.
+- **Overflow.** An `any` run starts on Claude as before. When it would wait only because Claude is
+  held (a run is paused for the usage limit, or pacing holds the account), the queue starts it on
+  the first healthy agent of `[devjob] overflow_agents` (default `["codex", "kimi"]`; `[]` turns
+  overflow off). Healthy is the reviewer's own check of the agent's registry entry (`codex-write`
+  for Codex, `kimi` for Kimi). With none healthy the run waits exactly as a Claude run does. Slots,
+  per repository caps, priority, disk and the cost cap apply unchanged.
+- **Fixed for life.** The author is chosen at the run's first start and recorded (`author`,
+  `author_launch`, and `overflow` saying what held Claude). A run started on Codex finishes on
+  Codex, its later rounds resuming its Codex thread (or, with none to resume, a new thread given
+  the prompt and the last round's report); a run started on Claude that is later paused stays on
+  Claude. A Codex or Kimi round is never paused for Claude's limit, never lifts it, and never
+  waits on pacing. Messages to a running Codex round wait for its next round (it has no steer
+  hook).
+- **How each runs.** Same worktree, branch, prompt, report contract (`JESSE_RUN_REPORT`),
+  checkpointing and rounds as a Claude run, and the same git hooks against attribution. Codex runs
+  `codex -C <worktree> <posture> <model args> exec --json -` (or `exec resume --json <thread> -`)
+  with its own `CODEX_HOME` in the run directory, seeded with a copy of the bridge's Codex login
+  each round as the reviewer's home is; under `permission_mode = "bypassPermissions"` (the
+  default) it runs unsandboxed like the Claude run, otherwise in `workspace-write` writable at the
+  run directory and the repository's git directory, network on. Kimi's key goes to the round's
+  launchd job only and the job file is rewritten without it once launchd has read it; it is never
+  in `run.json`, a log or a report.
+- **Who reviews.** An author never reviews its own run. A Codex run is reviewed by Claude
+  (`opus`) when Claude is not held, else by Kimi; a Kimi run by Codex. A default reviewer that is
+  the author is replaced at the first start (recorded as a substitution); a start or draft that
+  names the author itself as reviewer is refused, and an `any` run that names Codex as reviewer
+  overflows to Kimi.
+- **Visibility.** `devjob_list` and `devjob_status` carry `agent` (asked), `author` (`null`
+  while an `any` run waits) and `author_model` for every run, and `overflow` when it applies;
+  a Codex or Kimi run's Runs JSON and Inbox front matter add `author:`, `author-model:` and `overflow:` (a Claude run's are unchanged; `devjob_list` and `devjob_status` name the author of every run). A run that
+  starts on Codex or Kimi pushes **Run started on Codex** (or Kimi): `<run> started on Codex
+  (<model>)`, with `: Claude is paced (…) until <time>` or `: Claude is paused for the usage
+  limit` for an overflow.
+- **The cloud.** Unchanged: a cloud run keeps the cloud's own agent and waits out the cloud's
+  limit (`docs/devjob-cloud.md`).
 
 **Local repositories (0.202.0).** `local/<name>` (the name follows the `owner/name` rules) is a
 repository that exists only on the Studio: a bare repository at `<root>/local/<name>.git` with no

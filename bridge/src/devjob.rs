@@ -365,11 +365,7 @@ pub fn plan_start(args: DevJobArgs, default_agent: Agent) -> Result<StartPlan, S
                     "test_command does not apply on the Studio: the prompt names its checks".into(),
                 );
             }
-            if let Some(a) = args.agent.as_deref() {
-                if Agent::parse(a)? != Agent::Claude {
-                    return Err(format!("agent {a:?}: the Studio runs claude only"));
-                }
-            }
+            studio_agent(&args)?;
             let again = args.again.unwrap_or(false);
             let (reviewer, review_focus) = start_reviewer(&args)?;
             let priority = args
@@ -451,6 +447,18 @@ pub fn plan_start(args: DevJobArgs, default_agent: Agent) -> Result<StartPlan, S
         }
         Some("cloud") => plan_cloud(args, default_agent).map(StartPlan::Cloud),
         Some(other) => Err(format!("host {other:?} is not cluster, studio or cloud")),
+    }
+}
+
+/// The agent a Studio start asks to author the run (`agent`): claude, codex, kimi or any
+/// ([`crate::hostrun::author::AgentChoice`]); gemini is the cluster's only. `None` when absent:
+/// the draft's `devjob-agent:`, else any.
+pub fn studio_agent(
+    args: &DevJobArgs,
+) -> Result<Option<crate::hostrun::author::AgentChoice>, String> {
+    match args.agent.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(a) => crate::hostrun::author::AgentChoice::parse(a).map(Some),
     }
 }
 
@@ -828,6 +836,10 @@ pub struct DevJobToml {
     pub pace_five_hour_pct: Option<f64>,
     /// The same for the seven day window. Default 95.
     pub pace_seven_day_pct: Option<f64>,
+    /// Who authors a queued Studio run with agent `any` while Claude is held (paused for the
+    /// usage limit, or paced): the first healthy of these ([`crate::hostrun::author`]). `codex`
+    /// and `kimi`, in order. Default `["codex", "kimi"]`; `[]` turns overflow off.
+    pub overflow_agents: Option<Vec<String>>,
     /// `[devjob.cloud]`: the second cluster, kc1 ([`cloud`]).
     pub cloud: Option<cloud::CloudToml>,
 }
@@ -849,6 +861,10 @@ pub struct DevJobSettings {
     /// `pace_five_hour_pct` and `pace_seven_day_pct`, resolved. They pace the Studio's runs
     /// whether or not this table is enabled.
     pub pace: crate::hostrun::pace::PaceSettings,
+    /// `overflow_agents`, as written; checked by [`DevJobSettings::problems`] and read with
+    /// [`DevJobSettings::overflow`]. Like pacing, it applies whether or not this table is
+    /// enabled.
+    pub overflow_agents: Vec<String>,
 }
 
 impl Default for DevJobSettings {
@@ -900,7 +916,19 @@ impl DevJobSettings {
                     .pace_seven_day_pct
                     .unwrap_or(crate::hostrun::pace::DEFAULT_SEVEN_DAY_PCT),
             },
+            overflow_agents: t.overflow_agents.unwrap_or_else(|| {
+                crate::hostrun::author::DEFAULT_OVERFLOW_AGENTS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            }),
         }
+    }
+
+    /// `overflow_agents`, in order; empty when they do not parse (which
+    /// [`DevJobSettings::problems`] refuses to boot with).
+    pub fn overflow(&self) -> Vec<crate::hostrun::author::Author> {
+        crate::hostrun::author::parse_overflow(&self.overflow_agents).unwrap_or_default()
     }
 
     /// The running service, when `[devjob] enabled` and startup built it.
@@ -911,6 +939,9 @@ impl DevJobSettings {
     /// Why this table may not boot, by name. Empty when it is off: nothing is read then.
     pub fn problems(&self, gateway_enabled: bool) -> Vec<String> {
         let mut out = self.pace.problems();
+        if let Err(e) = crate::hostrun::author::parse_overflow(&self.overflow_agents) {
+            out.push(e);
+        }
         if !self.enabled {
             // Only the cloud table and pacing can be wrong now: the cloud needs this one on.
             out.extend(self.cloud.problems(false));
@@ -4321,7 +4352,11 @@ pub fn tool_descriptors_with_studio() -> Vec<Value> {
              devjob_priority changes it while the run waits. When a Claude account is near its \
              limit (its five hour or seven day window at or above the bridge's pace), runs on \
              it wait queued with waiting_for \"limit (pacing)\" until the window resets; again: \
-             true or a devjob_reply starts one at once."
+             true or a devjob_reply starts one at once. On the Studio agent picks who writes \
+             the code (claude, codex, kimi, or any, the default and a draft's devjob-agent:), \
+             and while Claude is paused or paced an any run starts on the first healthy of \
+             Codex and Kimi instead of waiting, keeps that agent for its life, and is never \
+             reviewed by its own author."
         );
         if let Some(props) = start["inputSchema"]["properties"].as_object_mut() {
             props.insert(
@@ -4331,6 +4366,16 @@ pub fn tool_descriptors_with_studio() -> Vec<Value> {
                             studio: optional, and local/<name> names a Studio only repository \
                             with no remote; with none named it falls back to local/<strand slug>, \
                             local/scratch or local/<branch_slug>" }),
+            );
+            props.insert(
+                "agent".into(),
+                json!({ "type": "string",
+                        "enum": ["claude", "codex", "gemini", "kimi", "any"],
+                        "description": "who writes the code. Cluster: claude, codex or gemini, \
+                            default the bridge's [devjob] default_agent. Host studio: claude, \
+                            codex, kimi or any; absent is the draft's devjob-agent:, else any, \
+                            which runs on Claude and overflows to Codex or Kimi while Claude is \
+                            held. Gemini is the cluster's only" }),
             );
             props.insert(
                 "host".into(),
@@ -4565,6 +4610,10 @@ fn studio_status(svc: &crate::hostrun::HostRuns, r: &crate::hostrun::RunRecord) 
         .unwrap_or_default());
     // The record leaves out a `normal` priority; the tool always says it.
     v["priority"] = json!(r.priority);
+    // And who authors it, Claude included.
+    v["agent"] = json!(r.agent.unwrap_or(crate::hostrun::author::AgentChoice::Any));
+    v["author"] = json!(r.fixed_author());
+    v["author_model"] = json!(r.author_model());
     v
 }
 
@@ -4599,7 +4648,13 @@ fn studio_brief(r: &crate::hostrun::RunRecord) -> Value {
         "reviews": crate::hostrun::reviews_json(r, None),
         "report_paths": r.rounds.iter().filter_map(|x| x.report_path.clone()).collect::<Vec<_>>(),
         "desk_command": r.desk_command,
+        "agent": r.agent.unwrap_or(crate::hostrun::author::AgentChoice::Any),
+        "author": r.fixed_author(),
+        "author_model": r.author_model(),
     });
+    if let Some(w) = &r.overflow {
+        v["overflow"] = json!(w);
+    }
     // A cloud run names its Job too; a Studio run's brief is what it was.
     if let Some(job) = r.cloud.as_ref().and_then(|c| c.job_name.as_deref()) {
         v["job_name"] = json!(job);
@@ -4634,19 +4689,24 @@ impl DevJobs {
         reviewer: Option<crate::hostrun::review::ReviewerArg>,
         review_focus: Option<String>,
         priority: Option<crate::hostrun::Priority>,
+        agent: Option<crate::hostrun::author::AgentChoice>,
     ) -> Value {
         let Some(svc) = self.studio.get() else {
             return error_result("host \"studio\" needs [hostrun] enabled on this bridge");
         };
         match svc
-            .start(crate::hostrun::StartRequest {
-                kind,
-                origin: "turn".into(),
-                again,
-                reviewer,
-                review_focus,
-                priority,
-            })
+            .start_as(
+                crate::hostrun::StartRequest {
+                    kind,
+                    origin: "turn".into(),
+                    again,
+                    reviewer,
+                    review_focus,
+                    priority,
+                },
+                None,
+                agent,
+            )
             .await
         {
             Ok(s) => text_result(
@@ -4656,6 +4716,7 @@ impl DevJobs {
                     "status": s.status,
                     "waiting_for": s.waiting_for,
                     "priority": svc.get(&s.run_id).map(|r| r.priority).unwrap_or_default(),
+                    "agent": svc.get(&s.run_id).map(|r| crate::hostrun::served_agent(&r)),
                 }),
                 false,
             ),
@@ -4845,6 +4906,8 @@ impl crate::gateway::InProcessServer for DevJobs {
                         Err(e) => return Ok(error_result(&format!("bad arguments: {e}"))),
                     };
                     let requested_timeout = args.timeout_minutes;
+                    // The Studio's author, read beside the plan (which checks it too).
+                    let agent = studio_agent(&args).ok().flatten();
                     let spec = match plan_start(args, self.default_agent) {
                         Ok(StartPlan::Cluster(s)) => s,
                         Ok(StartPlan::Studio {
@@ -4855,7 +4918,7 @@ impl crate::gateway::InProcessServer for DevJobs {
                             priority,
                         }) => {
                             return Ok(self
-                                .start_studio(kind, again, reviewer, review_focus, priority)
+                                .start_studio(kind, again, reviewer, review_focus, priority, agent)
                                 .await)
                         }
                         Ok(StartPlan::Cloud(req)) => {

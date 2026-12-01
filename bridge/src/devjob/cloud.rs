@@ -749,6 +749,7 @@ impl CloudSettings {
             service: DevJobSlot::default(),
             cloud: CloudSettings::default(),
             pace: home.pace,
+            overflow_agents: home.overflow_agents.clone(),
         }
     }
 

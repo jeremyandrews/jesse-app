@@ -1,0 +1,446 @@
+//! **THE AUTHOR** (DJ44): which agent writes a Studio run's code.
+//!
+//! Every Studio run used to be authored by Claude Code on the Studio's own login. A run now
+//! records its author ([`Author`]): `claude` (as before), `codex` (OpenAI's `codex exec`, on the
+//! bridge's Codex login) or `kimi` (Claude Code pointed at Fireworks' `/v1/messages`, with the
+//! Kimi key, exactly as the Kimi reviewer runs). The draft's `devjob-agent:` or the start's
+//! `agent` asks for one ([`AgentChoice`]); `any`, the default, means Claude unless Claude is
+//! held.
+//!
+//! **Overflow.** When a queued `any` run would wait only because Claude is held (a run paused
+//! for the usage limit, or pacing), the queue starts it on the first healthy agent of
+//! `[devjob] overflow_agents` (default [`DEFAULT_OVERFLOW_AGENTS`]). Health is the reviewer's:
+//! the registry entry [`Author::registry_id`] names must pass [`super::Reviewer::check`]. The
+//! author is fixed at the run's first start and never changes: a run started on Codex finishes
+//! on Codex, and a Claude run that is later paused stays on Claude.
+//!
+//! **Who reviews.** An author never reviews its own run: a Codex run is reviewed by Claude
+//! ([`CLAUDE_REVIEWER`]) when Claude is not held, else by Kimi; a Kimi run by Codex. A start or
+//! draft that names the author itself as a reviewer is refused.
+//!
+//! What the runner needs to start the author is on the run's record ([`AuthorLaunch`]): the
+//! program, the model, its arguments and, for Kimi, the base URL. Never a key: the Kimi key goes
+//! from the bridge to the runner's launchd job ([`AUTHOR_TOKEN_ENV`]) and the job file is
+//! rewritten without it once launchd has read it; Codex logs in from a copy of the bridge's
+//! own `auth.json` in the run's `CODEX_HOME`, as the Codex reviewer's home is seeded.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Who authors a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Author {
+    Claude,
+    Codex,
+    Kimi,
+}
+
+/// The front matter key a draft names its author with.
+pub const AGENT_KEY: &str = "devjob-agent";
+
+/// `[devjob] overflow_agents` when unset.
+pub const DEFAULT_OVERFLOW_AGENTS: [&str; 2] = ["codex", "kimi"];
+
+/// The registry entry that reviews for Claude when a Codex run is reviewed and Claude is not
+/// held: the Studio's own login.
+pub const CLAUDE_REVIEWER: &str = "opus";
+
+/// The runner's own variable (never the agent's) carrying the Kimi key from the bridge to the
+/// runner for one round. The runner hands it to the agent as `ANTHROPIC_AUTH_TOKEN`.
+pub const AUTHOR_TOKEN_ENV: &str = "JESSE_RUN_AUTHOR_TOKEN";
+
+/// The registry entry a Codex author's health, model and login come from.
+pub const CODEX_REGISTRY_ID: &str = "codex-write";
+
+/// The registry entry a Kimi author's health, base URL, key and model come from.
+pub const KIMI_REGISTRY_ID: &str = "kimi";
+
+/// A Codex author's own `CODEX_HOME`, in the run directory.
+pub const CODEX_HOME_DIR: &str = "codex-home";
+
+impl Author {
+    pub fn parse(raw: &str) -> Result<Author, String> {
+        match raw.trim() {
+            "claude" => Ok(Author::Claude),
+            "codex" => Ok(Author::Codex),
+            "kimi" => Ok(Author::Kimi),
+            other => Err(format!("agent {other:?} is not one of claude, codex, kimi")),
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Author::Claude => "claude",
+            Author::Codex => "codex",
+            Author::Kimi => "kimi",
+        }
+    }
+
+    /// How a push and a report name it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Author::Claude => "Claude",
+            Author::Codex => "Codex",
+            Author::Kimi => "Kimi",
+        }
+    }
+
+    /// The registry entry whose health and credentials are this author's: the same entries the
+    /// reviewer and its fallback use, named here on their own so a change to the reviewer
+    /// defaults never moves an author. `None` for Claude, which is the Studio's own login.
+    pub fn registry_id(self) -> Option<&'static str> {
+        match self {
+            Author::Claude => None,
+            Author::Codex => Some(CODEX_REGISTRY_ID),
+            Author::Kimi => Some(KIMI_REGISTRY_ID),
+        }
+    }
+
+    /// Who reviews this author's run in place of the author itself, in order. Claude only when
+    /// it is not held.
+    pub fn stand_in_reviewers(self, claude_held: bool) -> Vec<&'static str> {
+        let claude = (!claude_held).then_some(CLAUDE_REVIEWER);
+        match self {
+            Author::Claude => Vec::new(),
+            Author::Codex => claude
+                .into_iter()
+                .chain(Author::Kimi.registry_id())
+                .collect(),
+            Author::Kimi => Author::Codex
+                .registry_id()
+                .into_iter()
+                .chain(claude)
+                .collect(),
+        }
+    }
+}
+
+/// What a start or a draft asks to author a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentChoice {
+    Claude,
+    Codex,
+    Kimi,
+    /// Claude, or an overflow agent while Claude is held. The default.
+    Any,
+}
+
+impl AgentChoice {
+    pub const NAMES: [&'static str; 4] = ["claude", "codex", "kimi", "any"];
+
+    pub fn parse(raw: &str) -> Result<AgentChoice, String> {
+        match raw.trim() {
+            "claude" => Ok(AgentChoice::Claude),
+            "codex" => Ok(AgentChoice::Codex),
+            "kimi" => Ok(AgentChoice::Kimi),
+            "any" => Ok(AgentChoice::Any),
+            "gemini" => Err(
+                "agent \"gemini\": the Studio runs claude, codex or kimi (or any); gemini runs \
+                 on the cluster only"
+                    .into(),
+            ),
+            other => Err(format!(
+                "agent {other:?} is not one of claude, codex, kimi, any"
+            )),
+        }
+    }
+
+    /// The author this choice fixes, before any start: `None` for `any`.
+    pub fn fixed(self) -> Option<Author> {
+        match self {
+            AgentChoice::Claude => Some(Author::Claude),
+            AgentChoice::Codex => Some(Author::Codex),
+            AgentChoice::Kimi => Some(Author::Kimi),
+            AgentChoice::Any => None,
+        }
+    }
+}
+
+/// `[devjob] overflow_agents`, checked: each `codex` or `kimi`, no repeats.
+pub fn parse_overflow(raw: &[String]) -> Result<Vec<Author>, String> {
+    let mut out = Vec::new();
+    for s in raw {
+        let a = Author::parse(s).map_err(|e| format!("[devjob] overflow_agents: {e}"))?;
+        if a == Author::Claude {
+            return Err(
+                "[devjob] overflow_agents: claude is the agent that is held; name codex or kimi"
+                    .into(),
+            );
+        }
+        if out.contains(&a) {
+            return Err(format!(
+                "[devjob] overflow_agents: {} is named twice",
+                a.id()
+            ));
+        }
+        out.push(a);
+    }
+    Ok(out)
+}
+
+/// A draft's `devjob-agent:`. `None` when absent or empty; an unknown value is refused.
+pub fn draft_agent(path: &str, src: &str) -> Result<Option<AgentChoice>, String> {
+    match super::fm(src, AGENT_KEY) {
+        None => Ok(None),
+        Some(v) => match super::unquote(super::strip_comment(&v)).as_str() {
+            "" => Ok(None),
+            v => AgentChoice::parse(v)
+                .map(Some)
+                .map_err(|e| format!("{path}: {AGENT_KEY} {}", e.trim_start_matches("agent "))),
+        },
+    }
+}
+
+/// Which author a reviewer is, by its registry entry: a model on the Codex harness is Codex,
+/// the `kimi` entry is Kimi. Anything else is neither (a Claude reviewer reviewing a Claude run
+/// is what the bridge has always allowed).
+pub fn author_of_reviewer(id: &str, harness: &str) -> Option<Author> {
+    if harness == crate::harness::CODEX_ID {
+        Some(Author::Codex)
+    } else if Author::Kimi.registry_id() == Some(id) {
+        Some(Author::Kimi)
+    } else {
+        None
+    }
+}
+
+/// What the runner needs to start a Codex or Kimi author, recorded on the run at its first
+/// start. Never a key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorLaunch {
+    /// The program: `codex` for Codex, `claude` for Kimi.
+    pub program: String,
+    /// The model slug the author runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Codex's model arguments (`-c model=…`, its effort), as the reviewer's entry gives them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Kimi's `/v1/messages` base URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Where Codex's login is copied from: the bridge's canonical `CODEX_HOME`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_login_home: Option<String>,
+}
+
+/// One author's launch material, and for Kimi its key, as the bridge holds them now.
+pub struct AuthorKit {
+    pub launch: AuthorLaunch,
+    /// Kimi's key: handed to the runner's job only, never written to the record.
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for AuthorKit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorKit")
+            .field("launch", &self.launch)
+            .field("token", &self.token.as_ref().map(|_| "<set>"))
+            .finish()
+    }
+}
+
+/// Where the bridge gets an author's launch material: the model registry in production
+/// ([`AppAuthors`]), a fake in tests. Attached with [`super::HostRuns::attach_authors`]; until it
+/// is, no run overflows and a `codex` or `kimi` start is refused.
+pub trait Authors: Send + Sync {
+    fn kit(&self, author: Author) -> Result<AuthorKit, String>;
+}
+
+/// The bridge's own: the Codex binary and the `codex-write` entry's model, the `kimi` entry's
+/// `(base_url, key, model)` and the Studio's `claude`.
+pub struct AppAuthors {
+    pub cfg: std::sync::Arc<crate::Config>,
+    pub claude: String,
+}
+
+impl Authors for AppAuthors {
+    fn kit(&self, author: Author) -> Result<AuthorKit, String> {
+        let Some(id) = author.registry_id() else {
+            return Err("claude needs no kit".into());
+        };
+        let Some(m) = self.cfg.model_registry.get(id) else {
+            return Err(format!("{} is not a model this bridge knows", id));
+        };
+        let active = crate::ActiveModel::from_registry(m);
+        match author {
+            Author::Codex => Ok(AuthorKit {
+                launch: codex_launch(
+                    &active,
+                    &self.cfg.codex_bin,
+                    &crate::harness::codex_canonical_home(&self.cfg).to_string_lossy(),
+                )?,
+                token: None,
+            }),
+            Author::Kimi => {
+                let Some((base_url, token, model)) = active.env.clone() else {
+                    return Err(format!("{id} has no Fireworks key on this bridge"));
+                };
+                Ok(AuthorKit {
+                    launch: AuthorLaunch {
+                        program: self.claude.clone(),
+                        model: Some(model),
+                        args: Vec::new(),
+                        base_url: Some(base_url),
+                        codex_login_home: None,
+                    },
+                    token: Some(token),
+                })
+            }
+            Author::Claude => unreachable!(),
+        }
+    }
+}
+
+/// A Codex author's launch material from its registry entry: the program, the slug and the
+/// model arguments, logging in from the bridge's Codex login. An entry on its own provider
+/// (an OpenAI kind model with a backend) is refused: its endpoint and key are not what this
+/// author runs with, and running it on the login instead would run another model.
+pub fn codex_launch(
+    active: &crate::ActiveModel,
+    codex_bin: &str,
+    login_home: &str,
+) -> Result<AuthorLaunch, String> {
+    if crate::harness::codex_provider_args(active).is_some() {
+        return Err(format!(
+            "{} is on its own provider, and a Codex author runs on the bridge's Codex login only",
+            active.id
+        ));
+    }
+    Ok(AuthorLaunch {
+        program: codex_bin.to_string(),
+        model: active.env.as_ref().map(|(_, _, m)| m.clone()),
+        args: crate::harness::codex_model_args(active),
+        base_url: None,
+        codex_login_home: Some(login_home.to_string()),
+    })
+}
+
+/// The posture a Codex author runs at, from the run's `permission_mode`. A Claude run in
+/// `bypassPermissions` asks nothing and has no sandbox, so neither does its Codex twin
+/// (`danger-full-access`); any other mode gets the reviewer's `workspace-write` sandbox,
+/// writable at the run directory and the repository's git directory, with the network on so it
+/// can push. A `plan` run writes nothing, so its Codex twin runs in the reviewer's
+/// `read-only` sandbox. `approval_policy = "never"` and the web search tool off, as for the
+/// reviewer.
+pub fn codex_posture_args(
+    permission_mode: &str,
+    run_dir: &Path,
+    git_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut a = Vec::new();
+    let mut c = |s: String| {
+        a.push("-c".to_string());
+        a.push(s);
+    };
+    if permission_mode == "bypassPermissions" {
+        c("sandbox_mode=\"danger-full-access\"".into());
+    } else if permission_mode == "plan" {
+        c("sandbox_mode=\"read-only\"".into());
+    } else {
+        c("sandbox_mode=\"workspace-write\"".into());
+        let roots: Vec<String> = std::iter::once(run_dir)
+            .chain(git_dir)
+            .map(|p| format!("{:?}", p.to_string_lossy()))
+            .collect();
+        c(format!(
+            "sandbox_workspace_write.writable_roots=[{}]",
+            roots.join(",")
+        ));
+        c("sandbox_workspace_write.network_access=true".into());
+    }
+    c("approval_policy=\"never\"".into());
+    c("tools.web_search=false".into());
+    c("features.apps=false".into());
+    a
+}
+
+/// The argv of one Codex author round, after the program: `exec` (or `exec resume <thread>`),
+/// JSON events on stdout, the prompt on stdin, the run's own posture and model.
+pub fn codex_args(
+    launch: &AuthorLaunch,
+    posture: &[String],
+    worktree: &Path,
+    resume: Option<&str>,
+) -> Vec<String> {
+    let mut a = vec!["-C".to_string(), worktree.to_string_lossy().into_owned()];
+    a.extend_from_slice(posture);
+    a.extend_from_slice(&launch.args);
+    a.push("exec".into());
+    if let Some(thread) = resume {
+        a.push("resume".into());
+        a.push("--json".into());
+        a.push(thread.to_string());
+    } else {
+        a.push("--json".into());
+    }
+    a.push("-".into());
+    a
+}
+
+/// The environment Kimi's Claude Code adds to the agent's: Fireworks' base URL, the key and the
+/// model, for the main turn and its subagents, as the Kimi reviewer's child gets them.
+pub fn kimi_env(launch: &AuthorLaunch, token: &str) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if let Some(u) = &launch.base_url {
+        env.push(("ANTHROPIC_BASE_URL".to_string(), u.clone()));
+    }
+    env.push(("ANTHROPIC_AUTH_TOKEN".to_string(), token.to_string()));
+    if let Some(m) = &launch.model {
+        env.push(("ANTHROPIC_MODEL".to_string(), m.clone()));
+        env.push(("CLAUDE_CODE_SUBAGENT_MODEL".to_string(), m.clone()));
+    }
+    env
+}
+
+/// The Codex thread a `codex exec --json` stream names (`thread.started`).
+pub fn codex_thread_of(line: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if v.get("type").and_then(|t| t.as_str()) != Some("thread.started") {
+        return None;
+    }
+    v.get("thread_id")
+        .and_then(|t| t.as_str())
+        .map(str::to_string)
+}
+
+/// The run's Codex home, seeded with a fresh copy of the bridge's Codex login (owner only), as
+/// the reviewer's home is before each turn. A missing login is not an error here: Codex says
+/// it is not logged in, which is the better signal.
+pub fn seed_codex_home(run_dir: &Path, login_home: Option<&str>) -> std::io::Result<PathBuf> {
+    let home = run_dir.join(CODEX_HOME_DIR);
+    std::fs::create_dir_all(&home)?;
+    // An earlier round's copy never stands in for a login that is gone.
+    clear_codex_login(run_dir);
+    if let Some(src) = login_home.map(|h| Path::new(h).join("auth.json")) {
+        if src.is_file() {
+            let dest = home.join("auth.json");
+            std::fs::copy(&src, &dest)?;
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(home)
+}
+
+/// The run's copy of the Codex login, removed: after each round, so it exists only while
+/// Codex runs, and before each seed.
+pub fn clear_codex_login(run_dir: &Path) {
+    let _ = std::fs::remove_file(run_dir.join(CODEX_HOME_DIR).join("auth.json"));
+}
+
+/// Round 2 on a Codex run with no thread to resume: the first prompt, what the last round
+/// reported, then the reply.
+pub fn fresh_round_text(prompt: &str, last_report: Option<&str>, reply: &str) -> String {
+    let mut s = prompt.trim_end().to_string();
+    if let Some(r) = last_report.filter(|r| !r.trim().is_empty()) {
+        s.push_str("\n\n## What the previous round reported\n\n");
+        s.push_str(r.trim_end());
+    }
+    s.push_str("\n\n## The next message\n\n");
+    s.push_str(reply);
+    s
+}

@@ -8143,39 +8143,54 @@ impl HostRuns {
             .get(&account)
             .cloned()
             .unwrap_or_default();
-        // A hold keeps until its reset with no request: a window's use only grows until then.
-        // At the reset it asks once (below), and so ends or moves on to the next window.
-        if acct.hold.as_ref().is_some_and(|h| h.until_ms > now) {
-            return effects;
-        }
-        let waiting = self.work_waits_on(account);
         let reader = lock(&self.usage).get(&account).cloned();
         let settings = *lock(&self.pace_settings);
-        // `Some(verdict)` when the usage was read, `None` when pacing is blind.
-        let verdict: Result<Option<PaceHold>, String> = if !waiting {
-            Ok(None)
-        } else {
-            match &reader {
-                None => Err("its usage cannot be read from this bridge".into()),
-                Some(rd) => match pace::freshness(rd.latest(), &acct, now) {
-                    pace::Freshness::Fresh(snap) => Ok(pace::pace_verdict(&snap, &settings, now)),
-                    pace::Freshness::Refresh => {
-                        lock(&self.pace)
-                            .accounts
-                            .entry(account)
-                            .or_default()
-                            .last_request_ms = Some(now);
-                        match rd.refresh(now).await {
-                            Ok(snap) => Ok(pace::pace_verdict(&snap, &settings, now)),
-                            Err(e) => Err(e),
-                        }
-                    }
-                    pace::Freshness::Blind => {
-                        Err("its last usage request failed; asking again shortly".into())
-                    }
-                },
+        // A hold keeps until its reset with no request: a window's use only grows until then.
+        // At the reset it asks once (below), and so ends or moves on to the next window. Newer
+        // data that arrived on its own (a turn's `rate_limit_event`) may end it sooner, when
+        // the account was reset early; it never asks for any.
+        if acct.hold.as_ref().is_some_and(|h| h.until_ms > now) {
+            let newer = reader
+                .as_ref()
+                .and_then(|r| r.latest())
+                .filter(|s| acct.decided_at_ms.is_none_or(|d| s.fetched_at_ms > d));
+            match newer {
+                Some(s) if pace::pace_verdict(&s, &settings, now).is_none() => {}
+                _ => return effects,
             }
-        };
+        }
+        let waiting = self.work_waits_on(account);
+        // `Ok(verdict)` when the usage was read, `Err(why)` when pacing is blind.
+        let verdict: Result<Option<PaceHold>, String> =
+            if acct.hold.as_ref().is_some_and(|h| h.until_ms > now) {
+                // Lifted early by the newer data above.
+                Ok(None)
+            } else if !waiting {
+                Ok(None)
+            } else {
+                match &reader {
+                    None => Err("its usage cannot be read from this bridge".into()),
+                    Some(rd) => match pace::freshness(rd.latest(), &acct, now) {
+                        pace::Freshness::Fresh(snap) => {
+                            Ok(pace::pace_verdict(&snap, &settings, now))
+                        }
+                        pace::Freshness::Refresh => {
+                            lock(&self.pace)
+                                .accounts
+                                .entry(account)
+                                .or_default()
+                                .last_request_ms = Some(now);
+                            match rd.refresh(now).await {
+                                Ok(snap) => Ok(pace::pace_verdict(&snap, &settings, now)),
+                                Err(e) => Err(e),
+                            }
+                        }
+                        pace::Freshness::Blind => {
+                            Err("its last usage request failed; asking again shortly".into())
+                        }
+                    },
+                }
+            };
         let hold = match verdict {
             Ok(h) => h,
             Err(why) => {
@@ -8201,6 +8216,10 @@ impl HostRuns {
                     let a = st.accounts.entry(account).or_default();
                     let moved = a.hold.as_ref() != Some(&h);
                     a.hold = Some(h.clone());
+                    a.decided_at_ms = reader
+                        .as_ref()
+                        .and_then(|r| r.latest())
+                        .map(|s| s.fetched_at_ms);
                     let push = !a.pushed;
                     a.pushed = true;
                     if moved {

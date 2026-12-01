@@ -549,3 +549,36 @@ fn the_verdict_holds_at_the_line_on_either_window_until_its_reset() {
     };
     assert_eq!(bad.problems().len(), 2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn newer_passive_data_ends_a_hold_early_with_no_request() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let usage = FakeUsage::new();
+    let r = paced_rig(&s, &usage);
+    let now = now_ms();
+    usage.show(96.0, now + 4 * HOUR, now);
+    r.svc.start(free("a")).await.unwrap();
+    assert_eq!(
+        r.svc.get("s-a").unwrap().waiting_for.as_deref(),
+        Some(WAITING_PACING)
+    );
+    // The same reading again holds on.
+    r.svc.pace_refresh(PaceAccount::Studio, now + 60_000).await;
+    assert!(r
+        .svc
+        .pace_hold_now(PaceAccount::Studio, now + 60_000)
+        .is_some());
+    // A turn reports the account was reset early: the hold ends, and nothing was asked.
+    usage.show(2.0, now + 9 * HOUR, now + 120_000);
+    let fx = r.svc.pace_refresh(PaceAccount::Studio, now + 180_000).await;
+    assert_eq!(usage.requests(), 0);
+    assert_eq!(fx.len(), 1, "{fx:?}");
+    assert!(r
+        .svc
+        .pace_hold_now(PaceAccount::Studio, now + 180_000)
+        .is_none());
+    r.svc.pass(now_ms()).await;
+    assert_eq!(r.svc.get("s-a").unwrap().status, RunStatus::Running);
+}

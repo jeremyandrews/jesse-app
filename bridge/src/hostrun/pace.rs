@@ -221,6 +221,9 @@ pub struct AccountPace {
     pub blind_logged_ms: Option<u64>,
     /// Whether this hold's "Runs paced" push went.
     pub pushed: bool,
+    /// When the reading that decided the hold was taken (epoch ms): only a newer one, arrived
+    /// on its own, may end the hold before its reset.
+    pub decided_at_ms: Option<i64>,
 }
 
 /// Every account's pacing.

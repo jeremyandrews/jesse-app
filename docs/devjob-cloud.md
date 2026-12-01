@@ -428,7 +428,12 @@ on the same exhausted account, and died the same way.
 **Detection.** `devjob::cloud::limit_refusal` reads the report: it failed, its agent is Claude,
 the agent itself exited non zero, the Job did not hit its own deadline, and the agent's last
 message opens with the CLI's refusal (its first line starts `You've hit your` and names a
-`limit`). Text that only quotes those words, another agent's failure and any other failure are
+`limit`). The entrypoint's own lines ahead of it, matched exactly as it writes them
+(`github: hidden from the agent`, `steer: messages from …`, `checkpoint: …`, `version: <n>
+(Claude Code)`, `agent turn limit: …`), are passed over; an agent's heading that only resembles
+one is not: every refused run's message
+on 2026-11-30 opened with `github: hidden from the agent`, and before 0.237.0 that line was read
+as the first, so BG4cc, BG4cd and B90ab were reported failed instead of held. Text that only quotes those words, another agent's failure and any other failure are
 reported as before, and so is a cancelled run or one whose worker was lost. A further round on a
 run whose pull request is already open is held like any other. The reset is read from the
 message's `resets …` (`Dec 3, 9am (UTC)`, `8pm (UTC)`, `6pm`; with no zone the bridge's own, as
@@ -474,8 +479,28 @@ run, and a Studio pause never holds a cloud run.
 | The probe | `running` | none | none |
 | Another queued cloud run during the hold | `queued` | `cloud limit` | none |
 | After the hold lifts | `queued` | `cloud` | none |
+| Held by pacing on the cloud's account | `queued` | `limit (pacing)` | the reset |
 
 `devjob_list`, `devjob_status` and the Runs JSON show these as they are; the app needs no change.
+
+When the hold lifts with held runs still queued, one **Runs resumed** push says how many start
+again (0.237.0).
+
+### Pacing (0.237.0)
+
+Pacing (`bridge/README.md`, "The usage limit: the pause, and pacing") is per Claude account.
+Before the cloud's pass takes a run for a Job it decides on the cloud account's latest windows,
+with the same keys (`[devjob] pace_five_hour_pct`, default 85; `pace_seven_day_pct`, default
+95), the same freshness rule and the same override (a reply, a start with `again`). A held run
+only the cloud may start shows `waiting_for: limit (pacing)` and `resume_at` the reset, and goes
+back to `waiting_for: cloud` at the reset. A run the reactive hold holds keeps `cloud limit`.
+
+**The cloud's account is not paced today.** Its agent signs in with `CLAUDE_CODE_OAUTH_TOKEN`
+from the cluster Secret `jesse-dev-agent-keys`, which this bridge never reads; it is a different
+account from the Studio's own `claude` login (on 2026-11-30 it hit its weekly spend limit, due
+to reset Dec 3 9am UTC, while the Studio's seven day window stood at 4%). With no reader for it
+pacing is blind for the cloud (logged once an hour) and the reactive hold above is its one
+guard. The Studio's pacing never holds a cloud run, and the cloud's never holds a Studio run.
 
 ## On the app's Runs page
 

@@ -14,6 +14,50 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.237.0] - 2026-12-01
+
+**Runs wait before a Claude account's usage limit instead of finding it mid round, and a cloud
+run the limit refuses is held again, as 0.236.0 meant.**
+
+- **Root cause of the missed resume on 2026-12-01.** No Studio round was refused that night: the
+  Studio's streams carry no rejected `rate_limit_event`, and the four Studio runs named
+  (B279c, B351c, B343c, B349b) had finished (three awaiting merge, one reported) by 03:13 CET.
+  The limit was the cloud agent's own account: BG4cc, BG4cd and B90ab were refused with `You've
+  hit your individual spend limit · … · your weekly limit resets Dec 3, 9am (UTC)` and reported
+  `failed`, not held. `devjob::cloud::limit_refusal` read only the first line of the report's
+  `agent_final_message`, and the dev agent's entrypoint puts its own `github: hidden from the
+  agent` line ahead of the refusal there, so the line read never started `You've hit your`.
+  0.236.0's hold never began, so there was nothing to resume. It now passes over the
+  entrypoint's own lines, matched exactly as the entrypoint writes them (`github: hidden from
+  the agent`, `steer: messages from …`, `checkpoint: …`, `version: <n> (Claude Code)`, `agent
+  turn limit: …`), and reads the first line that is the agent's; an agent's own heading that
+  only resembles one is still the agent's words. The reply rounds queued at 07:24
+  CET waited, correctly, for the trovato repository's two slots (BG4ce and B90ac held them until
+  08:32 CET).
+- **Pacing.** Before the Studio's queue starts a run or a round, before a review by a model on the
+  `claude-code` harness, and before the cloud's pass takes a run, the bridge reads that Claude
+  account's windows. With `five_hour` at or above `[devjob] pace_five_hour_pct` (default 85) or
+  `seven_day` at or above `pace_seven_day_pct` (default 95), nothing new starts on it until the
+  window's `resetsAt`: queued runs stay `queued` with `waiting_for: "limit (pacing)"` and
+  `resume_at` the reset. A running round is never stopped; reviews by other models are not paced.
+- A reading older than 10 minutes is refreshed with one request before a start, at most one per
+  account per 5 minutes, none while nothing waits and none during a hold. Usage that cannot be
+  read holds nothing; the log says once an hour that pacing is blind.
+- At the reset the gate asks once more and held work starts under the usual slot, repository
+  and cost rules. A `devjob_reply` on a held run or a `devjob_start` with `again` starts it at
+  once. One "Runs paced" push when a hold begins; one "Runs resumed" push (`<n> held runs are
+  back in the queue`) when held work is let go after any limit hold (pacing, the Studio's
+  pause, the cloud's hold).
+- One pacing decision at a time: a start that comes while a usage request is out waits for its
+  answer instead of deciding blind. The Studio's reader forces its request past the usage
+  store's own TTL, a reading that holds only a failure counts as none, a review asked for with
+  `devjob_review` decides on the latest usage first, and an account no reader can read costs no
+  scan of the runs.
+- The Studio's own login is paced. The cloud agent's token lives in a cluster Secret the bridge
+  never reads, so the cloud's account is not paced and the reactive cloud hold stays its guard.
+- `bridge/README.md` ("The usage limit: the pause, and pacing"), `docs/devjob-cloud.md` and
+  `devjob_start`'s description say so.
+
 ## [bridge 0.236.0] - 2026-11-30
 
 **A cloud run refused by its Claude account's usage limit waits for the reset instead of

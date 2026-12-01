@@ -748,6 +748,7 @@ impl CloudSettings {
             default_agent: home.default_agent.clone(),
             service: DevJobSlot::default(),
             cloud: CloudSettings::default(),
+            pace: home.pace,
         }
     }
 
@@ -2317,12 +2318,38 @@ pub fn agent_started(log: &str) -> bool {
     log.lines().any(|l| l.trim_end() == AGENT_SECTION)
 }
 
+/// The openings of the lines the dev agent's entrypoint writes into the agent's own part of
+/// the pod log (`github: hidden from the agent`, `steer: messages from …`), which the report's
+/// `agent_final_message` can carry ahead of the agent's last words. Exactly as the entrypoint
+/// spells them, case and all, so an agent's own heading such as `Version: …` is not one.
+pub const ENTRYPOINT_LINE_OPENINGS: [&str; 6] = [
+    "github: hidden from the agent",
+    "steer: messages from ",
+    "checkpoint: ",
+    "agent turn limit: ",
+    "SIGTERM: ",
+    "agent time: ",
+];
+
+/// Whether `line` is one of the entrypoint's own ([`ENTRYPOINT_LINE_OPENINGS`], or its
+/// `version: <n> (Claude Code)` line), not the agent's.
+pub fn entrypoint_line(line: &str) -> bool {
+    let line = line.trim_start();
+    ENTRYPOINT_LINE_OPENINGS.iter().any(|p| line.starts_with(p))
+        || line
+            .strip_prefix("version: ")
+            .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()) && v.ends_with(')'))
+}
+
 /// Whether a cloud run's agent was refused by its Claude account's own usage limit (a session,
 /// weekly, per model or spend limit), and the reset its words name (DJ42). Read from the run's
 /// report: it failed, its agent is Claude (`agent: claude`), the agent itself exited non zero
 /// (`agent exited <n>`), the Job did not hit its own deadline, and the agent's last message
 /// opens with the CLI's refusal: its first line starts `You've hit your` and names a `limit`
 /// (`You've hit your individual spend limit · … · your weekly limit resets Dec 3, 9am (UTC)`).
+/// The entrypoint's own lines ahead of it ([`entrypoint_line`]) are passed over: on 2026-11-30
+/// every refused run's message opened with `github: hidden from the agent`, and reading that as
+/// the first line failed three runs the hold was meant to keep (DJ43).
 /// Text that only quotes those words later in a message, any other agent and any other failure
 /// are not matched. A run that already has a pull request (a further round on it) is matched
 /// as any other. The reset is [`crate::hostrun::stream::reset_in_text`]'s reading of that
@@ -2359,7 +2386,7 @@ pub fn limit_refusal(
         .as_deref()?
         .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())?;
+        .find(|l| !l.is_empty() && !entrypoint_line(l))?;
     let lower = first.to_ascii_lowercase().replace('\u{2019}', "'");
     let refused = ["you've hit your", "you have hit your"]
         .iter()
@@ -2669,6 +2696,10 @@ impl DevJobs {
         // While it is on, `take_for_cloud` takes only the hold's one probe, at its reset.
         let s = studio.clone();
         let _ = tokio::task::spawn_blocking(move || s.cloud_hold_pass()).await;
+        // Pacing on the cloud's Claude account (DJ43): while it holds, `take_for_cloud` takes
+        // only a run Jeremy overrode it for. Not read today, so not paced: the reactive hold
+        // above is the cloud's one guard.
+        studio.pace_cloud(crate::hostrun::now_ms()).await;
         // A run taken but never named: the bridge stopped in between. Nothing is being taken
         // now (this pass is the only taker), so each is adopted by its Job or queued again.
         let s = studio.clone();

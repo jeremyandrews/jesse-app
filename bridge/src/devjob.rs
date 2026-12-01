@@ -4611,9 +4611,10 @@ fn studio_status(svc: &crate::hostrun::HostRuns, r: &crate::hostrun::RunRecord) 
     // The record leaves out a `normal` priority; the tool always says it.
     v["priority"] = json!(r.priority);
     // And who authors it, Claude included.
-    v["agent"] = json!(r.agent.unwrap_or(crate::hostrun::author::AgentChoice::Any));
-    v["author"] = json!(r.fixed_author());
-    v["author_model"] = json!(r.author_model());
+    let (agent, author, model) = r.served_author();
+    v["agent"] = agent;
+    v["author"] = author;
+    v["author_model"] = model;
     v
 }
 
@@ -4648,10 +4649,11 @@ fn studio_brief(r: &crate::hostrun::RunRecord) -> Value {
         "reviews": crate::hostrun::reviews_json(r, None),
         "report_paths": r.rounds.iter().filter_map(|x| x.report_path.clone()).collect::<Vec<_>>(),
         "desk_command": r.desk_command,
-        "agent": r.agent.unwrap_or(crate::hostrun::author::AgentChoice::Any),
-        "author": r.fixed_author(),
-        "author_model": r.author_model(),
     });
+    let (agent, author, model) = r.served_author();
+    v["agent"] = agent;
+    v["author"] = author;
+    v["author_model"] = model;
     if let Some(w) = &r.overflow {
         v["overflow"] = json!(w);
     }

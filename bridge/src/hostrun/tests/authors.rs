@@ -16,11 +16,16 @@ const HOUR: u64 = 3_600_000;
 #[derive(Default)]
 struct AuthorReviewer {
     down: Mutex<HashSet<String>>,
+    /// Every reviewer a review was dispatched to.
+    calls: Mutex<Vec<String>>,
 }
 
 impl AuthorReviewer {
     fn down(&self, id: &str) {
         lock(&self.down).insert(id.to_string());
+    }
+    fn up(&self, id: &str) {
+        lock(&self.down).remove(id);
     }
 }
 
@@ -44,8 +49,9 @@ impl Reviewer for AuthorReviewer {
 
     fn review(
         &self,
-        _call: ReviewCall,
+        call: ReviewCall,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> {
+        lock(&self.calls).push(call.reviewer.clone());
         Box::pin(async { Err("no review in these tests".to_string()) })
     }
 }
@@ -713,4 +719,276 @@ async fn the_inbox_report_names_the_author_and_model() {
     let inbox = render_inbox(&rec, 1, RunStatus::Reported, "ok\n");
     assert!(inbox.contains("host: studio\nsession:"), "{inbox}");
     assert!(!run_json(&rec).as_object().unwrap().contains_key("author"));
+}
+
+/// [`FakeAuthors`], counting how often launch material is asked for.
+#[derive(Default)]
+struct CountingAuthors {
+    calls: Mutex<u32>,
+}
+
+impl Authors for CountingAuthors {
+    fn kit(&self, a: Author) -> Result<AuthorKit, String> {
+        *lock(&self.calls) += 1;
+        FakeAuthors.kit(a)
+    }
+}
+
+/// A launcher that keeps what each job file said when launchd was handed it.
+#[derive(Default)]
+struct ReadingLauncher {
+    read: Mutex<Vec<String>>,
+}
+
+impl Launcher for ReadingLauncher {
+    fn bootstrap(&self, plist: &Path, _label: &str) -> Result<(), String> {
+        lock(&self.read).push(std::fs::read_to_string(plist).unwrap());
+        Ok(())
+    }
+    fn bootout(&self, _label: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn is_running(&self, _label: &str) -> bool {
+        true
+    }
+    fn loaded_labels(&self, _prefix: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn plist_of(&self, _label: &str) -> Option<PathBuf> {
+        None
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn launchd_is_handed_kimis_key_and_the_file_keeps_none() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let launcher = Arc::new(ReadingLauncher::default());
+    let svc = Arc::new(HostRuns::new(
+        settings(&s),
+        s.notes(),
+        launcher.clone(),
+        Arc::new(FakeForge::default()),
+    ));
+    let rec = Arc::new(Recorder::default());
+    svc.attach(RunSink {
+        broker: Arc::new(LockBroker::new()),
+        notifier: Some(rec.clone()),
+        turns: Some(rec),
+    });
+    svc.attach_reviewer(Arc::new(AuthorReviewer::default()));
+    svc.attach_authors(Arc::new(FakeAuthors));
+    svc.start_as(free("k"), None, Some(AgentChoice::Kimi))
+        .await
+        .unwrap();
+    let read = lock(&launcher.read).clone();
+    assert_eq!(read.len(), 1);
+    assert!(read[0].contains(AUTHOR_TOKEN_ENV), "{}", read[0]);
+    assert!(read[0].contains(KIMI_KEY));
+    let on_disk = std::fs::read_to_string(svc.settings.run_dir("s-k").join(JOB_PLIST)).unwrap();
+    assert!(!on_disk.contains(KIMI_KEY), "{on_disk}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_author_is_refused_as_a_later_reviewer_and_never_a_review_time_fallback() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let mut st = settings(&s);
+    st.max_per_repo = 3;
+    st.default_reviewers = vec!["codex-write".into()];
+    st.fallback_reviewers = vec!["kimi".into()];
+    let r = rig_with(&s, st);
+    let reviewer = Arc::new(AuthorReviewer::default());
+    r.svc.attach_reviewer(reviewer.clone());
+    r.svc.attach_authors(Arc::new(FakeAuthors));
+    // A later review of a Codex run naming Codex is refused.
+    let mut req = free("c");
+    req.reviewer = Some(crate::hostrun::review::ReviewerArg::One("none".into()));
+    r.svc
+        .start_as(req, None, Some(AgentChoice::Codex))
+        .await
+        .unwrap();
+    finish_round(&r, "s-c", 0, Some("NEEDS YOU: which?\n"), "");
+    r.svc.pass(now_ms()).await;
+    assert_eq!(r.svc.get("s-c").unwrap().status, RunStatus::NeedsYou);
+    let e = r
+        .svc
+        .request_review("s-c", "codex-write", None, false)
+        .unwrap_err();
+    assert!(
+        e.message().contains("the run's own author"),
+        "{}",
+        e.message()
+    );
+    // A Kimi run reviewed by default by Codex: Codex goes down before the review, and the
+    // fallback is not Kimi.
+    r.svc
+        .start_as(free("k"), None, Some(AgentChoice::Kimi))
+        .await
+        .unwrap();
+    assert_eq!(
+        r.svc.get("s-k").unwrap().reviewer_ids(),
+        vec!["codex-write".to_string()]
+    );
+    reviewer.down("codex-write");
+    finish_round(&r, "s-k", 0, Some("Done.\n"), "");
+    r.svc.pass(now_ms()).await;
+    r.svc.reviews_settled().await;
+    let k = r.svc.get("s-k").unwrap();
+    assert!(
+        k.reviews.iter().all(|v| v.reviewer != "kimi"),
+        "{:?}",
+        k.reviews
+    );
+    assert!(!lock(&reviewer.calls).contains(&"kimi".to_string()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_author_that_cannot_be_recorded_does_not_start() {
+    let s = Scratch::new();
+    let (r, reviewer) = author_rig(&s);
+    reviewer.down("codex-write");
+    reviewer.down("kimi");
+    pace(&r);
+    r.svc.start(free("a")).await.unwrap();
+    assert_eq!(r.svc.get("s-a").unwrap().status, RunStatus::Queued);
+    // The record cannot be written now; Codex comes back.
+    let dir = r.svc.settings.run_dir("s-a");
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    reviewer.up("codex-write");
+    r.svc.pass(now_ms()).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        lock(&r.launcher.bootstrapped).is_empty(),
+        "nothing launched"
+    );
+    assert!(started_pushes(&r).is_empty());
+    let rec = r.svc.get("s-a").unwrap();
+    assert_eq!(rec.status, RunStatus::Queued);
+    assert_eq!(rec.author, None);
+    // Once it can be written, it starts on Codex.
+    r.svc.pass(now_ms()).await;
+    assert_eq!(r.svc.get("s-a").unwrap().author, Some(Author::Codex));
+    assert_eq!(started_pushes(&r).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_that_fails_to_start_pushes_no_started_on() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let mut st = settings(&s);
+    st.runner = PathBuf::from("/nonexistent/jesse-runner");
+    let r = rig_with(&s, st);
+    r.svc.attach_reviewer(Arc::new(AuthorReviewer::default()));
+    r.svc.attach_authors(Arc::new(FakeAuthors));
+    pace(&r);
+    r.svc.start(free("a")).await.unwrap();
+    assert!(lock(&r.launcher.bootstrapped).is_empty());
+    assert!(started_pushes(&r).is_empty(), "{:?}", started_pushes(&r));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_queue_asks_for_no_overflow_however_long_it_grows() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let mut st = settings(&s);
+    st.max_concurrent = 1;
+    st.max_per_repo = 3;
+    let r = rig_with(&s, st);
+    r.svc.attach_reviewer(Arc::new(AuthorReviewer::default()));
+    let authors = Arc::new(CountingAuthors::default());
+    r.svc.attach_authors(authors.clone());
+    pace(&r);
+    r.svc.start(free("a")).await.unwrap();
+    assert_eq!(r.svc.get("s-a").unwrap().author, Some(Author::Codex));
+    let after_first = *lock(&authors.calls);
+    for slug in ["b", "c", "d", "e", "f"] {
+        r.svc.start(free(slug)).await.unwrap();
+    }
+    for _ in 0..3 {
+        r.svc.pass(now_ms()).await;
+    }
+    assert_eq!(
+        *lock(&authors.calls),
+        after_first,
+        "no slot, no overflow asked"
+    );
+    let b = r.svc.get("s-b").unwrap();
+    assert_eq!(b.waiting_for.as_deref(), Some(WAITING_PACING));
+    assert_eq!(b.author, None);
+}
+
+#[test]
+fn a_cloud_run_is_served_with_the_clouds_own_agent() {
+    let rec = RunRecord {
+        run_id: "C1".into(),
+        host: RunHost::Cloud,
+        started_at: Some(rfc(now_ms())),
+        cloud: Some(CloudPart {
+            agent: Some("codex".into()),
+            ..CloudPart::default()
+        }),
+        ..RunRecord::default()
+    };
+    let (agent, author, _) = rec.served_author();
+    assert_eq!(agent, json!("codex"));
+    assert_eq!(author, json!("codex"));
+}
+
+#[test]
+fn plan_mode_codex_is_read_only_and_a_provider_entry_is_refused() {
+    let plan = codex_posture_args("plan", Path::new("/runs/R1"), None);
+    assert!(
+        plan.contains(&"sandbox_mode=\"read-only\"".to_string()),
+        "{plan:?}"
+    );
+    assert!(!plan.iter().any(|a| a.contains("network_access")));
+    // A Codex entry on its own provider is not run on the login.
+    let mut m = crate::ModelRegistry::opus_only().default_model().clone();
+    m.id = "codex-write".into();
+    m.kind = crate::ModelKind::OpenAi;
+    m.harness = "codex".into();
+    m.backend = Some((
+        "https://api.example/v1".into(),
+        "key".into(),
+        "gpt-provider".into(),
+    ));
+    m.configured = true;
+    let active = crate::ActiveModel::from_registry(&m);
+    let e = codex_launch(&active, "/x/codex", "/home/.codex").unwrap_err();
+    assert!(e.contains("own provider"), "{e}");
+    // On the login it is the entry's slug.
+    m.kind = crate::ModelKind::Hosted;
+    let l = codex_launch(&crate::ActiveModel::from_registry(&m), "/x/codex", "/h").unwrap();
+    assert_eq!(l.model.as_deref(), Some("gpt-provider"));
+    assert_eq!(l.args, ["-c", "model=\"gpt-provider\""]);
+    // Each author's registry entry is its own, not a reviewer list's first.
+    assert_eq!(Author::Codex.registry_id(), Some(CODEX_REGISTRY_ID));
+    assert_eq!(Author::Kimi.registry_id(), Some(KIMI_REGISTRY_ID));
+}
+
+#[test]
+fn the_codex_login_copy_never_outlives_the_login_or_the_round() {
+    let base = std::env::temp_dir().join(format!("dj44-seed-{}", random_hex()));
+    let login = base.join("login");
+    std::fs::create_dir_all(&login).unwrap();
+    std::fs::write(login.join("auth.json"), "{}").unwrap();
+    let run = base.join("run");
+    let home = seed_codex_home(&run, login.to_str()).unwrap();
+    assert!(home.join("auth.json").is_file());
+    clear_codex_login(&run);
+    assert!(!home.join("auth.json").exists(), "gone after the round");
+    seed_codex_home(&run, login.to_str()).unwrap();
+    std::fs::remove_file(login.join("auth.json")).unwrap();
+    seed_codex_home(&run, login.to_str()).unwrap();
+    assert!(
+        !home.join("auth.json").exists(),
+        "a removed login is not reused"
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }

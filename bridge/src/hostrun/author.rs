@@ -51,6 +51,12 @@ pub const CLAUDE_REVIEWER: &str = "opus";
 /// runner for one round. The runner hands it to the agent as `ANTHROPIC_AUTH_TOKEN`.
 pub const AUTHOR_TOKEN_ENV: &str = "JESSE_RUN_AUTHOR_TOKEN";
 
+/// The registry entry a Codex author's health, model and login come from.
+pub const CODEX_REGISTRY_ID: &str = "codex-write";
+
+/// The registry entry a Kimi author's health, base URL, key and model come from.
+pub const KIMI_REGISTRY_ID: &str = "kimi";
+
 /// A Codex author's own `CODEX_HOME`, in the run directory.
 pub const CODEX_HOME_DIR: &str = "codex-home";
 
@@ -82,12 +88,13 @@ impl Author {
     }
 
     /// The registry entry whose health and credentials are this author's: the same entries the
-    /// reviewer and its fallback use. `None` for Claude, which is the Studio's own login.
+    /// reviewer and its fallback use, named here on their own so a change to the reviewer
+    /// defaults never moves an author. `None` for Claude, which is the Studio's own login.
     pub fn registry_id(self) -> Option<&'static str> {
         match self {
             Author::Claude => None,
-            Author::Codex => Some(super::review::DEFAULT_REVIEWERS[0]),
-            Author::Kimi => Some(super::review::DEFAULT_FALLBACK_REVIEWERS[0]),
+            Author::Codex => Some(CODEX_REGISTRY_ID),
+            Author::Kimi => Some(KIMI_REGISTRY_ID),
         }
     }
 
@@ -261,17 +268,11 @@ impl Authors for AppAuthors {
         let active = crate::ActiveModel::from_registry(m);
         match author {
             Author::Codex => Ok(AuthorKit {
-                launch: AuthorLaunch {
-                    program: self.cfg.codex_bin.clone(),
-                    model: active.env.as_ref().map(|(_, _, m)| m.clone()),
-                    args: crate::harness::codex_model_args(&active),
-                    base_url: None,
-                    codex_login_home: Some(
-                        crate::harness::codex_canonical_home(&self.cfg)
-                            .to_string_lossy()
-                            .into_owned(),
-                    ),
-                },
+                launch: codex_launch(
+                    &active,
+                    &self.cfg.codex_bin,
+                    &crate::harness::codex_canonical_home(&self.cfg).to_string_lossy(),
+                )?,
                 token: None,
             }),
             Author::Kimi => {
@@ -294,11 +295,37 @@ impl Authors for AppAuthors {
     }
 }
 
+/// A Codex author's launch material from its registry entry: the program, the slug and the
+/// model arguments, logging in from the bridge's Codex login. An entry on its own provider
+/// (an OpenAI kind model with a backend) is refused: its endpoint and key are not what this
+/// author runs with, and running it on the login instead would run another model.
+pub fn codex_launch(
+    active: &crate::ActiveModel,
+    codex_bin: &str,
+    login_home: &str,
+) -> Result<AuthorLaunch, String> {
+    if crate::harness::codex_provider_args(active).is_some() {
+        return Err(format!(
+            "{} is on its own provider, and a Codex author runs on the bridge's Codex login only",
+            active.id
+        ));
+    }
+    Ok(AuthorLaunch {
+        program: codex_bin.to_string(),
+        model: active.env.as_ref().map(|(_, _, m)| m.clone()),
+        args: crate::harness::codex_model_args(active),
+        base_url: None,
+        codex_login_home: Some(login_home.to_string()),
+    })
+}
+
 /// The posture a Codex author runs at, from the run's `permission_mode`. A Claude run in
 /// `bypassPermissions` asks nothing and has no sandbox, so neither does its Codex twin
 /// (`danger-full-access`); any other mode gets the reviewer's `workspace-write` sandbox,
 /// writable at the run directory and the repository's git directory, with the network on so it
-/// can push. `approval_policy = "never"` and the web search tool off, as for the reviewer.
+/// can push. A `plan` run writes nothing, so its Codex twin runs in the reviewer's
+/// `read-only` sandbox. `approval_policy = "never"` and the web search tool off, as for the
+/// reviewer.
 pub fn codex_posture_args(
     permission_mode: &str,
     run_dir: &Path,
@@ -311,6 +338,8 @@ pub fn codex_posture_args(
     };
     if permission_mode == "bypassPermissions" {
         c("sandbox_mode=\"danger-full-access\"".into());
+    } else if permission_mode == "plan" {
+        c("sandbox_mode=\"read-only\"".into());
     } else {
         c("sandbox_mode=\"workspace-write\"".into());
         let roots: Vec<String> = std::iter::once(run_dir)
@@ -384,6 +413,8 @@ pub fn codex_thread_of(line: &str) -> Option<String> {
 pub fn seed_codex_home(run_dir: &Path, login_home: Option<&str>) -> std::io::Result<PathBuf> {
     let home = run_dir.join(CODEX_HOME_DIR);
     std::fs::create_dir_all(&home)?;
+    // An earlier round's copy never stands in for a login that is gone.
+    clear_codex_login(run_dir);
     if let Some(src) = login_home.map(|h| Path::new(h).join("auth.json")) {
         if src.is_file() {
             let dest = home.join("auth.json");
@@ -393,6 +424,12 @@ pub fn seed_codex_home(run_dir: &Path, login_home: Option<&str>) -> std::io::Res
         }
     }
     Ok(home)
+}
+
+/// The run's copy of the Codex login, removed: after each round, so it exists only while
+/// Codex runs, and before each seed.
+pub fn clear_codex_login(run_dir: &Path) {
+    let _ = std::fs::remove_file(run_dir.join(CODEX_HOME_DIR).join("auth.json"));
 }
 
 /// Round 2 on a Codex run with no thread to resume: the first prompt, what the last round

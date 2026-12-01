@@ -33,13 +33,19 @@ CI both run it). See the "Versioning" section of `bridge/README.md`.
   waits on Claude's limit.
 - **Reviews.** An author never reviews its own run: a Codex run is reviewed by Claude when Claude
   is not held, else by Kimi; a Kimi run by Codex. A default reviewer that is the author is
-  replaced at the first start; naming the author as reviewer is refused.
+  replaced at the first start; naming the author as reviewer is refused, at the start, in a
+  later `devjob_review`, and as a review time fallback.
 - **Visibility.** `devjob_list`, `devjob_status`, the Runs JSON and the Inbox report's front
   matter name the author and its model (`agent`, `author`, `author_model`, `overflow`); a run
   that starts on Codex or Kimi pushes **Run started on Codex** (or Kimi), saying what held Claude
   for an overflow. The readable log and the report fallback read Codex's events.
 - **Secrets.** Kimi's key reaches the round's launchd job only, and the job file is rewritten
-  without it once launchd has read it. A Claude run's record and its behaviour are unchanged.
+  without it once launchd has read it (or removed, if it cannot be). Codex's login copy exists
+  only while its round runs. A Claude run's record and its behaviour are unchanged.
+- **Postures.** A Codex author under `permission_mode = "plan"` runs read only; a `codex-write`
+  entry on its own provider is refused as an author rather than run with another model.
+- **Starts.** An overflow is looked for only when a slot is free; an author that cannot be
+  recorded is not started, and the started push follows a job that actually started.
 - **Cloud runs** keep their own agent; overflow is the Studio's only.
 
 ## [bridge 0.237.0] - 2026-12-01

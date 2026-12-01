@@ -1464,7 +1464,6 @@ pub fn merge_push_body(rec: &RunRecord, w: &MergeWait) -> String {
 }
 
 impl RunRecord {
-    /// Whether a cloud slot has taken the run: its Job, not a Studio runner, executes it.
     /// Who authors the run: its recorded author, else Claude ([`RunRecord::author`]).
     pub fn author(&self) -> author::Author {
         self.author.unwrap_or(author::Author::Claude)
@@ -1491,6 +1490,22 @@ impl RunRecord {
             })
     }
 
+    /// Who authors the run as `devjob_list` and `devjob_status` serve it: `agent` (what was
+    /// asked), `author` and `author_model`. A cloud run's are the cloud's own agent (`null` for
+    /// the bridge's default), never the Studio's.
+    pub fn served_author(&self) -> (Value, Value, Value) {
+        if self.is_cloud() {
+            let a = self.cloud.as_ref().and_then(|c| c.agent.clone());
+            return (json!(a), json!(a), json!(self.model));
+        }
+        (
+            json!(self.agent.unwrap_or(author::AgentChoice::Any)),
+            json!(self.fixed_author()),
+            json!(self.author_model()),
+        )
+    }
+
+    /// Whether a cloud slot has taken the run: its Job, not a Studio runner, executes it.
     pub fn on_cloud(&self) -> bool {
         self.cloud.as_ref().is_some_and(|c| c.taken_at.is_some())
     }
@@ -4575,6 +4590,8 @@ impl HostRuns {
         // reactive hold's probe included, unless Jeremy overrode it for that run.
         let paced = self.pace_hold_now(PaceAccount::Studio, now);
         let mut disk_checked: Option<bool> = None;
+        // No overflow agent could take a run this pass ([`HostRuns::pick_overflow`]).
+        let mut no_overflow = false;
         for (dir, r) in queued {
             let probe = r.round().and_then(|x| x.auto.as_deref()) == Some(AUTO_LIMIT);
             // What holds Claude for this run, if anything.
@@ -4592,8 +4609,17 @@ impl HostRuns {
             let held = match r.fixed_author() {
                 Some(author::Author::Claude) => claude_hold,
                 Some(_) => None,
+                // Overflow is looked for only when the run could take a slot now, and not again
+                // in this pass once no agent could take an unconstrained run.
                 None => claude_hold.filter(|_| {
-                    overflow_to = self.pick_overflow(r);
+                    let room = running_total < self.settings.max_concurrent
+                        && per_repo.get(&r.repo).copied().unwrap_or(0)
+                            < self.settings.repo_cap(&r.repo);
+                    let named = r.source_of_reviewers() == review::SOURCE_EXPLICIT;
+                    if room && !(no_overflow && !named) {
+                        overflow_to = self.pick_overflow(r);
+                        no_overflow |= overflow_to.is_none() && !named;
+                    }
                     overflow_to.is_none()
                 }),
             };
@@ -4696,19 +4722,37 @@ impl HostRuns {
                     };
                     let why = overflow_to
                         .map(|_| self.claude_held_text(claude_hold, paced.as_ref(), now));
-                    let started = match first_as {
+                    let fixed;
+                    let started: &RunRecord = match first_as {
                         Some(a) => {
-                            let rec = self.fix_author(dir, a, why.clone(), claude_hold.is_some());
+                            match self.fix_author(dir, a, why.clone(), claude_hold.is_some()) {
+                                Ok(rec) => fixed = rec,
+                                // Not recorded, so not started: launching now would run it on
+                                // whatever the old record says. The next pass tries again.
+                                Err(e) => {
+                                    eprintln!(
+                                        "jesse-bridge: hostrun {}: could not record its author \
+                                         {}, not started: {e}",
+                                        r.run_id,
+                                        a.id()
+                                    );
+                                    continue;
+                                }
+                            }
+                            &fixed
+                        }
+                        None => r,
+                    };
+                    // The push says who took it only once the job has started.
+                    if self.launch(dir, started, now) {
+                        if let Some(a) = first_as {
                             effects.push(Effect::Push {
                                 title: format!("Run started on {}", a.label()),
-                                body: started_on_body(&rec, why.as_deref()),
-                                run_id: rec.run_id.clone(),
+                                body: started_on_body(started, why.as_deref()),
+                                run_id: started.run_id.clone(),
                             });
-                            rec
                         }
-                        None => r.clone(),
-                    };
-                    self.launch(dir, &started, now);
+                    }
                     running_total += 1;
                     *per_repo.entry(r.repo.clone()).or_default() += 1;
                 }
@@ -4719,9 +4763,10 @@ impl HostRuns {
 
     /// Prepare the worktree and start the runner's launchd job for the run's current round. A
     /// failure to prepare finishes the round as failed, with the reason as its report.
-    fn launch(&self, dir: &Path, rec: &RunRecord, now: u64) {
+    /// Whether the runner's job started.
+    fn launch(&self, dir: &Path, rec: &RunRecord, now: u64) -> bool {
         let Some(round) = rec.round().cloned() else {
-            return;
+            return false;
         };
         let worktree = dir.join(WORKTREE_DIR);
         let mut base: Option<git::NewWorktree> = None;
@@ -4869,8 +4914,11 @@ impl HostRuns {
                 .map_err(|e| format!("could not write job.plist: {e}"))?;
             let _ = self.launcher.bootout(&label);
             let booted = self.launcher.bootstrap(&dir.join(JOB_PLIST), &label);
-            // launchd has read it: the file on disk keeps no key.
-            let _ = write_atomic(&dir.join(JOB_PLIST), plist.as_bytes());
+            // launchd has read it: the file on disk keeps no key. A file that cannot be
+            // rewritten is removed instead (launchd keeps the job it loaded).
+            if write_atomic(&dir.join(JOB_PLIST), plist.as_bytes()).is_err() {
+                let _ = std::fs::remove_file(dir.join(JOB_PLIST));
+            }
             booted
         });
         match outcome {
@@ -4887,7 +4935,8 @@ impl HostRuns {
                 eprintln!(
                     "jesse-bridge: hostrun START {} round {} label {label}",
                     rec.run_id, round.n
-                )
+                );
+                true
             }
             Err(e) => {
                 // No agent ran this round's text: what it carried waits for the next round.
@@ -4913,6 +4962,7 @@ impl HostRuns {
                     },
                 );
                 let _ = update_run(dir, |r| r.error = Some(e.clone()));
+                false
             }
         }
     }
@@ -4938,6 +4988,23 @@ impl HostRuns {
                     .is_some_and(|id| self.check_reviewer(id).is_ok())
                 && kits.kit(*a).is_ok()
         })
+    }
+
+    /// [`HostRuns::check_reviewer`] for a review of a run authored by `a`: a reviewer that is the
+    /// author itself is refused, since an author never reviews its own run. Claude's runs are
+    /// reviewed as they always were.
+    fn check_reviewer_of(&self, a: author::Author, id: &str) -> Result<ReviewerInfo, String> {
+        let info = self.check_reviewer(id)?;
+        if a != author::Author::Claude
+            && author::author_of_reviewer(&info.id, &info.harness) == Some(a)
+        {
+            return Err(format!(
+                "reviewer {:?} is {}, the run's own author: an author never reviews its own run",
+                info.id,
+                a.label()
+            ));
+        }
+        Ok(info)
     }
 
     /// Which author the reviewer `id` is ([`author::author_of_reviewer`]); by its id alone when
@@ -4974,7 +5041,7 @@ impl HostRuns {
         a: author::Author,
         why: Option<String>,
         claude_held: bool,
-    ) -> RunRecord {
+    ) -> Result<RunRecord, String> {
         let launch = match self.authors.get().map(|k| k.kit(a)) {
             Some(Ok(kit)) => Some(kit.launch),
             Some(Err(e)) => {
@@ -4986,11 +5053,8 @@ impl HostRuns {
             }
             None => None,
         };
-        let subs = match read_run(dir) {
-            Ok(r) => self.stand_down_author(&r, a, claude_held),
-            Err(_) => Vec::new(),
-        };
-        match update_run(dir, |r| {
+        let subs = self.stand_down_author(&read_run(dir)?, a, claude_held);
+        let rec = update_run(dir, |r| {
             r.author = (a != author::Author::Claude).then_some(a);
             r.author_launch = launch.clone();
             r.overflow = why.clone();
@@ -5000,23 +5064,16 @@ impl HostRuns {
                     Err(sk) => r.drop_reviewer(sk.clone()),
                 }
             }
-        }) {
-            Ok(rec) => {
-                eprintln!(
-                    "jesse-bridge: hostrun {} AUTHOR {}{}",
-                    rec.run_id,
-                    a.id(),
-                    why.as_deref()
-                        .map(|w| format!(" (overflow: {w})"))
-                        .unwrap_or_default()
-                );
-                rec
-            }
-            Err(e) => {
-                eprintln!("jesse-bridge: hostrun: could not record the author: {e}");
-                read_run(dir).unwrap_or_default()
-            }
-        }
+        })?;
+        eprintln!(
+            "jesse-bridge: hostrun {} AUTHOR {}{}",
+            rec.run_id,
+            a.id(),
+            why.as_deref()
+                .map(|w| format!(" (overflow: {w})"))
+                .unwrap_or_default()
+        );
+        Ok(rec)
     }
 
     /// Each of `r`'s reviewers that is the author `a`, and who reviews in its place: the first
@@ -7162,7 +7219,7 @@ impl HostRuns {
             match review::pick_fallback(
                 &self.settings.fallback_reviewers,
                 &taken,
-                |id| self.check_reviewer(id),
+                |id| self.check_reviewer_of(rec.author(), id),
                 |i: &ReviewerInfo| i.id.as_str(),
             ) {
                 Ok(info) => {
@@ -7584,7 +7641,9 @@ impl HostRuns {
         match &ids {
             Some(ids) => {
                 for id in ids {
-                    let info = self.check_reviewer(id).map_err(Refusal::Invalid)?;
+                    let info = self
+                        .check_reviewer_of(rec.author(), id)
+                        .map_err(Refusal::Invalid)?;
                     if infos.iter().any(|x| x.id == info.id) {
                         return Err(Refusal::Invalid(format!(
                             "reviewer {:?} is named twice",
@@ -7607,6 +7666,9 @@ impl HostRuns {
                     ));
                 }
                 for info in d.infos {
+                    // A default that is the run's own author: Jeremy names another.
+                    self.check_reviewer_of(rec.author(), &info.id)
+                        .map_err(|e| Refusal::Invalid(format!("{e}; name a reviewer")))?;
                     subs.push(d.substituted.iter().find(|x| x.to == info.id).cloned());
                     infos.push(info);
                 }
@@ -9680,8 +9742,6 @@ pub fn log_json(run_id: &str, lines: Vec<String>) -> Value {
     json!({ "run_id": run_id, "lines": lines })
 }
 
-/// The "Runs resumed" push's body: how many held runs are back in the queue, where they start
-/// under its usual slot, repository and cost rules.
 /// The push when a run starts on Codex or Kimi: which agent and model took it, and for an
 /// overflow, what held Claude.
 pub fn started_on_body(rec: &RunRecord, why: Option<&str>) -> String {
@@ -9699,6 +9759,8 @@ pub fn started_on_body(rec: &RunRecord, why: Option<&str>) -> String {
     }
 }
 
+/// The "Runs resumed" push's body: how many held runs are back in the queue, where they start
+/// under its usual slot, repository and cost rules.
 pub fn resumed_body(n: usize) -> String {
     if n == 1 {
         "1 held run is back in the queue".to_string()

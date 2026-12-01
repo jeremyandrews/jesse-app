@@ -496,9 +496,12 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .process_group(0);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("could not start {program}: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        if codex {
+            super::author::clear_codex_login(dir);
+        }
+        format!("could not start {program}: {e}")
+    })?;
     let pgid = child.id() as i32;
     update_run(dir, |r| r.pgid = Some(pgid))?;
     // On its own thread, so a large prompt can never deadlock against the stream.
@@ -544,9 +547,12 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
             }
         }
     }
-    let status = child
-        .wait()
-        .map_err(|e| format!("could not wait for the agent: {e}"))?;
+    let status = child.wait();
+    // The Codex login copy lives only while Codex runs.
+    if codex {
+        super::author::clear_codex_login(dir);
+    }
+    let status = status.map_err(|e| format!("could not wait for the agent: {e}"))?;
     let ended = now_ms();
     if pending {
         let at = rfc(ended);

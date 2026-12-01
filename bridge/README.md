@@ -1255,16 +1255,20 @@ reviewer runs).
   checkpointing and rounds as a Claude run, and the same git hooks against attribution. Codex runs
   `codex -C <worktree> <posture> <model args> exec --json -` (or `exec resume --json <thread> -`)
   with its own `CODEX_HOME` in the run directory, seeded with a copy of the bridge's Codex login
-  each round as the reviewer's home is; under `permission_mode = "bypassPermissions"` (the
-  default) it runs unsandboxed like the Claude run, otherwise in `workspace-write` writable at the
-  run directory and the repository's git directory, network on. Kimi's key goes to the round's
+  each round as the reviewer's home is, and removed when the round ends (and never reused once
+  the bridge's login is gone); under `permission_mode = "bypassPermissions"` (the default) it
+  runs unsandboxed like the Claude run, under `plan` in the `read-only` sandbox, otherwise in
+  `workspace-write` writable at the run directory and the repository's git directory, network
+  on. A `codex-write` entry on its own provider is refused as an author rather than run on the
+  login with another model. Kimi's key goes to the round's
   launchd job only and the job file is rewritten without it once launchd has read it; it is never
   in `run.json`, a log or a report.
 - **Who reviews.** An author never reviews its own run. A Codex run is reviewed by Claude
   (`opus`) when Claude is not held, else by Kimi; a Kimi run by Codex. A default reviewer that is
   the author is replaced at the first start (recorded as a substitution); a start or draft that
   names the author itself as reviewer is refused, and an `any` run that names Codex as reviewer
-  overflows to Kimi.
+  overflows to Kimi. The same holds later: `devjob_review` refuses the author, and a review time
+  fallback never picks it.
 - **Visibility.** `devjob_list` and `devjob_status` carry `agent` (asked), `author` (`null`
   while an `any` run waits) and `author_model` for every run, and `overflow` when it applies;
   a Codex or Kimi run's Runs JSON and Inbox front matter add `author:`, `author-model:` and `overflow:` (a Claude run's are unchanged; `devjob_list` and `devjob_status` name the author of every run). A run that

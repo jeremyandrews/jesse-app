@@ -530,6 +530,16 @@ async fn main() {
         // the bridge's Codex login, Kimi on Fireworks with its own key, and while Claude is
         // held, the overflow agents in order.
         h.set_overflow_agents(state.cfg.devjob.overflow());
+        // And while Claude is held in the cloud, the cloud's own overflow agents (default the
+        // Studio's), on the cluster's credentials, passed over for a while after one fails.
+        h.set_cloud_overflow(
+            state
+                .cfg
+                .devjob
+                .cloud
+                .overflow(&state.cfg.devjob.overflow_agents),
+            state.cfg.devjob.cloud.credential_retry_minutes,
+        );
         h.attach_authors(std::sync::Arc::new(
             jesse_bridge::hostrun::author::AppAuthors {
                 cfg: state.cfg.clone(),

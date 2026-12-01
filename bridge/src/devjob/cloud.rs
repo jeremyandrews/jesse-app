@@ -341,6 +341,13 @@ pub struct CloudToml {
     pub max_continuations: Option<u32>,
     /// Where kc-burst's own config lives, for its `max_ttl` ([`read_kc_burst_max_ttl`]).
     pub kc_burst_config: Option<PathBuf>,
+    /// Who a cloud `any` run held only by Claude starts on (DJ45): the first available of
+    /// these, `codex` and `kimi` in order. Absent is `[devjob] overflow_agents`; `[]` turns the
+    /// cloud's overflow off.
+    pub overflow_agents: Option<Vec<String>>,
+    /// How long an overflow agent whose cloud credential failed is passed over, in minutes.
+    /// Default 60.
+    pub credential_retry_minutes: Option<u64>,
 }
 
 /// A cloud Job's container resources, from [`CloudSettings`]: what [`super::build_cloud_job`]
@@ -402,6 +409,11 @@ pub struct CloudSettings {
     /// and every settings built straight from TOML carry the configured values alone — or when
     /// the file could not be read or parsed.
     pub kc_burst_max_ttl_minutes: Option<u64>,
+    /// `overflow_agents`, as written; `None` follows `[devjob] overflow_agents`
+    /// ([`CloudSettings::overflow`]).
+    pub overflow_agents: Option<Vec<String>>,
+    /// `credential_retry_minutes`, resolved.
+    pub credential_retry_minutes: u64,
 }
 
 impl Default for CloudSettings {
@@ -474,7 +486,19 @@ impl CloudSettings {
                 None => Path::new(home).join(DEFAULT_KC_BURST_CONFIG),
             },
             kc_burst_max_ttl_minutes: None,
+            overflow_agents: t.overflow_agents,
+            credential_retry_minutes: t
+                .credential_retry_minutes
+                .unwrap_or(crate::hostrun::author::DEFAULT_CREDENTIAL_RETRY_MINUTES),
         }
+    }
+
+    /// The cloud's overflow agents, in order: its own `overflow_agents`, else the Studio's
+    /// (`studio`, `[devjob] overflow_agents` as written). Empty when they do not parse, which
+    /// [`CloudSettings::problems`] refuses to boot with.
+    pub fn overflow(&self, studio: &[String]) -> Vec<crate::hostrun::author::Author> {
+        let raw = self.overflow_agents.as_deref().unwrap_or(studio);
+        crate::hostrun::author::parse_overflow_in("[devjob.cloud]", raw).unwrap_or_default()
     }
 
     /// Why `[devjob.cloud]` may not boot. Empty when it is off.
@@ -511,6 +535,14 @@ impl CloudSettings {
         }
         if self.max_concurrent == 0 {
             out.push("[devjob.cloud] max_concurrent must be at least 1".into());
+        }
+        if let Some(raw) = &self.overflow_agents {
+            if let Err(e) = crate::hostrun::author::parse_overflow_in("[devjob.cloud]", raw) {
+                out.push(e);
+            }
+        }
+        if self.credential_retry_minutes == 0 {
+            out.push("[devjob.cloud] credential_retry_minutes must be at least 1".into());
         }
         if !self.kc_burst.is_file() {
             out.push(format!(
@@ -2218,12 +2250,29 @@ pub fn record_job(
     let part = rec.cloud.clone().unwrap_or_default();
     let slug = record_slug(rec);
     let branch = format!("jesse/{slug}");
+    // The Job runs the run's author, as a Studio round does (DJ45): Claude with the run's
+    // model, Codex or Kimi with the model their author resolution named (`CODEX_MODEL`,
+    // `KIMI_MODEL`), Gemini as the cloud always ran it. A run recorded before 0.239.0 with no
+    // launch material keeps its own model.
+    let (agent, model, author_model) = if rec.cloud_gemini() {
+        (super::Agent::Gemini, rec.model.clone(), None)
+    } else {
+        match rec.fixed_author() {
+            Some(crate::hostrun::author::Author::Claude) => {
+                (super::Agent::Claude, rec.model.clone(), None)
+            }
+            Some(a) => match &rec.author_launch {
+                Some(l) => (super::Agent::of_author(a), None, l.model.clone()),
+                None => (super::Agent::of_author(a), rec.model.clone(), None),
+            },
+            None => (default_agent, rec.model.clone(), None),
+        }
+    };
     let mut spec = DevJobSpec::validate(
         DevJobArgs {
             repo: Some(rec.repo.clone()),
             prompt: Some(section.to_string()),
-            agent: part.agent.clone(),
-            model: rec.model.clone(),
+            model,
             branch_slug: Some(slug),
             test_command: part.test_command.clone(),
             timeout_minutes: part.timeout_minutes,
@@ -2231,6 +2280,8 @@ pub fn record_job(
         },
         default_agent,
     )?;
+    spec.agent = agent;
+    spec.author_model = author_model;
     // A further round of the run (its current round is not its first, nor a capped Job's
     // continuation, which `DevJobs::finalize` makes itself) continues its branch and pull
     // request as the chain's next link; the first Job of a reviewed run holds its merge.
@@ -2311,6 +2362,31 @@ pub fn record_slug(rec: &crate::hostrun::RunRecord) -> String {
 
 /// The outcome a Job the usage limit refused is marked with: its run is held, not reported.
 pub const OUTCOME_HELD: &str = "held";
+/// The outcome a Job is marked with whose overflow agent's credential failed before the agent
+/// ran (DJ45): its run went back to the queue, not reported.
+pub const OUTCOME_CREDENTIAL: &str = "credential";
+/// The report key the dev agent's entrypoint names a credential failure with (DJ45):
+/// `failure_kind: credential`, beside `agent: codex` or `agent: kimi`.
+pub const FAILURE_KIND_KEY: &str = "failure_kind";
+pub const FAILURE_KIND_CREDENTIAL: &str = "credential";
+
+/// Whether a cloud Job's agent failed on its credential, and which author it was (DJ45): the
+/// report failed and says `failure_kind: credential`, and its `agent:` is Codex or Kimi. Read
+/// from those two fields alone, never from prose. A Claude or Gemini credential failure is not
+/// matched: neither is an overflow agent, so the run ends as its report says.
+pub fn credential_refusal(report: &super::DevJobReport) -> Option<crate::hostrun::author::Author> {
+    if report.ok() {
+        return None;
+    }
+    let kind = report.extra.get(FAILURE_KIND_KEY)?;
+    if kind.trim() != FAILURE_KIND_CREDENTIAL {
+        return None;
+    }
+    match crate::hostrun::author::Author::parse(report.agent.as_deref()?) {
+        Ok(a) if a != crate::hostrun::author::Author::Claude => Some(a),
+        _ => None,
+    }
+}
 /// The pod log's line that opens the agent's own part (`docker/dev-agent`'s entrypoint).
 pub const AGENT_SECTION: &str = "==> agent";
 
@@ -2565,6 +2641,7 @@ impl DevJobs {
             "merge": merge.annotation(),
             "timeout_minutes": granted,
             "timeout_note": super::timeout_reduced_note(req.timeout_minutes, granted, "the cloud"),
+            "agent": crate::hostrun::served_agent(&rec),
         }))
     }
 
@@ -2808,6 +2885,8 @@ impl DevJobs {
                         "jesse-bridge: devjob cloud took run {id} as {}",
                         started.job_name
                     );
+                    // A run its slot fixed on Codex or Kimi says so, as a Studio run does.
+                    studio.cloud_job_started(&id).await;
                     // Cancelled while its Job was being made: stop the Job it now has.
                     let cancelled = after.ok().flatten().is_some_and(|r| {
                         r.round().is_some_and(|x| x.cancel_requested_at.is_some())

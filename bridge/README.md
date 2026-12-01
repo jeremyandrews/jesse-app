@@ -971,6 +971,8 @@ image = "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:<amd64 digest>"   # requir
 # worker_life_minutes = 720                      # the burst system's own ceiling; raise that first to go higher
 # kc_burst_config = "~/.config/kc-burst/config.toml"  # read once at boot for its live max_ttl
 # max_continuations = 3                          # a capped run's chain length; 0 turns it off
+# overflow_agents = ["codex", "kimi"]            # 0.239.0: who takes a held cloud run; default [devjob]'s
+# credential_retry_minutes = 60                  # an agent whose cloud credential failed sits out this long
 # merge_deny = []                                # added to tag1consulting/scolta* and tag1consulting/goose
 # burst_size = "g-4vcpu-16gb"                    # one worker per cloud run
 # job_memory_gi = 14                             # the pod's memory limit; size it to burst_size
@@ -1275,8 +1277,9 @@ reviewer runs).
   starts on Codex or Kimi pushes **Run started on Codex** (or Kimi): `<run> started on Codex
   (<model>)`, with `: Claude is paced (…) until <time>` or `: Claude is paused for the usage
   limit` for an overflow.
-- **The cloud.** Unchanged: a cloud run keeps the cloud's own agent and waits out the cloud's
-  limit (`docs/devjob-cloud.md`).
+- **The cloud (0.239.0).** A cloud run chooses its author and overflows the same way, on the
+  cloud's own hold and pacing and the cluster's credentials: see "Who writes the code" in
+  `docs/devjob-cloud.md`.
 
 **Local repositories (0.202.0).** `local/<name>` (the name follows the `owner/name` rules) is a
 repository that exists only on the Studio: a bare repository at `<root>/local/<name>.git` with no

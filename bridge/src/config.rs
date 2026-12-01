@@ -3609,14 +3609,19 @@ fn glm_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) -
 /// would instead transcribe the image to text and hide the pixels from a model that can
 /// see them (see [`crate::vision`]). `JESSE_MODEL_KIMI_VISION` remains available for an
 /// operator who wants a helper anyway.
+/// The `kimi` entry's model slug when `JESSE_MODEL_KIMI_MODEL` names none.
+pub const KIMI_DEFAULT_MODEL: &str = "accounts/fireworks/models/kimi-k3p1-pro";
+/// The variable that names the `kimi` entry's model slug.
+pub const KIMI_MODEL_ENV: &str = "JESSE_MODEL_KIMI_MODEL";
+
 fn kimi_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) -> RegistryModel {
     let backend = resolve_model_backend(
         "kimi",
         env_string("JESSE_MODEL_KIMI_BASE_URL"),
         env_string("JESSE_MODEL_KIMI_AUTH_TOKEN"),
-        env_string("JESSE_MODEL_KIMI_MODEL"),
+        env_string(KIMI_MODEL_ENV),
         Some(FIREWORKS_ANTHROPIC_BASE_URL),
-        Some("accounts/fireworks/models/kimi-k3p1-pro"),
+        Some(KIMI_DEFAULT_MODEL),
     );
     let version = model_version_from_env("JESSE_MODEL_KIMI", Some("K3.1 Pro"));
     RegistryModel {

@@ -4051,6 +4051,7 @@ async fn a_blind_continue_to_a_question_is_refused() {
 mod archive;
 mod authors;
 mod awaiting_merge;
+mod cloud_authors;
 mod cloud_limit;
 mod cloud_queue;
 mod cloud_review;

@@ -162,9 +162,12 @@ pub enum Agent {
     Claude,
     Codex,
     Gemini,
+    /// Claude Code on Fireworks' Kimi (DJ45): the cloud's only, never the home cluster's.
+    Kimi,
 }
 
 impl Agent {
+    /// The home cluster's agents, and `[devjob] default_agent`'s: claude, codex or gemini.
     pub fn parse(raw: &str) -> Result<Agent, String> {
         match raw.trim() {
             "claude" => Ok(Agent::Claude),
@@ -181,6 +184,35 @@ impl Agent {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
             Agent::Gemini => "gemini",
+            Agent::Kimi => "kimi",
+        }
+    }
+
+    /// The cloud's agents ([`cloud`]): the home cluster's and kimi.
+    pub fn parse_cloud(raw: &str) -> Result<Agent, String> {
+        match raw.trim() {
+            "kimi" => Ok(Agent::Kimi),
+            other => Agent::parse(other)
+                .map_err(|_| format!("agent {other:?} is not one of claude, codex, gemini, kimi")),
+        }
+    }
+
+    /// The agent a cloud Job runs for an author.
+    pub fn of_author(a: crate::hostrun::author::Author) -> Agent {
+        match a {
+            crate::hostrun::author::Author::Claude => Agent::Claude,
+            crate::hostrun::author::Author::Codex => Agent::Codex,
+            crate::hostrun::author::Author::Kimi => Agent::Kimi,
+        }
+    }
+
+    /// The Job env that names a Codex or Kimi author's model (DJ45): `CODEX_MODEL` or
+    /// `KIMI_MODEL`. `None` for Claude and Gemini, whose model is `MODEL`.
+    pub fn author_model_env(self) -> Option<&'static str> {
+        match self {
+            Agent::Codex => Some("CODEX_MODEL"),
+            Agent::Kimi => Some("KIMI_MODEL"),
+            Agent::Claude | Agent::Gemini => None,
         }
     }
 }
@@ -194,6 +226,10 @@ pub struct DevJobSpec {
     pub agent: Agent,
     /// The agent's own model id, passed through as `MODEL`. `None` is the agent's default.
     pub model: Option<String>,
+    /// A cloud Codex or Kimi author's model (DJ45), from the Studio's author resolution:
+    /// `CODEX_MODEL` or `KIMI_MODEL` ([`Agent::author_model_env`]). Never set otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_model: Option<String>,
     /// `jesse/<branch_slug>` is the branch; it also names the report.
     pub branch_slug: String,
     pub test_command: Option<String>,
@@ -345,6 +381,12 @@ pub fn plan_start(args: DevJobArgs, default_agent: Agent) -> Result<StartPlan, S
                      runs are not reviewed"
                         .into(),
                 );
+            }
+            if let Some(a @ ("kimi" | "any")) = args.agent.as_deref().map(str::trim) {
+                return Err(format!(
+                    "agent {a:?} applies only with host \"studio\" or \"cloud\": the cluster \
+                     runs claude, codex or gemini"
+                ));
             }
             match args.repo.as_deref().map(str::trim) {
                 None | Some("") => return Err(format!("repo is missing: {LOCAL_ONLY_STUDIO}")),
@@ -500,8 +542,9 @@ fn plan_cloud(args: DevJobArgs, default_agent: Agent) -> Result<CloudStart, Stri
         Some(r) if valid_repo(r) => Some(r.to_string()),
         Some(r) => return Err(format!("repo {r:?} is not owner/name")),
     };
+    // The same agents as the Studio's, and gemini (DJ45).
     if let Some(a) = args.agent.as_deref() {
-        Agent::parse(a)?;
+        crate::hostrun::author::CloudChoice::parse(a)?;
     }
     if args.timeout_minutes == Some(0) {
         return Err("timeout_minutes must be at least 1".into());
@@ -565,7 +608,18 @@ fn plan_cloud(args: DevJobArgs, default_agent: Agent) -> Result<CloudStart, Stri
                 args.test_command.clone(),
                 args.timeout_minutes,
             );
-            let spec = DevJobSpec::validate(args, default_agent)?;
+            // The agent is the run's ([`crate::hostrun::HostRuns::create_as`]), resolved when
+            // a cloud slot takes it; the spec checks the rest.
+            let mut spec = DevJobSpec::validate(
+                DevJobArgs {
+                    agent: None,
+                    ..args
+                },
+                default_agent,
+            )?;
+            if let Some(a) = agent.as_deref().and_then(|a| Agent::parse_cloud(a).ok()) {
+                spec.agent = a;
+            }
             Ok(CloudStart {
                 kind: CloudKind::Free(spec),
                 merge,
@@ -762,6 +816,7 @@ impl DevJobSpec {
             prompt,
             agent,
             model,
+            author_model: None,
             branch_slug,
             test_command,
             timeout_minutes,
@@ -794,12 +849,40 @@ pub fn timeout_reduced_note(requested: Option<u64>, granted: u64, host: &str) ->
     }
 }
 
+/// The spec of a capped cloud Job's continuation, from the Job's own annotation `spec`: the
+/// same repository, branch, model, test command and agent, Codex and Kimi with their author's
+/// model (DJ45), with the continuation's `prompt` and `minutes`. The cloud's own cap is applied
+/// by the caller.
+pub fn continuation_spec(
+    spec: &SpecAnnotation,
+    prompt: String,
+    minutes: u64,
+    default_agent: Agent,
+) -> Result<DevJobSpec, String> {
+    let args = DevJobArgs {
+        repo: Some(spec.repo.clone()),
+        prompt: Some(prompt),
+        model: spec.model.clone(),
+        branch_slug: Some(spec.branch_slug.clone()),
+        test_command: spec.test_command.clone(),
+        timeout_minutes: Some(minutes),
+        ..DevJobArgs::default()
+    };
+    let mut out = DevJobSpec::validate(args, default_agent)?;
+    out.agent = Agent::parse_cloud(&spec.agent)?;
+    out.author_model = spec.author_model.clone();
+    Ok(out)
+}
+
 /// The spec minus the prompt, as the Job carries it in [`ANN_SPEC`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecAnnotation {
     pub repo: String,
     pub agent: String,
     pub model: Option<String>,
+    /// [`DevJobSpec::author_model`]: absent on every Job but a cloud Codex or Kimi one's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_model: Option<String>,
     pub branch_slug: String,
     pub test_command: Option<String>,
     pub timeout_minutes: u64,
@@ -811,6 +894,7 @@ impl From<&DevJobSpec> for SpecAnnotation {
             repo: s.repo.clone(),
             agent: s.agent.label().to_string(),
             model: s.model.clone(),
+            author_model: s.author_model.clone(),
             branch_slug: s.branch_slug.clone(),
             test_command: s.test_command.clone(),
             timeout_minutes: s.timeout_minutes,
@@ -1850,6 +1934,14 @@ pub fn build_cloud_job(
             .as_array_mut()
             .expect("the pod has volumes")
             .push(json!({ "name": "pgdata", "emptyDir": { "sizeLimit": "4Gi" } }));
+    }
+    // A Codex or Kimi author's model (DJ45): `CODEX_MODEL` or `KIMI_MODEL`, the Studio's
+    // resolution; empty leaves the image's default. A Claude or Gemini Job has neither.
+    if let Some(name) = spec.agent.author_model_env() {
+        job["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array_mut()
+            .expect("the agent has an env")
+            .push(json!({ "name": name, "value": spec.author_model.clone().unwrap_or_default() }));
     }
     if let Some(r) = extras.review {
         job["spec"]["template"]["spec"]["containers"][0]["env"]
@@ -3660,6 +3752,23 @@ impl DevJobs {
                             return self.hold_for_limit(studio, v, hit, now).await;
                         }
                     }
+                    // A Codex or Kimi agent whose cloud credential failed (DJ45): the agent is
+                    // passed over for a while, and an overflow run that never started goes back
+                    // to the queue, its Job set aside unreported. Any other run is reported.
+                    if let Some(a) = cloud::credential_refusal(&report) {
+                        let out = studio
+                            .cloud_credential_failed_and_push(&v.name, a, now)
+                            .await?;
+                        if out.is_some_and(|o| o.requeued) {
+                            eprintln!(
+                                "jesse-bridge: devjob {}: {}'s cloud credential failed; its run \
+                                 is queued again",
+                                v.name,
+                                a.label()
+                            );
+                            return self.set_aside(v, cloud::OUTCOME_CREDENTIAL).await;
+                        }
+                    }
                 }
                 // A capped cloud run only: reads the checkpoint and decides whether to continue,
                 // before the report below is rendered, so its lead line can say what happened.
@@ -3704,6 +3813,12 @@ impl DevJobs {
                     strand,
                     cloud_run,
                 );
+                // A cloud run's front matter names its author as a Studio run's does (DJ45),
+                // from the record the mailbox settling above already read.
+                let text = match (cloud_run, &steer_rec) {
+                    (Some(_), Some(rec)) => crate::hostrun::with_author_front_matter(text, rec),
+                    _ => text,
+                };
                 let text = match &attribution {
                     Some(line) => {
                         eprintln!("jesse-bridge: devjob {}: {line}", v.name);
@@ -3929,9 +4044,17 @@ impl DevJobs {
                 None => " (its run was held already)".to_string(),
             }
         );
+        self.set_aside(v, cloud::OUTCOME_HELD).await
+    }
+
+    /// A finished cloud Job whose run is not reported for it (held, or queued again): marked
+    /// reported with `outcome` so no pass reads it again, its tail dropped and its prompt
+    /// ConfigMap gone, as every reported Job's is (the next attempt makes its own). The run's
+    /// mailbox stays for that attempt.
+    async fn set_aside(&self, v: &JobView, outcome: &str) -> Result<(), String> {
         let patch = json!({ "metadata": { "annotations": {
             ANN_REPORTED: "true",
-            ANN_OUTCOME: cloud::OUTCOME_HELD,
+            ANN_OUTCOME: outcome,
         } } });
         self.jobs()
             .patch(&v.name, &PatchParams::default(), &Patch::Merge(&patch))
@@ -4129,17 +4252,7 @@ impl DevJobs {
                 sha: &cp.sha,
             },
         );
-        let args = DevJobArgs {
-            repo: Some(v.spec.repo.clone()),
-            prompt: Some(prompt),
-            agent: Some(v.spec.agent.clone()),
-            model: v.spec.model.clone(),
-            branch_slug: Some(v.spec.branch_slug.clone()),
-            test_command: v.spec.test_command.clone(),
-            timeout_minutes: Some(minutes),
-            ..DevJobArgs::default()
-        };
-        let mut spec = DevJobSpec::validate(args, self.default_agent)?;
+        let mut spec = continuation_spec(&v.spec, prompt, minutes, self.default_agent)?;
         spec.timeout_minutes = cloud::cloud_capped_timeout_minutes(
             Some(minutes),
             rt.settings.effective_max_timeout_minutes(),
@@ -4782,7 +4895,9 @@ pub fn with_cloud(mut tools: Vec<Value>, max_timeout_minutes: u64) -> Vec<Value>
             "{d} With host \"cloud\" it runs on kc1, two at a time, on burst workers the \
              bridge starts and stops: pass strand and item_id or draft (the draft must say \
              devjob-host: cloud or any) or prompt, branch_slug and repo, as on the Studio, with \
-             agent and test_command as on the cluster, and timeout_minutes capped at \
+             agent as on the Studio (claude, codex, kimi or any, the default and a draft's \
+             devjob-agent:) or gemini, test_command as on the cluster, and timeout_minutes \
+             capped at \
              {max_timeout_minutes} by the bridge's [devjob.cloud] max_timeout_minutes config, \
              not the cluster's {MAX_TIMEOUT_MINUTES}; a reduced value is named in the reply's \
              timeout_note. The agent has no GitHub \
@@ -4807,7 +4922,10 @@ pub fn with_cloud(mut tools: Vec<Value>, max_timeout_minutes: u64) -> Vec<Value>
              merge, the bridge reviews the pushed branch, and a further job on the same branch \
              and pull request answers the findings, then merges as above. devjob_reply and \
              devjob_review reach it the same way. A cloud run refused by the Claude account's \
-             usage limit waits for the reset instead of failing."
+             usage limit waits for the reset instead of failing; while Claude is held in the \
+             cloud an any cloud run starts on the first available of Codex and Kimi instead, \
+             keeps that agent for its life, and is never reviewed by its own author, as on the \
+             Studio."
         ));
         let props = &mut start["inputSchema"]["properties"];
         let hosts = match props.get("host") {
@@ -4816,6 +4934,14 @@ pub fn with_cloud(mut tools: Vec<Value>, max_timeout_minutes: u64) -> Vec<Value>
         };
         props["host"] = json!({ "type": "string", "enum": hosts,
                                 "description": "where the run goes; default cluster" });
+        props["agent"] = json!({ "type": "string",
+                                 "enum": ["claude", "codex", "gemini", "kimi", "any"],
+                                 "description": "who writes the code. Cluster: claude, codex or \
+                                     gemini, default the bridge's [devjob] default_agent. Host \
+                                     studio or cloud: claude, codex, kimi or any; absent is the \
+                                     draft's devjob-agent:, else any, which runs on Claude and \
+                                     overflows to Codex or Kimi while Claude is held on that \
+                                     host. Gemini runs on the cluster and the cloud only" });
         if props.get("priority").is_some() {
             props["priority"]["description"] = json!("host studio or cloud: how soon the run wants a slot while queued; queued runs start highest first, oldest first within a level, on either host, and a priority never stops a running run or bypasses a cap. Absent: the draft's devjob-priority:, else normal. Change it while queued with devjob_priority");
         }

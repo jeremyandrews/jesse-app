@@ -1288,6 +1288,88 @@ pub struct CloudPart {
     /// after the hold is the Job a fresh launch of the same round would be.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limit_refused: Vec<String>,
+    /// The Jobs whose overflow agent's cloud credential failed before the agent ran (DJ45),
+    /// oldest first: the run went back to the queue for the next overflow agent, or to wait.
+    /// Kept out of `jobs` as `limit_refused` is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_refused: Vec<String>,
+    /// Each time a Job of the run reported its author's cloud credential failed (DJ45): which
+    /// agent and when. On the record, so the agent stays out of cloud overflow for
+    /// `credential_retry_minutes` across a bridge restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_failures: Vec<CredentialFailure>,
+    /// The run's reviewers as they were before a cloud slot fixed an overflow author, which
+    /// may have stood one down: put back when that author's credential fails before it ran, so
+    /// the next author is judged against the reviewers the run asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewers_before_author: Option<ReviewerSnapshot>,
+}
+
+/// One failed cloud credential ([`CloudPart::credential_failures`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialFailure {
+    pub agent: author::Author,
+    /// When it was reported (RFC 3339).
+    pub at: String,
+}
+
+/// A run's reviewers, as [`CloudPart::reviewers_before_author`] keeps them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewerSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviewers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviewer_labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewers_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviewers_skipped: Vec<review::Skipped>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub substituted: Vec<review::Substitution>,
+}
+
+impl ReviewerSnapshot {
+    fn of(r: &RunRecord) -> ReviewerSnapshot {
+        ReviewerSnapshot {
+            reviewer: r.reviewer.clone(),
+            reviewer_label: r.reviewer_label.clone(),
+            reviewers: r.reviewers.clone(),
+            reviewer_labels: r.reviewer_labels.clone(),
+            reviewers_source: r.reviewers_source.clone(),
+            reviewers_skipped: r.reviewers_skipped.clone(),
+            substituted: r.substituted.clone(),
+        }
+    }
+
+    fn restore(self, r: &mut RunRecord) {
+        r.reviewer = self.reviewer;
+        r.reviewer_label = self.reviewer_label;
+        r.reviewers = self.reviewers;
+        r.reviewer_labels = self.reviewer_labels;
+        r.reviewers_source = self.reviewers_source;
+        r.reviewers_skipped = self.reviewers_skipped;
+        r.substituted = self.substituted;
+    }
+}
+
+/// Until when author `a` sits out cloud overflow: the latest credential failure any run
+/// recorded for it, plus `retry_ms`. `None` when no run recorded one.
+fn cloud_down_until(
+    runs: &[(PathBuf, RunRecord)],
+    a: author::Author,
+    retry_ms: u64,
+) -> Option<u64> {
+    runs.iter()
+        .filter_map(|(_, r)| r.cloud.as_ref())
+        .flat_map(|c| c.credential_failures.iter())
+        .filter(|f| f.agent == a)
+        .filter_map(|f| ms_opt(&Some(f.at.clone())))
+        .max()
+        .map(|t| t.saturating_add(retry_ms))
 }
 
 /// A cloud run held for the cloud account's Claude usage limit (DJ42): its Job's agent was
@@ -1469,12 +1551,49 @@ impl RunRecord {
         self.author.unwrap_or(author::Author::Claude)
     }
 
+    /// What the run asked to author it: [`RunRecord::agent`], else, for a cloud run recorded
+    /// before 0.239.0, the cloud start's own `agent` when it is one the Studio knows too.
+    pub fn agent_choice(&self) -> Option<author::AgentChoice> {
+        self.agent.or_else(|| {
+            self.cloud
+                .as_ref()
+                .and_then(|c| c.agent.as_deref())
+                .and_then(|a| author::AgentChoice::parse(a).ok())
+                .filter(|a| *a != author::AgentChoice::Any)
+        })
+    }
+
+    /// Whether the run never waits on Claude's account: it runs Gemini, or its author is fixed
+    /// and is not Claude. Only a Claude run waits on Claude (DJ44), in the cloud as on the
+    /// Studio (DJ45).
+    pub fn claude_free(&self) -> bool {
+        self.cloud_gemini()
+            || self
+                .fixed_author()
+                .is_some_and(|a| a != author::Author::Claude)
+    }
+
+    /// Whether a cloud run runs Gemini, the cloud's own agent: no [`author::Author`] is.
+    pub fn cloud_gemini(&self) -> bool {
+        self.cloud
+            .as_ref()
+            .and_then(|c| c.agent.as_deref())
+            .is_some_and(|a| a.trim() == "gemini")
+    }
+
     /// The author once it is fixed: recorded, asked for by name, or Claude's for a run that
-    /// has started without one. `None` for an `any` run that has not started yet.
+    /// has started without one. `None` for an `any` run that has not started yet. A cloud run
+    /// has started once a Job of its ran or the usage limit refused one, even when the hold
+    /// put it back in the queue; a Job whose overflow credential failed is no start.
     pub fn fixed_author(&self) -> Option<author::Author> {
+        let started = self.started_at.is_some()
+            || self
+                .cloud
+                .as_ref()
+                .is_some_and(|c| !c.jobs.is_empty() || !c.limit_refused.is_empty());
         self.author
-            .or_else(|| self.agent.and_then(author::AgentChoice::fixed))
-            .or_else(|| self.started_at.is_some().then_some(author::Author::Claude))
+            .or_else(|| self.agent_choice().and_then(author::AgentChoice::fixed))
+            .or_else(|| started.then_some(author::Author::Claude))
     }
 
     /// The author's model as served: the recorded slug, else the run's `model`, else the
@@ -1491,15 +1610,14 @@ impl RunRecord {
     }
 
     /// Who authors the run as `devjob_list` and `devjob_status` serve it: `agent` (what was
-    /// asked), `author` and `author_model`. A cloud run's are the cloud's own agent (`null` for
-    /// the bridge's default), never the Studio's.
+    /// asked), `author` and `author_model`. The same for a cloud run as for a Studio run
+    /// (DJ45); a Gemini cloud run says `gemini` for both.
     pub fn served_author(&self) -> (Value, Value, Value) {
-        if self.is_cloud() {
-            let a = self.cloud.as_ref().and_then(|c| c.agent.clone());
-            return (json!(a), json!(a), json!(self.model));
+        if self.cloud_gemini() {
+            return (json!("gemini"), json!("gemini"), json!(self.model));
         }
         (
-            json!(self.agent.unwrap_or(author::AgentChoice::Any)),
+            json!(self.agent_choice().unwrap_or(author::AgentChoice::Any)),
             json!(self.fixed_author()),
             json!(self.author_model()),
         )
@@ -1530,6 +1648,7 @@ impl RunRecord {
             c.job_name.as_deref() == Some(job)
                 || c.jobs.iter().any(|j| j == job)
                 || c.limit_refused.iter().any(|j| j == job)
+                || c.credential_refused.iter().any(|j| j == job)
         })
     }
 
@@ -3027,16 +3146,7 @@ pub fn render_inbox_with(
         ));
     }
     s.push_str("host: studio\n");
-    // A Codex or Kimi run names its author; a Claude run's report is what it always was.
-    if let Some(a) = rec.author.filter(|a| *a != author::Author::Claude) {
-        s.push_str(&format!("author: {}\n", a.id()));
-        if let Some(m) = rec.author_model() {
-            s.push_str(&format!("author-model: {m}\n"));
-        }
-        if let Some(w) = &rec.overflow {
-            s.push_str(&format!("overflow: {}\n", w.replace('\n', " ")));
-        }
-    }
+    s.push_str(&author_front_matter(rec));
     s.push_str(&format!(
         "session: {}\nbranch: {}\nround: {round}\n---\n\n",
         rec.session_id.as_deref().unwrap_or(""),
@@ -3339,12 +3449,39 @@ fn close_run(
     Ok(Some(rec))
 }
 
+/// A run a cloud slot fixed an author for, given back before any Job of it ran (DJ45): the
+/// cloud's launch material goes, and an overflow's author with it, so whichever host takes it
+/// next decides again. A Codex or Kimi run asked for by name stays that agent's.
+fn forget_cloud_author(x: &mut RunRecord) {
+    if x.cloud.as_ref().is_some_and(|c| !c.jobs.is_empty()) {
+        return;
+    }
+    x.author_launch = None;
+    if x.overflow.take().is_some() {
+        x.author = None;
+    }
+}
+
+/// Why Claude held a cloud run that overflowed (DJ45), for its record and its push: the cloud's
+/// usage limit hold (`holding`), else pacing on the cloud's account.
+fn cloud_claude_held_text(holding: bool, paced: Option<&PaceHold>, now: u64) -> String {
+    match (holding, paced) {
+        (false, Some(h)) => format!(
+            "Claude is paced in the cloud ({} at {:.0}%) until {}",
+            h.window,
+            h.used_percent,
+            local_clock(h.until_ms, now)
+        ),
+        _ => "Claude is held in the cloud for the usage limit".to_string(),
+    }
+}
+
 /// Say why each queued run only the cloud may start waits: [`WAITING_CLOUD_LIMIT`] while the
 /// cloud's usage limit hold is on (`holding`), [`WAITING_CLOUD`] again once it is not. A run
 /// the Studio may start is left to the Studio's queue pass.
 fn mark_cloud_waits(runs: &[(PathBuf, RunRecord)], holding: bool) {
     for (dir, r) in runs.iter().filter(|(_, r)| r.status == RunStatus::Queued) {
-        let want = if holding && r.is_cloud() {
+        let want = if holding && r.is_cloud() && !r.claude_free() {
             WAITING_CLOUD_LIMIT
         } else if r.waiting_for.as_deref() == Some(WAITING_CLOUD_LIMIT) {
             WAITING_CLOUD
@@ -3733,6 +3870,43 @@ pub struct HostRuns {
     authors: OnceLock<Arc<dyn author::Authors>>,
     /// `[devjob] overflow_agents`, in order.
     overflow_agents: Mutex<Vec<author::Author>>,
+    /// The cloud's own overflow (DJ45): its agents, which of them a failed credential has put
+    /// out of use, and the "Run started on" pushes waiting for their Job.
+    cloud_overflow: Mutex<CloudOverflow>,
+}
+
+/// The cloud's overflow state ([`HostRuns::set_cloud_overflow`]).
+struct CloudOverflow {
+    /// `[devjob.cloud] overflow_agents`, in order.
+    agents: Vec<author::Author>,
+    /// `credential_retry_minutes`, in milliseconds.
+    retry_ms: u64,
+    /// A run fixed to Codex or Kimi by a cloud slot, and why it overflowed: its "Run started on"
+    /// push, sent once its Job is made ([`HostRuns::cloud_job_started`]).
+    started: HashMap<String, Option<String>>,
+}
+
+impl Default for CloudOverflow {
+    fn default() -> Self {
+        CloudOverflow {
+            agents: vec![author::Author::Codex, author::Author::Kimi],
+            retry_ms: author::DEFAULT_CREDENTIAL_RETRY_MINUTES * 60_000,
+            started: HashMap::new(),
+        }
+    }
+}
+
+/// What [`HostRuns::cloud_credential_failed`] did.
+#[derive(Debug, Clone)]
+pub struct CredentialFailed {
+    /// The run that owns the Job, as written.
+    pub record: RunRecord,
+    /// The run never started and went back to the queue: no report is written for the Job.
+    pub requeued: bool,
+    /// The agent was in use until now: the one push says which credential failed.
+    pub first: bool,
+    /// Until when the agent is passed over in the cloud.
+    pub until_ms: u64,
 }
 
 /// How a cloud run's Job was stopped ([`CloudJobs::cancel`]).
@@ -3936,6 +4110,7 @@ impl HostRuns {
             resumed: Mutex::new(Vec::new()),
             authors: OnceLock::new(),
             overflow_agents: Mutex::new(vec![author::Author::Codex, author::Author::Kimi]),
+            cloud_overflow: Mutex::new(CloudOverflow::default()),
         }
     }
 
@@ -3947,6 +4122,56 @@ impl HostRuns {
     /// `[devjob] overflow_agents`.
     pub fn set_overflow_agents(&self, agents: Vec<author::Author>) {
         *lock(&self.overflow_agents) = agents;
+    }
+
+    /// `[devjob.cloud] overflow_agents` (default the Studio's) and `credential_retry_minutes`
+    /// (DJ45): who a held cloud `any` run overflows to, and how long an agent whose cloud
+    /// credential failed is passed over.
+    pub fn set_cloud_overflow(&self, agents: Vec<author::Author>, credential_retry_minutes: u64) {
+        let mut c = lock(&self.cloud_overflow);
+        c.agents = agents;
+        c.retry_ms = credential_retry_minutes.saturating_mul(60_000);
+    }
+
+    /// What a cloud run asks to author it, the same as a Studio run's ([`author::CloudChoice`]):
+    /// the start's `agent` (on `part`), else the draft's `devjob-agent:`, else `any`, or the
+    /// fixed agent a bridge's `[devjob] default_agent` names when it is not Claude. Gemini is
+    /// the cloud's own: it stays on `part` and fixes no [`author::Author`].
+    fn cloud_agent(
+        &self,
+        part: &mut CloudPart,
+        prompt_path: Option<&str>,
+        draft: Option<&str>,
+    ) -> Result<Option<author::AgentChoice>, Refusal> {
+        let asked = match part.agent.as_deref().map(str::trim) {
+            Some(a) if !a.is_empty() => {
+                Some(author::CloudChoice::parse(a).map_err(Refusal::Invalid)?)
+            }
+            _ => match (prompt_path, draft) {
+                (Some(p), Some(src)) => {
+                    author::draft_cloud_agent(p, src).map_err(Refusal::Invalid)?
+                }
+                _ => None,
+            },
+        };
+        let asked =
+            asked.unwrap_or_else(|| match self.cloud_jobs.get().map(|c| c.default_agent()) {
+                Some(devjob::Agent::Codex) => {
+                    author::CloudChoice::Choice(author::AgentChoice::Codex)
+                }
+                Some(devjob::Agent::Kimi) => author::CloudChoice::Choice(author::AgentChoice::Kimi),
+                Some(devjob::Agent::Gemini) => author::CloudChoice::Gemini,
+                Some(devjob::Agent::Claude) | None => {
+                    author::CloudChoice::Choice(author::AgentChoice::Any)
+                }
+            });
+        Ok(match asked {
+            author::CloudChoice::Gemini => {
+                part.agent = Some("gemini".into());
+                None
+            }
+            author::CloudChoice::Choice(c) => Some(c),
+        })
     }
 
     /// Who runs `docker` and `lsof` ([`disk::Commands`]). Once; a later call is ignored.
@@ -4253,9 +4478,15 @@ impl HostRuns {
             .map_err(Refusal::Invalid)?;
         }
         // Who authors it ([`author`]): the start's `agent`, else the draft's `devjob-agent:`,
-        // else `any`. The cloud's runs keep the cloud's own agent.
-        let agent = match (&cloud, agent) {
-            (Some(_), _) => None,
+        // else `any`. A cloud run reads them the same way (DJ45), with `gemini` allowed, which
+        // only the cloud runs; a cloud start's `agent` is on its cloud part.
+        let mut cloud = cloud;
+        let agent = match (&mut cloud, agent) {
+            (Some(part), _) => self.cloud_agent(
+                part,
+                prompt_path.as_deref(),
+                draft_host.as_ref().map(|(_, src)| src.as_str()),
+            )?,
             (None, Some(a)) => Some(a),
             (None, None) => match (&prompt_path, &draft_host) {
                 (Some(p), Some((_, src))) => {
@@ -4265,7 +4496,9 @@ impl HostRuns {
             },
         };
         let fixed = agent.and_then(author::AgentChoice::fixed);
-        if let Some(a) = fixed.filter(|a| *a != author::Author::Claude) {
+        // A cloud author's credential is the cluster's, never this bridge's: only a Studio
+        // author's kit is checked here.
+        if let Some(a) = fixed.filter(|a| *a != author::Author::Claude && cloud.is_none()) {
             let kits = self.authors.get().ok_or_else(|| {
                 Refusal::Invalid(format!(
                     "agent {}: this bridge has no author agents attached",
@@ -4973,14 +5206,7 @@ impl HostRuns {
     /// agents attached.
     fn pick_overflow(&self, r: &RunRecord) -> Option<author::Author> {
         let kits = self.authors.get()?;
-        let named: Vec<author::Author> = if r.source_of_reviewers() == review::SOURCE_EXPLICIT {
-            r.reviewer_ids()
-                .iter()
-                .filter_map(|id| self.reviewer_author(id))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let named = self.named_authors(r);
         let agents = lock(&self.overflow_agents).clone();
         agents.into_iter().find(|a| {
             !named.contains(a)
@@ -4988,6 +5214,52 @@ impl HostRuns {
                     .is_some_and(|id| self.check_reviewer(id).is_ok())
                 && kits.kit(*a).is_ok()
         })
+    }
+
+    /// The authors among the reviewers `r` named itself: no overflow may take it as its author.
+    fn named_authors(&self, r: &RunRecord) -> Vec<author::Author> {
+        if r.source_of_reviewers() == review::SOURCE_EXPLICIT {
+            r.reviewer_ids()
+                .iter()
+                .filter_map(|id| self.reviewer_author(id))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The first of `[devjob.cloud] overflow_agents` that can author the cloud run `r` at `now`
+    /// (DJ45): not out of use for a failed cloud credential, and not one of the reviewers the
+    /// run named. The cloud's agents run on the cluster's credentials, so the Studio's health
+    /// checks of its own Codex and Kimi do not apply. `None` with no author agents attached,
+    /// as on the Studio.
+    fn pick_cloud_overflow(
+        &self,
+        r: &RunRecord,
+        runs: &[(PathBuf, RunRecord)],
+        now: u64,
+    ) -> Option<author::Author> {
+        self.authors.get()?;
+        let named = self.named_authors(r);
+        let (agents, retry_ms) = {
+            let c = lock(&self.cloud_overflow);
+            (c.agents.clone(), c.retry_ms)
+        };
+        agents.into_iter().find(|a| {
+            !named.contains(a)
+                && cloud_down_until(runs, *a, retry_ms).is_none_or(|until| until <= now)
+        })
+    }
+
+    /// What a cloud Job of author `a` is started with: the image's program and the model the
+    /// Studio's author resolution names ([`author::Authors::model`]). Never a key: the cloud's
+    /// credentials are the cluster Secret's.
+    fn cloud_launch(&self, a: author::Author) -> author::AuthorLaunch {
+        author::AuthorLaunch {
+            program: author::cloud_program(a).to_string(),
+            model: self.authors.get().and_then(|k| k.model(a)),
+            ..author::AuthorLaunch::default()
+        }
     }
 
     /// [`HostRuns::check_reviewer`] for a review of a run authored by `a`: a reviewer that is the
@@ -5053,6 +5325,19 @@ impl HostRuns {
             }
             None => None,
         };
+        self.fix_author_with(dir, a, launch, why, claude_held)
+    }
+
+    /// [`HostRuns::fix_author`] with the launch material given: the Studio's from its kit, a
+    /// cloud run's from [`HostRuns::cloud_launch`].
+    fn fix_author_with(
+        &self,
+        dir: &Path,
+        a: author::Author,
+        launch: Option<author::AuthorLaunch>,
+        why: Option<String>,
+        claude_held: bool,
+    ) -> Result<RunRecord, String> {
         let subs = self.stand_down_author(&read_run(dir)?, a, claude_held);
         let rec = update_run(dir, |r| {
             r.author = (a != author::Author::Claude).then_some(a);
@@ -5296,6 +5581,15 @@ impl HostRuns {
         let Some(cloud) = self.cloud_jobs.get() else {
             return false;
         };
+        // The run's own agent, as its Job runs it: Claude, Codex and Kimi (Claude Code) read
+        // the mailbox, Gemini does not. A record from before 0.239.0 that names no agent runs
+        // the cloud's default.
+        if rec.cloud_gemini() {
+            return false;
+        }
+        if rec.agent_choice().is_some() || rec.author.is_some() {
+            return true;
+        }
         let agent = rec
             .cloud
             .as_ref()
@@ -5995,9 +6289,10 @@ impl HostRuns {
         let probe_out = runs.iter().any(|(_, r)| {
             r.status == RunStatus::Running && r.cloud_limit().is_some_and(|l| l.probe)
         });
-        if holding && probe_out {
-            return None;
-        }
+        // Whether the Studio's Claude is paused: with pacing, whether Claude may stand in as a
+        // reviewer for a Codex author, since the Studio's reviewers review cloud runs too.
+        let studio_paused = runs.iter().any(|(_, r)| r.status == RunStatus::Paused);
+        let all = runs.clone();
         let mut queued: Vec<(PathBuf, RunRecord)> = runs
             .into_iter()
             .filter(|(_, r)| r.status == RunStatus::Queued)
@@ -6018,6 +6313,7 @@ impl HostRuns {
                 r.host == RunHost::Cloud
                     && r.cloud_limit().is_none()
                     && !r.pace_override
+                    && !r.claude_free()
                     && (r.waiting_for.as_deref() != Some(WAITING_PACING)
                         || r.resume_at.as_deref() != Some(until.as_str()))
             }) {
@@ -6029,15 +6325,84 @@ impl HostRuns {
                 });
             }
         }
+        // No overflow agent could take a run this pass ([`HostRuns::pick_cloud_overflow`]).
+        let mut no_overflow = false;
         for (dir, r) in queued {
-            if holding && (!due(&r) || (prefer_released && !released(&r))) {
-                continue;
-            }
-            if paced.is_some() && !r.pace_override {
+            // What holds Claude in the cloud for this run: the usage limit hold (all but the
+            // probe it takes, none while one is out), or pacing.
+            let claude_held = (holding
+                && (probe_out || !due(&r) || (prefer_released && !released(&r))))
+                || (paced.is_some() && !r.pace_override);
+            // Only a Claude run waits on Claude (DJ45, as on the Studio): a Codex, Kimi or
+            // Gemini run never does, and an `any` run never started overflows to the first
+            // available cloud overflow agent, else waits as a Claude run does.
+            let mut overflow_to: Option<author::Author> = None;
+            let waits = if !claude_held || r.claude_free() {
+                false
+            } else if r.fixed_author().is_some() {
+                true
+            } else {
+                let named = r.source_of_reviewers() == review::SOURCE_EXPLICIT;
+                if !(no_overflow && !named) && cloud_may_take(&r, notes_root) {
+                    overflow_to = self.pick_cloud_overflow(&r, &all, now);
+                    no_overflow |= overflow_to.is_none() && !named;
+                }
+                overflow_to.is_none()
+            };
+            if waits {
                 continue;
             }
             if !cloud_may_take(&r, notes_root) {
                 continue;
+            }
+            // A Codex or Kimi run's author is fixed at its first start, as on the Studio: its
+            // launch material recorded, its own reviewer stood down. Not recorded, not taken.
+            let first_as = match (r.fixed_author(), overflow_to) {
+                (_, Some(a)) => Some(a),
+                (Some(a), None) if a != author::Author::Claude && r.author_launch.is_none() => {
+                    Some(a)
+                }
+                _ => None,
+            };
+            if let Some(a) = first_as {
+                // An overflow keeps its reviewers as asked, for a credential that fails before
+                // its author ran ([`HostRuns::cloud_credential_failed`]).
+                if overflow_to.is_some() {
+                    let snapshot = ReviewerSnapshot::of(&r);
+                    if let Err(e) = update_run(&dir, |x| {
+                        if let Some(c) = x.cloud.as_mut() {
+                            c.reviewers_before_author = Some(snapshot.clone());
+                        }
+                    }) {
+                        eprintln!("jesse-bridge: hostrun {}: not taken: {e}", r.run_id);
+                        continue;
+                    }
+                }
+                let why = overflow_to.map(|_| cloud_claude_held_text(holding, paced.as_ref(), now));
+                let studio_held =
+                    studio_paused || self.pace_hold_now(PaceAccount::Studio, now).is_some();
+                match self.fix_author_with(
+                    &dir,
+                    a,
+                    Some(self.cloud_launch(a)),
+                    why.clone(),
+                    studio_held,
+                ) {
+                    Ok(_) => {
+                        lock(&self.cloud_overflow)
+                            .started
+                            .insert(r.run_id.clone(), why);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "jesse-bridge: hostrun {}: could not record its author {}, not \
+                             taken: {e}",
+                            r.run_id,
+                            a.id()
+                        );
+                        continue;
+                    }
+                }
             }
             let now = rfc(now);
             let mut took = false;
@@ -6080,8 +6445,13 @@ impl HostRuns {
                 eprintln!(
                     "jesse-bridge: hostrun {}: taken by a cloud slot{}",
                     rec.run_id,
-                    if holding {
+                    if rec.cloud_limit().is_some_and(|l| l.probe) {
                         " as the probe of the cloud's usage limit"
+                    } else if let Some(a) = rec.author.filter(|_| holding) {
+                        match a {
+                            author::Author::Codex => " on Codex while Claude is held",
+                            _ => " on Kimi while Claude is held",
+                        }
                     } else {
                         ""
                     }
@@ -6161,10 +6531,12 @@ impl HostRuns {
             if let Some(c) = x.cloud.as_mut().filter(|c| c.jobs.is_empty()) {
                 c.taken_at = None;
             }
+            forget_cloud_author(x);
             if let Some(cur) = x.round_mut() {
                 cur.started_at = None;
             }
         });
+        lock(&self.cloud_overflow).started.remove(run_id);
         eprintln!("jesse-bridge: hostrun {run_id}: back in the queue: {why}");
         if let Err(e) = res {
             eprintln!("jesse-bridge: hostrun {run_id}: {e}");
@@ -6193,6 +6565,7 @@ impl HostRuns {
                     cur.notified = true;
                 }
             } else {
+                forget_cloud_author(x);
                 x.host = RunHost::Studio;
                 x.cloud = None;
                 x.status = RunStatus::Queued;
@@ -6203,6 +6576,7 @@ impl HostRuns {
             }
         })
         .ok();
+        lock(&self.cloud_overflow).started.remove(run_id);
         eprintln!("jesse-bridge: hostrun {run_id}: the cloud cannot run it: {why}");
         self.wake();
         rec
@@ -6309,6 +6683,191 @@ impl HostRuns {
             self.wake();
         }
         Some(rec)
+    }
+
+    /// The Job a cloud slot took for `run_id` is made: when the slot fixed the run's author as
+    /// Codex or Kimi, the "Run started on Codex" (or Kimi) push, read as a Studio run's is
+    /// (DJ45). Nothing for a Claude or Gemini run, or a run that pushed already.
+    pub async fn cloud_job_started(self: &Arc<Self>, run_id: &str) {
+        let Some(why) = lock(&self.cloud_overflow).started.remove(run_id) else {
+            return;
+        };
+        let Some(rec) = self.get(run_id) else {
+            return;
+        };
+        if rec.author() == author::Author::Claude {
+            return;
+        }
+        self.send_effects(vec![Effect::Push {
+            title: format!("Run started on {}", rec.author().label()),
+            body: started_on_body(&rec, why.as_deref()),
+            run_id: rec.run_id.clone(),
+        }])
+        .await;
+    }
+
+    /// Whether author `a` may overflow in the cloud at `now`: not out of use for a failed
+    /// cloud credential ([`HostRuns::cloud_credential_failed`]).
+    pub fn cloud_agent_available(&self, a: author::Author, now: u64) -> bool {
+        let retry_ms = lock(&self.cloud_overflow).retry_ms;
+        cloud_down_until(&self.runs(), a, retry_ms).is_none_or(|until| until <= now)
+    }
+
+    /// The Job `job`'s agent `a` reported `failure_kind: credential` (DJ45): its cloud credential
+    /// is absent, or the provider refused it. A Codex or Kimi agent is out of use for overflow
+    /// in the cloud for `[devjob.cloud] credential_retry_minutes`, then tried again. When the
+    /// run that owns the Job overflowed to `a` and this was its first Job, it never started: it
+    /// goes back to the queue, its author unfixed, for the next overflow agent or to wait, and
+    /// the Job is set aside as `limit_refused` Jobs are (`credential_refused`). Any other run
+    /// (asked for `a` by name, or further along) ends as its report says. `Ok(None)` when no
+    /// running run has `job` as its Job, or `a` is Claude; `Err` when the record could not be
+    /// written.
+    pub fn cloud_credential_failed(
+        &self,
+        job: &str,
+        a: author::Author,
+        now: u64,
+    ) -> Result<Option<CredentialFailed>, String> {
+        if a == author::Author::Claude {
+            return Ok(None);
+        }
+        let _gate = lock(&self.gate);
+        let runs = self.runs();
+        let Some((dir, rec)) = runs.iter().find(|(_, r)| r.owns_job(job)).cloned() else {
+            return Ok(None);
+        };
+        let retry_ms = lock(&self.cloud_overflow).retry_ms;
+        // A Job already set aside for its credential (a pass that stopped before marking it
+        // reported): set aside again, nothing recorded or pushed twice.
+        if rec
+            .cloud
+            .as_ref()
+            .is_some_and(|c| c.credential_refused.iter().any(|j| j == job))
+        {
+            return Ok(Some(CredentialFailed {
+                until_ms: cloud_down_until(&runs, a, retry_ms).unwrap_or(now),
+                record: rec,
+                requeued: true,
+                first: false,
+            }));
+        }
+        if rec.status != RunStatus::Running
+            || rec.cloud.as_ref().and_then(|c| c.job_name.as_deref()) != Some(job)
+        {
+            return Ok(None);
+        }
+        // Only the run's own author's credential: a report naming another agent puts nobody
+        // out of use.
+        if rec.fixed_author() != Some(a) {
+            eprintln!(
+                "jesse-bridge: hostrun {}: its Job {job} reported a {} credential failure, but \
+                 its author is not {}; ignored",
+                rec.run_id,
+                a.label(),
+                a.label()
+            );
+            return Ok(None);
+        }
+        let until = now.saturating_add(retry_ms);
+        let first = cloud_down_until(&runs, a, retry_ms).is_none_or(|u| u <= now);
+        let requeue = rec.author == Some(a)
+            && rec.overflow.is_some()
+            && rec.rounds.len() == 1
+            && rec
+                .cloud
+                .as_ref()
+                .is_some_and(|c| c.jobs.iter().all(|j| j == job));
+        let at = rfc(now);
+        let failure = CredentialFailure {
+            agent: a,
+            at: at.clone(),
+        };
+        let record = if requeue {
+            update_run(&dir, |x| {
+                x.status = RunStatus::Queued;
+                x.waiting_for = Some(WAITING_CLOUD.to_string());
+                x.started_at = None;
+                x.stalled_since = None;
+                x.resume_at = None;
+                x.author = None;
+                x.author_launch = None;
+                x.overflow = None;
+                if let Some(cur) = x.round_mut() {
+                    cur.finished_at = Some(at.clone());
+                    cur.outcome = Some(RunStatus::Held);
+                }
+                let before = x
+                    .cloud
+                    .as_mut()
+                    .and_then(|c| c.reviewers_before_author.take());
+                if let Some(snapshot) = before {
+                    snapshot.restore(x);
+                }
+                if let Some(c) = x.cloud.as_mut() {
+                    c.job_name = None;
+                    c.jobs.retain(|j| j != job);
+                    c.taken_at = None;
+                    if !c.credential_refused.iter().any(|j| j == job) {
+                        c.credential_refused.push(job.to_string());
+                    }
+                    c.credential_failures.push(failure.clone());
+                }
+            })
+            .map_err(|e| format!("{}: could not be queued again: {e}", rec.run_id))?
+        } else {
+            update_run(&dir, |x| {
+                if let Some(c) = x.cloud.as_mut() {
+                    c.credential_failures.push(failure.clone());
+                }
+            })
+            .map_err(|e| format!("{}: the failure could not be recorded: {e}", rec.run_id))?
+        };
+        eprintln!(
+            "jesse-bridge: hostrun {}: its Job {job}'s {} credential failed in the cloud; {} \
+             is passed over until {}{}",
+            rec.run_id,
+            a.label(),
+            a.label(),
+            rfc(until),
+            if requeue { "; QUEUED again" } else { "" }
+        );
+        Ok(Some(CredentialFailed {
+            record,
+            requeued: requeue,
+            first,
+            until_ms: until,
+        }))
+    }
+
+    /// [`HostRuns::cloud_credential_failed`], then one push when the agent was in use until now:
+    /// which agent and which Secret keys, and until when no cloud run overflows to it.
+    pub async fn cloud_credential_failed_and_push(
+        self: &Arc<Self>,
+        job: &str,
+        a: author::Author,
+        now: u64,
+    ) -> Result<Option<CredentialFailed>, String> {
+        let this = self.clone();
+        let j = job.to_string();
+        let out = tokio::task::spawn_blocking(move || this.cloud_credential_failed(&j, a, now))
+            .await
+            .map_err(|e| format!("the credential task failed: {e}"))??;
+        let Some(out) = out else {
+            return Ok(None);
+        };
+        if out.first {
+            self.send_effects(vec![Effect::Push {
+                title: format!("Cloud {} credential failed", a.label()),
+                body: cloud_credential_body(a, job, out.until_ms, now),
+                run_id: out.record.run_id.clone(),
+            }])
+            .await;
+        }
+        self.wake();
+        if let Some(c) = self.cloud_jobs.get() {
+            c.wake();
+        }
+        Ok(Some(out))
     }
 
     /// The cloud account's usage limit refused the agent of the Job `job` ([`CloudLimit`]): the
@@ -6440,14 +6999,17 @@ impl HostRuns {
     }
 
     /// The hold's probes: `None` while the cloud's usage limit hold is off, else the Jobs of
-    /// the runs out as its probe (none while it waits for the reset). Only those Jobs may be
-    /// released onto a worker while it is on; a Job made before the refusal waits.
+    /// the runs out as its probe (none while it waits for the reset), and of the running runs
+    /// that never wait on Claude (a Codex, Kimi or Gemini run, an overflow among them: DJ45).
+    /// Only those Jobs may be released onto a worker while it is on; a Claude Job made before
+    /// the refusal waits.
     pub fn cloud_hold_probes(&self) -> Option<HashSet<String>> {
         let runs = self.runs();
         runs.iter().any(|(_, r)| r.holds_cloud()).then(|| {
             runs.iter()
                 .filter(|(_, r)| {
-                    r.status == RunStatus::Running && r.cloud_limit().is_some_and(|l| l.probe)
+                    r.status == RunStatus::Running
+                        && (r.cloud_limit().is_some_and(|l| l.probe) || r.claude_free())
                 })
                 .filter_map(|(_, r)| r.cloud.as_ref().and_then(|c| c.job_name.clone()))
                 .collect()
@@ -9702,10 +10264,15 @@ pub fn run_json(r: &RunRecord) -> Value {
         // still queued), its model and, for an overflow, what held Claude.
         // Only on a run that asked for an agent or was authored by Codex or Kimi, so a Claude
         // run's JSON is what the app has always decoded.
-        if r.agent.is_some() || r.author.is_some() {
+        if r.cloud_gemini() {
+            let (agent, author, model) = r.served_author();
+            o.insert("agent".into(), agent);
+            o.insert("author".into(), author);
+            o.insert("author_model".into(), model);
+        } else if r.agent_choice().is_some() || r.author.is_some() {
             o.insert(
                 "agent".into(),
-                json!(r.agent.unwrap_or(author::AgentChoice::Any)),
+                json!(r.agent_choice().unwrap_or(author::AgentChoice::Any)),
             );
             o.insert("author".into(), json!(r.fixed_author()));
             o.insert("author_model".into(), json!(r.author_model()));
@@ -9724,8 +10291,11 @@ pub fn run_json(r: &RunRecord) -> Value {
 /// Who authors a run, as `devjob_start` answers it: what was asked, who took it (`null` while an
 /// `any` run waits), the model, and why it overflowed.
 pub fn served_agent(r: &RunRecord) -> Value {
+    if r.cloud_gemini() {
+        return json!({ "asked": "gemini", "author": "gemini", "model": r.model, "overflow": null });
+    }
     json!({
-        "asked": r.agent.unwrap_or(author::AgentChoice::Any),
+        "asked": r.agent_choice().unwrap_or(author::AgentChoice::Any),
         "author": r.fixed_author(),
         "model": r.author_model(),
         "overflow": r.overflow,
@@ -9757,6 +10327,59 @@ pub fn started_on_body(rec: &RunRecord, why: Option<&str>) -> String {
         ),
         None => format!("{} started on {}{model}", rec.run_id, rec.author().label()),
     }
+}
+
+/// The push when an agent's cloud credential failed (DJ45): which agent, which Secret keys,
+/// the Job, and until when no cloud run overflows to it.
+pub fn cloud_credential_body(a: author::Author, job: &str, until_ms: u64, now: u64) -> String {
+    format!(
+        "{}'s cloud credential ({} in Secret jesse-dev-agent-keys) is missing or was refused \
+         on {job}; no cloud run overflows to {} until {}",
+        a.label(),
+        author::cloud_credential_keys(a),
+        a.label(),
+        local_clock(until_ms, now)
+    )
+}
+
+/// The report front matter's author lines: `author`, `author-model` and `overflow` for a Codex
+/// or Kimi run, nothing for a Claude run, whose report is what it always was. One spelling for
+/// a Studio report and a cloud report (DJ45).
+pub fn author_front_matter(rec: &RunRecord) -> String {
+    let mut s = String::new();
+    if let Some(a) = rec.author.filter(|a| *a != author::Author::Claude) {
+        s.push_str(&format!("author: {}\n", a.id()));
+        if let Some(m) = rec.author_model() {
+            s.push_str(&format!("author-model: {m}\n"));
+        }
+        if let Some(w) = &rec.overflow {
+            s.push_str(&format!("overflow: {}\n", w.replace('\n', " ")));
+        }
+    }
+    s
+}
+
+/// A cloud report (`text`, its front matter opening with `---`) with the run's author lines
+/// ([`author_front_matter`]) after its `run:` line (a continuation's names its own link), where
+/// a Studio report has them after its `host:` line. Unchanged for a Claude run, or a report
+/// with no `run:` line.
+pub fn with_author_front_matter(text: String, rec: &RunRecord) -> String {
+    let lines = author_front_matter(rec);
+    if lines.is_empty() {
+        return text;
+    }
+    let Some(end) = text.find("\n---\n") else {
+        return text;
+    };
+    let head = &text[..end + 1];
+    let Some(at) = head.find("\nrun: ") else {
+        return text;
+    };
+    let Some(eol) = head[at + 1..].find('\n') else {
+        return text;
+    };
+    let cut = at + 1 + eol + 1;
+    format!("{}{lines}{}", &text[..cut], &text[cut..])
 }
 
 /// The "Runs resumed" push's body: how many held runs are back in the queue, where they start

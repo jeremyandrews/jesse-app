@@ -161,24 +161,86 @@ impl AgentChoice {
 
 /// `[devjob] overflow_agents`, checked: each `codex` or `kimi`, no repeats.
 pub fn parse_overflow(raw: &[String]) -> Result<Vec<Author>, String> {
+    parse_overflow_in("[devjob]", raw)
+}
+
+/// [`parse_overflow`] for the table `table` names (`[devjob]` or `[devjob.cloud]`).
+pub fn parse_overflow_in(table: &str, raw: &[String]) -> Result<Vec<Author>, String> {
     let mut out = Vec::new();
     for s in raw {
-        let a = Author::parse(s).map_err(|e| format!("[devjob] overflow_agents: {e}"))?;
+        let a = Author::parse(s).map_err(|e| format!("{table} overflow_agents: {e}"))?;
         if a == Author::Claude {
-            return Err(
-                "[devjob] overflow_agents: claude is the agent that is held; name codex or kimi"
-                    .into(),
-            );
+            return Err(format!(
+                "{table} overflow_agents: claude is the agent that is held; name codex or kimi"
+            ));
         }
         if out.contains(&a) {
             return Err(format!(
-                "[devjob] overflow_agents: {} is named twice",
+                "{table} overflow_agents: {} is named twice",
                 a.id()
             ));
         }
         out.push(a);
     }
     Ok(out)
+}
+
+/// What a cloud start, or a draft a cloud run is made from, asks to author it (DJ45): the
+/// Studio's choices ([`AgentChoice`]), or Gemini, which only the cloud runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudChoice {
+    Gemini,
+    Choice(AgentChoice),
+}
+
+impl CloudChoice {
+    /// `claude`, `codex`, `kimi`, `any` (as on the Studio) or `gemini`.
+    pub fn parse(raw: &str) -> Result<CloudChoice, String> {
+        match raw.trim() {
+            "gemini" => Ok(CloudChoice::Gemini),
+            other => AgentChoice::parse(other)
+                .map(CloudChoice::Choice)
+                .map_err(|_| {
+                    format!("agent {other:?} is not one of claude, codex, kimi, gemini, any")
+                }),
+        }
+    }
+}
+
+/// A draft's `devjob-agent:` for a run the cloud may take: as [`draft_agent`], with `gemini`
+/// allowed. `None` when absent or empty.
+pub fn draft_cloud_agent(path: &str, src: &str) -> Result<Option<CloudChoice>, String> {
+    match super::fm(src, AGENT_KEY) {
+        None => Ok(None),
+        Some(v) => match super::unquote(super::strip_comment(&v)).as_str() {
+            "" => Ok(None),
+            v => CloudChoice::parse(v)
+                .map(Some)
+                .map_err(|e| format!("{path}: {AGENT_KEY} {}", e.trim_start_matches("agent "))),
+        },
+    }
+}
+
+/// `[devjob.cloud] credential_retry_minutes` when unset: how long an overflow agent whose cloud
+/// credential failed is passed over before the cloud tries it again.
+pub const DEFAULT_CREDENTIAL_RETRY_MINUTES: u64 = 60;
+
+/// The program a cloud Job runs for an author: the image's own `codex`, and Claude Code
+/// (`claude`) for Claude and Kimi.
+pub fn cloud_program(a: Author) -> &'static str {
+    match a {
+        Author::Codex => "codex",
+        Author::Claude | Author::Kimi => "claude",
+    }
+}
+
+/// The cluster Secret keys an author's cloud credential is read from, as a push names them.
+pub fn cloud_credential_keys(a: Author) -> &'static str {
+    match a {
+        Author::Codex => "CODEX_AUTH_JSON or OPENAI_API_KEY",
+        Author::Kimi => "FIREWORKS_API_KEY",
+        Author::Claude => "ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN",
+    }
 }
 
 /// A draft's `devjob-agent:`. `None` when absent or empty; an unknown value is refused.
@@ -248,6 +310,13 @@ impl std::fmt::Debug for AuthorKit {
 /// is, no run overflows and a `codex` or `kimi` start is refused.
 pub trait Authors: Send + Sync {
     fn kit(&self, author: Author) -> Result<AuthorKit, String>;
+
+    /// The model an author runs, by the same resolution as its kit, without needing its
+    /// credential: what a cloud Job is given as `CODEX_MODEL` or `KIMI_MODEL` (DJ45), so one
+    /// setting names the model on both hosts. `None` leaves the image's default.
+    fn model(&self, author: Author) -> Option<String> {
+        self.kit(author).ok().and_then(|k| k.launch.model)
+    }
 }
 
 /// The bridge's own: the Codex binary and the `codex-write` entry's model, the `kimi` entry's
@@ -258,6 +327,13 @@ pub struct AppAuthors {
 }
 
 impl Authors for AppAuthors {
+    fn model(&self, author: Author) -> Option<String> {
+        let m = self.cfg.model_registry.get(author.registry_id()?)?;
+        crate::ActiveModel::from_registry(m)
+            .env
+            .map(|(_, _, model)| model)
+    }
+
     fn kit(&self, author: Author) -> Result<AuthorKit, String> {
         let Some(id) = author.registry_id() else {
             return Err("claude needs no kit".into());

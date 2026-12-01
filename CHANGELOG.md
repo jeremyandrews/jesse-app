@@ -14,6 +14,34 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.239.0] - 2026-12-01
+
+**Cloud runs choose their author and overflow to Codex and Kimi as Studio runs do.**
+
+- **The author.** `devjob_start` with `host: "cloud"` and a draft's `devjob-agent:` take
+  `claude`, `codex`, `kimi` or `any`, as on the Studio, and `gemini`, which only the cloud runs;
+  the default is `any`. One rule reads both hosts (`RunRecord::agent_choice`, `fixed_author`).
+  The home cluster refuses `kimi` and `any`.
+- **Overflow.** A never started `any` cloud run that would wait only because Claude is held in
+  the cloud (the usage limit hold, or the cloud's pacing) starts on the first available of
+  `[devjob.cloud] overflow_agents` (default `[devjob] overflow_agents`). Its author is fixed for
+  the run's life and recorded as on the Studio; continuations and further rounds keep it. Only a
+  Claude run waits on the hold: a Codex, Kimi or Gemini Job is released while it is on and is
+  never its probe, never lifts it and is never held by it.
+- **The Job.** `AGENT` is the author; a Codex Job gets `CODEX_MODEL` and a Kimi Job `KIMI_MODEL`
+  from the Studio's author resolution, and `MODEL` is empty for them. A Claude Job is unchanged.
+- **Credentials.** A report with `failure_kind: credential` and `agent: codex` or `kimi` puts the
+  agent out of cloud overflow for `[devjob.cloud] credential_retry_minutes` (default 60), with
+  one **Cloud Codex credential failed** (or Kimi) push naming the Secret keys; an overflow run
+  whose first Job failed so is queued again for the next agent or to wait, its Job set aside
+  unreported. The Studio's health checks are never used for the cloud.
+- **Reviews.** A cloud run follows the Studio's rule through the same code: never reviewed by its
+  author, a default reviewer that is the author replaced at the first take, naming it refused at
+  the start, in `devjob_review` and as a review time fallback.
+- **Visibility.** `devjob_list`, `devjob_status`, the Runs JSON, `devjob_start`'s answer, the
+  Inbox report's front matter and the **Run started on Codex** (or Kimi) push read as a Studio
+  run's, host aside.
+
 ## [bridge 0.238.0] - 2026-12-01
 
 **While Claude is held, queued Studio runs start on Codex or Kimi instead of waiting.**

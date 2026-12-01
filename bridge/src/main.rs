@@ -522,6 +522,17 @@ async fn main() {
         h.attach_reviewer(std::sync::Arc::new(jesse_bridge::hostrun::AppReviewer {
             st: state.clone(),
         }));
+        // Pacing: the Studio's own Claude login is read through the usage store. The cloud
+        // agent's token lives in a cluster Secret this bridge never reads, so the cloud's
+        // account has no reader and is not paced.
+        h.set_pace_settings(state.cfg.devjob.pace);
+        h.attach_usage(
+            jesse_bridge::hostrun::pace::PaceAccount::Studio,
+            std::sync::Arc::new(jesse_bridge::hostrun::pace::StudioUsage {
+                quota: state.quota.clone(),
+                cfg: state.cfg.clone(),
+            }),
+        );
         h.spawn_watcher();
     }
     // THE HEALTH ARCHIVE, only where `[healthdb]` is ready. The pool is LAZY, so a Postgres

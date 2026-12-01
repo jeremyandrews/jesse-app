@@ -823,6 +823,11 @@ pub struct DevJobToml {
     pub image: Option<String>,
     pub max_concurrent: Option<usize>,
     pub default_agent: Option<String>,
+    /// Pacing ([`crate::hostrun::pace`]): no new start on a Claude account whose five hour
+    /// window is at or above this percentage, until it resets. Default 85.
+    pub pace_five_hour_pct: Option<f64>,
+    /// The same for the seven day window. Default 95.
+    pub pace_seven_day_pct: Option<f64>,
     /// `[devjob.cloud]`: the second cluster, kc1 ([`cloud`]).
     pub cloud: Option<cloud::CloudToml>,
 }
@@ -841,6 +846,9 @@ pub struct DevJobSettings {
     pub service: DevJobSlot,
     /// `[devjob.cloud]`, resolved; off unless it says `enabled = true`.
     pub cloud: cloud::CloudSettings,
+    /// `pace_five_hour_pct` and `pace_seven_day_pct`, resolved. They pace the Studio's runs
+    /// whether or not this table is enabled.
+    pub pace: crate::hostrun::pace::PaceSettings,
 }
 
 impl Default for DevJobSettings {
@@ -884,6 +892,14 @@ impl DevJobSettings {
             },
             service: DevJobSlot::default(),
             cloud: cloud::CloudSettings::from_toml(t.cloud, home),
+            pace: crate::hostrun::pace::PaceSettings {
+                five_hour_pct: t
+                    .pace_five_hour_pct
+                    .unwrap_or(crate::hostrun::pace::DEFAULT_FIVE_HOUR_PCT),
+                seven_day_pct: t
+                    .pace_seven_day_pct
+                    .unwrap_or(crate::hostrun::pace::DEFAULT_SEVEN_DAY_PCT),
+            },
         }
     }
 
@@ -894,10 +910,11 @@ impl DevJobSettings {
 
     /// Why this table may not boot, by name. Empty when it is off: nothing is read then.
     pub fn problems(&self, gateway_enabled: bool) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut out = self.pace.problems();
         if !self.enabled {
-            // Only the cloud table can be wrong now: it needs this one on.
-            return self.cloud.problems(false);
+            // Only the cloud table and pacing can be wrong now: the cloud needs this one on.
+            out.extend(self.cloud.problems(false));
+            return out;
         }
         out.extend(self.cloud.problems(true));
         if !gateway_enabled {
@@ -4724,7 +4741,10 @@ pub fn with_cloud(mut tools: Vec<Value>, max_timeout_minutes: u64) -> Vec<Value>
              merge, the bridge reviews the pushed branch, and a further job on the same branch \
              and pull request answers the findings, then merges as above. devjob_reply and \
              devjob_review reach it the same way. A cloud run refused by the Claude account's \
-             usage limit waits for the reset instead of failing."
+             usage limit waits for the reset instead of failing. When a Claude account is near \
+             its limit (its five hour or seven day window at or above the bridge's pace), runs \
+             on it wait queued with waiting_for \"limit (pacing)\" until the window resets; \
+             again: true or a devjob_reply starts one at once."
         ));
         let props = &mut start["inputSchema"]["properties"];
         let hosts = match props.get("host") {

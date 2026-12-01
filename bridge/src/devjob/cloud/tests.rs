@@ -3845,7 +3845,10 @@ fn a_refusal_after_the_entrypoints_own_lines_is_still_the_limit() {
     let now = utc_ms(2026, 11, 30, 23, 4);
     let report = crate::devjob::parse_report(B90AB_LOG).unwrap();
     assert_eq!(
-        report.agent_final_message.as_deref().map(|m| m.lines().count()),
+        report
+            .agent_final_message
+            .as_deref()
+            .map(|m| m.lines().count()),
         Some(2),
         "the report carries the entrypoint's line and the refusal"
     );
@@ -3862,7 +3865,9 @@ fn a_refusal_after_the_entrypoints_own_lines_is_still_the_limit() {
     // Only the entrypoint's own lines are passed over: an agent's words before the refusal
     // still mean it was quoting, not refused.
     let mut quoted = report.clone();
-    quoted.agent_final_message = Some(format!("github: hidden from the agent\nTests failed.\n{SPEND_LIMIT}"));
+    quoted.agent_final_message = Some(format!(
+        "github: hidden from the agent\nTests failed.\n{SPEND_LIMIT}"
+    ));
     assert_eq!(limit_refusal(&quoted, None, now), None);
 }
 

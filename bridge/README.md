@@ -875,6 +875,8 @@ kubeconfig = "~/.kube/ks-jesse.yaml"        # the default; read by the bridge pr
 # image = "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:90c3d190…"  # default: the pinned digest
 # max_concurrent = 2                        # the default: the namespace quota's two pods
 # default_agent = "claude"                  # claude | codex | gemini
+# pace_five_hour_pct = 85                   # pacing (0.237.0): no new start at or above this
+# pace_seven_day_pct = 95                   # share of a Claude account's window, until it resets
 ```
 
 **Boot refusals, by name:** `enabled` without `[gateway] enabled`; a kubeconfig that cannot be
@@ -1191,6 +1193,39 @@ so a record from an older bridge, with no field, reads as `normal` and nothing i
   repositories the caps still decide, so a run whose repository is full waits whatever its place,
   and the first queued run listed is not always the next to start. Reports, pushes and the app are
   unchanged.
+
+**The usage limit: the pause, and pacing (0.237.0).** Two holds keep the Studio off an exhausted
+Claude account, and their words differ so neither lifts the other.
+
+- **The pause** (reactive). A round the account refuses (`hostrun/stream.rs` `usage_limit`)
+  ends `paused` with `resume_at` the reset; one **Run paused** push. While any run is paused the
+  queue starts nothing new (`waiting_for: "limit"`); at `resume_at` the paused run gets one
+  round, and a round that gets past the limit resumes every other paused run.
+- **Pacing** (before the limit). Before the queue starts a run or a round, and before a review
+  by a model on the `claude-code` harness, the bridge reads the Studio's Claude login's windows
+  (the same usage store `GET /jesse/usage` and `claude-usage` use). When `five_hour` is at or
+  above `[devjob] pace_five_hour_pct` (default 85) or `seven_day` at or above
+  `pace_seven_day_pct` (default 95), nothing new starts on that account until the window's
+  `resetsAt`: a queued run stays `queued` with `waiting_for: "limit (pacing)"` and `resume_at`
+  the reset, and such a review stays `reviewing`. A round or review already running is never
+  stopped. Reviews by other models are not paced. One **Runs paced** push when the hold begins
+  (`<account> at <n>% of its 5 hour window, starting again at <local time>`).
+- **Freshness.** A reading older than 10 minutes is refreshed with one usage request before a
+  start, at most one request per account per 5 minutes, none while nothing waits to start, and
+  none during a hold (a window's use only grows until its reset). Usage that cannot be read (an
+  error, a rate limit, an expired login) holds nothing: work starts as before, and the log says
+  once an hour that pacing is blind.
+- **Release.** At the reset the gate asks once more; held runs wait as usual again and start
+  under the slot, repository and cost rules. A `devjob_reply` on a held run, or a `devjob_start`
+  with `again`, starts it at once (Jeremy overriding the pace); the reply adds no round. One
+  **Runs resumed** push (`<n> held run(s) start again`) when held work starts again after any
+  limit hold: pacing, the pause, or the cloud's hold (`docs/devjob-cloud.md`).
+
+| The run | `status` | `waiting_for` | `resume_at` |
+| --- | --- | --- | --- |
+| Paused by the account's refusal | `paused` | none | the reset |
+| Queued while a run is paused | `queued` | `limit` | none |
+| Queued while pacing holds the account | `queued` | `limit (pacing)` | the reset |
 
 **Local repositories (0.202.0).** `local/<name>` (the name follows the `owner/name` rules) is a
 repository that exists only on the Studio: a bare repository at `<root>/local/<name>.git` with no

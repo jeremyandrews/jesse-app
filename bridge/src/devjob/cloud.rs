@@ -748,6 +748,7 @@ impl CloudSettings {
             default_agent: home.default_agent.clone(),
             service: DevJobSlot::default(),
             cloud: CloudSettings::default(),
+            pace: home.pace,
         }
     }
 
@@ -2690,6 +2691,10 @@ impl DevJobs {
         // While it is on, `take_for_cloud` takes only the hold's one probe, at its reset.
         let s = studio.clone();
         let _ = tokio::task::spawn_blocking(move || s.cloud_hold_pass()).await;
+        // Pacing on the cloud's Claude account (DJ43): while it holds, `take_for_cloud` takes
+        // only a run Jeremy overrode it for. Not read today, so not paced: the reactive hold
+        // above is the cloud's one guard.
+        studio.pace_cloud(crate::hostrun::now_ms()).await;
         // A run taken but never named: the bridge stopped in between. Nothing is being taken
         // now (this pass is the only taker), so each is adopted by its Job or queued again.
         let s = studio.clone();

@@ -4056,6 +4056,7 @@ mod cloud_review;
 mod disk_cleanup;
 mod fallback;
 mod messages;
+mod pacing;
 mod priority;
 mod review;
 mod reviewers;

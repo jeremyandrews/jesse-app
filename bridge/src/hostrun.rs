@@ -54,6 +54,7 @@ pub mod cloud;
 pub mod disk;
 pub mod git;
 pub mod mailbox;
+pub mod pace;
 pub mod review;
 pub mod runner;
 pub mod stream;
@@ -70,6 +71,7 @@ use crate::strandjobs::{fm, DRAFTS_DIR};
 use crate::strands::{parse_strand, resolve_target, StrandSection, ARCHIVE_SEGMENT, STRANDS_DIR};
 use crate::*;
 
+use self::pace::{PaceAccount, PaceHold, PaceSettings, PaceState, UsageReader, WAITING_PACING};
 use self::review::{Finding, Review, ReviewStatus, AUTO_REVIEW};
 use self::sys::{Forge, Launcher, PrState, PullMerge};
 
@@ -1164,6 +1166,10 @@ pub struct RunRecord {
     /// ([`runner::build_dirs`]). Absent when the draft names neither.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_env: BTreeMap<String, String>,
+    /// Jeremy overrode pacing for this run's next start ([`pace`]): a reply on a run pacing
+    /// held, or a start with `again`. Cleared once the run starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pace_override: bool,
 }
 
 /// One message to a running run ([`RunRecord::messages`]).
@@ -3622,6 +3628,16 @@ pub struct HostRuns {
     /// Who runs `docker` and `lsof` for the disk housekeeping ([`HostRuns::attach_commands`]);
     /// the real commands until a test attaches its own.
     commands: OnceLock<Arc<dyn disk::Commands>>,
+    /// Who reads each Claude account's usage ([`HostRuns::attach_usage`]). An account with no
+    /// reader is not paced ([`pace`]).
+    usage: Mutex<HashMap<PaceAccount, Arc<dyn UsageReader>>>,
+    /// `[devjob] pace_five_hour_pct` and `pace_seven_day_pct`.
+    pace_settings: Mutex<PaceSettings>,
+    /// Each account's pacing hold and request clock. Not run state.
+    pace: Mutex<PaceState>,
+    /// Held runs a reactive hold's lift let go since the last pass: one "Runs resumed" push
+    /// says how many.
+    resumed: Mutex<Vec<String>>,
 }
 
 /// How a cloud run's Job was stopped ([`CloudJobs::cancel`]).
@@ -3818,6 +3834,10 @@ impl HostRuns {
             cloud_jobs: OnceLock::new(),
             cloud_ids: Mutex::new(HashSet::new()),
             commands: OnceLock::new(),
+            usage: Mutex::new(HashMap::new()),
+            pace_settings: Mutex::new(PaceSettings::default()),
+            pace: Mutex::new(PaceState::default()),
+            resumed: Mutex::new(Vec::new()),
         }
     }
 
@@ -4203,6 +4223,8 @@ impl HostRuns {
             substituted: picked.substituted.clone(),
             review_focus: focus,
             priority: req.priority.or(draft_priority).unwrap_or_default(),
+            // A start with `again` is Jeremy asking for it now: pacing does not hold it.
+            pace_override: req.again,
             ..RunRecord::default()
         };
         // `prompt.md` is rendered when the first round starts, once the worktree names the
@@ -4313,10 +4335,16 @@ impl HostRuns {
     }
 
     async fn pump_blocking(self: &Arc<Self>) -> Vec<Effect> {
+        // Pacing reads the Studio's account first (one request at most, when it is stale and
+        // work waits), so the pump below decides on its latest windows.
+        let mut effects = self.pace_refresh(PaceAccount::Studio, now_ms()).await;
         let this = self.clone();
-        tokio::task::spawn_blocking(move || this.pump(now_ms()))
-            .await
-            .unwrap_or_default()
+        effects.extend(
+            tokio::task::spawn_blocking(move || this.pump(now_ms()))
+                .await
+                .unwrap_or_default(),
+        );
+        effects
     }
 
     async fn send_turn(&self, text: String) {
@@ -4387,11 +4415,16 @@ impl HostRuns {
         // While any run is paused for the usage limit, nothing new starts: only the paused runs'
         // own rounds, which find out whether the limit has passed.
         let limit_hold = runs.iter().any(|(_, r)| r.status == RunStatus::Paused);
+        // While pacing holds the Studio's Claude account, nothing new starts on it either, the
+        // reactive hold's probe included, unless Jeremy overrode it for that run.
+        let paced = self.pace_hold_now(PaceAccount::Studio, now);
         let mut disk_checked: Option<bool> = None;
         for (dir, r) in queued {
             let probe = r.round().and_then(|x| x.auto.as_deref()) == Some(AUTO_LIMIT);
             let waiting = if limit_hold && !probe {
                 Some("limit".to_string())
+            } else if paced.is_some() && !r.pace_override {
+                Some(WAITING_PACING.to_string())
             } else if running_total >= self.settings.max_concurrent {
                 Some("slot".to_string())
             } else if per_repo.get(&r.repo).copied().unwrap_or(0) >= self.settings.repo_cap(&r.repo)
@@ -4416,11 +4449,25 @@ impl HostRuns {
             match waiting {
                 Some(w) => {
                     let push_disk = w == "disk" && !r.disk_pushed;
-                    if r.waiting_for.as_deref() != Some(w.as_str()) || push_disk {
+                    // Pacing's `resume_at` is its reset; any other wait clears the one it set.
+                    let pace_until = paced
+                        .as_ref()
+                        .filter(|_| w == WAITING_PACING)
+                        .map(|h| rfc(h.until_ms));
+                    let was_paced = r.waiting_for.as_deref() == Some(WAITING_PACING);
+                    if r.waiting_for.as_deref() != Some(w.as_str())
+                        || push_disk
+                        || (pace_until.is_some() && r.resume_at != pace_until)
+                    {
                         let _ = update_run(dir, |x| {
                             x.waiting_for = Some(w.clone());
                             if push_disk {
                                 x.disk_pushed = true;
+                            }
+                            if pace_until.is_some() {
+                                x.resume_at = pace_until.clone();
+                            } else if was_paced {
+                                x.resume_at = None;
                             }
                         });
                     }
@@ -4454,6 +4501,14 @@ impl HostRuns {
                     }
                 }
                 None => {
+                    if r.pace_override || r.waiting_for.as_deref() == Some(WAITING_PACING) {
+                        let _ = update_run(dir, |x| {
+                            x.pace_override = false;
+                            if x.waiting_for.as_deref() == Some(WAITING_PACING) {
+                                x.resume_at = None;
+                            }
+                        });
+                    }
                     self.launch(dir, r, now);
                     running_total += 1;
                     *per_repo.entry(r.repo.clone()).or_default() += 1;
@@ -4724,6 +4779,24 @@ impl HostRuns {
             if let Some(out) = self.queue_message_locked(&rec, text)? {
                 return Ok(out);
             }
+        }
+        // Held by pacing: Jeremy overrides it. The run starts at the next pump under the usual
+        // slot, repository and cost rules; its round is the one queued, so the reply adds none.
+        if self.get(run_id).is_some_and(|r| {
+            r.status == RunStatus::Queued && r.waiting_for.as_deref() == Some(WAITING_PACING)
+        }) {
+            let record = update_run(&self.settings.run_dir(run_id), |x| {
+                if x.status == RunStatus::Queued {
+                    x.pace_override = true;
+                }
+            })
+            .map_err(Refusal::Internal)?;
+            eprintln!("jesse-bridge: hostrun {run_id}: pacing overridden by a reply");
+            return Ok(ReplyOutcome {
+                record,
+                message: None,
+                cloud_error: None,
+            });
         }
         // Held for the cloud's usage limit: Jeremy raised it. The run starts now as the hold's
         // probe; its round is the one the limit held, as it was, so the reply adds none.
@@ -5484,8 +5557,31 @@ impl HostRuns {
         let released = |r: &RunRecord| r.cloud_limit().is_some_and(|l| l.released);
         // A run a reply released goes first, whichever other held runs are due too.
         let prefer_released = holding && queued.iter().any(|(_, r)| due(r) && released(r));
+        // Pacing on the cloud's account: nothing new is taken but a run Jeremy overrode it for.
+        // A run only the cloud may start says so; the reactive hold's own runs keep its word.
+        let paced = self.pace_hold_now(PaceAccount::Cloud, now);
+        if let Some(h) = &paced {
+            let until = rfc(h.until_ms);
+            for (dir, _) in queued.iter().filter(|(_, r)| {
+                r.host == RunHost::Cloud
+                    && r.cloud_limit().is_none()
+                    && !r.pace_override
+                    && (r.waiting_for.as_deref() != Some(WAITING_PACING)
+                        || r.resume_at.as_deref() != Some(until.as_str()))
+            }) {
+                let _ = update_run(dir, |x| {
+                    if x.status == RunStatus::Queued && x.cloud_limit().is_none() {
+                        x.waiting_for = Some(WAITING_PACING.to_string());
+                        x.resume_at = Some(until.clone());
+                    }
+                });
+            }
+        }
         for (dir, r) in queued {
             if holding && (!due(&r) || (prefer_released && !released(&r))) {
+                continue;
+            }
+            if paced.is_some() && !r.pace_override {
                 continue;
             }
             if !cloud_may_take(&r, notes_root) {
@@ -5499,6 +5595,10 @@ impl HostRuns {
                 {
                     return;
                 }
+                if x.waiting_for.as_deref() == Some(WAITING_PACING) {
+                    x.resume_at = None;
+                }
+                x.pace_override = false;
                 x.status = RunStatus::Running;
                 x.waiting_for = None;
                 x.started_at = Some(now.clone());
@@ -5952,6 +6052,12 @@ impl HostRuns {
     /// usual, under the usual slot and cost rules. The caller holds the gate.
     fn lift_cloud_limit_locked(&self, by: &str) {
         let runs = self.runs();
+        // The held runs still queued start again: one "Runs resumed" push at the next pass.
+        lock(&self.resumed).extend(
+            runs.iter()
+                .filter(|(_, r)| r.status == RunStatus::Queued && r.cloud_limit().is_some())
+                .map(|(_, r)| r.run_id.clone()),
+        );
         for (dir, r) in runs.iter().filter(|(_, r)| r.cloud_limit().is_some()) {
             let _ = update_run(dir, |x| {
                 if let Some(c) = x.cloud.as_mut() {
@@ -6385,8 +6491,14 @@ impl HostRuns {
 
     /// Give every `reviewing` run a review task, unless this process already runs one for it.
     pub fn start_reviews(self: &Arc<Self>) {
+        let paced = self.pace_hold_now(PaceAccount::Studio, now_ms()).is_some();
         for (_, r) in self.runs() {
             if r.status != RunStatus::Reviewing {
+                continue;
+            }
+            // A Claude review on the Studio's account is a start pacing holds; it waits in
+            // `reviewing` for the reset. A review already running is never stopped.
+            if paced && self.review_waits_on_studio(&r) {
                 continue;
             }
             if !lock(&self.reviewing).insert(r.run_id.clone()) {
@@ -7907,20 +8019,266 @@ impl HostRuns {
     /// A round got past the usage limit: every run paused for it resumes at the next pass.
     fn lift_limit(&self, now: u64) {
         let _gate = lock(&self.gate);
-        let mut any = false;
+        let mut lifted = Vec::new();
         for (dir, r) in self.runs() {
             if r.status == RunStatus::Paused && ms_opt(&r.resume_at).is_some_and(|t| t > now) {
                 let at = rfc(now);
                 let _ = update_run(&dir, |x| x.resume_at = Some(at.clone()));
-                any = true;
+                lifted.push(r.run_id.clone());
             }
         }
+        let any = !lifted.is_empty();
+        // One "Runs resumed" push at the next pass covers them all.
+        lock(&self.resumed).extend(lifted);
         if any {
             eprintln!(
                 "jesse-bridge: hostrun a round got past the usage limit; resuming paused runs"
             );
             self.wake.notify_one();
         }
+    }
+
+    // ---- PACING (DJ43) ---------------------------------------------------------------
+
+    /// Who reads `account`'s usage. An account with none is not paced ([`pace`]).
+    pub fn attach_usage(&self, account: PaceAccount, reader: Arc<dyn UsageReader>) {
+        lock(&self.usage).insert(account, reader);
+    }
+
+    /// `[devjob] pace_five_hour_pct` and `pace_seven_day_pct`.
+    pub fn set_pace_settings(&self, s: PaceSettings) {
+        *lock(&self.pace_settings) = s;
+    }
+
+    /// The hold pacing has on `account` at `now`, if any: none once its reset has come.
+    pub fn pace_hold_now(&self, account: PaceAccount, now: u64) -> Option<PaceHold> {
+        lock(&self.pace)
+            .accounts
+            .get(&account)
+            .and_then(|a| a.hold.clone())
+            .filter(|h| h.until_ms > now)
+    }
+
+    /// Whether a run's record waits on `account`: a cloud run's on the cloud's, any other on
+    /// the Studio's.
+    fn account_of(r: &RunRecord) -> PaceAccount {
+        if r.is_cloud() {
+            PaceAccount::Cloud
+        } else {
+            PaceAccount::Studio
+        }
+    }
+
+    /// Whether `id` reviews on the Studio's own Claude login: a model on the `claude-code`
+    /// harness. Another model's review, or one this bridge cannot name, is not paced.
+    fn reviews_on_studio_claude(&self, id: &str) -> bool {
+        self.check_reviewer(id)
+            .is_ok_and(|i| i.harness == crate::harness::CLAUDE_CODE_ID)
+    }
+
+    /// The reviewers of `r`'s open review cycle a new review task would run.
+    fn open_reviewers(r: &RunRecord) -> Vec<String> {
+        r.reviews
+            .iter()
+            .filter(|v| matches!(v.status, ReviewStatus::Running | ReviewStatus::Ready))
+            .map(|v| v.reviewer.clone())
+            .collect()
+    }
+
+    /// Whether a review task for `r` would start a Claude review on the Studio's account.
+    fn review_waits_on_studio(&self, r: &RunRecord) -> bool {
+        r.status == RunStatus::Reviewing
+            && !lock(&self.reviewing).contains(&r.run_id)
+            && Self::open_reviewers(r)
+                .iter()
+                .any(|id| self.reviews_on_studio_claude(id))
+    }
+
+    /// Whether anything waits to start on `account`: a queued run (a new run or a further
+    /// round), or for the Studio's, a Claude review. Pacing asks no usage while nothing does.
+    fn work_waits_on(&self, account: PaceAccount) -> bool {
+        self.runs().iter().any(|(_, r)| {
+            (r.status == RunStatus::Queued && Self::account_of(r) == account)
+                || (r.status == RunStatus::Queued && account == PaceAccount::Cloud && drainable(r))
+                || (account == PaceAccount::Studio && self.review_waits_on_studio(r))
+        })
+    }
+
+    /// Every queued run of `account` pacing held waits as usual again: its `limit (pacing)`
+    /// and the `resume_at` it set are cleared. Their ids.
+    fn release_paced(&self, account: PaceAccount) -> Vec<String> {
+        let _gate = lock(&self.gate);
+        let mut ids = Vec::new();
+        for (dir, r) in self.runs() {
+            if r.status != RunStatus::Queued
+                || r.waiting_for.as_deref() != Some(WAITING_PACING)
+                || Self::account_of(&r) != account
+            {
+                continue;
+            }
+            let _ = update_run(&dir, |x| {
+                if x.status == RunStatus::Queued && x.waiting_for.as_deref() == Some(WAITING_PACING)
+                {
+                    x.resume_at = None;
+                    // A cloud run waits for a cloud slot; a Studio run's wait the pump says.
+                    x.waiting_for = x.is_cloud().then(|| WAITING_CLOUD.to_string());
+                }
+            });
+            ids.push(r.run_id.clone());
+        }
+        ids
+    }
+
+    /// **THE PACING DECISION** for `account` at `now`, before any start on it. A hold stands
+    /// until its reset with no request. With nothing waiting to start, no request and nothing
+    /// held. Otherwise the latest snapshot, refreshed once when older than
+    /// [`pace::PACE_STALE_MS`] (or at the hold's reset), at most once per
+    /// [`pace::PACE_REQUEST_FLOOR_MS`]; usage that cannot be read holds nothing and is logged
+    /// once an hour. A hold that begins pushes "Runs paced" once; one that ends lets every run
+    /// it held wait as usual again and pushes "Runs resumed" with how many.
+    pub async fn pace_refresh(&self, account: PaceAccount, now: u64) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let acct = lock(&self.pace)
+            .accounts
+            .get(&account)
+            .cloned()
+            .unwrap_or_default();
+        // A hold keeps until its reset with no request: a window's use only grows until then.
+        // At the reset it asks once (below), and so ends or moves on to the next window.
+        if acct.hold.as_ref().is_some_and(|h| h.until_ms > now) {
+            return effects;
+        }
+        let waiting = self.work_waits_on(account);
+        let reader = lock(&self.usage).get(&account).cloned();
+        let settings = *lock(&self.pace_settings);
+        // `Some(verdict)` when the usage was read, `None` when pacing is blind.
+        let verdict: Result<Option<PaceHold>, String> = if !waiting {
+            Ok(None)
+        } else {
+            match &reader {
+                None => Err("its usage cannot be read from this bridge".into()),
+                Some(rd) => match pace::freshness(rd.latest(), &acct, now) {
+                    pace::Freshness::Fresh(snap) => Ok(pace::pace_verdict(&snap, &settings, now)),
+                    pace::Freshness::Refresh => {
+                        lock(&self.pace)
+                            .accounts
+                            .entry(account)
+                            .or_default()
+                            .last_request_ms = Some(now);
+                        match rd.refresh(now).await {
+                            Ok(snap) => Ok(pace::pace_verdict(&snap, &settings, now)),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    pace::Freshness::Blind => {
+                        Err("its last usage request failed; asking again shortly".into())
+                    }
+                },
+            }
+        };
+        let hold = match verdict {
+            Ok(h) => h,
+            Err(why) => {
+                let mut st = lock(&self.pace);
+                let a = st.accounts.entry(account).or_default();
+                if a.blind_logged_ms
+                    .is_none_or(|t| now.saturating_sub(t) >= pace::PACE_BLIND_LOG_MS)
+                {
+                    a.blind_logged_ms = Some(now);
+                    eprintln!(
+                        "jesse-bridge: hostrun PACING blind for {}: {why}; starting work as usual",
+                        account.label().to_lowercase()
+                    );
+                }
+                None
+            }
+        };
+        let had = acct.hold.is_some();
+        match hold {
+            Some(h) => {
+                let push = {
+                    let mut st = lock(&self.pace);
+                    let a = st.accounts.entry(account).or_default();
+                    let moved = a.hold.as_ref() != Some(&h);
+                    a.hold = Some(h.clone());
+                    let push = !a.pushed;
+                    a.pushed = true;
+                    if moved {
+                        eprintln!(
+                            "jesse-bridge: hostrun PACING {}: {} at {:.0}%, nothing new starts on \
+                             it until {}",
+                            account.label().to_lowercase(),
+                            h.window,
+                            h.used_percent,
+                            rfc(h.until_ms)
+                        );
+                    }
+                    push
+                };
+                if push {
+                    // The push opens the first run it holds.
+                    let first = self
+                        .runs()
+                        .into_iter()
+                        .map(|(_, r)| r)
+                        .filter(|r| r.status == RunStatus::Queued && Self::account_of(r) == account)
+                        .min_by(queue_order)
+                        .map(|r| r.run_id)
+                        .unwrap_or_default();
+                    effects.push(Effect::Push {
+                        title: pace::PACED_TITLE.into(),
+                        body: h.push_body(account, now),
+                        run_id: first,
+                    });
+                }
+            }
+            None => {
+                {
+                    let mut st = lock(&self.pace);
+                    let a = st.accounts.entry(account).or_default();
+                    a.hold = None;
+                    a.pushed = false;
+                }
+                // Every run it held, this process's hold or one from before a restart.
+                let released = self.release_paced(account);
+                if had || !released.is_empty() {
+                    eprintln!(
+                        "jesse-bridge: hostrun PACING {}: the hold is lifted; {} run(s) start again",
+                        account.label().to_lowercase(),
+                        released.len()
+                    );
+                }
+                if let Some(first) = released.first() {
+                    effects.push(Effect::Push {
+                        title: pace::RESUMED_TITLE.into(),
+                        body: resumed_body(released.len()),
+                        run_id: first.clone(),
+                    });
+                    self.wake.notify_one();
+                    if let Some(c) = self.cloud_jobs.get() {
+                        c.wake();
+                    }
+                }
+            }
+        }
+        effects
+    }
+
+    /// [`HostRuns::pace_refresh`] for the cloud's account, its pushes sent: the cloud's pass
+    /// calls it before it takes a run.
+    pub async fn pace_cloud(&self, now: u64) {
+        let effects = self.pace_refresh(PaceAccount::Cloud, now).await;
+        self.send_effects(effects).await;
+    }
+
+    /// The "Runs resumed" push a reactive hold's lift owes, once, if any run was let go.
+    pub fn take_resumed(&self) -> Option<Effect> {
+        let ids = std::mem::take(&mut *lock(&self.resumed));
+        ids.first().map(|first| Effect::Push {
+            title: pace::RESUMED_TITLE.into(),
+            body: resumed_body(ids.len()),
+            run_id: first.clone(),
+        })
     }
 
     /// One watcher pass at `now`.
@@ -7935,6 +8293,10 @@ impl HostRuns {
                 eprintln!("jesse-bridge: hostrun {id}: report not written yet: {e}");
             }
         }
+        // Pacing, once the rounds that ended are settled, so the reviews and the queue below
+        // decide on the Studio account's latest windows.
+        let effects = self.pace_refresh(PaceAccount::Studio, now).await;
+        self.send_effects(effects).await;
         // Every run waiting on its reviewer gets its review task (again, after a restart).
         self.start_reviews();
         let this = self.clone();
@@ -7946,6 +8308,9 @@ impl HostRuns {
         let _ = tokio::task::spawn_blocking(move || this.resume_due(now)).await;
         let effects = self.pump_blocking().await;
         self.send_effects(effects).await;
+        if let Some(e) = self.take_resumed() {
+            self.send_effects(vec![e]).await;
+        }
         let (cleanup_due, reconcile_due) = {
             let h = lock(&self.house);
             (
@@ -8847,6 +9212,15 @@ pub fn log_json(run_id: &str, lines: Vec<String>) -> Value {
 }
 
 /// `18:00` in local time, or `Nov 10 18:00` when not today.
+/// The "Runs resumed" push's body.
+pub fn resumed_body(n: usize) -> String {
+    if n == 1 {
+        "1 held run starts again".to_string()
+    } else {
+        format!("{n} held runs start again")
+    }
+}
+
 pub fn local_clock(ms: u64, now: u64) -> String {
     use chrono::TimeZone;
     let at = chrono::Local.timestamp_millis_opt(ms as i64).single();

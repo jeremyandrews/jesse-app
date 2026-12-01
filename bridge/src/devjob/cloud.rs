@@ -2317,12 +2317,33 @@ pub fn agent_started(log: &str) -> bool {
     log.lines().any(|l| l.trim_end() == AGENT_SECTION)
 }
 
+/// The labels of the lines the dev agent's entrypoint writes into the agent's own part of the
+/// pod log (`github: hidden from the agent`, `steer: …`, `checkpoint: …`), which the report's
+/// `agent_final_message` can carry ahead of the agent's last words.
+pub const ENTRYPOINT_LINE_LABELS: [&str; 6] = [
+    "github:",
+    "steer:",
+    "checkpoint:",
+    "version:",
+    "agent turn limit:",
+    "sigterm:",
+];
+
+/// Whether `line` is one of the entrypoint's own ([`ENTRYPOINT_LINE_LABELS`]), not the agent's.
+pub fn entrypoint_line(line: &str) -> bool {
+    let lower = line.trim_start().to_ascii_lowercase();
+    ENTRYPOINT_LINE_LABELS.iter().any(|p| lower.starts_with(p))
+}
+
 /// Whether a cloud run's agent was refused by its Claude account's own usage limit (a session,
 /// weekly, per model or spend limit), and the reset its words name (DJ42). Read from the run's
 /// report: it failed, its agent is Claude (`agent: claude`), the agent itself exited non zero
 /// (`agent exited <n>`), the Job did not hit its own deadline, and the agent's last message
 /// opens with the CLI's refusal: its first line starts `You've hit your` and names a `limit`
 /// (`You've hit your individual spend limit · … · your weekly limit resets Dec 3, 9am (UTC)`).
+/// The entrypoint's own lines ahead of it ([`entrypoint_line`]) are passed over: on 2026-11-30
+/// every refused run's message opened with `github: hidden from the agent`, and reading that as
+/// the first line failed three runs the hold was meant to keep (DJ43).
 /// Text that only quotes those words later in a message, any other agent and any other failure
 /// are not matched. A run that already has a pull request (a further round on it) is matched
 /// as any other. The reset is [`crate::hostrun::stream::reset_in_text`]'s reading of that
@@ -2359,7 +2380,7 @@ pub fn limit_refusal(
         .as_deref()?
         .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())?;
+        .find(|l| !l.is_empty() && !entrypoint_line(l))?;
     let lower = first.to_ascii_lowercase().replace('\u{2019}', "'");
     let refused = ["you've hit your", "you have hit your"]
         .iter()

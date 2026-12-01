@@ -3801,6 +3801,71 @@ fn the_two_real_limit_messages_parse_to_their_reset_times() {
     }
 }
 
+/// The tail of run B90ab's pod log, 2026-11-30 23:04 UTC, as the pod wrote it: the agent's own
+/// part opens with the entrypoint's `github: hidden from the agent` line, and the report's
+/// `agent_final_message` carries that line before the CLI's refusal.
+const B90AB_LOG: &str = "=== [23:03:59] agent claude ===
+version: 2.1.273 (Claude Code)
+steer: messages from /jesse/steer, after each tool call, through /usr/local/bin/jesse-hook steer --harness claude-code
+checkpoint: the work tree goes to jesse/b90ab-run-failed-2026-11-30-18-08-on-the-weekl-wip on origin every 600s and on SIGTERM
+agent turn limit: 33000s (the agent bound)
+github: hidden from the agent
+You've hit your individual spend limit \u{b7} ask your admin to raise it at claude.ai/admin-settings/usage \u{b7} your weekly limit resets Dec 3, 9am (UTC)
+agent exit: 1
+agent time: 3s of 33300s spent
+
+JESSE-DEV-REPORT
+status: failed
+failure: agent exited 1
+repo: jeremyandrews/trovato
+agent: claude
+agent_version: 2.1.273 (Claude Code)
+model: (agent default)
+branch: jesse/b90ab-run-failed-2026-11-30-18-08-on-the-weekl
+pull_request: none
+review: hold
+run_id: B90ab
+test_command: (none)
+test_command_exit: skipped
+agent_exit: 1
+fix_rounds: 0
+early_exit: none
+wall_seconds: 18
+agent_final_message: |
+  github: hidden from the agent
+  You've hit your individual spend limit \u{b7} ask your admin to raise it at claude.ai/admin-settings/usage \u{b7} your weekly limit resets Dec 3, 9am (UTC)
+JESSE-DEV-REPORT-END
+";
+
+/// DJ43, the missed resume: the three cloud runs the spend limit refused overnight on
+/// 2026-11-30 (BG4cc, BG4cd, B90ab) were reported failed, not held, because the refusal was
+/// the second line of `agent_final_message`, after the entrypoint's own `github:` line.
+#[test]
+fn a_refusal_after_the_entrypoints_own_lines_is_still_the_limit() {
+    let now = utc_ms(2026, 11, 30, 23, 4);
+    let report = crate::devjob::parse_report(B90AB_LOG).unwrap();
+    assert_eq!(
+        report.agent_final_message.as_deref().map(|m| m.lines().count()),
+        Some(2),
+        "the report carries the entrypoint's line and the refusal"
+    );
+    assert_eq!(
+        limit_refusal(
+            &report,
+            Some("BackoffLimitExceeded: Job has reached the specified backoff limit"),
+            now
+        ),
+        Some(crate::hostrun::stream::UsageLimit {
+            resets_at_ms: Some(utc_ms(2026, 12, 3, 9, 0))
+        })
+    );
+    // Only the entrypoint's own lines are passed over: an agent's words before the refusal
+    // still mean it was quoting, not refused.
+    let mut quoted = report.clone();
+    quoted.agent_final_message = Some(format!("github: hidden from the agent\nTests failed.\n{SPEND_LIMIT}"));
+    assert_eq!(limit_refusal(&quoted, None, now), None);
+}
+
 #[test]
 fn only_a_refusal_by_the_accounts_limit_matches() {
     let now = utc_ms(2026, 11, 30, 12, 0);

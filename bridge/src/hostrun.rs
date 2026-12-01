@@ -3635,6 +3635,9 @@ pub struct HostRuns {
     pace_settings: Mutex<PaceSettings>,
     /// Each account's pacing hold and request clock. Not run state.
     pace: Mutex<PaceState>,
+    /// One pacing decision at a time ([`HostRuns::pace_refresh`]): a start that comes while
+    /// another caller's usage request is out waits for its answer rather than deciding blind.
+    pace_flight: tokio::sync::Mutex<()>,
     /// Held runs a reactive hold's lift let go since the last pass: one "Runs resumed" push
     /// says how many.
     resumed: Mutex<Vec<String>>,
@@ -3837,6 +3840,7 @@ impl HostRuns {
             usage: Mutex::new(HashMap::new()),
             pace_settings: Mutex::new(PaceSettings::default()),
             pace: Mutex::new(PaceState::default()),
+            pace_flight: tokio::sync::Mutex::new(()),
             resumed: Mutex::new(Vec::new()),
         }
     }
@@ -7280,6 +7284,9 @@ impl HostRuns {
         })
         .await
         .map_err(|e| Refusal::Internal(format!("the review task failed: {e}")))??;
+        // Pacing decides on the account's latest first: a Claude review is a start like any.
+        let effects = self.pace_refresh(PaceAccount::Studio, now_ms()).await;
+        self.send_effects(effects).await;
         self.start_reviews();
         Ok(rec)
     }
@@ -8076,11 +8083,12 @@ impl HostRuns {
             .is_ok_and(|i| i.harness == crate::harness::CLAUDE_CODE_ID)
     }
 
-    /// The reviewers of `r`'s open review cycle a new review task would run.
+    /// The reviewers of `r`'s open review cycle a new review task would run: those not yet
+    /// answered. One already answered (`ready`) starts nothing.
     fn open_reviewers(r: &RunRecord) -> Vec<String> {
         r.reviews
             .iter()
-            .filter(|v| matches!(v.status, ReviewStatus::Running | ReviewStatus::Ready))
+            .filter(|v| v.status == ReviewStatus::Running)
             .map(|v| v.reviewer.clone())
             .collect()
     }
@@ -8137,6 +8145,7 @@ impl HostRuns {
     /// once an hour. A hold that begins pushes "Runs paced" once; one that ends lets every run
     /// it held wait as usual again and pushes "Runs resumed" with how many.
     pub async fn pace_refresh(&self, account: PaceAccount, now: u64) -> Vec<Effect> {
+        let _flight = self.pace_flight.lock().await;
         let mut effects = Vec::new();
         let acct = lock(&self.pace)
             .accounts
@@ -8158,6 +8167,23 @@ impl HostRuns {
                 Some(s) if pace::pace_verdict(&s, &settings, now).is_none() => {}
                 _ => return effects,
             }
+        }
+        // An account nothing can read is never held: once the records a hold from before a
+        // restart left are swept, it costs no scan of the runs, only the hourly line.
+        if reader.is_none() && acct.swept {
+            let mut st = lock(&self.pace);
+            let a = st.accounts.entry(account).or_default();
+            if a.blind_logged_ms
+                .is_none_or(|t| now.saturating_sub(t) >= pace::PACE_BLIND_LOG_MS)
+            {
+                a.blind_logged_ms = Some(now);
+                eprintln!(
+                    "jesse-bridge: hostrun PACING blind for {}: its usage cannot be read from \
+                     this bridge; starting work as usual",
+                    account.label().to_lowercase()
+                );
+            }
+            return effects;
         }
         let waiting = self.work_waits_on(account);
         // `Ok(verdict)` when the usage was read, `Err(why)` when pacing is blind.
@@ -8252,14 +8278,20 @@ impl HostRuns {
                 }
             }
             None => {
-                {
+                let sweep = {
                     let mut st = lock(&self.pace);
                     let a = st.accounts.entry(account).or_default();
                     a.hold = None;
                     a.pushed = false;
-                }
-                // Every run it held, this process's hold or one from before a restart.
-                let released = self.release_paced(account);
+                    !std::mem::replace(&mut a.swept, true)
+                };
+                // Every run it held: this process's hold, or once after a start, one from
+                // before a restart. With neither, no scan.
+                let released = if had || sweep {
+                    self.release_paced(account)
+                } else {
+                    Vec::new()
+                };
                 if had || !released.is_empty() {
                     eprintln!(
                         "jesse-bridge: hostrun PACING {}: the hold is lifted; {} run(s) start again",
@@ -9230,16 +9262,17 @@ pub fn log_json(run_id: &str, lines: Vec<String>) -> Value {
     json!({ "run_id": run_id, "lines": lines })
 }
 
-/// `18:00` in local time, or `Nov 10 18:00` when not today.
-/// The "Runs resumed" push's body.
+/// The "Runs resumed" push's body: how many held runs are back in the queue, where they start
+/// under its usual slot, repository and cost rules.
 pub fn resumed_body(n: usize) -> String {
     if n == 1 {
-        "1 held run starts again".to_string()
+        "1 held run is back in the queue".to_string()
     } else {
-        format!("{n} held runs start again")
+        format!("{n} held runs are back in the queue")
     }
 }
 
+/// `18:00` in local time, or `Nov 10 18:00` when not today.
 pub fn local_clock(ms: u64, now: u64) -> String {
     use chrono::TimeZone;
     let at = chrono::Local.timestamp_millis_opt(ms as i64).single();

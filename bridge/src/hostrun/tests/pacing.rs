@@ -17,6 +17,8 @@ struct FakeUsage {
     /// The reset the answer names.
     reset_ms: Mutex<u64>,
     requests: Mutex<u32>,
+    /// While set, a request waits for this before it answers: a usage request still out.
+    gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl FakeUsage {
@@ -47,15 +49,20 @@ impl UsageReader for FakeUsage {
         now_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<QuotaSnapshot, String>> + Send + '_>> {
         *lock(&self.requests) += 1;
-        let out = match *lock(&self.answer) {
-            Some(pct) => {
-                let s = snapshot(pct, *lock(&self.reset_ms), now_ms);
-                *lock(&self.latest) = Some(s.clone());
-                Ok(s)
+        let gate = lock(&self.gate).clone();
+        Box::pin(async move {
+            if let Some(g) = gate {
+                g.notified().await;
             }
-            None => Err("usage check rate limited, trying again later".to_string()),
-        };
-        Box::pin(async move { out })
+            match *lock(&self.answer) {
+                Some(pct) => {
+                    let s = snapshot(pct, *lock(&self.reset_ms), now_ms);
+                    *lock(&self.latest) = Some(s.clone());
+                    Ok(s)
+                }
+                None => Err("usage check rate limited, trying again later".to_string()),
+            }
+        })
     }
 }
 
@@ -192,7 +199,7 @@ async fn the_hold_lifts_at_the_reset_with_one_request_and_one_push_each_way() {
         fx,
         vec![Effect::Push {
             title: RESUMED_TITLE.into(),
-            body: "2 held runs start again".into(),
+            body: "2 held runs are back in the queue".into(),
             run_id: "s-a".into(),
         }]
     );
@@ -451,7 +458,7 @@ async fn a_reactive_lift_pushes_runs_resumed_once() {
     assert_eq!(r.svc.get("s-two").unwrap().status, RunStatus::Running);
     let resumed = pushes_titled(&r, RESUMED_TITLE);
     assert_eq!(resumed.len(), 1, "{resumed:?}");
-    assert_eq!(resumed[0].1, "2 held runs start again");
+    assert_eq!(resumed[0].1, "2 held runs are back in the queue");
 }
 
 /// A reviewer that is Claude on the Studio's login (`opus`), beside the scripted Codex one.
@@ -581,4 +588,158 @@ async fn newer_passive_data_ends_a_hold_early_with_no_request() {
         .is_none());
     r.svc.pass(now_ms()).await;
     assert_eq!(r.svc.get("s-a").unwrap().status, RunStatus::Running);
+}
+
+#[tokio::test]
+async fn a_start_while_a_usage_request_is_out_waits_for_its_answer() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let usage = FakeUsage::new();
+    let r = paced_rig(&s, &usage);
+    let now = now_ms();
+    // Stale: the first start asks, and its answer is slow to come.
+    usage.show(20.0, now + HOUR, now - 30 * 60_000);
+    usage.answer(Some(95.0), now + HOUR);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *lock(&usage.gate) = Some(gate.clone());
+    let first = tokio::spawn({
+        let svc = r.svc.clone();
+        async move { svc.start(free("a")).await.unwrap() }
+    });
+    while usage.requests() == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // A second start meanwhile: it must not decide blind and launch.
+    let second = tokio::spawn({
+        let svc = r.svc.clone();
+        async move { svc.start(free("b")).await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    gate.notify_one();
+    let (a, b) = (first.await.unwrap(), second.await.unwrap());
+    assert_eq!(usage.requests(), 1, "one request, its answer shared");
+    for run in [a, b] {
+        assert_eq!(run.status, RunStatus::Queued, "{}", run.run_id);
+        assert_eq!(run.waiting_for.as_deref(), Some(WAITING_PACING));
+    }
+    assert!(lock(&r.launcher.bootstrapped).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reading_that_holds_only_a_failure_is_no_reading() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let usage = FakeUsage::new();
+    let r = paced_rig(&s, &usage);
+    let now = now_ms();
+    // What the store keeps after a failed first request: a recent snapshot with no window.
+    let mut failed = QuotaSnapshot::new(
+        QuotaScopeId::ClaudeSubscription,
+        now as i64,
+        QuotaSource::Fetched,
+    );
+    failed.error = Some("usage check rate limited, trying again later".into());
+    *lock(&usage.latest) = Some(failed);
+    usage.answer(None, 0);
+    let a = r.svc.start(free("a")).await.unwrap();
+    assert_eq!(a.status, RunStatus::Running, "blind: start as before");
+    assert_eq!(
+        usage.requests(),
+        1,
+        "it asks rather than trust an empty reading"
+    );
+}
+
+#[tokio::test]
+async fn an_asked_for_claude_review_decides_on_the_latest_usage_first() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let usage = FakeUsage::new();
+    let fake = FakeReviewer::answering(vec![Ok(answer(""))]);
+    let r = paced_rig(&s, &usage);
+    r.svc
+        .attach_reviewer(Arc::new(ClaudeReviewer(fake.clone())));
+    let now = now_ms();
+    usage.show(10.0, now + HOUR, now);
+    r.svc.start(free("c")).await.unwrap();
+    commit(&r, "s-c", "a.txt", "a\n", "A");
+    finish_round(&r, "s-c", 0, Some("Done.\n"), "");
+    r.svc.pass(now_ms()).await;
+    assert_eq!(r.svc.get("s-c").unwrap().status, RunStatus::Reported);
+    // The account filled since; no hold was decided yet, as nothing waited.
+    usage.show(95.0, now + HOUR, now_ms());
+    r.svc
+        .request_review_and_start("s-c", "opus", None, true)
+        .await
+        .unwrap();
+    r.svc.reviews_settled().await;
+    assert!(lock(&fake.calls).is_empty(), "the Claude review waits");
+    assert_eq!(r.svc.get("s-c").unwrap().status, RunStatus::Reviewing);
+}
+
+#[test]
+fn only_an_unanswered_reviewer_is_a_review_still_to_start() {
+    let rec = RunRecord {
+        status: RunStatus::Reviewing,
+        reviews: vec![
+            Review {
+                n: 1,
+                reviewer: "opus".into(),
+                status: ReviewStatus::Ready,
+                ..Review::default()
+            },
+            Review {
+                n: 2,
+                reviewer: "codex-write".into(),
+                status: ReviewStatus::Running,
+                ..Review::default()
+            },
+        ],
+        ..RunRecord::default()
+    };
+    assert_eq!(
+        HostRuns::open_reviewers(&rec),
+        vec!["codex-write".to_string()]
+    );
+}
+
+/// Counts provider requests, each answering a low five hour window.
+#[derive(Default)]
+struct CountingFetcher(std::sync::atomic::AtomicUsize);
+
+impl crate::quota::QuotaFetcher for CountingFetcher {
+    fn fetch<'a>(
+        &'a self,
+        scope: QuotaScopeId,
+        _cfg: &'a crate::Config,
+    ) -> Pin<Box<dyn Future<Output = Result<QuotaSnapshot, crate::quota::QuotaError>> + Send + 'a>>
+    {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { Ok(QuotaSnapshot::new(scope, 0, QuotaSource::Fetched)) })
+    }
+}
+
+#[tokio::test]
+async fn the_studio_reader_asks_the_provider_whatever_the_stores_own_ttl() {
+    let now = 1_796_000_000_000u64;
+    for (ttl, age) in [(None, 60_000u64), (Some(3600u64), 11 * 60_000)] {
+        let fetcher = Arc::new(CountingFetcher::default());
+        let store = Arc::new(crate::quota::QuotaStore::with_fetcher(fetcher.clone()));
+        let mut cfg = crate::testutil::test_config();
+        cfg.quota.ttl_override_secs = ttl;
+        store.replace(snapshot(90.0, now - 1000, now - age));
+        let reader = StudioUsage {
+            quota: store,
+            cfg: Arc::new(cfg),
+        };
+        assert!(reader.refresh(now).await.is_ok(), "ttl {ttl:?}");
+        assert_eq!(
+            fetcher.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one request at the reset or for a stale reading, ttl {ttl:?}"
+        );
+    }
 }

@@ -1218,7 +1218,7 @@ Claude account, and their words differ so neither lifts the other.
 - **Release.** At the reset the gate asks once more; held runs wait as usual again and start
   under the slot, repository and cost rules. A `devjob_reply` on a held run, or a `devjob_start`
   with `again`, starts it at once (Jeremy overriding the pace); the reply adds no round. One
-  **Runs resumed** push (`<n> held run(s) start again`) when held work starts again after any
+  **Runs resumed** push (`<n> held run(s) are back in the queue`) when held work starts again after any
   limit hold: pacing, the pause, or the cloud's hold (`docs/devjob-cloud.md`).
 
 | The run | `status` | `waiting_for` | `resume_at` |

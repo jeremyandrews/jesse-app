@@ -4318,7 +4318,10 @@ pub fn tool_descriptors_with_studio() -> Vec<Value> {
              for no review. A draft may say the same as devjob-reviewer:. The cluster's runs \
              are never reviewed. priority (low, normal, high or urgent; a draft may say \
              devjob-priority:) decides which queued Studio run takes a free slot first; \
-             devjob_priority changes it while the run waits."
+             devjob_priority changes it while the run waits. When a Claude account is near its \
+             limit (its five hour or seven day window at or above the bridge's pace), runs on \
+             it wait queued with waiting_for \"limit (pacing)\" until the window resets; again: \
+             true or a devjob_reply starts one at once."
         );
         if let Some(props) = start["inputSchema"]["properties"].as_object_mut() {
             props.insert(
@@ -4741,10 +4744,7 @@ pub fn with_cloud(mut tools: Vec<Value>, max_timeout_minutes: u64) -> Vec<Value>
              merge, the bridge reviews the pushed branch, and a further job on the same branch \
              and pull request answers the findings, then merges as above. devjob_reply and \
              devjob_review reach it the same way. A cloud run refused by the Claude account's \
-             usage limit waits for the reset instead of failing. When a Claude account is near \
-             its limit (its five hour or seven day window at or above the bridge's pace), runs \
-             on it wait queued with waiting_for \"limit (pacing)\" until the window resets; \
-             again: true or a devjob_reply starts one at once."
+             usage limit waits for the reset instead of failing."
         ));
         let props = &mut start["inputSchema"]["properties"];
         let hosts = match props.get("host") {

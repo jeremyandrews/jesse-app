@@ -28,8 +28,10 @@ run the limit refuses is held again, as 0.236.0 meant.**
   `agent_final_message`, and the dev agent's entrypoint puts its own `github: hidden from the
   agent` line ahead of the refusal there, so the line read never started `You've hit your`.
   0.236.0's hold never began, so there was nothing to resume. It now passes over the
-  entrypoint's own lines (`github:`, `steer:`, `checkpoint:`, `version:`, `agent turn limit:`,
-  `SIGTERM:`) and reads the first line that is the agent's. The reply rounds queued at 07:24
+  entrypoint's own lines, matched exactly as the entrypoint writes them (`github: hidden from
+  the agent`, `steer: messages from …`, `checkpoint: …`, `version: <n> (Claude Code)`, `agent
+  turn limit: …`), and reads the first line that is the agent's; an agent's own heading that
+  only resembles one is still the agent's words. The reply rounds queued at 07:24
   CET waited, correctly, for the trovato repository's two slots (BG4ce and B90ac held them until
   08:32 CET).
 - **Pacing.** Before the Studio's queue starts a run or a round, before a review by a model on the
@@ -43,8 +45,14 @@ run the limit refuses is held again, as 0.236.0 meant.**
   read holds nothing; the log says once an hour that pacing is blind.
 - At the reset the gate asks once more and held work starts under the usual slot, repository
   and cost rules. A `devjob_reply` on a held run or a `devjob_start` with `again` starts it at
-  once. One "Runs paced" push when a hold begins; one "Runs resumed" push when held work starts
-  again after any limit hold (pacing, the Studio's pause, the cloud's hold).
+  once. One "Runs paced" push when a hold begins; one "Runs resumed" push (`<n> held runs are
+  back in the queue`) when held work is let go after any limit hold (pacing, the Studio's
+  pause, the cloud's hold).
+- One pacing decision at a time: a start that comes while a usage request is out waits for its
+  answer instead of deciding blind. The Studio's reader forces its request past the usage
+  store's own TTL, a reading that holds only a failure counts as none, a review asked for with
+  `devjob_review` decides on the latest usage first, and an account no reader can read costs no
+  scan of the runs.
 - The Studio's own login is paced. The cloud agent's token lives in a cluster Secret the bridge
   never reads, so the cloud's account is not paced and the reactive cloud hold stays its guard.
 - `bridge/README.md` ("The usage limit: the pause, and pacing"), `docs/devjob-cloud.md` and

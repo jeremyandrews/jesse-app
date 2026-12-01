@@ -2318,22 +2318,27 @@ pub fn agent_started(log: &str) -> bool {
     log.lines().any(|l| l.trim_end() == AGENT_SECTION)
 }
 
-/// The labels of the lines the dev agent's entrypoint writes into the agent's own part of the
-/// pod log (`github: hidden from the agent`, `steer: …`, `checkpoint: …`), which the report's
-/// `agent_final_message` can carry ahead of the agent's last words.
-pub const ENTRYPOINT_LINE_LABELS: [&str; 6] = [
-    "github:",
-    "steer:",
-    "checkpoint:",
-    "version:",
-    "agent turn limit:",
-    "sigterm:",
+/// The openings of the lines the dev agent's entrypoint writes into the agent's own part of
+/// the pod log (`github: hidden from the agent`, `steer: messages from …`), which the report's
+/// `agent_final_message` can carry ahead of the agent's last words. Exactly as the entrypoint
+/// spells them, case and all, so an agent's own heading such as `Version: …` is not one.
+pub const ENTRYPOINT_LINE_OPENINGS: [&str; 6] = [
+    "github: hidden from the agent",
+    "steer: messages from ",
+    "checkpoint: ",
+    "agent turn limit: ",
+    "SIGTERM: ",
+    "agent time: ",
 ];
 
-/// Whether `line` is one of the entrypoint's own ([`ENTRYPOINT_LINE_LABELS`]), not the agent's.
+/// Whether `line` is one of the entrypoint's own ([`ENTRYPOINT_LINE_OPENINGS`], or its
+/// `version: <n> (Claude Code)` line), not the agent's.
 pub fn entrypoint_line(line: &str) -> bool {
-    let lower = line.trim_start().to_ascii_lowercase();
-    ENTRYPOINT_LINE_LABELS.iter().any(|p| lower.starts_with(p))
+    let line = line.trim_start();
+    ENTRYPOINT_LINE_OPENINGS.iter().any(|p| line.starts_with(p))
+        || line
+            .strip_prefix("version: ")
+            .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()) && v.ends_with(')'))
 }
 
 /// Whether a cloud run's agent was refused by its Claude account's own usage limit (a session,

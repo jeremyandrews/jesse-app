@@ -3869,6 +3869,20 @@ fn a_refusal_after_the_entrypoints_own_lines_is_still_the_limit() {
         "github: hidden from the agent\nTests failed.\n{SPEND_LIMIT}"
     ));
     assert_eq!(limit_refusal(&quoted, None, now), None);
+    // An agent's own heading that only looks like an entrypoint label is the agent's words.
+    for heading in [
+        "Version: regression test output",
+        "GitHub: notes",
+        "version: next",
+    ] {
+        let mut h = report.clone();
+        h.agent_final_message = Some(format!("{heading}\n{SPEND_LIMIT}"));
+        assert_eq!(limit_refusal(&h, None, now), None, "{heading}");
+    }
+    // The entrypoint's own version line is passed over like its others.
+    let mut v = report.clone();
+    v.agent_final_message = Some(format!("version: 2.1.273 (Claude Code)\n{SPEND_LIMIT}"));
+    assert!(limit_refusal(&v, None, now).is_some());
 }
 
 #[test]

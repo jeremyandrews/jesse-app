@@ -189,7 +189,10 @@ impl UsageReader for StudioUsage {
             let scope = crate::quota::QuotaScopeId::ClaudeSubscription;
             if self
                 .quota
-                .ensure_fresh(scope, &self.cfg, false, now_ms as i64)
+                // Forced: pacing already keeps to one request per account in five minutes, and
+                // the store's own TTL (`[quota]`, two minutes by default, possibly longer) must
+                // not stand in for the request a stale reading or a reset calls for.
+                .ensure_fresh(scope, &self.cfg, true, now_ms as i64)
                 .await
             {
                 return self.latest().ok_or_else(|| "no snapshot".to_string());
@@ -224,23 +227,14 @@ pub struct AccountPace {
     /// When the reading that decided the hold was taken (epoch ms): only a newer one, arrived
     /// on its own, may end the hold before its reset.
     pub decided_at_ms: Option<i64>,
+    /// Whether records a hold from before a restart left marked were swept once already.
+    pub swept: bool,
 }
 
 /// Every account's pacing.
 #[derive(Debug, Default)]
 pub struct PaceState {
     pub accounts: HashMap<PaceAccount, AccountPace>,
-}
-
-/// What one decision on an account came to.
-#[derive(Debug, Clone, PartialEq)]
-pub enum PaceStep {
-    /// Nothing changed.
-    Same,
-    /// A hold began (or moved): the push says so once.
-    Held(PaceHold),
-    /// The hold ended: held work may start.
-    Lifted,
 }
 
 /// The snapshot a decision may use at `now`: `latest` when fresh; otherwise `Refresh` when a
@@ -256,8 +250,11 @@ pub enum Freshness {
 /// reset has come needs one too (the gate rechecks at the reset).
 pub fn freshness(latest: Option<QuotaSnapshot>, acct: &AccountPace, now: u64) -> Freshness {
     let at_reset = acct.hold.as_ref().is_some_and(|h| h.until_ms <= now);
-    let fresh =
-        latest.filter(|s| now.saturating_sub(s.fetched_at_ms.max(0) as u64) < PACE_STALE_MS);
+    // A snapshot that holds only a failure (no window was ever read) is no reading at all.
+    let fresh = latest.filter(|s| {
+        !(s.error.is_some() && s.windows.is_empty())
+            && now.saturating_sub(s.fetched_at_ms.max(0) as u64) < PACE_STALE_MS
+    });
     match fresh {
         Some(s) if !at_reset => Freshness::Fresh(s),
         _ if acct

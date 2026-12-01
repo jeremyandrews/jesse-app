@@ -428,8 +428,10 @@ on the same exhausted account, and died the same way.
 **Detection.** `devjob::cloud::limit_refusal` reads the report: it failed, its agent is Claude,
 the agent itself exited non zero, the Job did not hit its own deadline, and the agent's last
 message opens with the CLI's refusal (its first line starts `You've hit your` and names a
-`limit`). The entrypoint's own lines ahead of it (`github: hidden from the agent`, `steer:`,
-`checkpoint:`, `version:`, `agent turn limit:`) are passed over: every refused run's message
+`limit`). The entrypoint's own lines ahead of it, matched exactly as it writes them
+(`github: hidden from the agent`, `steer: messages from …`, `checkpoint: …`, `version: <n>
+(Claude Code)`, `agent turn limit: …`), are passed over; an agent's heading that only resembles
+one is not: every refused run's message
 on 2026-11-30 opened with `github: hidden from the agent`, and before 0.237.0 that line was read
 as the first, so BG4cc, BG4cd and B90ab were reported failed instead of held. Text that only quotes those words, another agent's failure and any other failure are
 reported as before, and so is a cancelled run or one whose worker was lost. A further round on a

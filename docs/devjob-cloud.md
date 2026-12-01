@@ -519,7 +519,9 @@ cluster Secret `jesse-dev-agent-keys`, never the bridge.
   itself `["codex", "kimi"]`; `[]` turns it off). Available means a cloud credential for it has
   not failed in the last `[devjob.cloud] credential_retry_minutes` (default 60); the Studio's
   own health checks of its Codex and Kimi never apply to the cloud. With none available the run
-  waits as a Claude run does. Slots, the per repository cap, priority, the cost cap and
+  waits as a Claude run does. With `[devjob] default_agent` set to an agent other than Claude, a
+  cloud run that names none runs that agent, as it always has; with the default (Claude) it is
+  `any`, as on the Studio. Slots, the per repository cap, priority, the cost cap and
   continuations are unchanged.
 - **Fixed for life.** The author is fixed when a cloud slot first takes the run and recorded as
   on the Studio (`author`, `author_launch` with the image's program and the model, `overflow`). A
@@ -536,18 +538,23 @@ cluster Secret `jesse-dev-agent-keys`, never the bridge.
 - **A failed credential.** The entrypoint reports `failure_kind: credential` with `agent: codex`
   or `agent: kimi` when the agent's key is absent or the provider refuses it on the first call.
   The bridge reads those two fields only. The agent is passed over in the cloud for
-  `credential_retry_minutes`, with one push, **Cloud Codex credential failed** (or Kimi), naming
+  `credential_retry_minutes` (the failure is kept on the run's record, so a restarted bridge
+  keeps it out too), with one push, **Cloud Codex credential failed** (or Kimi), naming
   the Secret keys (`CODEX_AUTH_JSON or OPENAI_API_KEY`, `FIREWORKS_API_KEY`). An overflow run
   whose first Job failed so goes back to the queue with its author open (its Job set aside as
   `credential_refused`, outcome `credential`, no report) for the next overflow agent, or to wait.
-  A run that asked for the agent by name, or that ran already, is reported as its report says.
+  The run's reviewers go back to what it asked for, since a reviewer stood down for the failed
+  author may suit the next one. A run that asked for the agent by name, or that ran already, is
+  reported as its report says. A report naming an agent other than the run's own author puts
+  no agent out of use.
 - **Who reviews.** As on the Studio: an author never reviews its own run; a Codex run is
   reviewed by Claude (`opus`) when the Studio's Claude is not held, else by Kimi; a Kimi run by
   Codex. The Studio's reviewers review cloud runs, so it is the Studio's Claude that counts.
   Naming the author is refused at the start, in a later `devjob_review` and as a review time
   fallback.
-- **Visibility.** `devjob_list`, `devjob_status`, the Runs JSON and `devjob_start`'s answer carry
-  `agent`, `author` and `author_model` as for a Studio run; the Inbox report's front matter adds
+- **Visibility.** `devjob_list`, `devjob_status` and the Runs JSON carry `agent`, `author` and
+  `author_model` as for a Studio run; `devjob_start`'s answer carries `agent` as an object,
+  `{asked, author, model, overflow}`, as the Studio's start does; the Inbox report's front matter adds
   `author:`, `author-model:` and `overflow:` after `run:` for a Codex or Kimi run; the **Run
   started on Codex** (or Kimi) push is sent once the run's Job is made, saying `Claude is held
   in the cloud for the usage limit` or `Claude is paced in the cloud (…)` for an overflow.

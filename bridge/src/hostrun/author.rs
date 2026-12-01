@@ -210,15 +210,7 @@ impl CloudChoice {
 /// A draft's `devjob-agent:` for a run the cloud may take: as [`draft_agent`], with `gemini`
 /// allowed. `None` when absent or empty.
 pub fn draft_cloud_agent(path: &str, src: &str) -> Result<Option<CloudChoice>, String> {
-    match super::fm(src, AGENT_KEY) {
-        None => Ok(None),
-        Some(v) => match super::unquote(super::strip_comment(&v)).as_str() {
-            "" => Ok(None),
-            v => CloudChoice::parse(v)
-                .map(Some)
-                .map_err(|e| format!("{path}: {AGENT_KEY} {}", e.trim_start_matches("agent "))),
-        },
-    }
+    draft_agent_with(path, src, CloudChoice::parse)
 }
 
 /// `[devjob.cloud] credential_retry_minutes` when unset: how long an overflow agent whose cloud
@@ -245,11 +237,21 @@ pub fn cloud_credential_keys(a: Author) -> &'static str {
 
 /// A draft's `devjob-agent:`. `None` when absent or empty; an unknown value is refused.
 pub fn draft_agent(path: &str, src: &str) -> Result<Option<AgentChoice>, String> {
+    draft_agent_with(path, src, AgentChoice::parse)
+}
+
+/// A draft's `devjob-agent:`, its value read by `parse`: one reading of the field for both
+/// hosts, which differ only in the values they take ([`draft_agent`], [`draft_cloud_agent`]).
+fn draft_agent_with<T>(
+    path: &str,
+    src: &str,
+    parse: impl Fn(&str) -> Result<T, String>,
+) -> Result<Option<T>, String> {
     match super::fm(src, AGENT_KEY) {
         None => Ok(None),
         Some(v) => match super::unquote(super::strip_comment(&v)).as_str() {
             "" => Ok(None),
-            v => AgentChoice::parse(v)
+            v => parse(v)
                 .map(Some)
                 .map_err(|e| format!("{path}: {AGENT_KEY} {}", e.trim_start_matches("agent "))),
         },
@@ -328,10 +330,13 @@ pub struct AppAuthors {
 
 impl Authors for AppAuthors {
     fn model(&self, author: Author) -> Option<String> {
-        let m = self.cfg.model_registry.get(author.registry_id()?)?;
-        crate::ActiveModel::from_registry(m)
-            .env
-            .map(|(_, _, model)| model)
+        let entry = self
+            .cfg
+            .model_registry
+            .get(author.registry_id()?)
+            .and_then(|m| crate::ActiveModel::from_registry(m).env)
+            .map(|(_, _, model)| model);
+        cloud_model(author, entry, |k| std::env::var(k).ok())
     }
 
     fn kit(&self, author: Author) -> Result<AuthorKit, String> {
@@ -369,6 +374,26 @@ impl Authors for AppAuthors {
             Author::Claude => unreachable!(),
         }
     }
+}
+
+/// The model a cloud Job of `author` runs: its registry entry's (`entry`, which this bridge
+/// has only with the entry's own key). Kimi's slug does not depend on that key: without it,
+/// the slug the `kimi` entry would name (`JESSE_MODEL_KIMI_MODEL`, else its default), so the
+/// cloud, which has its own key, runs the same model.
+pub fn cloud_model(
+    author: Author,
+    entry: Option<String>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    entry.or_else(|| match author {
+        Author::Kimi => Some(
+            env(crate::config::KIMI_MODEL_ENV)
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| crate::config::KIMI_DEFAULT_MODEL.to_string()),
+        ),
+        Author::Codex | Author::Claude => None,
+    })
 }
 
 /// A Codex author's launch material from its registry entry: the program, the slug and the

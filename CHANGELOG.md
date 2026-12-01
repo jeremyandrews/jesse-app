@@ -34,7 +34,14 @@ CI both run it). See the "Versioning" section of `bridge/README.md`.
   agent out of cloud overflow for `[devjob.cloud] credential_retry_minutes` (default 60), with
   one **Cloud Codex credential failed** (or Kimi) push naming the Secret keys; an overflow run
   whose first Job failed so is queued again for the next agent or to wait, its Job set aside
-  unreported. The Studio's health checks are never used for the cloud.
+  unreported, its reviewers back to what it asked for. The failure is kept on the run's record,
+  so a restarted bridge keeps the agent out until the window ends; a report naming an agent
+  other than the run's author puts no agent out. The Studio's health checks are never used for
+  the cloud.
+- **Kimi's model.** A cloud Kimi Job names the `kimi` entry's slug even on a bridge without
+  the Studio's Fireworks key (`JESSE_MODEL_KIMI_MODEL`, else its default).
+- **Messages.** A running cloud Kimi run takes messages after its current tool call, as Claude
+  and Codex runs do, whatever the cloud's default agent.
 - **Reviews.** A cloud run follows the Studio's rule through the same code: never reviewed by its
   author, a default reviewer that is the author replaced at the first take, naming it refused at
   the start, in `devjob_review` and as a review time fallback.

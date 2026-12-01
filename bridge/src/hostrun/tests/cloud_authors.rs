@@ -270,7 +270,7 @@ async fn a_held_cloud_any_run_starts_on_codex_and_reads_as_a_studio_run_does() {
 
     // The report's front matter names the author as a Studio report does.
     let text = format!("---\ndevjob: job-b\nrepo: o/n\noutcome: failed\nhost: cloud\nrun: {b}\n---\n\n# Cloud run\n");
-    let with = with_author_front_matter(&text, &rec);
+    let with = with_author_front_matter(text.clone(), &rec);
     assert!(
         with.contains(&format!(
             "run: {b}\nauthor: codex\nauthor-model: gpt-test\noverflow: Claude is held in the cloud for the usage limit\n---\n"
@@ -502,18 +502,50 @@ async fn a_started_cloud_run_keeps_its_agent_across_continuations() {
     assert_eq!(rec.status, RunStatus::Running);
     assert_eq!(rec.author, Some(Author::Codex));
     assert_eq!(rec.fixed_author(), Some(Author::Codex));
-    // The continuation is made from its Job's annotation: the agent and model survive it.
-    let (spec, _, ann) = job_env(&r, &rec);
+    // The continuation Job is built from its Job's annotation by the continuation's own
+    // builder: the agent and its model survive it, into the next Job's env.
+    let (_, _, ann) = job_env(&r, &rec);
     let ann: crate::devjob::SpecAnnotation = serde_json::from_str(ann.as_str().unwrap()).unwrap();
-    assert_eq!(
-        crate::devjob::Agent::parse_cloud(&ann.agent).unwrap(),
-        spec.agent
+    let next =
+        crate::devjob::continuation_spec(&ann, "Go on.".into(), 30, crate::devjob::Agent::Claude)
+            .unwrap();
+    assert_eq!(next.agent, crate::devjob::Agent::Codex);
+    assert_eq!(next.author_model.as_deref(), Some("gpt-test"));
+    assert_eq!(next.model, None);
+    let extras = crate::devjob::CloudJobExtras {
+        run_id: b.clone(),
+        merge: dc::MergeDecision::No,
+        merge_deny: String::new(),
+        resources: dc::CloudSettings::default().job_resources(),
+        services: false,
+        agent_idle_minutes: dc::DEFAULT_AGENT_IDLE_MINUTES,
+        chain: None,
+        review: None,
+    };
+    let job = serde_json::to_value(crate::devjob::build_cloud_job(
+        "jesse-dev",
+        "next",
+        "cm",
+        "img",
+        &next,
+        &extras,
+        "turn",
+    ))
+    .unwrap();
+    let env = job["spec"]["template"]["spec"]["containers"][0]["env"].to_string();
+    assert!(env.contains(r#"{"name":"AGENT","value":"codex"}"#), "{env}");
+    assert!(
+        env.contains(r#"{"name":"CODEX_MODEL","value":"gpt-test"}"#),
+        "{env}"
     );
-    assert_eq!(ann.author_model, spec.author_model);
-    assert_eq!(
-        crate::devjob::Agent::parse_cloud("kimi").unwrap(),
-        crate::devjob::Agent::Kimi
-    );
+    let mut kimi = ann.clone();
+    kimi.agent = "kimi".into();
+    kimi.author_model = Some("kimi-test".into());
+    let next =
+        crate::devjob::continuation_spec(&kimi, "Go on.".into(), 30, crate::devjob::Agent::Claude)
+            .unwrap();
+    assert_eq!(next.agent, crate::devjob::Agent::Kimi);
+    assert_eq!(next.author_model.as_deref(), Some("kimi-test"));
     // A credential failure after it ran never puts it back in the queue.
     let out = r
         .svc
@@ -740,4 +772,165 @@ fn cloud_overflow_settings_default_to_the_studios_and_are_checked() {
             .any(|p| p.contains("credential_retry_minutes must be at least 1")),
         "{problems:?}"
     );
+}
+
+/// The cloud's Jobs, faked for the default agent alone.
+struct DefaultCloud(crate::devjob::Agent);
+
+impl CloudJobs for DefaultCloud {
+    fn cancel<'a>(
+        &'a self,
+        _job: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<CloudCancel, String>> + Send + 'a>> {
+        Box::pin(async { Ok(CloudCancel::Stopping) })
+    }
+
+    fn default_agent(&self) -> crate::devjob::Agent {
+        self.0
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_credential_retry_puts_back_the_reviewers_the_run_asked_for() {
+    let s = Scratch::new();
+    let r = cloud_rig_with(&s, &["codex-write"]);
+    hold_claude(&r, &s).await;
+    let b = queued(&r, "b", None, 1);
+    let asked = r.svc.get(&b).unwrap();
+    let rec = take(&r, &s, NOW, "job-b").await.unwrap();
+    assert_eq!(rec.reviewer_ids(), vec![CLAUDE_REVIEWER.to_string()]);
+    r.svc
+        .cloud_credential_failed("job-b", Author::Codex, NOW)
+        .unwrap()
+        .unwrap();
+    let back = r.svc.get(&b).unwrap();
+    assert_eq!(back.reviewer_ids(), vec!["codex-write".to_string()]);
+    assert_eq!(back.substituted, asked.substituted);
+    assert_eq!(back.reviewers_source, asked.reviewers_source);
+    assert_eq!(back.cloud.unwrap().reviewers_before_author, None);
+    // On Kimi, the run is reviewed by the Codex it asked for.
+    let rec = take(&r, &s, NOW + MINUTE, "job-b2").await.unwrap();
+    assert_eq!(rec.author, Some(Author::Kimi));
+    assert_eq!(rec.reviewer_ids(), vec!["codex-write".to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_credential_failure_seen_twice_is_set_aside_once_and_survives_a_restart() {
+    let s = Scratch::new();
+    let r = cloud_rig(&s);
+    hold_claude(&r, &s).await;
+    let b = queued(&r, "b", None, 1);
+    take(&r, &s, NOW, "job-b").await.unwrap();
+    let first = r
+        .svc
+        .cloud_credential_failed_and_push("job-b", Author::Codex, NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.requeued && first.first);
+    // The pass stopped before the Job was marked reported: the next pass sets it aside again,
+    // and nothing is recorded or pushed twice.
+    let again = r
+        .svc
+        .cloud_credential_failed_and_push("job-b", Author::Codex, NOW + MINUTE)
+        .await
+        .unwrap()
+        .expect("still the run's");
+    assert!(again.requeued && !again.first);
+    assert_eq!(titled(&r, "Cloud Codex credential failed").len(), 1);
+    let failures = r.svc.get(&b).unwrap().cloud.unwrap().credential_failures;
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    // A bridge restarted on the same runs keeps Codex out until the window ends.
+    let restarted = rig_with(&s, r.svc.settings.clone());
+    restarted.svc.attach_authors(Arc::new(Models));
+    restarted.svc.attach_reviewer(Arc::new(Registry));
+    assert!(!restarted
+        .svc
+        .cloud_agent_available(Author::Codex, NOW + 59 * MINUTE));
+    assert!(restarted
+        .svc
+        .cloud_agent_available(Author::Codex, NOW + HOUR));
+    let rec = restarted
+        .svc
+        .take_for_cloud_at(&s.notes(), NOW + 2 * MINUTE)
+        .unwrap();
+    assert_eq!(rec.run_id, b);
+    assert_eq!(rec.author, Some(Author::Kimi));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_naming_another_agent_puts_no_agent_out() {
+    let s = Scratch::new();
+    let r = cloud_rig(&s);
+    let k = queued(&r, "k", Some("kimi"), 1);
+    take(&r, &s, NOW, "job-k").await.unwrap();
+    let out = r
+        .svc
+        .cloud_credential_failed_and_push("job-k", Author::Codex, NOW)
+        .await
+        .unwrap();
+    assert!(out.is_none());
+    assert!(r.svc.cloud_agent_available(Author::Codex, NOW));
+    assert!(titled(&r, "Cloud").is_empty());
+    let rec = r.svc.get(&k).unwrap();
+    assert_eq!(rec.status, RunStatus::Running);
+    assert!(rec.cloud.unwrap().credential_failures.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cloud_kimi_run_takes_messages_whatever_the_clouds_default() {
+    let s = Scratch::new();
+    let r = cloud_rig(&s);
+    r.svc
+        .attach_cloud(Arc::new(DefaultCloud(crate::devjob::Agent::Gemini)));
+    let k = queued(&r, "k", Some("kimi"), 1);
+    let x = queued(&r, "x", Some("codex"), 2);
+    let g = queued(&r, "g", None, 3);
+    for (id, job) in [(&k, "job-k"), (&x, "job-x"), (&g, "job-g")] {
+        let rec = take(&r, &s, NOW, job).await.unwrap();
+        assert_eq!(&rec.run_id, id);
+    }
+    assert!(r.svc.takes_messages(&r.svc.get(&k).unwrap()));
+    assert!(r.svc.takes_messages(&r.svc.get(&x).unwrap()));
+    // The cloud's Gemini default still runs Gemini, which takes none.
+    let g = r.svc.get(&g).unwrap();
+    assert!(g.cloud_gemini());
+    assert!(!r.svc.takes_messages(&g));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_the_cloud_refuses_after_its_author_is_fixed_leaves_no_pending_push() {
+    let s = Scratch::new();
+    let r = cloud_rig(&s);
+    hold_claude(&r, &s).await;
+    let b = queued(&r, "b", None, 1);
+    let rec = r.svc.take_for_cloud_at(&s.notes(), NOW).unwrap();
+    assert_eq!(rec.author, Some(Author::Codex));
+    assert!(lock(&r.svc.cloud_overflow).started.contains_key(&b));
+    r.svc.refused_by_cloud(&b, "its prompt is gone");
+    assert!(lock(&r.svc.cloud_overflow).started.is_empty());
+    let c = queued(&r, "c", None, 2);
+    r.svc.take_for_cloud_at(&s.notes(), NOW).unwrap();
+    r.svc.return_from_cloud(&c, "no worker");
+    assert!(lock(&r.svc.cloud_overflow).started.is_empty());
+}
+
+#[test]
+fn a_cloud_kimi_job_names_the_kimi_model_without_the_studios_key() {
+    let none = |_: &str| None;
+    assert_eq!(
+        cloud_model(Author::Kimi, None, none).as_deref(),
+        Some(crate::config::KIMI_DEFAULT_MODEL)
+    );
+    let set =
+        |k: &str| (k == crate::config::KIMI_MODEL_ENV).then(|| "accounts/x/models/k9".to_string());
+    assert_eq!(
+        cloud_model(Author::Kimi, None, set).as_deref(),
+        Some("accounts/x/models/k9")
+    );
+    assert_eq!(
+        cloud_model(Author::Kimi, Some("from-entry".into()), set).as_deref(),
+        Some("from-entry")
+    );
+    assert_eq!(cloud_model(Author::Codex, None, set), None);
 }

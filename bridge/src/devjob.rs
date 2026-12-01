@@ -849,6 +849,31 @@ pub fn timeout_reduced_note(requested: Option<u64>, granted: u64, host: &str) ->
     }
 }
 
+/// The spec of a capped cloud Job's continuation, from the Job's own annotation `spec`: the
+/// same repository, branch, model, test command and agent, Codex and Kimi with their author's
+/// model (DJ45), with the continuation's `prompt` and `minutes`. The cloud's own cap is applied
+/// by the caller.
+pub fn continuation_spec(
+    spec: &SpecAnnotation,
+    prompt: String,
+    minutes: u64,
+    default_agent: Agent,
+) -> Result<DevJobSpec, String> {
+    let args = DevJobArgs {
+        repo: Some(spec.repo.clone()),
+        prompt: Some(prompt),
+        model: spec.model.clone(),
+        branch_slug: Some(spec.branch_slug.clone()),
+        test_command: spec.test_command.clone(),
+        timeout_minutes: Some(minutes),
+        ..DevJobArgs::default()
+    };
+    let mut out = DevJobSpec::validate(args, default_agent)?;
+    out.agent = Agent::parse_cloud(&spec.agent)?;
+    out.author_model = spec.author_model.clone();
+    Ok(out)
+}
+
 /// The spec minus the prompt, as the Job carries it in [`ANN_SPEC`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecAnnotation {
@@ -3788,19 +3813,10 @@ impl DevJobs {
                     strand,
                     cloud_run,
                 );
-                // A cloud run's front matter names its author as a Studio run's does (DJ45).
-                let text = match (cloud_run, self.studio.get()) {
-                    (Some(_), Some(studio)) => {
-                        let (s, j) = (studio.clone(), v.name.clone());
-                        match tokio::task::spawn_blocking(move || s.record_of_job(&j))
-                            .await
-                            .ok()
-                            .flatten()
-                        {
-                            Some(rec) => crate::hostrun::with_author_front_matter(&text, &rec),
-                            None => text,
-                        }
-                    }
+                // A cloud run's front matter names its author as a Studio run's does (DJ45),
+                // from the record the mailbox settling above already read.
+                let text = match (cloud_run, &steer_rec) {
+                    (Some(_), Some(rec)) => crate::hostrun::with_author_front_matter(text, rec),
                     _ => text,
                 };
                 let text = match &attribution {
@@ -4236,19 +4252,7 @@ impl DevJobs {
                 sha: &cp.sha,
             },
         );
-        let args = DevJobArgs {
-            repo: Some(v.spec.repo.clone()),
-            prompt: Some(prompt),
-            model: v.spec.model.clone(),
-            branch_slug: Some(v.spec.branch_slug.clone()),
-            test_command: v.spec.test_command.clone(),
-            timeout_minutes: Some(minutes),
-            ..DevJobArgs::default()
-        };
-        let mut spec = DevJobSpec::validate(args, self.default_agent)?;
-        // A continuation keeps its run's agent and model, Codex and Kimi included (DJ45).
-        spec.agent = Agent::parse_cloud(&v.spec.agent)?;
-        spec.author_model = v.spec.author_model.clone();
+        let mut spec = continuation_spec(&v.spec, prompt, minutes, self.default_agent)?;
         spec.timeout_minutes = cloud::cloud_capped_timeout_minutes(
             Some(minutes),
             rt.settings.effective_max_timeout_minutes(),

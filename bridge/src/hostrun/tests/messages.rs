@@ -312,6 +312,7 @@ async fn an_agent_without_added_context_gets_the_queued_for_next_round_answer() 
         continued_as: None,
         error: None,
         leaks: Vec::new(),
+        no_work: false,
     });
     let rec = r.svc.get(&id).unwrap();
     assert!(undelivered_note(&rec).unwrap().contains("Change course."));

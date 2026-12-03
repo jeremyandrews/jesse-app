@@ -477,50 +477,41 @@ async fn a_named_reviewer_that_cannot_review_is_refused_and_so_are_too_many_and_
 // ---- A DEFAULT REVIEWER THAT IS DOWN -------------------------------------------------------------
 
 #[tokio::test]
-async fn a_default_reviewer_that_is_down_starts_the_run_unreviewed_and_its_report_says_so() {
+async fn a_default_reviewer_that_is_down_at_the_start_stays_the_reviewer_and_the_run_is_never_unreviewed(
+) {
     let s = Scratch::new();
     vault_fixture(&s);
     remote_fixture(&s);
     let reviewer = FakeReviewer::answering(vec![]);
-    // No fallback configured: exactly the behaviour before `fallback_reviewers`.
+    // No fallback configured.
     let r = fallback_rig(&s, reviewer.clone(), &["sick"], &[]);
     let started = r.svc.start(item("GD5")).await.unwrap();
     assert_eq!(started.status, RunStatus::Running, "not refused");
     let rec = r.svc.get("GD5").unwrap();
-    assert!(rec.reviewers.is_empty() && rec.reviewer.is_none());
+    assert_eq!(rec.reviewer_ids(), ["sick"], "the run keeps its reviewer");
     assert_eq!(rec.reviewers_source.as_deref(), Some("default"));
-    assert_eq!(
-        rec.reviewers_skipped,
-        [Skipped {
-            reviewer: "sick".into(),
-            reason: "reviewer \"sick\" is unhealthy right now".into()
-        }]
-    );
-    // An ordinary run: its prompt finishes as usual, one round, no review.
+    assert!(rec.reviewers_skipped.is_empty());
     let prompt = std::fs::read_to_string(r.svc.settings.run_dir("GD5").join(PROMPT_MD)).unwrap();
-    assert!(!prompt.contains(REVIEWED_RUN_SENTENCE));
+    assert!(prompt.contains(REVIEWED_RUN_SENTENCE));
+    // Still down at review time, and nothing can stand in: Jeremy is asked, nothing merges.
     commit(&r, "GD5", "a.txt", "a\n", "A");
-    finish_round(&r, "GD5", 0, Some("Merged.\n"), "");
+    finish_round(&r, "GD5", 0, Some("Implemented.\n"), "");
     settle(&r).await;
     let rec = r.svc.get("GD5").unwrap();
-    assert_eq!(rec.status, RunStatus::Reported);
+    assert_eq!(rec.status, RunStatus::NeedsYou);
     assert_eq!(rec.rounds.len(), 1);
-    assert!(rec.reviews.is_empty() && lock(&reviewer.calls).is_empty());
-    let want = "UNREVIEWED: default reviewer sick unavailable: reviewer \"sick\" is unhealthy \
-                right now";
-    assert!(
-        report_body(&s, &rec, 0).starts_with(&format!("{want}\n\nMerged.\n")),
-        "{}",
-        report_body(&s, &rec, 0)
-    );
     let p = pushes(&r);
     assert_eq!(p.len(), 1);
-    assert_eq!(p[0].1, want);
-    let served = r.svc.served_one(&rec);
-    assert_eq!(served["reviewers"], json!([]));
-    assert_eq!(served["reviewers_source"], "default");
+    assert!(
+        p[0].1.starts_with(
+            "NEEDS YOU: the review of this run could not run (sick: reviewer \"sick\" is \
+             unhealthy right now; no retry: [hostrun] fallback_reviewers is empty)"
+        ),
+        "{p:?}"
+    );
 
-    // Two defaults, one down: the run is unreviewed, not reviewed by the other one.
+    // Two defaults, one unknown: both stay; the one that can review does, and the hand off
+    // says which check could not run.
     let reviewer = FakeReviewer::answering(vec![Ok(TWO_FINDINGS.into())]);
     let s2 = Scratch::new();
     vault_fixture(&s2);
@@ -528,26 +519,19 @@ async fn a_default_reviewer_that_is_down_starts_the_run_unreviewed_and_its_repor
     let r = fallback_rig(&s2, reviewer.clone(), &["codex-write", "nobody"], &[]);
     r.svc.start(item("GD5")).await.unwrap();
     let rec = r.svc.get("GD5").unwrap();
-    assert!(rec.reviewers.is_empty() && rec.reviewer.is_none());
-    assert_eq!(rec.reviewers_skipped.len(), 1);
-    let prompt = std::fs::read_to_string(r.svc.settings.run_dir("GD5").join(PROMPT_MD)).unwrap();
-    assert!(!prompt.contains(REVIEWED_RUN_SENTENCE));
+    assert_eq!(rec.reviewer_ids(), ["codex-write", "nobody"]);
     commit(&r, "GD5", "src/calc.rs", "a\n", "Add calc");
-    finish_round(&r, "GD5", 0, Some("Merged.\n"), "");
+    finish_round(&r, "GD5", 0, Some("Implemented.\n"), "");
     settle(&r).await;
     let rec = r.svc.get("GD5").unwrap();
-    assert_eq!(rec.status, RunStatus::Reported);
-    assert_eq!(rec.rounds.len(), 1, "one implementing round, no hand off");
-    assert!(rec.reviews.is_empty());
-    assert!(lock(&reviewer.calls).is_empty(), "no reviewer was asked");
-    assert!(
-        report_body(&s2, &rec, 0).starts_with(
-            "UNREVIEWED: default reviewer nobody unavailable: reviewer \"nobody\" is not a \
-             model this bridge knows\n\nMerged.\n"
-        ),
-        "{}",
-        report_body(&s2, &rec, 0)
-    );
+    assert_eq!(rec.rounds.len(), 2, "reviewed by the one that could");
+    assert!(rec
+        .round()
+        .unwrap()
+        .text
+        .as_deref()
+        .unwrap()
+        .contains("Not every check of your work could run: nobody: reviewer \"nobody\" is not a model this bridge knows"));
 }
 
 // ---- SEVERAL REVIEWERS, ONE CYCLE -----------------------------------------------------------------
@@ -740,7 +724,7 @@ async fn one_of_two_failing_hands_off_the_other_and_the_report_is_partly_reviewe
         ],
         None,
     );
-    let r = review_rig(&s, reviewer.clone());
+    let r = fallback_rig(&s, reviewer.clone(), &[], &[]);
     r.svc
         .start(with_reviewer(
             item("GD5"),
@@ -780,7 +764,7 @@ async fn one_of_two_failing_hands_off_the_other_and_the_report_is_partly_reviewe
 }
 
 #[tokio::test]
-async fn two_reviewers_that_both_fail_hand_off_unreviewed_once() {
+async fn two_reviewers_that_both_fail_ask_jeremy_once_and_hand_nothing_off() {
     let s = Scratch::new();
     vault_fixture(&s);
     remote_fixture(&s);
@@ -788,6 +772,7 @@ async fn two_reviewers_that_both_fail_hand_off_unreviewed_once() {
         vec![
             ("codex-write", vec![Err("down".into())]),
             ("glm", vec![Err("also down".into())]),
+            ("kimi", vec![Err("down too".into())]),
         ],
         None,
     );
@@ -803,16 +788,23 @@ async fn two_reviewers_that_both_fail_hand_off_unreviewed_once() {
     finish_round(&r, "GD5", 0, Some("Implemented.\n"), "");
     settle(&r).await;
     let rec = r.svc.get("GD5").unwrap();
-    assert_eq!(rec.rounds.len(), 2);
-    let why = "codex-write: down; glm: also down";
+    // The first failure is retried by the one fallback; the second finds it taken.
+    assert_eq!(rec.rounds.len(), 1, "nothing is handed off unreviewed");
+    assert_eq!(rec.status, RunStatus::NeedsYou);
+    let why = "codex-write: down; glm: also down; no retry: fallback kimi unavailable: it \
+               already reviews this run; kimi: down too";
+    let p = pushes(&r);
+    assert_eq!(p.len(), 1, "{p:?}");
     assert_eq!(
-        rec.round().unwrap().text.as_deref(),
-        Some(unreviewed_reply(why, Some(HANDOFF_FINISH)).as_str())
+        p[0].1,
+        format!(
+            "NEEDS YOU: the review of this run could not run ({why}). Nothing was merged. \
+             Reply to run the review again."
+        )
+        .chars()
+        .take(180)
+        .collect::<String>()
     );
-    finish_round(&r, "GD5", 0, Some("Finished.\n"), "");
-    settle(&r).await;
-    let rec = r.svc.get("GD5").unwrap();
-    assert!(report_body(&s, &rec, 1).starts_with(&format!("UNREVIEWED: {why}\n\nFinished.\n")));
 }
 
 #[test]
@@ -1031,7 +1023,7 @@ async fn a_leak_of_the_failed_reviewer_in_a_partly_reviewed_run_keeps_the_status
         ],
         None,
     );
-    let r = review_rig(&s, reviewer);
+    let r = fallback_rig(&s, reviewer, &[], &[]);
     r.svc
         .start(with_reviewer(
             item("GD5"),

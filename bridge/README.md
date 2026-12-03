@@ -1471,14 +1471,17 @@ to, and the session that did the work judges what that model said.
   created: a model the registry does not know, one not configured, one marked unhealthy, or one
   whose harness cannot give it a read only posture is refused, naming why. **A default reviewer
   that cannot review does not refuse the run**: it is replaced by a fallback (below), and with
-  no fallback that can review the run goes on unreviewed, as an ordinary run (even when other
-  default reviewers could have reviewed), and its finished report's first line is `UNREVIEWED:
-  default reviewer <id> unavailable: <reason>` (each such one, joined with `; `; each fallback
-  tried follows its reason as `; fallback <id> unavailable: <why>`; when one default has a
-  fallback and another has none, both are named, the first as `; fallback <id> could stand in, but
-  not every down default had a fallback`). The run records
-  `reviewers`, `reviewers_source` (`explicit`, `default`, `fallback` or `none`), any
-  `reviewers_skipped` and any `substituted`.
+  no fallback that can review it stays the run's reviewer (since 0.240.0; before, the run went on
+  unreviewed), so its review fails at review time and the run asks Jeremy (below). The run
+  records `reviewers`, `reviewers_source` (`explicit`, `default`, `fallback` or `none`) and any
+  `substituted`; `reviewers_skipped` is only on records from before 0.240.0.
+- **Every change is reviewed (0.240.0).** A start that would leave a run with no reviewer is
+  refused, on the Studio and the cloud, for every repository that is not `local/`: `none`
+  (`reviewer "none" is refused for <repo>: every change to a repository with pull requests is
+  reviewed. Leave reviewer unset for the default, or name one.`) and a start whose resolution
+  leaves no reviewer at all (`no reviewer for <repo>: every change to a repository with pull
+  requests is reviewed, and [hostrun] default_reviewers is empty. Name a reviewer, or set
+  default_reviewers.`). A `local/` repository may still run with `none`.
 - **A fallback for a down default (0.231.0).** `[hostrun] fallback_reviewers` is a list of
   registry ids, defaulting in code to `["kimi"]` (`fallback_reviewers = []` means no fallback,
   the behaviour before 0.231.0). A reviewer that came from `default_reviewers` and is unknown or
@@ -1498,13 +1501,28 @@ to, and the session that did the work judges what that model said.
   its own key (`JESSE_MODEL_KIMI_AUTH_TOKEN`) and its own health probe, and shares no harness,
   credential, route or probe with `codex-write`. Cloud runs resolve the same way; the cluster
   is still never reviewed.
+- **The review and merge paragraph (0.240.0).** `[devjob] workflow_repos` (default eleven
+  repositories, `review::DEFAULT_WORKFLOW_REPOS`: the Trovato family, `netgraspd`, `argus`,
+  `jesse-app`, `tag1consulting/jesse-pro` and `tag1consulting/jesse`; `[]` turns it off) names the repositories whose prompts end with the standing **Review and merge
+  (standing).** paragraph and one line on who merges: on the Studio, always; on the cloud, only
+  when the Job may merge at green. A prompt that already carries the paragraph is left alone.
 - **The cluster** has no review path: a cluster `devjob_start` never gets the default (no
   refusal, no review), `reviewer: "none"` changes nothing there, and a reviewer by name (and
   `review_focus`) is refused as before.
-- **The rounds.** The served prompt gains one sentence (GitHub: open the pull request as a draft,
-  do not merge it, do not mark it ready; local: commit on the branch, do not merge into `main`
-  yet). The implementing round's report is kept in the run directory but not written to the
-  Inbox and pushes nothing; the run goes to `reviewing`. The review runs, its note is written,
+- **The rounds.** Every round before the hand off is served one sentence, once (GitHub: `Get CI
+  green on the head commit of any pull request you open, and leave it open as a draft: do not
+  merge it and do not mark it ready, whatever the paragraph above says. Then write your report as
+  usual: a further round will follow before you finish.`; local: commit on the branch, do not
+  merge into `main` yet). The review starts at the end of the first round that left work (commits
+  beyond the base), whether it ended `reported`, `needs_you` or `awaiting_merge` (0.240.0; before,
+  only `reported`, so a run that asked a question with its work done was never reviewed). A
+  `reported` or `awaiting_merge` round's report is kept in the run directory but not written to
+  the Inbox and pushes nothing; the run goes to `reviewing`. A `needs_you` round is reported and
+  pushed at once, and its review runs in the background. **No merge before the review is
+  answered:** a reply that comes before the hand off is held in `pending_reply` (the reply's
+  `delivery` says so) and goes in one round with the findings, the reply first; a reply after
+  the findings landed goes at once with them. On the cloud a held further round runs as
+  `REVIEW=continue-hold`, which clears `AUTO_MERGE`, so no Job merges before the answer. The review runs, its note is written,
   and the run's next round (same session, as a reply would) is the fixed hand off: verify each
   finding, accept, reject or partial, fix only what holds with a regression test, rerun the
   verification, push, then finish (mark ready, and merge only if the original prompt said to;
@@ -1519,14 +1537,24 @@ to, and the session that did the work judges what that model said.
   verdict table, so ids are unique across the hand off. Once every review has answered or failed
   the run gets **one** hand off carrying every finding, one block per reviewer (`## Block A:
   Codex (codex-write)`; the reviewers are named in the hand off only), and exactly one answering
-  round, never one per reviewer. If every review failed the run is handed off unreviewed as
-  below; if some failed, the rest are handed off and the final report's first line is `PARTLY
-  REVIEWED: <id>: <reason>` (each failed one, joined with `; `).
-- **When the review cannot run** (the reviewer down, a timeout, an answer that fails the schema
-  twice, a reviewer that changed its worktree), the run is handed off all the same with a reply
-  saying the check could not run and why, and the report's first line is `UNREVIEWED: <reason>`
-  (the bridge writes that line from its own record, replacing one the session wrote). The same
-  holds for `PARTLY REVIEWED:`, and a `REVIEW LEAK:` line goes right after it, never above it.
+  round, never one per reviewer. If every review failed the run asks Jeremy as below; if some
+  failed, the rest are handed off and the final report's first line is `PARTLY REVIEWED: <id>:
+  <reason>` (each failed one, joined with `; `).
+- **When the review cannot run** (the reviewer down, a timeout, the hang catcher, an answer that
+  fails the schema twice, a reviewer that changed its worktree), a failed start review is retried
+  once by the first `fallback_reviewers` entry that can review and is not on the cycle; the hand
+  off names it as `<to> (<from> failed: <reason>)`. If the retry fails too, or there is none, the
+  run is never handed off unreviewed (0.240.0; before, it was, with `UNREVIEWED:`): it goes
+  `needs_you`, nothing is queued and nothing merges, and its report (and push `Run <id> needs
+  you`) opens `NEEDS YOU: the review of this run could not run (<reason>). Nothing was merged.
+  Reply to run the review again.` A reply runs the review again and goes with its findings. The
+  bridge writes `PARTLY REVIEWED:` from its own record, and a `REVIEW LEAK:` line goes right
+  after it, never above it. `UNREVIEWED:` is still written for a run recorded before 0.240.0.
+- **The hang catcher (0.240.0).** Each review call is bounded by `review_timeout_minutes` (below),
+  and each review as a whole by 30 minutes: a review with no answer by then is ended, its
+  `review-<n>` worktree removed, the log says `jesse-bridge: hostrun <run_id> REVIEW <n> TIMED OUT
+  after 30 minutes`, and it fails with `no review after 30 minutes (hang catcher)`, then is
+  retried as above.
 - **After the fact.** `devjob_review { run_id, reviewer?, focus?, auto_reply? }` or `POST
   /jesse/runs/:id/review` (paired device token) reviews a finished Studio run's commits;
   `reviewer` is one id or a list of up to three (`reviewers` on the tool), which run as one cycle
@@ -1551,7 +1579,8 @@ to, and the session that did the work judges what that model said.
   (not blank, not a placeholder) on what it checked, naming the finding ids or saying it found
   nothing; and a summary. An invalid answer is retried once; each raw answer is kept as
   `review-<n>-answer-<k>.txt`. If its worktree is not clean at the head afterwards, the review
-  is void. `[hostrun] review_timeout_minutes` (default 30) bounds it.
+  is void. `[hostrun] review_timeout_minutes` (default 30) bounds each reviewer call; the hang
+  catcher bounds the whole review.
 - **The note** is `Inbox/<date>-run-<run_id>-review-<n>.md`, front matter `run`, `review`,
   `reviewer`, `reviewer-label`, `repo`, `branch`, `head`, `base`, `findings`, then the summary,
   the findings and `## Angles checked`, one line per angle. The hand off carries the findings
@@ -1573,8 +1602,10 @@ to, and the session that did the work judges what that model said.
   `reviewing` while its review runs (counted as `moving`), and `reviews[]`: `n`, `reviewer`,
   `reviewer_label`, `origin` (`start` or `request`), `status` (`running`, `ready`, `handed_off`,
   `answered`, `failed`, `dropped`), `head`, `base`, `path` (where the note is now), `findings`
-  (a count), `error`, `answer_round`, `requested_at`, `finished_at`, `leaks`. A run with no
-  review serves no `reviews` key.
+  (a count), `error`, `answer_round`, `requested_at`, `finished_at`, `leaks`, and since 0.240.0
+  `retry_of` / `retried_by` (the review a fallback retried, and the retry) and `no_retry` (why a
+  failed review could not be retried). A run with no review serves no `reviews` key. A reply held
+  for the review is `pending_reply` until its round is queued.
 
 ### How `claude` is run
 

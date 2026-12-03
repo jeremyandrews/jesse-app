@@ -9,16 +9,27 @@
 //! `devjob-reviewer:`) is used exactly, and otherwise `[hostrun] default_reviewers` applies
 //! ([`DEFAULT_REVIEWERS`]). Several reviewers make one CYCLE: they run at once, each writes its
 //! own note, and the session gets one hand off with every finding, ids tagged (`A.F1`), and
-//! answers it in one round. Its served
-//! prompt gains [`REVIEWED_RUN_SENTENCE`] (or [`REVIEWED_RUN_SENTENCE_LOCAL`]): draft pull
-//! request, no merge, a further round follows. When its implementing round reports, the bridge
-//! posts nothing and tells nobody; the run goes `reviewing`, the reviewer reads the diff from
+//! answers it in one round. Every round before the hand off is served
+//! [`REVIEWED_RUN_SENTENCE`] (or [`REVIEWED_RUN_SENTENCE_LOCAL`]) once: CI green, draft pull
+//! request, no merge, a further round follows. The review starts at the end of the first round
+//! that left work, whether it ended reported, needs you or awaiting merge. A reported or
+//! awaiting merge round posts nothing and tells nobody; a needs you round is reported at once and
+//! its review runs in the background, and a reply before the hand off waits for the findings
+//! ([`REPLY_HELD_TEXT`]) and goes first in their round. The run goes `reviewing`, the reviewer
+//! reads the diff from
 //! the merge base with the default branch to the head, read only, in its own detached worktree,
 //! and answers JSON ([`parse_review`]). The bridge renders the findings into an Inbox note
 //! ([`render_note`]) and hands them to the run's own session as the next round
 //! ([`handoff_reply`]): verify each one, fix what holds, say nothing about any of it outside the
-//! report. That answering round is the one Jeremy is told about. A review that cannot run hands
-//! off [`unreviewed_reply`] instead and the report's first line says [`UNREVIEWED_PREFIX`].
+//! report. That answering round is the one Jeremy is told about.
+//!
+//! ---- EVERY CHANGE IS REVIEWED (DJ48) ----------------------------------------------------
+//!
+//! A start that leaves a run on a repository with pull requests unreviewed is refused. A start
+//! review that fails, or hangs past [`REVIEW_HANG_SECS`] ([`HANG_ERROR`]), is retried once by a
+//! fallback; if that fails too, or none can, nothing is handed off and nothing merges: the run
+//! asks Jeremy with [`blocked_line`], and his reply runs the review again. [`UNREVIEWED_PREFIX`]
+//! is only for runs recorded before this.
 //!
 //! ---- WHEN A DEFAULT REVIEWER IS DOWN ----------------------------------------------------
 //!
@@ -28,8 +39,8 @@
 //! already on the run: each down default its own, never a duplicate, never more than
 //! [`MAX_REVIEWERS`]. A reviewer the start or the draft named is never replaced. The
 //! substitution is recorded ([`Substitution`]) and the final report's first line says
-//! [`FALLBACK_PREFIX`]; a default with no healthy fallback leaves the run unreviewed, as
-//! before, naming every reviewer tried. Selection only: a fallback runs at the same read only
+//! [`FALLBACK_PREFIX`]; a default with no healthy fallback stays the run's reviewer, so its
+//! review fails and the run asks Jeremy, naming every reviewer tried. Selection only: a fallback runs at the same read only
 //! posture any reviewer does, and in the same one cycle.
 //!
 //! ---- WHAT THE REVIEWER CAN DO ------------------------------------------------------------
@@ -64,7 +75,10 @@ pub const AUTO_REVIEW: &str = "review";
 pub const ORIGIN_START: &str = "start";
 /// [`Review::origin`] of a review asked for after the fact (`devjob_review`).
 pub const ORIGIN_REQUEST: &str = "request";
-/// The first line of the final report of a reviewed run whose review could not run.
+/// The first line of the final report of a run that went unreviewed before DJ48: one whose
+/// default reviewers were all down when it started, or whose review could not run and was
+/// handed off anyway. Neither happens to a run started since ([`BLOCKED_TEXT`] asks Jeremy
+/// instead); a record from before keeps its line ([`ensure_unreviewed`]).
 pub const UNREVIEWED_PREFIX: &str = "UNREVIEWED:";
 /// The first line of the final report of a run some of whose reviewers could not run.
 pub const PARTLY_REVIEWED_PREFIX: &str = "PARTLY REVIEWED:";
@@ -96,10 +110,100 @@ pub const REVIEW_LEAK_PREFIX: &str = "REVIEW LEAK:";
 /// The words the leak check looks for besides the reviewer and the finding ids, lowercase.
 pub const LEAK_WORDS: [&str; 3] = ["reviewer", "code review", "review finding"];
 
-/// What a reviewed run's served prompt says after its generated paragraph, exactly.
-pub const REVIEWED_RUN_SENTENCE: &str = "Open any pull request as a draft pull request, do not \
-merge it and do not mark it ready, and write your report as usual: a further round will follow \
-before you finish.";
+/// What a reviewed run's served prompt says after its generated paragraph, exactly, and what
+/// every Studio round of it says until its review is answered (the HOLD): CI green, the pull
+/// request left a draft, no merge.
+pub const REVIEWED_RUN_SENTENCE: &str = "Get CI green on the head commit of any pull request \
+you open, and leave it open as a draft: do not merge it and do not mark it ready, whatever the \
+paragraph above says. Then write your report as usual: a further round will follow before you \
+finish.";
+
+/// How long one review attempt may run before the bridge ends it: a catcher for a reviewer that
+/// hung, not a size for a slow review. A review still running at this age is failed with
+/// [`HANG_ERROR`] and goes on as any failed review does (one retry, then Jeremy is asked).
+pub const REVIEW_HANG_SECS: u64 = 30 * 60;
+
+/// The error a review the hang catcher ended carries, exactly.
+pub const HANG_ERROR: &str = "no review after 30 minutes (hang catcher)";
+
+/// The first line of the report of a run whose start review could not run, its one retry
+/// included, exactly: `{reason}` names each reviewer tried and why it failed, on one line.
+pub const BLOCKED_TEXT: &str = "NEEDS YOU: the review of this run could not run ({reason}). \
+Nothing was merged. Reply to run the review again.";
+
+/// [`BLOCKED_TEXT`] with its reason.
+pub fn blocked_line(reason: &str) -> String {
+    BLOCKED_TEXT.replace("{reason}", &one_line(reason))
+}
+
+/// What Jeremy is told when his reply reaches a run whose start review has not landed, exactly:
+/// it is held, never run alone.
+pub const REPLY_HELD_TEXT: &str = "The run's review has not landed yet, so your reply is held \
+and sent with its findings, in one round, as soon as it lands.";
+
+/// The log line of a review the hang catcher ended, exactly.
+pub fn timed_out_line(run_id: &str, n: u32) -> String {
+    format!(
+        "jesse-bridge: hostrun {run_id} REVIEW {n} TIMED OUT after {} minutes",
+        REVIEW_HANG_SECS / 60
+    )
+}
+
+/// The marker the standing review and merge paragraph opens with: a prompt that already holds
+/// it gets neither the paragraph nor a host line again.
+pub const WORKFLOW_MARKER: &str = "**Review and merge (standing).**";
+
+/// The standing review and merge paragraph the bridge appends to every run of a repository in
+/// `[devjob] workflow_repos` that merges itself, exactly.
+pub const WORKFLOW_PARAGRAPH: &str = "**Review and merge (standing).** Your first round ends with \
+CI green on the head commit and the pull request open and unmerged. An automatic review then \
+comes back into this same run: give every finding a verdict, fixed, or not fixed with a one-line \
+reason in the report. Then get CI green on the new head, and the pull request is merged. Merge \
+`origin/main` into the branch once, just before the final CI run, and again only if that run \
+then conflicts. A test written first may be corrected only when the correction is obviously \
+right (a wrong fixture, a query against the wrong rows, cleanup that leaks into other tests), \
+with each change and its reason in the report; a change that weakens what a test proves is a \
+stop and report.";
+
+/// Who merges, after [`WORKFLOW_PARAGRAPH`], on a Studio run, exactly.
+pub const WHO_MERGES_STUDIO: &str = "**Who merges:** you, with `gh pr merge <n> --squash \
+--delete-branch --admin`, after the review round.";
+
+/// Who merges, after [`WORKFLOW_PARAGRAPH`], on a cloud Job, exactly.
+pub const WHO_MERGES_CLOUD: &str = "**Who merges:** the job, after the review round; you have no \
+GitHub credential, so never try to push, open or merge yourself.";
+
+/// `[devjob] workflow_repos` when unset: the self merging program repositories whose runs get
+/// [`WORKFLOW_PARAGRAPH`].
+pub const DEFAULT_WORKFLOW_REPOS: [&str; 11] = [
+    "jeremyandrews/trovato",
+    "jeremyandrews/trovato-site",
+    "jeremyandrews/ritrovo",
+    "jeremyandrews/netgraspd",
+    "jeremyandrews/netgrasp-trovato",
+    "jeremyandrews/argus",
+    "tag1consulting/tag1-trovato",
+    "jeremyandrews/trovato-jibnotes",
+    "jeremyandrews/jesse-app",
+    "tag1consulting/jesse-pro",
+    "tag1consulting/jesse",
+];
+
+/// Whether `repo` is one of `workflow_repos` (compared without case, as GitHub names are). A
+/// `local/` repository never is: it has no pull request.
+pub fn in_workflow(repo: &str, workflow_repos: &[String]) -> bool {
+    !repo.starts_with("local/")
+        && workflow_repos
+            .iter()
+            .any(|r| r.trim().eq_ignore_ascii_case(repo.trim()))
+}
+
+/// What a run's prompt `prompt` gets appended for the standing review and merge rules: the
+/// paragraph, a blank line and `host_line`. `None` when the prompt already holds
+/// [`WORKFLOW_MARKER`].
+pub fn workflow_text(prompt: &str, host_line: &str) -> Option<String> {
+    (!prompt.contains(WORKFLOW_MARKER)).then(|| format!("{WORKFLOW_PARAGRAPH}\n\n{host_line}"))
+}
 
 /// [`REVIEWED_RUN_SENTENCE`] for a local repository, exactly.
 pub const REVIEWED_RUN_SENTENCE_LOCAL: &str =
@@ -215,13 +319,6 @@ merge.";
 pub const HANDOFF_FINISH_LOCAL: &str = "Once your fixes pass, finish what the original prompt \
 asked: merge your branch into main of this repository as the paragraph on local repositories \
 said, then report the main commit.";
-
-/// The reply a reviewed run gets when its review could not run, exactly. `{reason}` is the one
-/// line why.
-pub const UNREVIEWED_TEXT: &str = "The further round is here, but the check of your work that \
-was to come first could not run: {reason}. Finish as the original prompt asked, with no further \
-changes for it. Make the first line of your report UNREVIEWED: followed by that reason, then \
-report as usual.";
 
 // ---- THE RECORD ------------------------------------------------------------------------------
 
@@ -430,9 +527,21 @@ pub struct Review {
     /// `default` run is taken as one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_default: bool,
-    /// The default reviewer it stands in for, when it is a fallback.
+    /// The default reviewer it stands in for, when it is a fallback, or the failed review's
+    /// reviewer it retries ([`Review::retry_of`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_for: Option<Substitution>,
+    /// A start review's one retry, by a fallback reviewer: the `n` of the failed review it
+    /// retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<u32>,
+    /// A failed start review that was retried: the `n` of its retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retried_by: Option<u32>,
+    /// A failed start review that could not be retried: why no fallback could (each one tried
+    /// and why not, or that none is configured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_retry: Option<String>,
 }
 
 fn yes() -> bool {
@@ -545,11 +654,24 @@ pub struct Substitution {
     pub from: String,
     pub to: String,
     pub reason: String,
+    /// `to` retries a review by `from` that failed ([`Review::retry_of`]), rather than standing
+    /// in for a default that was down before it ran.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry: bool,
 }
 
 impl Substitution {
-    /// `<to> (default <from> unavailable: <reason>)`.
+    /// `<to> (default <from> unavailable: <reason>)`, or for a retry `<to> (<from> failed:
+    /// <reason>)`.
     pub fn line(&self) -> String {
+        if self.retry {
+            return format!(
+                "{} ({} failed: {})",
+                self.to,
+                self.from,
+                one_line(&self.reason)
+            );
+        }
         format!(
             "{} (default {} unavailable: {})",
             self.to,
@@ -683,7 +805,12 @@ pub fn resolve_defaults<T: Clone>(
                             one_line(&reason)
                         ),
                     });
-                    out.substituted.push(Substitution { from, to, reason });
+                    out.substituted.push(Substitution {
+                        from,
+                        to,
+                        reason,
+                        retry: false,
+                    });
                     out.infos.push(info);
                 }
                 Err(tried) => {
@@ -1179,18 +1306,6 @@ pub fn with_second_line(report: &str, line: &str) -> String {
         ),
         None => format!("{body}\n\n{line}\n"),
     }
-}
-
-/// The reply a reviewed run gets when its review could not run, exactly: [`UNREVIEWED_TEXT`]
-/// with the reason, and `finish` after it.
-pub fn unreviewed_reply(reason: &str, finish: Option<&str>) -> String {
-    let mut s = UNREVIEWED_TEXT.replace("{reason}", &one_line(reason));
-    if let Some(f) = finish {
-        s.push_str("\n\n");
-        s.push_str(f);
-    }
-    s.push('\n');
-    s
 }
 
 /// `reason` on one line, trimmed of its final full stop, at most 300 characters.

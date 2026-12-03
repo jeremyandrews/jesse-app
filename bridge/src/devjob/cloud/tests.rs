@@ -778,7 +778,7 @@ fn the_cloud_job_carries_the_merge_guard_and_the_pool_and_nothing_of_the_home_cl
 
 #[test]
 fn the_cloud_agent_is_told_it_has_no_credential_and_how_its_run_ends() {
-    let p = cloud_paragraph("GD5", "o/n", "jesse/gd5-x", &MergeDecision::AtGreen);
+    let p = cloud_paragraph("GD5", "o/n", "jesse/gd5-x", &MergeDecision::AtGreen, false);
     for needle in [
         "### Run ID and report",
         "dev job GD5 on kc1",
@@ -794,13 +794,14 @@ fn the_cloud_agent_is_told_it_has_no_credential_and_how_its_run_ends() {
     ] {
         assert!(p.contains(needle), "{needle}");
     }
-    let no = cloud_paragraph("GD5", "o/n", "jesse/gd5-x", &MergeDecision::No);
+    let no = cloud_paragraph("GD5", "o/n", "jesse/gd5-x", &MergeDecision::No, false);
     assert!(no.contains("leaves it open for Jeremy: this run does not merge"));
     let denied = cloud_paragraph(
         "GD5",
         "tag1consulting/goose",
         "jesse/gd5-x",
         &MergeDecision::Denied("tag1consulting/goose".into()),
+        false,
     );
     assert!(denied.contains("tag1consulting/goose is on the merge deny list"));
     let full = cloud_prompt(
@@ -809,6 +810,7 @@ fn the_cloud_agent_is_told_it_has_no_credential_and_how_its_run_ends() {
         "o/n",
         "jesse/gd5-x",
         &MergeDecision::No,
+        false,
     );
     assert!(full.starts_with("Do it.\n\n### Run ID and report\n\n"));
 }
@@ -2753,7 +2755,16 @@ async fn a_job_that_cannot_be_made_leaves_no_mailbox_behind() {
         _ => status(500),
     });
     let rec = jobs.studio.get().unwrap().get("DJ33").unwrap();
-    let run = record_job(&rec, "Do it.", MergeDecision::No, Agent::Claude, 240, None).unwrap();
+    let run = record_job(
+        &rec,
+        "Do it.",
+        MergeDecision::No,
+        Agent::Claude,
+        240,
+        None,
+        &[],
+    )
+    .unwrap();
     assert!(jobs.make_record_job(&run, "DJ33", "turn").await.is_err());
     let seen = seen.lock().unwrap().clone();
     let at = |c: &str| seen.iter().position(|x| x == c);

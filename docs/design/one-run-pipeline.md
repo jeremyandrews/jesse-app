@@ -99,8 +99,8 @@ waits for them. No record is rewritten.
 | The range and diff | `HostRuns::cycle_range` (`review_range`, `diff`) | the pushed branch fetched read only (`git::fetch_branch_head`) into a scratch checkout, `review-range`, removed at once |
 | The review | `perform_review`, `reviewer_prompt`, the note | nothing |
 | The hand off | `HostRuns::handoff_text`, `hand_off`, `queue_round_with` | the queued round goes back to a cloud slot (`take_for_cloud`), never a Studio one (`pump` skips a run on the cloud) |
-| The answer's report | `HostRuns::review_marks` (`UNREVIEWED:`, `PARTLY REVIEWED:`, `review_leaks`), `archive_answered_notes`, `RunRecord::mark_answered` | the answer's commits read from the pull request's head in a scratch checkout, `review-answer` (`HostRuns::cloud_report_marks`) |
-| The merge decision | `merge_decision` (`merge`, `devjob-merge`, the deny list) and the entrypoint's `merge-guard.sh` (CI green on the exact head) | the held Job never merges (`REVIEW=hold`); the answer merges by the same decision (`REVIEW=answer`) |
+| The answer's report | `HostRuns::review_marks` (`PARTLY REVIEWED:`, `review_leaks`; `UNREVIEWED:` only for records from before 0.240.0), `archive_answered_notes`, `RunRecord::mark_answered` | the answer's commits read from the pull request's head in a scratch checkout, `review-answer` (`HostRuns::cloud_report_marks`) |
+| The merge decision | `merge_decision` (`merge`, `devjob-merge`, the deny list) and the entrypoint's `merge-guard.sh` (CI green on the exact head) | the held Job never merges (`REVIEW=hold`), nor does any further round before the answer (`REVIEW=continue-hold`, 0.240.0); the answer merges by the same decision (`REVIEW=answer`) |
 
 What the Job does is the k3s half: `REVIEW=hold` pushes and opens the draft and stops, keeping
 its checkpoint; `REVIEW=answer` continues the run's branch and open pull request from that
@@ -119,7 +119,7 @@ pull request).
 `hostrun/tests/cloud_review.rs`: the same starts resolve the same reviewers on both hosts, or
 are refused with the same words; a Studio run and a cloud run with the same task and change are
 reviewed with the same prompt (but for the head's id) and handed the same text; a reviewed cloud
-run is not merged before its review is answered, then is; an unreviewed one merges as before; a
+run is not merged before its review is answered, then is; an unreviewed one (recorded before 0.240.0) merges as before; a
 leak in a cloud answer leads its report as on the Studio.
 
 ### Migration (0.227.0)

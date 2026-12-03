@@ -1431,3 +1431,26 @@ fn credentials_are_masked_and_ordinary_text_is_not() {
         "used ghp_[masked], then"
     );
 }
+
+#[test]
+fn workflow_repos_defaults_to_the_eleven_and_an_empty_list_turns_it_off() {
+    let want: Vec<String> = crate::hostrun::review::DEFAULT_WORKFLOW_REPOS
+        .iter()
+        .map(|r| r.to_string())
+        .collect();
+    assert_eq!(want.len(), 11);
+    assert_eq!(DevJobSettings::default().workflow_repos, want);
+    let t: DevJobToml = toml::from_str("workflow_repos = []\n").unwrap();
+    assert!(DevJobSettings::from_toml(Some(t), "/home/u")
+        .workflow_repos
+        .is_empty());
+    let t: DevJobToml = toml::from_str("workflow_repos = [\"jeremyandrews/trovato\"]\n").unwrap();
+    let s = DevJobSettings::from_toml(Some(t), "/home/u");
+    assert_eq!(s.workflow_repos, ["jeremyandrews/trovato"]);
+    assert!(s.problems(false).is_empty(), "{:?}", s.problems(false));
+    let t: DevJobToml = toml::from_str("workflow_repos = [\"trovato\"]\n").unwrap();
+    assert_eq!(
+        DevJobSettings::from_toml(Some(t), "/home/u").problems(false),
+        ["[devjob] workflow_repos \"trovato\" is not owner/name"]
+    );
+}

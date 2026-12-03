@@ -457,7 +457,7 @@ async fn default_reviewers_stand_aside_for_the_author() {
         .contains("never reviews its own run"));
     // The served prompt still says the run is reviewed.
     let prompt = std::fs::read_to_string(r.svc.settings.run_dir("s-a").join(PROMPT_MD)).unwrap();
-    assert!(prompt.contains("draft pull request"), "{prompt}");
+    assert!(prompt.contains("leave it open as a draft"), "{prompt}");
 
     // Codex asked for while Claude is free: Claude reviews.
     let s2 = Scratch::new();

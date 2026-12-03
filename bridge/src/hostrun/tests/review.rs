@@ -24,6 +24,10 @@ pub(super) struct FakeReviewer {
     pub(super) by_id: Mutex<HashMap<String, Vec<Result<String, String>>>>,
     pub(super) barrier: Option<Arc<tokio::sync::Barrier>>,
     pub(super) down: Mutex<std::collections::HashSet<String>>,
+    /// With a gate, every answer waits for a permit of it: the test decides when a review lands.
+    pub(super) gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// Reviewers that never answer: a hung reviewer process.
+    pub(super) hang: Mutex<std::collections::HashSet<String>>,
 }
 
 impl FakeReviewer {
@@ -95,7 +99,15 @@ impl Reviewer for FakeReviewer {
             }
         };
         let barrier = self.barrier.clone();
+        let gate = self.gate.clone();
+        let hangs = lock(&self.hang).contains(&id);
         Box::pin(async move {
+            if hangs {
+                std::future::pending::<()>().await;
+            }
+            if let Some(g) = gate {
+                g.acquire().await.unwrap().forget();
+            }
             if let Some(b) = barrier {
                 if tokio::time::timeout(Duration::from_secs(5), b.wait())
                     .await
@@ -169,8 +181,9 @@ pub(super) fn pushes(r: &Rig) -> Vec<(String, String, String)> {
 fn the_fixed_texts_are_exactly_these() {
     assert_eq!(
         REVIEWED_RUN_SENTENCE,
-        "Open any pull request as a draft pull request, do not merge it and do not mark it \
-         ready, and write your report as usual: a further round will follow before you finish."
+        "Get CI green on the head commit of any pull request you open, and leave it open as a \
+         draft: do not merge it and do not mark it ready, whatever the paragraph above says. Then \
+         write your report as usual: a further round will follow before you finish."
     );
     assert_eq!(
         REVIEWED_RUN_SENTENCE_LOCAL,
@@ -254,13 +267,6 @@ fn the_fixed_texts_are_exactly_these() {
          main commit."
     );
     assert_eq!(
-        UNREVIEWED_TEXT,
-        "The further round is here, but the check of your work that was to come first could not \
-         run: {reason}. Finish as the original prompt asked, with no further changes for it. \
-         Make the first line of your report UNREVIEWED: followed by that reason, then report as \
-         usual."
-    );
-    assert_eq!(
         RETRY_TEXT,
         "Your previous answer was not a valid review. The problem:"
     );
@@ -280,6 +286,7 @@ fn a_reviewed_run_is_served_one_more_sentence_and_nothing_else() {
         keep_days: 7,
         pr_title_tag: true,
         reviewed,
+        workflow: false,
     };
     for repo in ["o/n", "local/xr1t"] {
         let plain = served_prompt("Do it.\n", &place(repo, false));
@@ -357,19 +364,8 @@ fn the_hand_off_reply_is_exactly_this() {
         handoff_reply(&[], None),
         format!("{HANDOFF_INTRO}\n\nNo findings.\n\n{HANDOFF_RULES}\n")
     );
-    assert_eq!(
-        unreviewed_reply(
-            "reviewer \"glm\" is unhealthy right now.",
-            Some(HANDOFF_FINISH)
-        ),
-        format!(
-            "The further round is here, but the check of your work that was to come first could \
-             not run: reviewer \"glm\" is unhealthy right now. Finish as the original prompt \
-             asked, with no further changes for it. Make the first line of your report \
-             UNREVIEWED: followed by that reason, then report as usual.\n\n{HANDOFF_FINISH}\n"
-        )
-    );
-    // The report's first line, forced when the session did not write it.
+    // The report's first line of a run that went unreviewed before DJ48, forced when the
+    // session did not write it.
     assert_eq!(
         ensure_unreviewed("Done.\n", "it timed out."),
         "UNREVIEWED: it timed out\n\nDone.\n"
@@ -830,14 +826,15 @@ async fn a_reviewed_run_implements_is_reviewed_hands_off_and_finishes_once() {
 }
 
 #[tokio::test]
-async fn a_review_that_cannot_run_hands_off_unreviewed_and_the_report_says_so() {
+async fn a_review_that_cannot_run_is_retried_then_asks_jeremy_and_never_hands_off_unreviewed() {
     let s = Scratch::new();
     vault_fixture(&s);
     remote_fixture(&s);
-    // The reviewer goes down after the start: the check at review time refuses it.
-    let reviewer = FakeReviewer::answering(vec![Err("the reviewer failed (504): code review \
-        exceeded the 1800s limit"
-        .into())]);
+    // The reviewer fails at review time, and so does its one retry by the fallback.
+    let reviewer = FakeReviewer::answering(vec![
+        Err("the reviewer failed (504): code review exceeded the 1800s limit".into()),
+        Err("the reviewer failed (503): overloaded".into()),
+    ]);
     let r = review_rig(&s, reviewer.clone());
     r.svc.start(reviewed(item("GD5"), "glm")).await.unwrap();
     commit(&r, "GD5", "a.txt", "a\n", "A");
@@ -850,37 +847,18 @@ async fn a_review_that_cannot_run_hands_off_unreviewed_and_the_report_says_so() 
         v.error.as_deref(),
         Some("the reviewer failed (504): code review exceeded the 1800s limit")
     );
-    assert!(v.path.is_none(), "no note for a review that did not run");
-    assert_eq!(rec.status, RunStatus::Running, "the run is not stranded");
-    assert_eq!(
-        rec.round().unwrap().text.as_deref(),
-        Some(
-            unreviewed_reply(
-                "the reviewer failed (504): code review exceeded the 1800s limit",
-                Some(HANDOFF_FINISH)
-            )
-            .as_str()
-        )
-    );
-    assert!(pushes(&r).is_empty());
-    // The session forgot the first line: the bridge puts it there.
-    finish_round(&r, "GD5", 0, Some("Finished as asked.\n"), "");
-    settle(&r).await;
-    let rec = r.svc.get("GD5").unwrap();
-    let text = std::fs::read_to_string(s.notes().join(rec.rounds[1].report_path.as_ref().unwrap()))
-        .unwrap();
-    let body = text.split("---\n\n").nth(1).unwrap();
-    assert!(
-        body.starts_with(
-            "UNREVIEWED: the reviewer failed (504): code review exceeded the 1800s limit\n\n\
-             Finished as asked.\n"
-        ),
-        "{body}"
-    );
+    assert_eq!(rec.reviews[1].reviewer, "kimi", "the one retry");
+    assert_eq!(rec.reviews[1].status, ReviewStatus::Failed);
+    assert_eq!(rec.status, RunStatus::NeedsYou, "Jeremy is asked");
+    assert_eq!(rec.rounds.len(), 1, "nothing runs unreviewed");
     let p = pushes(&r);
     assert_eq!(p.len(), 1);
-    assert!(p[0].1.starts_with("UNREVIEWED: "), "{p:?}");
-    assert_eq!(rec.reviews.len(), 1, "never a second review");
+    assert!(
+        p[0].1
+            .starts_with("NEEDS YOU: the review of this run could not run (glm: the reviewer"),
+        "{p:?}"
+    );
+    assert_eq!(lock(&reviewer.calls).len(), 2, "never a third review");
 }
 
 #[tokio::test]
@@ -937,9 +915,9 @@ async fn an_invalid_answer_is_retried_once_then_the_review_fails_keeping_the_raw
         std::fs::read_to_string(dir.join("review-1-answer-2.txt")).unwrap(),
         "{\"findings\": 1}"
     );
-    assert!(rec.round().unwrap().text.as_deref().unwrap().starts_with(
-        "The further round is here, but the check of your work that was to come first could not run"
-    ));
+    // Its one retry by the fallback had nothing scripted either: Jeremy is asked.
+    assert_eq!(rec.status, RunStatus::NeedsYou);
+    assert_eq!(rec.rounds.len(), 1);
 }
 
 #[tokio::test]
@@ -1441,4 +1419,756 @@ fn a_reviewers_write_is_refused_on_every_harness_by_its_recorded_row() {
             }
         }
     }
+}
+
+// ---- NO MERGE BEFORE THE REVIEW, AND NO RUN UNREVIEWED (DJ48) ---------------------------------
+
+/// A reviewer whose answers wait for the test's permit, so a review can still be running when
+/// Jeremy replies.
+fn gated(answers: Vec<Result<String, String>>) -> (Arc<FakeReviewer>, Arc<tokio::sync::Semaphore>) {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let reviewer = Arc::new(FakeReviewer {
+        answers: Mutex::new(answers),
+        gate: Some(gate.clone()),
+        ..FakeReviewer::default()
+    });
+    (reviewer, gate)
+}
+
+/// Wait (a few seconds at most) until the reviewer was asked `n` times.
+async fn asked(reviewer: &FakeReviewer, n: usize) {
+    for _ in 0..2000 {
+        if lock(&reviewer.calls).len() >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "the reviewer was asked {} times, not {n}",
+        lock(&reviewer.calls).len()
+    );
+}
+
+/// A bare repository `<owner>/<name>` under `<base>/remote/`, one commit on `main`.
+fn remote_named(s: &Scratch, repo: &str) {
+    let seed = s.base.join(format!("seed-{}", repo.replace('/', "-")));
+    std::fs::create_dir_all(&seed).unwrap();
+    sh(&seed, &["init", "-q", "-b", "main"]);
+    std::fs::write(seed.join("README.md"), "# n\n").unwrap();
+    sh(&seed, &["add", "README.md"]);
+    sh(&seed, &["commit", "-q", "-m", "first"]);
+    let bare = s.base.join("remote").join(format!("{repo}.git"));
+    std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+    let out = std::process::Command::new("git")
+        .args(["clone", "-q", "--bare"])
+        .arg(&seed)
+        .arg(&bare)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+}
+
+/// The text of the round `n` (1 based) of `id`.
+fn round_text(r: &Rig, id: &str, n: usize) -> String {
+    r.svc.get(id).unwrap().rounds[n - 1]
+        .text
+        .clone()
+        .unwrap_or_default()
+}
+
+/// The blocked report of a run whose review could not run: the file its failed start review
+/// names, its body under the front matter.
+fn blocked_report(s: &Scratch, rec: &RunRecord) -> String {
+    let path = rec
+        .reviews
+        .iter()
+        .find_map(|v| v.path.clone().filter(|_| v.status == ReviewStatus::Failed))
+        .expect("the failed review names the blocked report");
+    let text = std::fs::read_to_string(s.notes().join(path)).unwrap();
+    text.split("---\n\n").nth(1).unwrap_or(&text).to_string()
+}
+
+#[test]
+fn the_hold_the_hang_catcher_and_the_blocked_line_are_exactly_these() {
+    assert_eq!(
+        REVIEWED_RUN_SENTENCE,
+        "Get CI green on the head commit of any pull request you open, and leave it open as a \
+         draft: do not merge it and do not mark it ready, whatever the paragraph above says. Then \
+         write your report as usual: a further round will follow before you finish."
+    );
+    assert_eq!(REVIEW_HANG_SECS, 30 * 60);
+    assert_eq!(HANG_ERROR, "no review after 30 minutes (hang catcher)");
+    assert_eq!(
+        timed_out_line("B426", 3),
+        "jesse-bridge: hostrun B426 REVIEW 3 TIMED OUT after 30 minutes"
+    );
+    assert_eq!(
+        blocked_line("glm: it failed. "),
+        "NEEDS YOU: the review of this run could not run (glm: it failed). Nothing was merged. \
+         Reply to run the review again."
+    );
+    assert_eq!(
+        REPLY_HELD_TEXT,
+        "The run's review has not landed yet, so your reply is held and sent with its findings, \
+         in one round, as soon as it lands."
+    );
+}
+
+/// B426: round 1 pushed work and asked a question. It is reported at once and its review runs
+/// meanwhile; the reply that came before the review landed is held, and one round carries the
+/// reply and then the findings.
+#[tokio::test]
+async fn b426_a_question_with_work_is_reported_at_once_and_one_round_carries_reply_then_findings() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let (reviewer, gate) = gated(vec![Ok(TWO_FINDINGS.into())]);
+    let r = review_rig(&s, reviewer.clone());
+    r.svc
+        .start(reviewed(item("GD5"), "codex-write"))
+        .await
+        .unwrap();
+    commit(&r, "GD5", "src/calc.rs", "fn sum() {}\n", "Add the sum");
+    finish_round(
+        &r,
+        "GD5",
+        0,
+        Some("NEEDS YOU: main or a release branch?\n\nThe sum is pushed.\n"),
+        "",
+    );
+    r.svc.pass(now_ms()).await;
+    asked(&reviewer, 1).await;
+
+    // Reported at once, Jeremy pushed, the run his to answer; the review runs meanwhile.
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.status, RunStatus::NeedsYou);
+    assert!(rec.rounds[0].report_path.is_some());
+    assert_eq!(rec.reviews.len(), 1);
+    assert_eq!(rec.reviews[0].status, ReviewStatus::Running);
+    assert_eq!(rec.reviews[0].origin, ORIGIN_START);
+    let p = pushes(&r);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].0, "Run GD5 needs you");
+    assert_eq!(p[0].1, "NEEDS YOU: main or a release branch?");
+
+    // He replies before the review lands: held, and no round.
+    let reply = "Use main. Mark ready and merge on green.";
+    let out = r.svc.reply_to("GD5", reply).unwrap();
+    assert!(out.held_for_review);
+    assert_eq!(out.delivery().as_deref(), Some(REPLY_HELD_TEXT));
+    assert_eq!(out.record.rounds.len(), 1, "no round before the review");
+    assert_eq!(out.record.pending_reply.as_deref(), Some(reply));
+    assert_eq!(out.record.status, RunStatus::Reviewing);
+
+    // The review lands: one round, the reply first, then the findings and the finish line.
+    gate.add_permits(1);
+    r.svc.reviews_settled().await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.rounds.len(), 2);
+    let text = round_text(&r, "GD5", 2);
+    assert_eq!(
+        text,
+        format!(
+            "{reply}\n\n{}",
+            handoff_reply(&findings(), Some(HANDOFF_FINISH))
+        )
+    );
+    assert_eq!(rec.rounds[1].auto.as_deref(), Some(AUTO_REVIEW));
+    assert!(
+        !text.contains(REVIEWED_RUN_SENTENCE),
+        "the hand off is not held"
+    );
+    assert_eq!(rec.reviews[0].status, ReviewStatus::HandedOff);
+    assert_eq!(rec.reviews[0].answer_round, Some(2));
+    assert!(rec.pending_reply.is_none());
+}
+
+/// The review landed while the run waited on Jeremy: nothing is handed off until he replies, and
+/// his reply queues the one round at once.
+#[tokio::test]
+async fn findings_that_land_before_the_reply_wait_for_it_and_go_in_its_round() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = review_rig(&s, FakeReviewer::answering(vec![Ok(TWO_FINDINGS.into())]));
+    r.svc.start(reviewed(item("GD5"), "glm")).await.unwrap();
+    commit(&r, "GD5", "src/calc.rs", "fn sum() {}\n", "Add the sum");
+    finish_round(&r, "GD5", 0, Some("NEEDS YOU: which branch?\n"), "");
+    settle(&r).await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.status, RunStatus::NeedsYou);
+    assert_eq!(rec.rounds.len(), 1, "no hand off while it waits on Jeremy");
+    assert_eq!(rec.reviews[0].status, ReviewStatus::Ready);
+    assert_eq!(pushes(&r).len(), 1);
+
+    let out = r.svc.reply_to("GD5", "main").unwrap();
+    assert!(!out.held_for_review);
+    let rec = out.record;
+    assert_eq!(rec.rounds.len(), 2);
+    assert_eq!(
+        rec.rounds[1].text.as_deref().unwrap(),
+        format!(
+            "main\n\n{}",
+            handoff_reply(&findings(), Some(HANDOFF_FINISH))
+        )
+    );
+    assert_eq!(rec.reviews[0].status, ReviewStatus::HandedOff);
+    assert_eq!(rec.reviews[0].answer_round, Some(2));
+}
+
+/// A question with no work starts no review; the reply round is held, exactly once; the round
+/// that then pushes work starts the review, and the hand off is not held.
+#[tokio::test]
+async fn a_question_with_no_work_starts_no_review_and_the_reply_round_is_held_once() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = review_rig(&s, FakeReviewer::answering(vec![Ok(TWO_FINDINGS.into())]));
+    r.svc.start(reviewed(item("GD5"), "glm")).await.unwrap();
+    finish_round(&r, "GD5", 0, Some("NEEDS YOU: which branch?\n"), "");
+    settle(&r).await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.status, RunStatus::NeedsYou);
+    assert!(rec.reviews.is_empty(), "nothing to review yet");
+
+    r.svc.reply("GD5", "main").unwrap();
+    let text = round_text(&r, "GD5", 2);
+    assert_eq!(text, format!("main\n\n{REVIEWED_RUN_SENTENCE}"));
+    assert_eq!(text.matches(REVIEWED_RUN_SENTENCE).count(), 1);
+
+    settle(&r).await;
+    commit(&r, "GD5", "src/calc.rs", "fn sum() {}\n", "Add the sum");
+    finish_round(&r, "GD5", 0, Some("Implemented.\n"), "");
+    settle(&r).await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.reviews.len(), 1);
+    assert_eq!(rec.reviews[0].status, ReviewStatus::HandedOff);
+    assert_eq!(rec.reviews[0].answer_round, Some(3));
+    assert_eq!(rec.rounds[1].outcome, Some(RunStatus::Reported));
+    assert!(
+        rec.rounds[1].report_path.is_none(),
+        "reviewed, not reported"
+    );
+    let handoff = round_text(&r, "GD5", 3);
+    assert_eq!(handoff, handoff_reply(&findings(), Some(HANDOFF_FINISH)));
+    assert!(!handoff.contains(REVIEWED_RUN_SENTENCE));
+}
+
+/// SA1: a run that may not merge, its reviewer named, ended a round `AWAITING MERGE` with work
+/// and no review. It is reviewed first; only the hand off round's end may wait for the merge.
+#[tokio::test]
+async fn sa1_an_awaiting_merge_round_with_work_is_reviewed_before_the_run_waits_for_a_merge() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_named(&s, "tag1consulting/scolta-drupal");
+    let (reviewer, gate) = gated(vec![Ok(TWO_FINDINGS.into())]);
+    let r = review_rig(&s, reviewer.clone());
+    r.svc
+        .start(reviewed(
+            free_in("tag1consulting/scolta-drupal", "sa1"),
+            "glm",
+        ))
+        .await
+        .unwrap();
+    commit(&r, "s-sa1", "src/index.rs", "fn index() {}\n", "Index");
+    let wait = "AWAITING MERGE: https://github.com/tag1consulting/scolta-drupal/pull/7\n\nGreen.\n";
+    finish_round(&r, "s-sa1", 0, Some(wait), "");
+    r.svc.pass(now_ms()).await;
+    asked(&reviewer, 1).await;
+    let rec = r.svc.get("s-sa1").unwrap();
+    assert_eq!(rec.status, RunStatus::Reviewing, "not awaiting_merge");
+    assert!(rec.merge_wait.is_none());
+    assert!(rec.rounds[0].report_path.is_none());
+    assert!(pushes(&r).is_empty());
+
+    gate.add_permits(1);
+    r.svc.reviews_settled().await;
+    let rec = r.svc.get("s-sa1").unwrap();
+    assert_eq!(rec.rounds.len(), 2);
+    assert_eq!(rec.rounds[1].auto.as_deref(), Some(AUTO_REVIEW));
+    assert_ne!(rec.status, RunStatus::AwaitingMerge);
+
+    commit(
+        &r,
+        "s-sa1",
+        "src/index.rs",
+        "fn index() { /* warm */ }\n",
+        "Warm",
+    );
+    finish_round(&r, "s-sa1", 0, Some(wait), "");
+    settle(&r).await;
+    let rec = r.svc.get("s-sa1").unwrap();
+    assert_eq!(rec.status, RunStatus::AwaitingMerge);
+    assert_eq!(rec.reviews[0].status, ReviewStatus::Answered);
+}
+
+/// SA1, through a question: round 1 asks with work, Jeremy answers while the review still runs.
+/// No round runs, so nothing can wait for a merge, until the findings are handed off; the round
+/// that answers them may.
+#[tokio::test]
+async fn a_reply_while_the_review_runs_cannot_reach_awaiting_merge_before_the_hand_off() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_named(&s, "tag1consulting/scolta-drupal");
+    let (reviewer, gate) = gated(vec![Ok(TWO_FINDINGS.into())]);
+    let r = review_rig(&s, reviewer.clone());
+    r.svc
+        .start(reviewed(
+            free_in("tag1consulting/scolta-drupal", "sa1"),
+            "glm",
+        ))
+        .await
+        .unwrap();
+    commit(&r, "s-sa1", "src/index.rs", "fn index() {}\n", "Index");
+    finish_round(&r, "s-sa1", 0, Some("NEEDS YOU: rebuild the index?\n"), "");
+    r.svc.pass(now_ms()).await;
+    asked(&reviewer, 1).await;
+    let out = r
+        .svc
+        .reply_to("s-sa1", "Yes, then wait for my merge.")
+        .unwrap();
+    assert!(out.held_for_review);
+    settle(&r).await;
+    let rec = r.svc.get("s-sa1").unwrap();
+    assert_eq!(rec.rounds.len(), 1);
+    assert_eq!(rec.status, RunStatus::Reviewing);
+
+    gate.add_permits(1);
+    r.svc.reviews_settled().await;
+    let rec = r.svc.get("s-sa1").unwrap();
+    assert_eq!(rec.rounds.len(), 2);
+    assert!(round_text(&r, "s-sa1", 2).starts_with("Yes, then wait for my merge.\n\n"));
+    let wait = "AWAITING MERGE: https://github.com/tag1consulting/scolta-drupal/pull/7\n\nGreen.\n";
+    finish_round(&r, "s-sa1", 0, Some(wait), "");
+    settle(&r).await;
+    let rec = r.svc.get("s-sa1").unwrap();
+    assert_eq!(rec.status, RunStatus::AwaitingMerge);
+    assert_eq!(rec.reviews[0].status, ReviewStatus::Answered);
+}
+
+/// A start review that errors is retried at once by the first healthy fallback not on the run,
+/// and the retry's findings are handed off with the fallback's line.
+#[tokio::test]
+async fn a_failed_review_is_retried_once_by_a_fallback_and_handed_off_with_its_line() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let reviewer = FakeReviewer::per_reviewer(
+        vec![
+            (
+                "glm",
+                vec![Err("the reviewer failed (502): bad gateway".into())],
+            ),
+            ("kimi", vec![Ok(TWO_FINDINGS.into())]),
+        ],
+        None,
+    );
+    let r = review_rig(&s, reviewer.clone());
+    r.svc.start(reviewed(item("GD5"), "glm")).await.unwrap();
+    commit(&r, "GD5", "src/calc.rs", "fn sum() {}\n", "Add the sum");
+    finish_round(&r, "GD5", 0, Some("Implemented.\n"), "");
+    settle(&r).await;
+    settle(&r).await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.reviews.len(), 2);
+    assert_eq!(rec.reviews[0].status, ReviewStatus::Failed);
+    assert_eq!(rec.reviews[0].retried_by, Some(2));
+    let retry = &rec.reviews[1];
+    assert_eq!(retry.reviewer, "kimi");
+    assert_eq!(retry.retry_of, Some(1));
+    assert_eq!(retry.status, ReviewStatus::HandedOff);
+    let sub = Substitution {
+        from: "glm".into(),
+        to: "kimi".into(),
+        reason: "the reviewer failed (502): bad gateway".into(),
+        retry: true,
+    };
+    assert_eq!(retry.fallback_for.as_ref(), Some(&sub));
+    let block = Block {
+        tag: None,
+        label: "Kimi K3.1 Pro",
+        id: "kimi",
+        findings: findings(),
+    };
+    assert_eq!(
+        round_text(&r, "GD5", 2),
+        handoff_reply_cycle_with(&[block], &[], &[sub], Some(HANDOFF_FINISH))
+    );
+    assert!(round_text(&r, "GD5", 2)
+        .contains("kimi (glm failed: the reviewer failed (502): bad gateway)"));
+}
+
+/// A reviewer that hangs is ended by the hang catcher at 30 minutes, the error is in the run's
+/// JSON, and the review is retried like any failed one. On tokio's paused clock: no real wait.
+#[tokio::test(start_paused = true)]
+async fn a_hung_review_is_ended_at_thirty_minutes_and_retried() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let reviewer = FakeReviewer::per_reviewer(vec![("kimi", vec![Ok(TWO_FINDINGS.into())])], None);
+    lock(&reviewer.hang).insert("glm".into());
+    let r = review_rig(&s, reviewer.clone());
+    r.svc.start(reviewed(item("GD5"), "glm")).await.unwrap();
+    commit(&r, "GD5", "src/calc.rs", "fn sum() {}\n", "Add the sum");
+    finish_round(&r, "GD5", 0, Some("Implemented.\n"), "");
+    r.svc.pass(now_ms()).await;
+    asked(&reviewer, 1).await;
+    tokio::time::advance(Duration::from_secs(REVIEW_HANG_SECS - 60)).await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.reviews[0].status, ReviewStatus::Running, "not yet");
+    tokio::time::advance(Duration::from_secs(120)).await;
+    r.svc.reviews_settled().await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.reviews[0].status, ReviewStatus::Failed);
+    assert_eq!(rec.reviews[0].error.as_deref(), Some(HANG_ERROR));
+    assert_eq!(
+        r.svc.served_one(&rec)["reviews"][0]["error"],
+        json!(HANG_ERROR)
+    );
+    settle(&r).await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.reviews[1].reviewer, "kimi");
+    assert_eq!(rec.reviews[1].status, ReviewStatus::HandedOff);
+    assert!(round_text(&r, "GD5", 2).contains(&format!("kimi (glm failed: {HANG_ERROR})")));
+}
+
+const BLOCKED_GLM: &str = "the reviewer failed (502): bad gateway";
+const BLOCKED_KIMI: &str = "the reviewer failed (503): overloaded";
+
+/// The retry fails too (`"retry fails"`), no fallback is configured (`"no fallback"`), or none
+/// is healthy (`"none healthy"`): nothing runs, nothing merges, and Jeremy is asked with the
+/// exact line naming `reason`. His reply runs the review again and goes with its findings.
+async fn blocked_then_rerun(name: &str, fallbacks: Vec<String>, kimi_down: bool, reason: String) {
+    const GLM: &str = BLOCKED_GLM;
+    const KIMI: &str = BLOCKED_KIMI;
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let reviewer = FakeReviewer::per_reviewer(
+        vec![
+            ("glm", vec![Err(GLM.into()), Ok(TWO_FINDINGS.into())]),
+            ("kimi", vec![Err(KIMI.into())]),
+        ],
+        None,
+    );
+    if kimi_down {
+        lock(&reviewer.down).insert("kimi".into());
+    }
+    let mut st = settings(&s);
+    st.fallback_reviewers = fallbacks;
+    let r = rig_with(&s, st);
+    r.svc.attach_reviewer(reviewer.clone());
+    r.svc.start(reviewed(item("GD5"), "glm")).await.unwrap();
+    commit(&r, "GD5", "src/calc.rs", "fn sum() {}\n", "Add the sum");
+    finish_round(&r, "GD5", 0, Some("Implemented. Draft PR open.\n"), "");
+    settle(&r).await;
+    settle(&r).await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.status, RunStatus::NeedsYou, "{name}");
+    assert_eq!(rec.rounds.len(), 1, "{name}: no round, nothing merges");
+    let line = format!(
+        "NEEDS YOU: the review of this run could not run ({reason}). Nothing was merged. \
+         Reply to run the review again."
+    );
+    let report = blocked_report(&s, &rec);
+    assert_eq!(first_line(&report), line, "{name}");
+    assert!(report.contains("Implemented. Draft PR open."), "{name}");
+    let p = pushes(&r);
+    assert_eq!(p.len(), 1, "{name}: {p:?}");
+    assert_eq!(p[0].0, "Run GD5 needs you");
+    assert_eq!(p[0].1, line.chars().take(180).collect::<String>());
+    for f in inbox_files(&s) {
+        let t = std::fs::read_to_string(s.notes().join("Inbox").join(&f)).unwrap();
+        assert!(!t.contains("UNREVIEWED"), "{name}: {f}");
+    }
+
+    // His reply runs the review again (the run's own reviewer first), and goes with it.
+    let out = r.svc.reply_to("GD5", "Try again.").unwrap();
+    assert!(out.held_for_review, "{name}");
+    assert_eq!(out.record.rounds.len(), 1);
+    settle(&r).await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.rounds.len(), 2, "{name}");
+    assert_eq!(
+        round_text(&r, "GD5", 2),
+        format!(
+            "Try again.\n\n{}",
+            handoff_reply(&findings(), Some(HANDOFF_FINISH))
+        ),
+        "{name}"
+    );
+    let last = rec.reviews.last().unwrap();
+    assert_eq!(last.reviewer, "glm");
+    assert_eq!(last.status, ReviewStatus::HandedOff);
+}
+
+#[tokio::test]
+async fn a_review_whose_retry_fails_too_asks_jeremy_and_a_reply_runs_it_again() {
+    blocked_then_rerun(
+        "retry fails",
+        vec!["kimi".into()],
+        false,
+        format!("glm: {BLOCKED_GLM}; kimi: {BLOCKED_KIMI}"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_review_with_no_fallback_to_retry_asks_jeremy_and_a_reply_runs_it_again() {
+    blocked_then_rerun(
+        "no fallback",
+        vec![],
+        false,
+        format!("glm: {BLOCKED_GLM}; no retry: [hostrun] fallback_reviewers is empty"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_review_with_no_healthy_fallback_asks_jeremy_and_a_reply_runs_it_again() {
+    blocked_then_rerun(
+        "none healthy",
+        vec!["kimi".into()],
+        true,
+        format!(
+            "glm: {BLOCKED_GLM}; no retry: fallback kimi unavailable: reviewer \"kimi\" is \
+             unhealthy right now"
+        ),
+    )
+    .await;
+}
+
+/// Two reviewers: one fails and so does its retry, the other runs. The run was reviewed: the
+/// hand off says which checks could not run.
+#[tokio::test]
+async fn one_reviewer_failing_twice_beside_one_that_ran_hands_off_partly() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let reviewer = FakeReviewer::per_reviewer(
+        vec![
+            ("glm", vec![Err("E1".into())]),
+            ("codex-write", vec![Ok(TWO_FINDINGS.into())]),
+            ("kimi", vec![Err("E2".into())]),
+        ],
+        None,
+    );
+    let r = review_rig(&s, reviewer.clone());
+    r.svc
+        .start(StartRequest {
+            reviewer: Some(vec!["glm", "codex-write"].into()),
+            ..item("GD5")
+        })
+        .await
+        .unwrap();
+    commit(&r, "GD5", "src/calc.rs", "fn sum() {}\n", "Add the sum");
+    finish_round(&r, "GD5", 0, Some("Implemented.\n"), "");
+    settle(&r).await;
+    settle(&r).await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.rounds.len(), 2);
+    let shown: Vec<Finding> = rec.reviews[1].shown_findings();
+    let block = Block {
+        tag: Some("B"),
+        label: "Codex",
+        id: "codex-write",
+        findings: shown,
+    };
+    assert_eq!(
+        round_text(&r, "GD5", 2),
+        handoff_reply_cycle(
+            &[block],
+            &["glm: E1".to_string(), "kimi: E2".to_string()],
+            Some(HANDOFF_FINISH)
+        )
+    );
+}
+
+/// Every run on a repository with pull requests has a reviewer: `none`, and no reviewer with
+/// `default_reviewers = []`, are refused at the start, on the Studio and on the cloud. A
+/// `local/` repository keeps `none`.
+#[tokio::test]
+async fn a_start_without_a_reviewer_is_refused_for_a_repository_with_pull_requests() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let mut st = settings(&s);
+    st.unreviewed_starts = false;
+    st.default_reviewers = Vec::new();
+    let r = rig_with(&s, st);
+    r.svc.attach_reviewer(FakeReviewer::answering(vec![]));
+    for repo in [
+        "jeremyandrews/trovato",
+        "tag1consulting/goose",
+        "tag1consulting/scolta-drupal",
+    ] {
+        let want = format!(
+            "reviewer \"none\" is refused for {repo}: every change to a repository with pull \
+             requests is reviewed. Leave reviewer unset for the default, or name one."
+        );
+        let e = r
+            .svc
+            .start(reviewed(free_in(repo, "x"), "none"))
+            .await
+            .unwrap_err();
+        assert_eq!(e, Refusal::Invalid(want.clone()), "studio {repo}");
+        let e = r
+            .svc
+            .create_on(
+                &reviewed(free_in(repo, "x"), "none"),
+                Some(CloudPart::default()),
+            )
+            .unwrap_err();
+        assert_eq!(e, Refusal::Invalid(want), "cloud {repo}");
+        let want = format!(
+            "no reviewer for {repo}: every change to a repository with pull requests is \
+             reviewed, and [hostrun] default_reviewers is empty. Name a reviewer, or set \
+             default_reviewers."
+        );
+        let e = r.svc.start(free_in(repo, "x")).await.unwrap_err();
+        assert_eq!(e, Refusal::Invalid(want.clone()), "studio {repo}");
+        let e = r
+            .svc
+            .create_on(&free_in(repo, "x"), Some(CloudPart::default()))
+            .unwrap_err();
+        assert_eq!(e, Refusal::Invalid(want), "cloud {repo}");
+    }
+    // A local repository has no pull request: `none` starts as it always did.
+    let started = r
+        .svc
+        .start(reviewed(free_in("local/xr1t", "loc"), "none"))
+        .await
+        .unwrap();
+    assert!(r
+        .svc
+        .get(&started.run_id)
+        .unwrap()
+        .reviewer_ids()
+        .is_empty());
+}
+
+// ---- THE STANDING REVIEW AND MERGE PARAGRAPH (workflow_repos) ---------------------------------
+
+#[test]
+fn the_workflow_texts_and_the_default_list_are_exactly_these() {
+    assert_eq!(
+        WORKFLOW_PARAGRAPH,
+        "**Review and merge (standing).** Your first round ends with CI green on the head \
+         commit and the pull request open and unmerged. An automatic review then comes back \
+         into this same run: give every finding a verdict, fixed, or not fixed with a one-line \
+         reason in the report. Then get CI green on the new head, and the pull request is \
+         merged. Merge `origin/main` into the branch once, just before the final CI run, and \
+         again only if that run then conflicts. A test written first may be corrected only when \
+         the correction is obviously right (a wrong fixture, a query against the wrong rows, \
+         cleanup that leaks into other tests), with each change and its reason in the report; a \
+         change that weakens what a test proves is a stop and report."
+    );
+    assert_eq!(
+        WHO_MERGES_STUDIO,
+        "**Who merges:** you, with `gh pr merge <n> --squash --delete-branch --admin`, after \
+         the review round."
+    );
+    assert_eq!(
+        WHO_MERGES_CLOUD,
+        "**Who merges:** the job, after the review round; you have no GitHub credential, so \
+         never try to push, open or merge yourself."
+    );
+    assert_eq!(WORKFLOW_MARKER, "**Review and merge (standing).**");
+    assert_eq!(
+        DEFAULT_WORKFLOW_REPOS,
+        [
+            "jeremyandrews/trovato",
+            "jeremyandrews/trovato-site",
+            "jeremyandrews/ritrovo",
+            "jeremyandrews/netgraspd",
+            "jeremyandrews/netgrasp-trovato",
+            "jeremyandrews/argus",
+            "tag1consulting/tag1-trovato",
+            "jeremyandrews/trovato-jibnotes",
+            "jeremyandrews/jesse-app",
+            "tag1consulting/jesse-pro",
+            "tag1consulting/jesse",
+        ]
+    );
+    let list: Vec<String> = DEFAULT_WORKFLOW_REPOS
+        .iter()
+        .map(|r| r.to_string())
+        .collect();
+    for repo in ["jeremyandrews/trovato", "jeremyandrews/jesse-app"] {
+        assert!(in_workflow(repo, &list), "{repo}");
+    }
+    for repo in [
+        "tag1consulting/goose",
+        "jeremyandrews/k3s",
+        "tag1consulting/scolta-drupal",
+    ] {
+        assert!(!in_workflow(repo, &list), "{repo}");
+    }
+    assert!(!in_workflow(
+        "local/trovato",
+        &["local/trovato".to_string()]
+    ));
+    assert!(!in_workflow("jeremyandrews/trovato", &[]));
+}
+
+#[test]
+fn a_workflow_repositorys_studio_prompt_ends_with_the_paragraph_and_the_studio_line_once() {
+    let dir = Path::new("/r/runs/T1");
+    let place = |repo: &'static str, reviewed: bool, workflow: bool| RunPlace {
+        run_id: "T1",
+        repo,
+        branch: "t1-x",
+        default_branch: "main",
+        run_dir: dir,
+        keep_days: 7,
+        pr_title_tag: true,
+        reviewed,
+        workflow,
+    };
+    let tail = format!("\n\n{WORKFLOW_PARAGRAPH}\n\n{WHO_MERGES_STUDIO}\n");
+    for repo in ["jeremyandrews/trovato", "jeremyandrews/jesse-app"] {
+        let p = served_prompt("Do it.\n", &place(repo, true, true));
+        assert!(
+            p.ends_with(&format!("{REVIEWED_RUN_SENTENCE}{tail}")),
+            "{repo}: after the hold sentence: {p}"
+        );
+        assert_eq!(p.matches(WORKFLOW_MARKER).count(), 1);
+        assert!(!p.contains(WHO_MERGES_CLOUD));
+        // Without it, the prompt is what it was.
+        let plain = served_prompt("Do it.\n", &place(repo, true, false));
+        assert_eq!(p, format!("{}{tail}", plain.trim_end_matches('\n')));
+    }
+    // A prompt that already carries it gets no second copy and no host line.
+    let carried = format!("Do it.\n\n{WORKFLOW_PARAGRAPH}\n\n**Who merges:** Jeremy.\n");
+    let p = served_prompt(&carried, &place("jeremyandrews/trovato", true, true));
+    assert_eq!(p.matches(WORKFLOW_MARKER).count(), 1);
+    assert!(!p.contains(WHO_MERGES_STUDIO));
+}
+
+#[tokio::test]
+async fn a_studio_run_gets_the_paragraph_only_for_a_listed_repository() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let mut st = settings(&s);
+    st.max_concurrent = 10;
+    st.max_per_repo = 10;
+    let r = rig_with(&s, st);
+    r.svc.attach_reviewer(FakeReviewer::answering(vec![]));
+    // `o/n` is not on the default list.
+    r.svc.start(reviewed(free("a"), "glm")).await.unwrap();
+    let prompt = std::fs::read_to_string(r.svc.settings.run_dir("s-a").join(PROMPT_MD)).unwrap();
+    assert!(!prompt.contains(WORKFLOW_MARKER));
+    r.svc.set_workflow_repos(vec!["o/n".into()]);
+    r.svc.start(reviewed(free("b"), "glm")).await.unwrap();
+    let prompt = std::fs::read_to_string(r.svc.settings.run_dir("s-b").join(PROMPT_MD)).unwrap();
+    assert!(prompt.ends_with(&format!(
+        "\n\n{WORKFLOW_PARAGRAPH}\n\n{WHO_MERGES_STUDIO}\n"
+    )));
+    assert_eq!(prompt.matches(WORKFLOW_MARKER).count(), 1);
+    // An empty list turns it off.
+    r.svc.set_workflow_repos(Vec::new());
+    r.svc.start(reviewed(free("c"), "glm")).await.unwrap();
+    let prompt = std::fs::read_to_string(r.svc.settings.run_dir("s-c").join(PROMPT_MD)).unwrap();
+    assert!(!prompt.contains(WORKFLOW_MARKER));
 }

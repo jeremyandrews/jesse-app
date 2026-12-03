@@ -72,6 +72,7 @@ fn ended(job: &str, status: RunStatus, report: &str) -> CloudEnd {
         continued_as: None,
         error: None,
         leaks: Vec::new(),
+        no_work: false,
     }
 }
 

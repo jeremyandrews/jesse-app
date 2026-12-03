@@ -530,6 +530,8 @@ async fn main() {
         // the bridge's Codex login, Kimi on Fireworks with its own key, and while Claude is
         // held, the overflow agents in order.
         h.set_overflow_agents(state.cfg.devjob.overflow());
+        // Whose runs get the standing review and merge paragraph, on both hosts.
+        h.set_workflow_repos(state.cfg.devjob.workflow_repos.clone());
         // And while Claude is held in the cloud, the cloud's own overflow agents (default the
         // Studio's), on the cluster's credentials, passed over for a while after one fails.
         h.set_cloud_overflow(

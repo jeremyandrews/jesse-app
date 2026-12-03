@@ -63,8 +63,8 @@ cloud can never run it (its prompt is gone) a cloud run fails with the reason an
 goes back to the queue as a Studio run. A run taken whose Job was never named (the bridge
 stopped between the two) is adopted at the next cloud pass by the Job carrying its run id made
 since the take, else queued again. A new run never takes the run id of a Job kc1 lists. A
-cloud start whose draft names a `devjob-reviewer:` is refused until cloud runs are reviewed
-(say `devjob-reviewer: none` to run it unreviewed). The Studio's pump only starts runs whose host allows
+cloud start is reviewed as a Studio one is (0.227.0), and since 0.240.0 `devjob-reviewer: none`
+is refused for a repository with pull requests. The Studio's pump only starts runs whose host allows
 the Studio, and never counts a run on the cloud against its slots. `devjob_priority` changes a
 queued cloud run's place exactly as a Studio run's.
 
@@ -373,13 +373,27 @@ A cloud run is reviewed as a Studio run is, by the same code (`docs/design/one-r
   paragraph. The entrypoint checks out the run's branch as pushed, with its open pull request,
   restores the kept checkpoint and progress file, pushes to the same branch with a lease, and
   waits, marks ready and merges under the run's merge decision (`merge` or `devjob-merge`, the
-  deny list, CI green on the exact head). Its report gets the Studio's marks: `UNREVIEWED:` or
-  `PARTLY REVIEWED:` when the review could not run, and `REVIEW LEAK:` from the leak check of its
+  deny list, CI green on the exact head). Its report gets the Studio's marks: `PARTLY
+  REVIEWED:` when one review could not run (a run recorded before 0.240.0 may still get
+  `UNREVIEWED:`), and `REVIEW LEAK:` from the leak check of its
   new commits (the pull request's head, fetched read only into a scratch checkout,
   `<run dir>/review-answer`, removed at once) and of the run's pull requests. The reviews are
   marked answered, their notes archived and linked.
-- **Unreviewed.** With no reviewer (`none`, or a default that cannot review) the Job has no
-  `REVIEW` and merges as before 0.227.0.
+- **No merge before the review (0.240.0).** The review starts when the first Job with work
+  reports, whether it ended reported, `NEEDS YOU:` or awaiting merge. A `NEEDS YOU:` Job is
+  reported and pushed at once and its review runs in the background; a reply before the hand off
+  is held and goes with the findings in one round. A further round while the run is held (a
+  reply, a continuation) runs as `REVIEW=continue-hold`: it continues the branch like `answer`
+  but `AUTO_MERGE` is empty, so it never merges. **It needs the dev-agent image that accepts
+  `continue-hold`, pinned in `[devjob.cloud] image`, before this bridge is deployed.** When the
+  run would merge at green, the held paragraph says the pull request is left open as a draft for
+  a further round of this run, which merges it once every CI run on its head is green.
+- **When the review cannot run** the Studio's rule holds: one retry by a fallback, then the run
+  goes `needs_you` with `NEEDS YOU: the review of this run could not run (<reason>). Nothing was
+  merged. Reply to run the review again.`, and no Job is made until a reply runs the review again.
+- **Unreviewed.** Only a `local/` repository can run with `none`, and the cloud has none; a start
+  that would leave a run unreviewed is refused (0.240.0). A cloud run with no `REVIEW` merges as
+  before 0.227.0 only when it was recorded before 0.240.0.
 - **Reply and `devjob_review`.** `devjob_reply` on a finished cloud run queues the same kind of
   round, answered by the next link on the same branch and open pull request; a run whose branch
   is gone (merged and deleted) has nothing to continue from and is refused, as on the Studio.

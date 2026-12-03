@@ -51,6 +51,7 @@ fn job_of(
         crate::devjob::Agent::Claude,
         120,
         None,
+        &r.svc.workflow_repos(),
     )
     .unwrap();
     let extras = crate::devjob::CloudJobExtras {
@@ -142,6 +143,7 @@ pub(super) fn ended(job: &str, status: RunStatus, report: &str) -> CloudEnd {
         continued_as: None,
         error: None,
         leaks: Vec::new(),
+        no_work: false,
     }
 }
 
@@ -181,7 +183,7 @@ async fn a_reviewed_cloud_run_is_not_merged_before_its_review_is_answered_then_i
         MergeDecision::AtGreen.annotation().as_str()
     );
     assert!(
-        run.spec.prompt.contains("this run does not merge"),
+        run.spec.prompt.contains(HELD_WILL_MERGE),
         "{}",
         run.spec.prompt
     );
@@ -539,4 +541,274 @@ async fn a_studio_run_and_a_cloud_run_are_reviewed_and_handed_off_alike() {
     assert_eq!(a.status, RunStatus::Running);
     assert_eq!(b.status, RunStatus::Queued);
     assert!(b.on_cloud());
+}
+
+// ---- NO MERGE BEFORE THE REVIEW, ON THE CLOUD (DJ48) ----------------------------------------
+
+/// The reworded sentence of a held Job of a run that will merge.
+const HELD_WILL_MERGE: &str = "and leaves it open as a draft for a further round of this run, \
+which merges it once every CI run on its head is green";
+
+/// Round 1 holds; a reply round before the review was answered holds too (`continue-hold`, no
+/// `AUTO_MERGE`, the reworded paragraph); the hand off answers, with the merge decision intact.
+#[tokio::test]
+async fn every_cloud_round_before_the_answer_is_held_and_the_answer_merges() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let reviewer = FakeReviewer::answering(vec![Ok(TWO_FINDINGS.into())]);
+    let r = rig_reviewing(&s, &[], reviewer.clone());
+    let id = r
+        .svc
+        .create_on(&free_reviewed("hold", "codex-write"), merging())
+        .unwrap()
+        .run_id;
+
+    // 1. Round 1: held, and it says the run merges later, not that it never does.
+    let rec = r.svc.take_for_cloud(&s.notes()).unwrap();
+    let (run, env, ann) = job_of(&r, &s, &rec);
+    assert_eq!(run.review, Some(dc::ReviewMode::Hold));
+    assert_eq!(env["REVIEW"], "hold");
+    assert_eq!(env["AUTO_MERGE"], "");
+    assert_eq!(ann[dc::ANN_MERGE], "true");
+    assert!(
+        run.spec.prompt.contains(HELD_WILL_MERGE),
+        "{}",
+        run.spec.prompt
+    );
+    assert!(!run.spec.prompt.contains("this run does not merge"));
+
+    // 2. It asks a question and pushed nothing: no review yet. The reply round is held.
+    r.svc.note_job(&id, "job-1", "jesse/hold").unwrap();
+    let mut end = ended("job-1", RunStatus::NeedsYou, "Inbox/x-run-s-hold.md");
+    end.no_work = true;
+    let rec = r.svc.cloud_ended(&end).unwrap();
+    assert_eq!(rec.status, RunStatus::NeedsYou);
+    assert!(rec.reviews.is_empty());
+    let out = r.svc.reply_to(&id, "Use main.").unwrap();
+    assert!(!out.held_for_review);
+    let rec = r.svc.take_for_cloud(&s.notes()).unwrap();
+    let (run, env, ann) = job_of(&r, &s, &rec);
+    assert_eq!(run.review, Some(dc::ReviewMode::ContinueHold));
+    assert_eq!(env["REVIEW"], "continue-hold");
+    assert_eq!(ann[dc::ANN_REVIEW], "continue-hold");
+    assert_eq!(env["AUTO_MERGE"], "", "a held round never merges");
+    assert_eq!(ann[dc::ANN_MERGE], "true", "the decision rides on");
+    assert_eq!(run.merge, MergeDecision::AtGreen);
+    assert!(run.spec.prompt.contains(HELD_WILL_MERGE));
+    assert!(run.spec.prompt.contains("Use main."));
+    assert_eq!(
+        dc::ReviewMode::parse("continue-hold"),
+        Some(dc::ReviewMode::ContinueHold)
+    );
+
+    // 3. That round pushes its work: the review starts, and its hand off is the answer.
+    r.svc.note_job(&id, "job-2", "jesse/hold").unwrap();
+    push_work(
+        &s,
+        "jesse/hold",
+        "src/calc.rs",
+        "fn sum() {}\n",
+        "Add the sum",
+        Some(2),
+    );
+    let rec = r
+        .svc
+        .cloud_ended(&ended(
+            "job-2",
+            RunStatus::Reported,
+            "Inbox/x-run-s-hold-c2.md",
+        ))
+        .unwrap();
+    assert_eq!(rec.status, RunStatus::Reviewing);
+    settle(&r).await;
+    let rec = r.svc.take_for_cloud(&s.notes()).unwrap();
+    let (run, env, _) = job_of(&r, &s, &rec);
+    assert_eq!(run.review, Some(dc::ReviewMode::Answer));
+    assert_eq!(env["REVIEW"], "answer");
+    assert_eq!(env["AUTO_MERGE"], "true");
+    assert!(run
+        .spec
+        .prompt
+        .contains("merges it once every CI run on its exact head"));
+    assert!(!run.spec.prompt.contains(HELD_WILL_MERGE));
+}
+
+/// A held Job of a run that may not merge keeps today's wording.
+#[test]
+fn a_held_job_of_a_run_that_never_merges_says_so_as_before() {
+    let held = |m: &MergeDecision| dc::cloud_paragraph("s-x", "o/n", "jesse/x", m, true);
+    assert!(held(&MergeDecision::AtGreen).contains(HELD_WILL_MERGE));
+    assert!(
+        held(&MergeDecision::No).contains("and leaves it open for Jeremy: this run does not merge")
+    );
+    assert!(held(&MergeDecision::Denied("o/*".into()))
+        .contains("is on the merge deny list (o/*), so it never merges automatically"));
+    assert!(
+        dc::cloud_paragraph("s-x", "o/n", "jesse/x", &MergeDecision::AtGreen, false)
+            .contains("and merges it once every CI run on its exact head commit has passed")
+    );
+}
+
+/// A cloud review that fails and whose retry fails asks Jeremy: no Job, no merge.
+#[tokio::test]
+async fn a_cloud_review_that_cannot_run_asks_jeremy_and_makes_no_job() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let reviewer = FakeReviewer::per_reviewer(
+        vec![
+            ("glm", vec![Err("E1".into())]),
+            ("kimi", vec![Err("E2".into())]),
+        ],
+        None,
+    );
+    let r = rig_reviewing(&s, &[], reviewer.clone());
+    let id = r
+        .svc
+        .create_on(&free_reviewed("blk", "glm"), merging())
+        .unwrap()
+        .run_id;
+    r.svc.take_for_cloud(&s.notes()).unwrap();
+    r.svc.note_job(&id, "job-1", "jesse/blk").unwrap();
+    push_work(&s, "jesse/blk", "src/calc.rs", "a\n", "Add calc", Some(3));
+    r.svc
+        .cloud_ended(&ended("job-1", RunStatus::Reported, "Inbox/x-run-s-blk.md"))
+        .unwrap();
+    settle(&r).await;
+    settle(&r).await;
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.status, RunStatus::NeedsYou);
+    assert_eq!(rec.rounds.len(), 1);
+    assert!(r.svc.take_for_cloud(&s.notes()).is_none(), "no Job");
+    let p = lock(&r.rec.pushes).clone();
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(
+        p[0].1,
+        "NEEDS YOU: the review of this run could not run (glm: E1; kimi: E2). Nothing was \
+         merged. Reply to run the review again."
+    );
+}
+
+// ---- THE STANDING REVIEW AND MERGE PARAGRAPH ON THE CLOUD -----------------------------------
+
+/// A record of a cloud run on `repo`, reviewed, at round `rounds`, the last of them `auto`.
+fn cloud_record(repo: &str, rounds: u32, auto: Option<&str>, handed_off: bool) -> RunRecord {
+    let mut rec = RunRecord {
+        run_id: "s-wf".into(),
+        repo: repo.into(),
+        branch: "jesse/wf".into(),
+        reviewer: Some("glm".into()),
+        reviewers: vec!["glm".into()],
+        cloud: Some(CloudPart {
+            merge: Some(true),
+            jobs: (1..rounds).map(|n| format!("job-{n}")).collect(),
+            ..CloudPart::default()
+        }),
+        ..RunRecord::default()
+    };
+    for n in 1..=rounds {
+        rec.rounds.push(Round {
+            n,
+            text: (n > 1).then(|| format!("Round {n}.")),
+            auto: (n == rounds).then(|| auto.map(str::to_string)).flatten(),
+            finished_at: (n < rounds).then(|| "2026-12-03T00:00:00Z".to_string()),
+            ..Round::default()
+        });
+    }
+    if handed_off {
+        rec.reviews.push(crate::hostrun::review::Review {
+            n: 1,
+            reviewer: "glm".into(),
+            origin: crate::hostrun::review::ORIGIN_START.into(),
+            status: ReviewStatus::HandedOff,
+            answer_round: Some(rounds),
+            ..Default::default()
+        });
+    }
+    rec
+}
+
+#[test]
+fn a_listed_repositorys_cloud_jobs_carry_the_paragraph_once_with_the_cloud_line() {
+    use crate::hostrun::review::{
+        WHO_MERGES_CLOUD, WHO_MERGES_STUDIO, WORKFLOW_MARKER, WORKFLOW_PARAGRAPH,
+    };
+    let list: Vec<String> = crate::hostrun::review::DEFAULT_WORKFLOW_REPOS
+        .iter()
+        .map(|r| r.to_string())
+        .collect();
+    let job = |rec: &RunRecord, section: &str, merge: MergeDecision, list: &[String]| {
+        dc::record_job(
+            rec,
+            section,
+            merge,
+            crate::devjob::Agent::Claude,
+            120,
+            None,
+            list,
+        )
+        .unwrap()
+    };
+    let tail = format!("{WORKFLOW_PARAGRAPH}\n\n{WHO_MERGES_CLOUD}");
+    let trovato = "jeremyandrews/trovato";
+    for (rec, mode) in [
+        (cloud_record(trovato, 1, None, false), dc::ReviewMode::Hold),
+        (
+            cloud_record(trovato, 2, None, false),
+            dc::ReviewMode::ContinueHold,
+        ),
+        (
+            cloud_record(trovato, 3, Some(crate::hostrun::review::AUTO_REVIEW), true),
+            dc::ReviewMode::Answer,
+        ),
+    ] {
+        let run = job(&rec, "Do it.", MergeDecision::AtGreen, &list);
+        assert_eq!(run.review, Some(mode));
+        let p = &run.spec.prompt;
+        assert_eq!(p.matches(WORKFLOW_MARKER).count(), 1, "{mode:?}: {p}");
+        assert!(p.contains(&tail), "{mode:?}");
+        assert!(!p.contains(WHO_MERGES_STUDIO), "{mode:?}");
+    }
+    // A listed repository whose decision is not to merge gets none.
+    for merge in [
+        MergeDecision::No,
+        MergeDecision::Denied("jeremyandrews/*".into()),
+    ] {
+        let run = job(
+            &cloud_record(trovato, 1, None, false),
+            "Do it.",
+            merge,
+            &list,
+        );
+        assert!(!run.spec.prompt.contains(WORKFLOW_MARKER));
+    }
+    // A repository outside the list gets none.
+    for repo in ["tag1consulting/goose", "jeremyandrews/k3s"] {
+        let run = job(
+            &cloud_record(repo, 1, None, false),
+            "Do it.",
+            MergeDecision::AtGreen,
+            &list,
+        );
+        assert!(!run.spec.prompt.contains(WORKFLOW_MARKER), "{repo}");
+    }
+    // A prompt that carries it already: no second copy, no host line.
+    let carried = format!("Do it.\n\n{WORKFLOW_PARAGRAPH}\n");
+    let run = job(
+        &cloud_record(trovato, 1, None, false),
+        &carried,
+        MergeDecision::AtGreen,
+        &list,
+    );
+    assert_eq!(run.spec.prompt.matches(WORKFLOW_MARKER).count(), 1);
+    assert!(!run.spec.prompt.contains(WHO_MERGES_CLOUD));
+    // An empty list appends nothing.
+    let run = job(
+        &cloud_record(trovato, 1, None, false),
+        "Do it.",
+        MergeDecision::AtGreen,
+        &[],
+    );
+    assert!(!run.spec.prompt.contains(WORKFLOW_MARKER));
 }

@@ -30,6 +30,7 @@ fn sub(from: &str, to: &str, reason: &str) -> Substitution {
         from: from.into(),
         to: to.into(),
         reason: reason.into(),
+        retry: false,
     }
 }
 
@@ -335,9 +336,24 @@ async fn a_named_reviewer_that_is_down_is_refused_and_none_is_no_review() {
     assert!(report_body(&s, &rec, 0).starts_with("Merged.\n"));
 }
 
+/// The first line of the report of a run whose review could not run, `why` its reason.
+fn blocked(why: &str) -> String {
+    format!(
+        "NEEDS YOU: the review of this run could not run ({why}). Nothing was merged. Reply to \
+         run the review again."
+    )
+}
+
+/// The blocked report's body: the file the failed start review names.
+fn blocked_body(s: &Scratch, rec: &RunRecord) -> String {
+    let rel = rec.reviews[0].path.clone().unwrap();
+    let text = std::fs::read_to_string(s.notes().join(rel)).unwrap();
+    text.split("---\n\n").nth(1).unwrap().to_string()
+}
+
 #[tokio::test]
-async fn an_empty_fallback_list_and_a_down_fallback_leave_the_run_unreviewed_naming_each() {
-    // `fallback_reviewers = []`: today's line, exactly.
+async fn an_empty_fallback_list_and_a_down_fallback_ask_jeremy_naming_each() {
+    // `fallback_reviewers = []`: the default is still the run's reviewer, and still down.
     let s = Scratch::new();
     vault_fixture(&s);
     remote_fixture(&s);
@@ -345,16 +361,21 @@ async fn an_empty_fallback_list_and_a_down_fallback_leave_the_run_unreviewed_nam
     let r = fallback_rig(&s, reviewer.clone(), &["codex-write"], &[]);
     r.svc.start(item("GD5")).await.unwrap();
     commit(&r, "GD5", "a.txt", "a\n", "A");
-    finish_round(&r, "GD5", 0, Some("Merged.\n"), "");
+    finish_round(&r, "GD5", 0, Some("Implemented.\n"), "");
     settle(&r).await;
     let rec = r.svc.get("GD5").unwrap();
-    assert!(rec.substituted.is_empty() && rec.reviews.is_empty());
+    assert_eq!(rec.status, RunStatus::NeedsYou);
+    assert_eq!(rec.rounds.len(), 1, "nothing runs unreviewed");
+    assert!(rec.substituted.is_empty());
     assert_eq!(rec.reviewers_source.as_deref(), Some(SOURCE_DEFAULT));
-    assert!(report_body(&s, &rec, 0).starts_with(&format!(
-        "UNREVIEWED: default reviewer codex-write unavailable: {CODEX_DOWN}\n\nMerged.\n"
+    assert!(blocked_body(&s, &rec).starts_with(&format!(
+        "{}\n\nImplemented.\n",
+        blocked(&format!(
+            "codex-write: {CODEX_DOWN}; no retry: [hostrun] fallback_reviewers is empty"
+        ))
     )));
 
-    // Default and fallback both down: the line names both, and the run is not stranded.
+    // Default and fallback both down: the line names both, and nothing is merged.
     let s = Scratch::new();
     vault_fixture(&s);
     remote_fixture(&s);
@@ -365,18 +386,20 @@ async fn an_empty_fallback_list_and_a_down_fallback_leave_the_run_unreviewed_nam
         RunStatus::Running
     );
     commit(&r, "GD5", "a.txt", "a\n", "A");
-    finish_round(&r, "GD5", 0, Some("Merged.\n"), "");
+    finish_round(&r, "GD5", 0, Some("Implemented.\n"), "");
     settle(&r).await;
     let rec = r.svc.get("GD5").unwrap();
-    assert_eq!(rec.status, RunStatus::Reported);
+    assert_eq!(rec.status, RunStatus::NeedsYou);
+    assert_eq!(rec.rounds.len(), 1);
     assert!(lock(&reviewer.calls).is_empty());
-    let body = report_body(&s, &rec, 0);
+    let body = blocked_body(&s, &rec);
     assert!(
-        body.starts_with(
-            "UNREVIEWED: default reviewer codex-write unavailable: reviewer \"codex-write\" is \
+        body.starts_with(&blocked(
+            "codex-write: default reviewer codex-write unavailable: reviewer \"codex-write\" is \
              unhealthy right now; fallback kimi unavailable: reviewer \"kimi\" is unhealthy \
-             right now\n\nMerged.\n"
-        ),
+             right now; no retry: fallback kimi unavailable: reviewer \"kimi\" is unhealthy \
+             right now"
+        )),
         "{body}"
     );
 }
@@ -481,11 +504,17 @@ async fn a_default_healthy_at_the_start_and_down_at_review_time_is_replaced_then
     finish_round(&r, "GD5", 0, Some("Implemented.\n"), "");
     settle(&r).await;
     let rec = r.svc.get("GD5").unwrap();
-    assert!(lock(&reviewer.calls).is_empty());
-    assert!(rec.substituted.is_empty());
+    assert!(rec.substituted.is_empty(), "not replaced before it ran");
     assert_eq!(rec.reviews[0].status, ReviewStatus::Failed);
     assert_eq!(rec.reviews[0].error.as_deref(), Some(CODEX_DOWN));
-    assert_eq!(rec.status, RunStatus::Running, "handed off unreviewed");
+    // Its failure is retried once by the fallback, which had nothing to say here: Jeremy is
+    // asked, and nothing is handed off unreviewed.
+    let calls = lock(&reviewer.calls).clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].reviewer, "kimi");
+    assert_eq!(rec.reviews[1].retry_of, Some(1));
+    assert_eq!(rec.status, RunStatus::NeedsYou);
+    assert_eq!(rec.rounds.len(), 1);
 }
 
 #[tokio::test]
@@ -502,20 +531,21 @@ async fn a_fallback_that_fails_names_the_default_it_stood_in_for() {
     finish_round(&r, "GD5", 0, Some("Implemented.\n"), "");
     settle(&r).await;
     assert!(lock(&reviewer.calls).is_empty());
-    finish_round(&r, "GD5", 0, Some("Finished.\n"), "");
-    settle(&r).await;
     let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.status, RunStatus::NeedsYou);
     assert!(
-        report_body(&s, &rec, 1).starts_with(
-            "UNREVIEWED: default reviewer codex-write unavailable: reviewer \"codex-write\" is \
+        blocked_body(&s, &rec).starts_with(&blocked(
+            "codex-write: default reviewer codex-write unavailable: reviewer \"codex-write\" is \
              unhealthy right now; fallback kimi unavailable: reviewer \"kimi\" is unhealthy \
-             right now\n\nFinished.\n"
-        ),
+             right now; no retry: fallback kimi unavailable: reviewer \"kimi\" is unhealthy \
+             right now"
+        )),
         "{}",
-        report_body(&s, &rec, 1)
+        blocked_body(&s, &rec)
     );
 
-    // The fallback was picked and then its own review failed: both are named.
+    // The fallback was picked and then its own review failed: both are named, and a review
+    // a fallback made is not retried again.
     let s = Scratch::new();
     vault_fixture(&s);
     remote_fixture(&s);
@@ -528,17 +558,17 @@ async fn a_fallback_that_fails_names_the_default_it_stood_in_for() {
     commit(&r, "GD5", "a.txt", "a\n", "A");
     finish_round(&r, "GD5", 0, Some("Implemented.\n"), "");
     settle(&r).await;
-    finish_round(&r, "GD5", 0, Some("Finished.\n"), "");
-    settle(&r).await;
     let rec = r.svc.get("GD5").unwrap();
-    assert_eq!(rec.rounds.len(), 2, "never a second review");
+    assert_eq!(rec.rounds.len(), 1, "nothing handed off");
+    assert_eq!(rec.reviews.len(), 1, "never a second review");
+    assert_eq!(rec.status, RunStatus::NeedsYou);
     assert!(
-        report_body(&s, &rec, 1).starts_with(&format!(
-            "UNREVIEWED: codex-write: default reviewer unavailable: {CODEX_DOWN}; kimi: the \
-             reviewer failed (502)\n\nFinished.\n"
-        )),
+        blocked_body(&s, &rec).starts_with(&blocked(&format!(
+            "codex-write: default reviewer unavailable: {CODEX_DOWN}; kimi: the reviewer \
+             failed (502)"
+        ))),
         "{}",
-        report_body(&s, &rec, 1)
+        blocked_body(&s, &rec)
     );
 }
 
@@ -676,9 +706,10 @@ async fn devjob_review_with_no_reviewer_takes_the_defaults_and_their_fallback() 
         vec![Ok(TWO_FINDINGS.into()), Ok(TWO_FINDINGS.into())],
         &["codex-write"],
     );
-    // A run that shipped unreviewed (no fallback then), reviewed after the fact (one now).
+    // A run that shipped unreviewed (one from before DJ48, when a run could start with no
+    // reviewer), reviewed after the fact.
     let mut st = settings(&s);
-    st.default_reviewers = vec!["codex-write".into()];
+    st.default_reviewers = vec![];
     st.fallback_reviewers = vec![];
     let r = rig_with(&s, st);
     r.svc.attach_reviewer(reviewer.clone());
@@ -687,6 +718,11 @@ async fn devjob_review_with_no_reviewer_takes_the_defaults_and_their_fallback() 
     finish_round(&r, "s-old", 0, Some("Merged.\n"), "");
     settle(&r).await;
     assert!(r.svc.get("s-old").unwrap().reviews.is_empty());
+    let mut st = settings(&s);
+    st.default_reviewers = vec!["codex-write".into()];
+    st.fallback_reviewers = vec![];
+    let r = rig_with(&s, st);
+    r.svc.attach_reviewer(reviewer.clone());
     // With no fallback, nothing named and the default down is refused, by name.
     assert_eq!(
         r.svc.request_review("s-old", "", None, true).unwrap_err(),

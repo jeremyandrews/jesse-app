@@ -924,6 +924,10 @@ pub struct DevJobToml {
     /// usage limit, or paced): the first healthy of these ([`crate::hostrun::author`]). `codex`
     /// and `kimi`, in order. Default `["codex", "kimi"]`; `[]` turns overflow off.
     pub overflow_agents: Option<Vec<String>>,
+    /// The self merging repositories whose runs get the standing review and merge paragraph
+    /// ([`crate::hostrun::review::WORKFLOW_PARAGRAPH`]), Studio and cloud alike. Default
+    /// [`crate::hostrun::review::DEFAULT_WORKFLOW_REPOS`]; `[]` turns it off.
+    pub workflow_repos: Option<Vec<String>>,
     /// `[devjob.cloud]`: the second cluster, kc1 ([`cloud`]).
     pub cloud: Option<cloud::CloudToml>,
 }
@@ -949,12 +953,24 @@ pub struct DevJobSettings {
     /// [`DevJobSettings::overflow`]. Like pacing, it applies whether or not this table is
     /// enabled.
     pub overflow_agents: Vec<String>,
+    /// `workflow_repos`, as written; checked by [`DevJobSettings::problems`]. Applies whether
+    /// or not this table is enabled.
+    pub workflow_repos: Vec<String>,
 }
 
 impl Default for DevJobSettings {
     fn default() -> Self {
         DevJobSettings::from_toml(None, "")
     }
+}
+
+/// Whether `owner` and `name` can name a GitHub repository: letters, digits and `-` in the
+/// owner, and `.` and `_` too in the name.
+fn valid_repo_part(owner: &str, name: &str) -> bool {
+    owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// Where the running [`DevJobs`] lives once `main` has built it.
@@ -1006,6 +1022,12 @@ impl DevJobSettings {
                     .map(|s| s.to_string())
                     .collect()
             }),
+            workflow_repos: t.workflow_repos.unwrap_or_else(|| {
+                crate::hostrun::review::DEFAULT_WORKFLOW_REPOS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            }),
         }
     }
 
@@ -1025,6 +1047,14 @@ impl DevJobSettings {
         let mut out = self.pace.problems();
         if let Err(e) = crate::hostrun::author::parse_overflow(&self.overflow_agents) {
             out.push(e);
+        }
+        for r in &self.workflow_repos {
+            let ok = r.split_once('/').is_some_and(|(o, n)| {
+                !o.is_empty() && !n.is_empty() && !n.contains('/') && valid_repo_part(o, n)
+            });
+            if !ok {
+                out.push(format!("[devjob] workflow_repos {r:?} is not owner/name"));
+            }
         }
         if !self.enabled {
             // Only the cloud table and pacing can be wrong now: the cloud needs this one on.
@@ -1227,6 +1257,13 @@ pub struct ReportPullRequest {
     pub url: String,
     /// Its squash commit on the default branch, when it merged and the report names it.
     pub squash: Option<String>,
+}
+
+/// Whether a finished Job pushed work to review: it opened or continued a pull request, named
+/// in its report's `pull_requests` list or its one `pull_request` ([`DevJobReport::pull_requests`]).
+/// GitHub opens no pull request for a branch with nothing beyond its base, so one is work.
+pub fn job_left_work(report: Option<&DevJobReport>) -> bool {
+    report.is_some_and(|r| !r.pull_requests().is_empty())
 }
 
 /// The pull requests a run opened, for a push body: ` · pull requests #4, #5, #6` in order, or
@@ -1782,7 +1819,7 @@ pub fn build_cloud_job(
     // says no, while the merge annotation keeps the run's decision for its continuation and
     // its answer.
     let auto_merge = match extras.review {
-        Some(cloud::ReviewMode::Hold) => "",
+        Some(cloud::ReviewMode::Hold | cloud::ReviewMode::ContinueHold) => "",
         _ => extras.merge.auto_merge_env(),
     };
     let (run_id_env, continuation_env) = match &extras.chain {
@@ -3890,8 +3927,10 @@ impl DevJobs {
         let (rel, report, attribution, continued_as, leaks) = rel;
         // A reviewed cloud run's implementing Job that opened its pull request: nothing is sent,
         // as for a Studio run's implementing round; the push is the answer's.
-        let held = cloud::review_mode(job) == Some(cloud::ReviewMode::Hold)
-            && continued_as.is_none()
+        let held = matches!(
+            cloud::review_mode(job),
+            Some(cloud::ReviewMode::Hold | cloud::ReviewMode::ContinueHold)
+        ) && continued_as.is_none()
             && report
                 .as_ref()
                 .is_some_and(|r| RunOutcome::of(r) == RunOutcome::PullRequestOpened);
@@ -3958,6 +3997,7 @@ impl DevJobs {
                 continued_as: continued_job,
                 error: report.as_ref().and_then(|r| r.failure.clone()),
                 leaks,
+                no_work: !job_left_work(report.as_ref()),
             };
             let s = studio.clone();
             let continuing = end.continued_as.is_some();
@@ -5183,6 +5223,9 @@ impl crate::gateway::InProcessServer for DevJobs {
                         Ok(out) => {
                             let mut v = studio_brief(&out.record);
                             // A message to a running run: what it is, and when it is delivered.
+                            if out.held_for_review {
+                                v["delivery"] = json!(out.delivery());
+                            }
                             if let (Some(m), Some(d)) = (&out.message, out.delivery()) {
                                 v["message"] = json!({
                                     "id": m.id,

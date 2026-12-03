@@ -273,7 +273,8 @@ pub const UP_RETRY: Duration = Duration::from_secs(5 * 60);
 pub const LABEL_RUN_ID: &str = "jesse.dev/run-id";
 /// On a cloud Job: what was decided about merging (`true`, `false`, or `denied: <pattern>`).
 pub const ANN_MERGE: &str = "jesse.dev/merge";
-/// On a reviewed run's cloud Job: `hold` or `answer`, its `REVIEW` ([`ReviewMode`]).
+/// On a reviewed run's cloud Job: `hold`, `continue-hold` or `answer`, its `REVIEW`
+/// ([`ReviewMode`]).
 pub const ANN_REVIEW: &str = "jesse.dev/review";
 /// On a cloud Job a person cancelled.
 pub const ANN_CANCELLED: &str = "jesse.dev/cancelled";
@@ -782,6 +783,7 @@ impl CloudSettings {
             cloud: CloudSettings::default(),
             pace: home.pace,
             overflow_agents: home.overflow_agents.clone(),
+            workflow_repos: home.workflow_repos.clone(),
         }
     }
 
@@ -1197,9 +1199,23 @@ pub fn continuation_prompt(base_prompt: &str, p: &ContinuationPromptInput) -> St
 // ---- WHAT THE AGENT IS TOLD ---------------------------------------------------------------
 
 /// The section appended to a cloud run's prompt: where it runs, what it may not do, and that the
-/// Job, not it, pushes, opens the pull request and merges. Exactly this text, so the tests pin it.
-pub fn cloud_paragraph(run_id: &str, repo: &str, branch: &str, merge: &MergeDecision) -> String {
+/// Job, not it, pushes, opens the pull request and merges. A `held` Job (a reviewed run's round
+/// before its review is answered, [`ReviewMode::Hold`] or [`ReviewMode::ContinueHold`]) of a run
+/// that merges at green says a further round merges; one of a run that never merges says so as
+/// any such Job does. Exactly this text, so the tests pin it.
+pub fn cloud_paragraph(
+    run_id: &str,
+    repo: &str,
+    branch: &str,
+    merge: &MergeDecision,
+    held: bool,
+) -> String {
     let merge_sentence = match merge {
+        // A held Job of a run that will merge: a further round of the run merges, not this Job.
+        MergeDecision::AtGreen if held => "and leaves it open as a draft for a further round of \
+                                           this run, which merges it once every CI run on its \
+                                           head is green"
+            .to_string(),
         MergeDecision::AtGreen => {
             "and merges it once every CI run on its exact head commit has passed: never while one \
              is pending or has failed, and never by pushing to main"
@@ -1238,18 +1254,19 @@ pub fn cloud_paragraph(run_id: &str, repo: &str, branch: &str, merge: &MergeDeci
 }
 
 /// The prompt a cloud Job receives: the draft's section (or the free prompt) and then
-/// [`cloud_paragraph`].
+/// [`cloud_paragraph`], `held` as it says.
 pub fn cloud_prompt(
     prompt: &str,
     run_id: &str,
     repo: &str,
     branch: &str,
     merge: &MergeDecision,
+    held: bool,
 ) -> String {
     format!(
         "{}\n\n{}",
         prompt.trim_end(),
-        cloud_paragraph(run_id, repo, branch, merge)
+        cloud_paragraph(run_id, repo, branch, merge, held)
     )
 }
 
@@ -2142,6 +2159,11 @@ pub enum ReviewMode {
     /// A further round (a review's findings, a reply): continue the run's own branch and open
     /// pull request, then wait, mark ready and merge as any Job does.
     Answer,
+    /// A further round of a reviewed run whose review has not been answered (a reply before
+    /// the review): continue the run's branch and pull request as [`ReviewMode::Answer`] does,
+    /// but never merge; with no branch on origin yet it starts fresh as [`ReviewMode::Hold`]
+    /// does.
+    ContinueHold,
 }
 
 impl ReviewMode {
@@ -2149,6 +2171,7 @@ impl ReviewMode {
         match self {
             ReviewMode::Hold => "hold",
             ReviewMode::Answer => "answer",
+            ReviewMode::ContinueHold => "continue-hold",
         }
     }
 
@@ -2156,6 +2179,7 @@ impl ReviewMode {
         match s {
             "hold" => Some(ReviewMode::Hold),
             "answer" => Some(ReviewMode::Answer),
+            "continue-hold" => Some(ReviewMode::ContinueHold),
             _ => None,
         }
     }
@@ -2231,8 +2255,11 @@ pub fn next_link(rec: &crate::hostrun::RunRecord, last: Option<&ChainInfo>) -> C
 /// wrapped for the cloud, its branch, its merge decision `merge` and its strand step. A reviewed
 /// run's first Job holds its merge ([`ReviewMode::Hold`]); a further round of a run (a review's
 /// hand off, a reply) is the chain's next link on the same branch and pull request
-/// ([`ReviewMode::Answer`], [`next_link`]), its round's text after the run's prompt
-/// ([`round_prompt`]). Refused for a `local/` repository.
+/// ([`next_link`]), its round's text after the run's prompt ([`round_prompt`]): held
+/// ([`ReviewMode::ContinueHold`]) while the run's review has not been handed off, else
+/// [`ReviewMode::Answer`]. A run of a repository in `workflow_repos` that merges at green gets
+/// [`crate::hostrun::review::WORKFLOW_PARAGRAPH`] and the cloud's host line last. Refused for a
+/// `local/` repository.
 pub fn record_job(
     rec: &crate::hostrun::RunRecord,
     section: &str,
@@ -2240,6 +2267,7 @@ pub fn record_job(
     default_agent: super::Agent,
     max_timeout_minutes: u64,
     last: Option<&ChainInfo>,
+    workflow_repos: &[String],
 ) -> Result<CloudRun, String> {
     if super::is_local_repo(&rec.repo) {
         return Err(super::LOCAL_ONLY_STUDIO.into());
@@ -2284,28 +2312,40 @@ pub fn record_job(
     spec.author_model = author_model;
     // A further round of the run (its current round is not its first, nor a capped Job's
     // continuation, which `DevJobs::finalize` makes itself) continues its branch and pull
-    // request as the chain's next link; the first Job of a reviewed run holds its merge.
+    // request as the chain's next link. Every Job of a reviewed run before its review is
+    // answered holds its merge: the first `hold`, a further one `continue-hold`. The round
+    // that carries the review's findings, and every round after it, answers.
     let round = rec.round();
     let further = rec.rounds.len() > 1
         && round.is_some_and(|r| r.auto.as_deref() != Some(crate::hostrun::AUTO_CONTINUATION));
-    let review = if further {
-        Some(ReviewMode::Answer)
-    } else if !rec.reviewer_ids().is_empty() {
-        Some(ReviewMode::Hold)
-    } else {
-        None
+    let held = rec.held_for_review()
+        && round.is_none_or(|r| r.auto.as_deref() != Some(crate::hostrun::review::AUTO_REVIEW));
+    let review = match (further, held) {
+        (true, true) => Some(ReviewMode::ContinueHold),
+        (true, false) => Some(ReviewMode::Answer),
+        (false, _) if !rec.reviewer_ids().is_empty() => Some(ReviewMode::Hold),
+        (false, _) => None,
     };
     let prompt = match round.and_then(|r| r.text.as_deref()).filter(|_| further) {
         Some(text) => round_prompt(section, text),
         None => section.to_string(),
     };
-    // The held Job itself never merges, whatever the run's decision; its Job keeps that
-    // decision (`AUTO_MERGE`, the merge annotation) for its continuation and its answer.
-    let told = match review {
-        Some(ReviewMode::Hold) => MergeDecision::No,
-        _ => merge.clone(),
-    };
-    spec.prompt = cloud_prompt(&prompt, &rec.run_id, &rec.repo, &branch, &told);
+    // A held Job itself never merges, whatever the run's decision (`AUTO_MERGE` is cleared);
+    // its Job keeps that decision (the merge annotation) for its continuation and its answer,
+    // and its prompt says which round merges.
+    let holds = matches!(review, Some(ReviewMode::Hold | ReviewMode::ContinueHold));
+    spec.prompt = cloud_prompt(&prompt, &rec.run_id, &rec.repo, &branch, &merge, holds);
+    // The standing review and merge paragraph, for a listed repository that merges itself:
+    // every Job of the run carries it once.
+    if merge == MergeDecision::AtGreen
+        && crate::hostrun::review::in_workflow(&rec.repo, workflow_repos)
+    {
+        if let Some(w) =
+            crate::hostrun::review::workflow_text(section, crate::hostrun::review::WHO_MERGES_CLOUD)
+        {
+            spec.prompt = format!("{}\n\n{w}\n", spec.prompt.trim_end());
+        }
+    }
     let chain = further.then(|| next_link(rec, last));
     // The cluster's cap, applied by `validate`, does not apply in the cloud: its own does.
     spec.timeout_minutes = cloud_capped_timeout_minutes(part.timeout_minutes, max_timeout_minutes);
@@ -2656,6 +2696,11 @@ impl DevJobs {
         last: Option<&ChainInfo>,
     ) -> Result<CloudRun, String> {
         let merge = merge_decision(&rec.repo, asked_merge(notes, rec), &rt.settings.merge_deny);
+        let workflow = self
+            .studio
+            .get()
+            .map(|s| s.workflow_repos())
+            .unwrap_or_default();
         record_job(
             rec,
             section,
@@ -2663,6 +2708,7 @@ impl DevJobs {
             self.default_agent,
             rt.settings.effective_max_timeout_minutes(),
             last,
+            &workflow,
         )
     }
 
@@ -2902,6 +2948,7 @@ impl DevJobs {
                                     continued_as: None,
                                     error: None,
                                     leaks: Vec::new(),
+                                    no_work: false,
                                 };
                                 let _ =
                                     tokio::task::spawn_blocking(move || s.cloud_ended(&end)).await;

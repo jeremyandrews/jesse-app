@@ -353,9 +353,15 @@ Answer the question I asked, not the one you wish I had asked.
 # image (optional): a `<repository>@sha256:<digest>` reference; default the pinned agent image.
 # max_concurrent (optional): running Jobs at once; default 2. More are queued suspended.
 # default_agent (optional): claude | codex | gemini; default claude.
+# workflow_repos (optional): owner/name repositories whose Studio and cloud prompts end with the
+#   standing "Review and merge (standing)." paragraph and one line on who merges (on the cloud,
+#   only for a run that merges at green). Default the eleven in
+#   bridge/src/hostrun/review.rs (DEFAULT_WORKFLOW_REPOS); [] turns it off. local/ repositories
+#   never get it.
 #
 # [devjob]
 # enabled = true
+# workflow_repos = ["jeremyandrews/trovato", "jeremyandrews/jesse-app"]
 
 # -----------------------------------------------------------------------------
 # [hostrun]: coding agents on the Mac Studio (optional, OFF by default)
@@ -377,8 +383,10 @@ Answer the question I asked, not the one you wish I had asked.
 # max_concurrent, max_per_repo, stall_minutes, permission_mode, keep_days, min_free_gb,
 #   max_total_gb, label_prefix, auto_resume_interrupted, claude (optional).
 # default_reviewers (optional): who reviews a run that names no reviewer and does not say "none".
-#   Default ["codex-write"]; [] turns the default review off. At most 3 registry ids.
-# review_timeout_minutes (optional): default 30, per reviewer answer.
+#   Default ["codex-write"]; [] turns the default off, and then a start on any repository that
+#   is not local/ must name a reviewer: every change is reviewed. At most 3 registry ids.
+# review_timeout_minutes (optional): default 30, per reviewer answer. A review as a whole is
+#   also ended 30 minutes after it was asked for, and retried once by a fallback.
 # orphan_sweep_roots (optional): default ["/private/tmp", the bridge user's $TMPDIR]. The hourly
 #   cleanup removes an orphaned cargo build folder directly in one of them (the bridge user's,
 #   idle for orphan_sweep_min_age_hours, holding no git checkout, open in no running run).

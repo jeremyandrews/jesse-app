@@ -281,10 +281,10 @@ printf 'Pushed the change.\n' > "$JESSE_RUN_REPORT"
             .unwrap();
         svc.pass(hostrun::now_ms()).await;
         let run = svc.get(&started.run_id).unwrap();
-        let mut inbox = String::new();
-        for e in std::fs::read_dir(notes.join("Inbox")).unwrap().flatten() {
-            inbox.push_str(&std::fs::read_to_string(e.path()).unwrap());
-        }
+        // The round's own report. (The run's default reviewer has no reviewer attached here, so
+        // its review, which runs while the run waits on Jeremy, asks him in a report of its own.)
+        let rel = run.rounds[0].report_path.clone().unwrap();
+        let inbox = std::fs::read_to_string(notes.join(rel)).unwrap();
         (run, inbox)
     });
 

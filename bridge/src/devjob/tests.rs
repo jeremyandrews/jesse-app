@@ -1431,3 +1431,51 @@ fn credentials_are_masked_and_ordinary_text_is_not() {
         "used ghp_[masked], then"
     );
 }
+
+#[test]
+fn workflow_repos_defaults_to_the_eleven_and_an_empty_list_turns_it_off() {
+    let want: Vec<String> = crate::hostrun::review::DEFAULT_WORKFLOW_REPOS
+        .iter()
+        .map(|r| r.to_string())
+        .collect();
+    assert_eq!(want.len(), 11);
+    assert_eq!(DevJobSettings::default().workflow_repos, want);
+    let t: DevJobToml = toml::from_str("workflow_repos = []\n").unwrap();
+    assert!(DevJobSettings::from_toml(Some(t), "/home/u")
+        .workflow_repos
+        .is_empty());
+    let t: DevJobToml = toml::from_str("workflow_repos = [\"jeremyandrews/trovato\"]\n").unwrap();
+    let s = DevJobSettings::from_toml(Some(t), "/home/u");
+    assert_eq!(s.workflow_repos, ["jeremyandrews/trovato"]);
+    assert!(s.problems(false).is_empty(), "{:?}", s.problems(false));
+    let t: DevJobToml = toml::from_str("workflow_repos = [\"trovato\"]\n").unwrap();
+    assert_eq!(
+        DevJobSettings::from_toml(Some(t), "/home/u").problems(false),
+        ["[devjob] workflow_repos \"trovato\" is not owner/name"]
+    );
+}
+
+/// A finished Job left work to review when its report names a pull request, in the one
+/// `pull_request` field or only in the `pull_requests` list (a run that shipped parts); a
+/// Job with no pull request, or no report, left none.
+#[test]
+fn a_job_with_a_pull_request_in_either_field_left_work_to_review() {
+    let pr = "https://github.com/o/n/pull/7";
+    let one = DevJobReport {
+        pull_request: Some(pr.into()),
+        ..DevJobReport::default()
+    };
+    assert!(job_left_work(Some(&one)));
+    let listed = DevJobReport {
+        pull_requests: Some(format!("https://github.com/o/n/pull/6 abc123,{pr}")),
+        ..DevJobReport::default()
+    };
+    assert!(job_left_work(Some(&listed)));
+    let none = DevJobReport {
+        pull_request: Some("none".into()),
+        ..DevJobReport::default()
+    };
+    assert!(!job_left_work(Some(&none)));
+    assert!(!job_left_work(Some(&DevJobReport::default())));
+    assert!(!job_left_work(None));
+}

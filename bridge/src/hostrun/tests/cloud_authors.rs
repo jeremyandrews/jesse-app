@@ -154,6 +154,7 @@ fn job_env(r: &Rig, rec: &RunRecord) -> (DevJobSpec, BTreeMap<String, String>, V
         crate::devjob::Agent::Claude,
         120,
         None,
+        &[],
     )
     .unwrap();
     let extras = crate::devjob::CloudJobExtras {
@@ -475,6 +476,7 @@ async fn an_overflow_job_is_never_the_probe_and_never_lifts_the_hold() {
         continued_as: None,
         error: None,
         leaks: Vec::new(),
+        no_work: false,
     });
     assert_eq!(r.svc.get(&b).unwrap().status, RunStatus::Reported);
     assert!(r.svc.cloud_hold_pass());
@@ -497,6 +499,7 @@ async fn a_started_cloud_run_keeps_its_agent_across_continuations() {
         continued_as: Some("job-b-c2".into()),
         error: None,
         leaks: Vec::new(),
+        no_work: false,
     });
     let rec = r.svc.get(&b).unwrap();
     assert_eq!(rec.status, RunStatus::Running);
@@ -601,6 +604,7 @@ async fn the_cloud_author_is_never_its_reviewer() {
         continued_as: None,
         error: None,
         leaks: Vec::new(),
+        no_work: false,
     });
     let e = r.svc.request_review(&k, "kimi", None, false).unwrap_err();
     assert!(

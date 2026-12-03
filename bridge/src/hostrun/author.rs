@@ -534,9 +534,18 @@ pub fn clear_codex_login(run_dir: &Path) {
 }
 
 /// Round 2 on a Codex run with no thread to resume: the first prompt, what the last round
-/// reported, then the reply.
+/// reported, then the reply. The first prompt's hold sentence
+/// ([`super::review::REVIEWED_RUN_SENTENCE`] or its local form) is left out: it held round 1
+/// only, and a round that is still held carries its own ([`super::HostRuns::queue_round_with`]),
+/// so the new session is told once while the run is held and never once it may finish.
 pub fn fresh_round_text(prompt: &str, last_report: Option<&str>, reply: &str) -> String {
     let mut s = prompt.trim_end().to_string();
+    for hold in [
+        super::review::REVIEWED_RUN_SENTENCE,
+        super::review::REVIEWED_RUN_SENTENCE_LOCAL,
+    ] {
+        s = s.replace(&format!("\n\n{hold}"), "");
+    }
     if let Some(r) = last_report.filter(|r| !r.trim().is_empty()) {
         s.push_str("\n\n## What the previous round reported\n\n");
         s.push_str(r.trim_end());

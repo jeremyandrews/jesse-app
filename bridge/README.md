@@ -1481,7 +1481,9 @@ to, and the session that did the work judges what that model said.
   reviewed. Leave reviewer unset for the default, or name one.`) and a start whose resolution
   leaves no reviewer at all (`no reviewer for <repo>: every change to a repository with pull
   requests is reviewed, and [hostrun] default_reviewers is empty. Name a reviewer, or set
-  default_reviewers.`). A `local/` repository may still run with `none`.
+  default_reviewers.`). A `local/` repository may still run with `none`. A run whose author is
+  its only reviewer's own model, with no stand in, keeps that reviewer: its review fails (an
+  author never reviews its own run), is retried by a fallback, and asks Jeremy if none can.
 - **A fallback for a down default (0.231.0).** `[hostrun] fallback_reviewers` is a list of
   registry ids, defaulting in code to `["kimi"]` (`fallback_reviewers = []` means no fallback,
   the behaviour before 0.231.0). A reviewer that came from `default_reviewers` and is unknown or
@@ -1520,7 +1522,7 @@ to, and the session that did the work judges what that model said.
   the Inbox and pushes nothing; the run goes to `reviewing`. A `needs_you` round is reported and
   pushed at once, and its review runs in the background. **No merge before the review is
   answered:** a reply that comes before the hand off is held in `pending_reply` (the reply's
-  `delivery` says so) and goes in one round with the findings, the reply first; a reply after
+  `delivery`, from the tool and from `POST /jesse/runs/:id/reply`, says so) and goes in one round with the findings, the reply first; a reply after
   the findings landed goes at once with them. On the cloud a held further round runs as
   `REVIEW=continue-hold`, which clears `AUTO_MERGE`, so no Job merges before the answer. The review runs, its note is written,
   and the run's next round (same session, as a reply would) is the fixed hand off: verify each
@@ -1551,7 +1553,8 @@ to, and the session that did the work judges what that model said.
   bridge writes `PARTLY REVIEWED:` from its own record, and a `REVIEW LEAK:` line goes right
   after it, never above it. `UNREVIEWED:` is still written for a run recorded before 0.240.0.
 - **The hang catcher (0.240.0).** Each review call is bounded by `review_timeout_minutes` (below),
-  and each review as a whole by 30 minutes: a review with no answer by then is ended, its
+  and each review as a whole by 30 minutes from when it was asked for (its `requested_at`, so a
+  restart does not reset it; reading the range counts): a review with no answer by then is ended, its
   `review-<n>` worktree removed, the log says `jesse-bridge: hostrun <run_id> REVIEW <n> TIMED OUT
   after 30 minutes`, and it fails with `no review after 30 minutes (hang catcher)`, then is
   retried as above.

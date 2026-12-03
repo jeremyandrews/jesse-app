@@ -490,6 +490,47 @@ async fn default_reviewers_stand_aside_for_the_author() {
     assert!(k.substituted.is_empty());
 }
 
+/// An author whose run's only reviewer is its own model, with nobody to stand in: the reviewer
+/// stays on the run, so the run is still reviewed. Its review fails without running (an author
+/// never reviews its own run), the fallback is tried, and with none the run asks Jeremy: the
+/// work is never handed on unreviewed.
+#[tokio::test]
+async fn an_author_with_nobody_to_stand_in_keeps_the_run_reviewed_and_asks_jeremy() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let mut st = settings(&s);
+    st.default_reviewers = vec!["codex-write".into()];
+    let r = rig_with(&s, st);
+    let reviewer = Arc::new(AuthorReviewer::default());
+    reviewer.down("kimi");
+    r.svc.attach_reviewer(reviewer.clone());
+    r.svc.attach_authors(Arc::new(FakeAuthors));
+    pace(&r);
+    r.svc.start(free("a")).await.unwrap();
+    let a = r.svc.get("s-a").unwrap();
+    assert_eq!(a.author, Some(Author::Codex));
+    assert_eq!(a.reviewer_ids(), vec!["codex-write".to_string()]);
+    assert!(a.held_for_review());
+
+    super::review::commit(&r, "s-a", "a.txt", "a\n", "A");
+    finish_round(&r, "s-a", 0, Some("Done.\n"), "");
+    super::review::settle(&r).await;
+    super::review::settle(&r).await;
+    let a = r.svc.get("s-a").unwrap();
+    assert!(lock(&reviewer.calls).is_empty(), "the author never reviews");
+    assert_eq!(a.status, RunStatus::NeedsYou);
+    assert_eq!(a.rounds.len(), 1, "nothing handed on");
+    assert!(a.reviews[0]
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("the run's own author")));
+    assert!(a.reviews[0]
+        .no_retry
+        .as_deref()
+        .is_some_and(|w| w.contains("fallback kimi unavailable")));
+}
+
 #[test]
 fn devjob_agent_parses_from_the_draft_and_refuses_what_it_does_not_know() {
     let d = |fm: &str| draft_agent("Projects/drafts/x.md", &format!("---\n{fm}\n---\n\n# X\n"));
@@ -655,6 +696,46 @@ fn the_codex_and_kimi_rounds_are_built_as_the_reviewer_runs_them() {
         t,
         "Do X.\n\n## What the previous round reported\n\nDid half of X.\n\n## The next message\n\nFinish X."
     );
+}
+
+/// A Codex round with no thread to resume starts a fresh session from the first prompt. That
+/// prompt held round 1, so its hold is left out: a held round carries its own, once, and the
+/// round that answers the review carries none.
+#[test]
+fn a_fresh_codex_session_is_held_once_while_held_and_never_after() {
+    let prompt = |hold: &str| format!("Do X.\n\n### Run ID and report\n\nRules.\n\n{hold}\n");
+    let held_reply = format!(
+        "Yes, go on.\n\n{}",
+        crate::hostrun::review::REVIEWED_RUN_SENTENCE
+    );
+    let held = fresh_round_text(
+        &prompt(crate::hostrun::review::REVIEWED_RUN_SENTENCE),
+        Some("Asked."),
+        &held_reply,
+    );
+    assert_eq!(
+        held.matches(crate::hostrun::review::REVIEWED_RUN_SENTENCE)
+            .count(),
+        1,
+        "{held}"
+    );
+    assert!(held.ends_with(&held_reply));
+    let answer = fresh_round_text(
+        &prompt(crate::hostrun::review::REVIEWED_RUN_SENTENCE),
+        Some("Done."),
+        "Verify each finding, then finish.",
+    );
+    assert!(
+        !answer.contains(crate::hostrun::review::REVIEWED_RUN_SENTENCE),
+        "{answer}"
+    );
+    assert!(answer.starts_with("Do X.\n\n### Run ID and report\n\nRules.\n\n## What"));
+    let local = fresh_round_text(
+        &prompt(crate::hostrun::review::REVIEWED_RUN_SENTENCE_LOCAL),
+        None,
+        "Finish.",
+    );
+    assert!(!local.contains(crate::hostrun::review::REVIEWED_RUN_SENTENCE_LOCAL));
 }
 
 #[test]

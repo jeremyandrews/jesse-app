@@ -334,9 +334,10 @@ pub struct HostRunSettings {
     pub default_reviewers: Vec<String>,
     /// Who stands in for a down default ([`HostRunToml::fallback_reviewers`]).
     pub fallback_reviewers: Vec<String>,
-    /// A start on a repository with pull requests may go without a reviewer. Never read from
-    /// the config file and false on every bridge: only the test fixtures of behavior that is
-    /// not about review set it, so their runs need no reviewer ([`HostRuns::start`]).
+    /// A start on a repository with pull requests may go without a reviewer. Exists only in
+    /// unit test builds: the fixtures of behavior that is not about review set it, so their
+    /// runs need no reviewer ([`HostRuns::start`]). A bridge never has it.
+    #[cfg(test)]
     pub unreviewed_starts: bool,
     pub service: HostRunSlot,
     /// `<state_dir>/attribution`: the bridge's git hooks and Claude Code settings, which every
@@ -373,6 +374,15 @@ fn default_runner() -> PathBuf {
 }
 
 impl HostRunSettings {
+    /// Whether a start on a repository with pull requests may go without a reviewer: never on
+    /// a bridge, only for unit test fixtures ([`HostRunSettings::unreviewed_starts`]).
+    fn may_start_unreviewed(&self) -> bool {
+        #[cfg(test)]
+        return self.unreviewed_starts;
+        #[cfg(not(test))]
+        false
+    }
+
     /// `claude_bin` is what the bridge runs for its own turns (`JESSE_CLAUDE_BIN`, else
     /// `claude`), the default for `[hostrun] claude`.
     ///
@@ -483,6 +493,7 @@ impl HostRunSettings {
                     .map(|s| s.to_string())
                     .collect()
             }),
+            #[cfg(test)]
             unreviewed_starts: false,
             service: HostRunSlot::default(),
             attribution_dir: None,
@@ -1706,6 +1717,21 @@ impl RunRecord {
     /// and its start review has not been handed off.
     pub fn held_for_review(&self) -> bool {
         !self.reviewer_ids().is_empty() && !self.start_review_handed_off()
+    }
+
+    /// Whether a start review of `cycle` failed and its retry policy has not run yet: no retry
+    /// recorded and no reason none could be. The bridge stopped between the two, and the next
+    /// pass runs it ([`HostRuns::drive_review`]).
+    pub fn start_retry_pending(&self, cycle: u32) -> bool {
+        self.reviews.iter().any(|v| {
+            v.cycle_of() == cycle
+                && v.origin == review::ORIGIN_START
+                && v.status == ReviewStatus::Failed
+                && v.fallback_for.is_none()
+                && v.retry_of.is_none()
+                && v.retried_by.is_none()
+                && v.no_retry.is_none()
+        })
     }
 
     /// The newest start review cycle, while it has not been handed off.
@@ -3106,8 +3132,10 @@ pub enum Effect {
 
 /// Whether the run's round left work to review: its worktree's head has commits beyond the merge
 /// base with its default branch (or its base, [`review::review_range`]). Read from the worktree
-/// as it stands, without a fetch; a run with no worktree left none.
-fn left_work(dir: &Path, rec: &RunRecord) -> bool {
+/// as it stands, without a fetch; a run with no worktree left none. Only an answer of no commits
+/// ([`review::NO_COMMITS`]) is no work: a read that fails counts as work, so the review starts
+/// and, when it cannot read the range either, asks Jeremy instead of the run going on unreviewed.
+pub(crate) fn left_work(dir: &Path, rec: &RunRecord) -> bool {
     let worktree = dir.join(WORKTREE_DIR);
     if !worktree.exists() {
         return false;
@@ -3117,7 +3145,17 @@ fn left_work(dir: &Path, rec: &RunRecord) -> bool {
     } else {
         format!("origin/{}", rec.default_branch.as_deref().unwrap_or("main"))
     };
-    review::review_range(&worktree, &main_ref, rec.base_sha.as_deref()).is_ok()
+    match review::review_range(&worktree, &main_ref, rec.base_sha.as_deref()) {
+        Ok(_) => true,
+        Err(e) if e == review::NO_COMMITS => false,
+        Err(e) => {
+            eprintln!(
+                "jesse-bridge: hostrun {}: its range could not be read ({e}); taken as work",
+                rec.run_id
+            );
+            true
+        }
+    }
 }
 
 // ---- THE INBOX REPORT --------------------------------------------------------------------
@@ -4658,7 +4696,7 @@ impl HostRuns {
         let picked = self.resolve_reviewers(req.reviewer.as_ref(), draft_reviewer.as_ref())?;
         // EVERY CHANGE IS REVIEWED: a run on a repository with pull requests has a reviewer. A
         // `local/` repository has no pull request and keeps `none`.
-        if !is_local_repo(&repo) && !self.settings.unreviewed_starts {
+        if !is_local_repo(&repo) && !self.settings.may_start_unreviewed() {
             if picked.source == review::SOURCE_NONE {
                 return Err(Refusal::Invalid(format!(
                     "reviewer \"none\" is refused for {repo}: every change to a repository \
@@ -5441,6 +5479,19 @@ impl HostRuns {
         Ok(info)
     }
 
+    /// Why `rec`'s author may not have `id` review its run: it is that author's own model (a
+    /// reviewer kept when no other could stand in, [`HostRuns::fix_author_with`]). `None` for
+    /// a Claude run, which is reviewed as it always was.
+    fn author_conflict(&self, rec: &RunRecord, id: &str) -> Option<String> {
+        let a = rec.author();
+        (a != author::Author::Claude && self.reviewer_author(id) == Some(a)).then(|| {
+            format!(
+                "reviewer {id:?} is {}, the run's own author: an author never reviews its own run",
+                a.label()
+            )
+        })
+    }
+
     /// Which author the reviewer `id` is ([`author::author_of_reviewer`]); by its id alone when
     /// the registry cannot say now.
     fn reviewer_author(&self, id: &str) -> Option<author::Author> {
@@ -5508,6 +5559,11 @@ impl HostRuns {
             for (sub, label) in &subs {
                 match sub {
                     Ok(s) => r.substitute_reviewer(s, label),
+                    // EVERY CHANGE IS REVIEWED: the last reviewer of a run on a repository with
+                    // pull requests stays on it. Its review then fails for being the author's
+                    // own ([`HostRuns::author_conflict`]), is retried by a fallback, and asks
+                    // Jeremy if none can stand in: the run never goes on unreviewed.
+                    Err(_) if r.reviewer_ids().len() == 1 && !is_local_repo(&r.repo) => {}
                     Err(sk) => r.drop_reviewer(sk.clone()),
                 }
             }
@@ -7814,10 +7870,11 @@ impl HostRuns {
     fn drives_review(rec: &RunRecord) -> bool {
         rec.status == RunStatus::Reviewing
             || (rec.status == RunStatus::NeedsYou
-                && rec
-                    .reviews
-                    .iter()
-                    .any(|v| v.origin == review::ORIGIN_START && v.status == ReviewStatus::Running))
+                && (rec.reviews.iter().any(|v| {
+                    v.origin == review::ORIGIN_START && v.status == ReviewStatus::Running
+                }) || rec
+                    .open_start_cycle()
+                    .is_some_and(|c| rec.start_retry_pending(c))))
     }
 
     /// One review cycle, start to hand off: every reviewer of the cycle whose note is not yet
@@ -7844,6 +7901,18 @@ impl HostRuns {
                 .rfind(|v| matches!(v.status, ReviewStatus::Running | ReviewStatus::Ready))
                 .map(Review::cycle_of)
             else {
+                // A start cycle none of whose reviews is open (the bridge stopped after a review
+                // failed and before its retry, or before it asked Jeremy): its retry policy runs
+                // now, then the cycle again, or Jeremy is asked. Never back to reported unreviewed.
+                if let Some(c) = rec
+                    .open_start_cycle()
+                    .filter(|c| rec.status == RunStatus::Reviewing || rec.start_retry_pending(*c))
+                {
+                    if self.retry_failed_start_reviews_gated(&dir, c) {
+                        continue;
+                    }
+                    break c;
+                }
                 // Reviewing with no open review cannot be left so: the run goes back to reported.
                 let _ = update_run(&dir, |r| {
                     if r.status == RunStatus::Reviewing {
@@ -7852,13 +7921,13 @@ impl HostRuns {
                 });
                 return;
             };
-            if !self.run_cycle(run_id, &dir, rec, cycle).await {
-                return;
-            }
-            // A start review that failed is retried once, at once, by a fallback: then the
-            // cycle runs again, for the retry alone.
-            if !self.retry_failed_start_reviews(&dir, cycle) {
-                break cycle;
+            // The results are recorded and a start review that failed is given its one retry,
+            // by a fallback, in one step under the reply gate: then the cycle runs again, for
+            // the retry alone.
+            match self.run_cycle(run_id, &dir, rec, cycle).await {
+                None => return,
+                Some(true) => continue,
+                Some(false) => break cycle,
             }
         };
         let Ok(rec) = read_run(&dir) else {
@@ -7970,17 +8039,22 @@ impl HostRuns {
     }
 
     /// Run every review of `cycle` still running, at once, and record what each found or why
-    /// it failed. A review still running at [`review::REVIEW_HANG_SECS`] is ended (its reviewer
-    /// process with it: the reviewer's child is killed when its future is dropped) and failed
-    /// with [`review::HANG_ERROR`]. `false` when the run stopped being reviewed meanwhile (its
-    /// findings are dropped) or could not be read.
+    /// it failed. A review not answered [`review::REVIEW_HANG_SECS`] after it was asked for
+    /// (its `requested_at`, so a restart does not reset it), reading the range included, is
+    /// ended (its reviewer process with it: the reviewer's child is killed when its future is
+    /// dropped) and failed with [`review::HANG_ERROR`]. A reviewer that is the run's own author
+    /// fails without running ([`HostRuns::author_conflict`]). The results are recorded and the
+    /// failed start reviews given their retry ([`HostRuns::retry_failed_start_reviews`]) in one
+    /// step under the gate, so a reply never sees a cycle between the two. `Some(true)` when a
+    /// retry was added, `Some(false)` when the cycle is done, `None` when the run stopped being
+    /// reviewed meanwhile (its findings are dropped) or could not be read.
     async fn run_cycle(
         self: &Arc<Self>,
         run_id: &str,
         dir: &Path,
         rec: RunRecord,
         cycle: u32,
-    ) -> bool {
+    ) -> Option<bool> {
         // A default reviewer that went down since the start is replaced now, before anything
         // reads the range: the cycle is still the one cycle, with one hand off.
         let rec = self.substitute_down_defaults(dir, cycle).unwrap_or(rec);
@@ -7991,23 +8065,45 @@ impl HostRuns {
             .cloned()
             .collect();
         if running.is_empty() {
-            return true;
+            return Some(self.retry_failed_start_reviews_gated(dir, cycle));
         }
+        // Each review's deadline, from when it was asked for: what is left of its hang limit.
+        let started = tokio::time::Instant::now();
+        let now = now_ms();
+        let deadline = |v: &Review| {
+            let asked = ms_of(&v.requested_at).unwrap_or(now).min(now);
+            let left = (review::REVIEW_HANG_SECS * 1000).saturating_sub(now - asked);
+            started + Duration::from_millis(left)
+        };
+        let hung = |this: &Arc<Self>, v: &Review| {
+            eprintln!("{}", review::timed_out_line(&rec.run_id, v.n));
+            let (root, repo) = (this.settings.root.clone(), rec.repo.clone());
+            let rwt = dir.join(format!("{}{}", review::REVIEW_WORKTREE_PREFIX, v.n));
+            tokio::task::spawn_blocking(move || git::remove_detached_worktree(&root, &repo, &rwt))
+        };
         // One range for the whole cycle, read before any reviewer starts, so every reviewer
         // reads the same base and head whatever moves meanwhile. Then every reviewer at once:
         // one task each, all awaited before anything is recorded.
         let mut results: Vec<(u32, Result<ReviewDone, String>)> = Vec::new();
-        match self.cycle_range(dir, &rec).await {
-            Err(e) => {
+        let first_deadline = running.iter().map(deadline).min().unwrap_or(started);
+        match tokio::time::timeout_at(first_deadline, self.cycle_range(dir, &rec)).await {
+            Err(_) => {
+                for v in &running {
+                    let _ = hung(self, v).await;
+                    results.push((v.n, Err(review::HANG_ERROR.to_string())));
+                }
+            }
+            Ok(Err(e)) => {
                 for v in &running {
                     results.push((v.n, Err(e.clone())));
                 }
             }
-            Ok(range) => {
+            Ok(Ok(range)) => {
                 let range = Arc::new(range);
                 let tasks: Vec<_> = running
                     .iter()
                     .map(|v| {
+                        let conflict = self.author_conflict(&rec, &v.reviewer);
                         let (this, dir, rec, v, range) = (
                             self.clone(),
                             dir.to_path_buf(),
@@ -8015,10 +8111,13 @@ impl HostRuns {
                             v.clone(),
                             range.clone(),
                         );
+                        let until = deadline(&v);
                         tokio::spawn(async move {
-                            let hang = Duration::from_secs(review::REVIEW_HANG_SECS);
-                            match tokio::time::timeout(
-                                hang,
+                            if let Some(e) = conflict {
+                                return Err(e);
+                            }
+                            match tokio::time::timeout_at(
+                                until,
                                 this.perform_review(&dir, &rec, &v, range),
                             )
                             .await
@@ -8053,36 +8152,40 @@ impl HostRuns {
         }
         let now = rfc(now_ms());
         let mut applied = false;
-        let _ = update_run(dir, |r| {
-            if !matches!(r.status, RunStatus::Reviewing | RunStatus::NeedsYou) {
-                return;
-            }
-            for (n, res) in &results {
-                let Some(x) = r.reviews.iter_mut().find(|x| x.n == *n) else {
-                    continue;
-                };
-                if x.status != ReviewStatus::Running {
-                    continue;
+        let retried = {
+            let _gate = lock(&self.gate);
+            let _ = update_run(dir, |r| {
+                if !matches!(r.status, RunStatus::Reviewing | RunStatus::NeedsYou) {
+                    return;
                 }
-                x.finished_at = Some(now.clone());
-                match res {
-                    Ok(out) => {
-                        x.status = ReviewStatus::Ready;
-                        x.head = Some(out.head.clone());
-                        x.base = Some(out.base.clone());
-                        x.findings = out.findings.clone();
-                        x.summary = Some(out.summary.clone());
-                        x.angles = Some(out.angles.clone());
-                        x.path = Some(out.path.clone());
+                for (n, res) in &results {
+                    let Some(x) = r.reviews.iter_mut().find(|x| x.n == *n) else {
+                        continue;
+                    };
+                    if x.status != ReviewStatus::Running {
+                        continue;
                     }
-                    Err(e) => {
-                        x.status = ReviewStatus::Failed;
-                        x.error = Some(review::one_line(e));
+                    x.finished_at = Some(now.clone());
+                    match res {
+                        Ok(out) => {
+                            x.status = ReviewStatus::Ready;
+                            x.head = Some(out.head.clone());
+                            x.base = Some(out.base.clone());
+                            x.findings = out.findings.clone();
+                            x.summary = Some(out.summary.clone());
+                            x.angles = Some(out.angles.clone());
+                            x.path = Some(out.path.clone());
+                        }
+                        Err(e) => {
+                            x.status = ReviewStatus::Failed;
+                            x.error = Some(review::one_line(e));
+                        }
                     }
+                    applied = true;
                 }
-                applied = true;
-            }
-        });
+            });
+            applied && self.retry_failed_start_reviews(dir, cycle)
+        };
         if !applied {
             // Cancelled while the reviewers worked: what they found goes nowhere.
             eprintln!("jesse-bridge: hostrun {run_id}: no longer reviewing; the review is dropped");
@@ -8091,7 +8194,7 @@ impl HostRuns {
                     archive_note(&self.notes_root, &out.path);
                 }
             }
-            return false;
+            return None;
         }
         for ((n, res), v) in results.iter().zip(&running) {
             match res {
@@ -8104,7 +8207,13 @@ impl HostRuns {
                 Err(e) => eprintln!("jesse-bridge: hostrun {run_id} REVIEW {n} FAILED: {e}"),
             }
         }
-        true
+        Some(retried)
+    }
+
+    /// [`HostRuns::retry_failed_start_reviews`], taking the gate.
+    fn retry_failed_start_reviews_gated(&self, dir: &Path, cycle: u32) -> bool {
+        let _gate = lock(&self.gate);
+        self.retry_failed_start_reviews(dir, cycle)
     }
 
     /// Every start review of `cycle` that failed and is not itself a fallback, and has not been
@@ -8112,7 +8221,7 @@ impl HostRuns {
     /// and is not already in the cycle ([`review::pick_fallback`], as
     /// [`HostRuns::substitute_down_defaults`] picks): a new review in the same cycle and block,
     /// recorded as a substitution ([`review::Substitution::retry`]). One with no such fallback
-    /// records why ([`Review::no_retry`]). Whether any retry was added.
+    /// records why ([`Review::no_retry`]). Whether any retry was added. The caller holds the gate.
     fn retry_failed_start_reviews(&self, dir: &Path, cycle: u32) -> bool {
         let Ok(rec) = read_run(dir) else {
             return false;
@@ -8217,6 +8326,8 @@ impl HostRuns {
 
     /// Why a start cycle none of whose reviews ran could not run, on one line: each review
     /// tried, `<reviewer>: <error>`, and for one that could not be retried, `no retry: <why>`.
+    /// Each part is shortened on its own ([`review::one_line`]) and the whole never is, so every
+    /// reviewer tried is named however long one error is.
     fn blocked_reason(members: &[Review]) -> String {
         let mut out: Vec<String> = Vec::new();
         for v in members {
@@ -8232,14 +8343,14 @@ impl HostRuns {
                 out.push(format!(
                     "{}: {}",
                     v.reviewer,
-                    v.error.as_deref().unwrap_or("the review could not run")
+                    review::one_line(v.error.as_deref().unwrap_or("the review could not run"))
                 ));
             }
             if let Some(why) = &v.no_retry {
                 out.push(format!("no retry: {why}"));
             }
         }
-        review::one_line(&out.join("; "))
+        review::flat(&out.join("; "))
     }
 
     /// NO RUN FINISHES UNREVIEWED: the start review of `cycle` could not run, its one retry
@@ -8295,34 +8406,47 @@ impl HostRuns {
             lead.n, rec.repo, rec.branch
         );
         let sink = self.sink.get().cloned();
+        let now = rfc(now_ms());
+        let mut moved = false;
+        // Under the gate, and only while this cycle is still the run's open start cycle with
+        // nothing of it running: a reply that came first (and ran the review again, or took the
+        // findings) leaves it to that.
+        let updated = {
+            let _gate = lock(&self.gate);
+            update_run(dir, |r| {
+                if !matches!(r.status, RunStatus::Reviewing | RunStatus::NeedsYou)
+                    || r.open_start_cycle() != Some(cycle)
+                    || r.reviews.iter().any(|x| {
+                        x.cycle_of() == cycle
+                            && (x.status == ReviewStatus::Running
+                                || (why.is_none() && x.status == ReviewStatus::Ready))
+                    })
+                {
+                    return;
+                }
+                moved = true;
+                r.status = RunStatus::NeedsYou;
+                r.finished_at.get_or_insert_with(|| now.clone());
+                if let Some(x) = r.reviews.iter_mut().find(|x| x.n == lead.n) {
+                    x.path = Some(rel.clone());
+                }
+                if let Some(cur) = r.round_mut() {
+                    if cur.report_path.is_none() {
+                        cur.report_path = Some(rel.clone());
+                        cur.outcome = Some(RunStatus::NeedsYou);
+                    }
+                    cur.notified = true;
+                }
+            })
+        };
+        if !moved || updated.is_err() {
+            return;
+        }
         if let Some(sink) = &sink {
             if let Err(e) = write_report(&self.notes_root, &sink.broker, &run_id, &rel, &body).await
             {
                 eprintln!("jesse-bridge: hostrun {run_id}: the blocked review's report: {e}");
             }
-        }
-        let now = rfc(now_ms());
-        let mut moved = false;
-        let updated = update_run(dir, |r| {
-            if !matches!(r.status, RunStatus::Reviewing | RunStatus::NeedsYou) {
-                return;
-            }
-            moved = true;
-            r.status = RunStatus::NeedsYou;
-            r.finished_at.get_or_insert_with(|| now.clone());
-            if let Some(x) = r.reviews.iter_mut().find(|x| x.n == lead.n) {
-                x.path = Some(rel.clone());
-            }
-            if let Some(cur) = r.round_mut() {
-                if cur.report_path.is_none() {
-                    cur.report_path = Some(rel.clone());
-                    cur.outcome = Some(RunStatus::NeedsYou);
-                }
-                cur.notified = true;
-            }
-        });
-        if !moved || updated.is_err() {
-            return;
         }
         eprintln!("jesse-bridge: hostrun {run_id} REVIEW BLOCKED: {line}");
         if let Some(sink) = sink {
@@ -9422,7 +9546,7 @@ impl HostRuns {
             let (d, r) = (dir.clone(), rec.clone());
             tokio::task::spawn_blocking(move || left_work(&d, &r))
                 .await
-                .unwrap_or(false)
+                .unwrap_or(true)
         } {
             if status != RunStatus::NeedsYou {
                 return self.begin_start_review(&dir, &exit, status).await;
@@ -10877,25 +11001,41 @@ pub fn reviews_json(r: &RunRecord, notes_root: Option<&Path>) -> Value {
     json!(r
         .reviews
         .iter()
-        .map(|v| json!({
-            "n": v.n,
-            "reviewer": v.reviewer,
-            "reviewer_label": v.reviewer_label,
-            "origin": v.origin,
-            "status": v.status,
-            "head": v.head,
-            "base": v.base,
-            "path": v.path.as_deref().map(|p| match notes_root {
-                Some(n) => locate_report(n, p),
-                None => p.to_string(),
-            }),
-            "findings": v.findings.len(),
-            "error": v.error,
-            "answer_round": v.answer_round,
-            "requested_at": v.requested_at,
-            "finished_at": v.finished_at,
-            "leaks": v.leaks,
-        }))
+        .map(|v| {
+            let mut j = json!({
+                "n": v.n,
+                "reviewer": v.reviewer,
+                "reviewer_label": v.reviewer_label,
+                "origin": v.origin,
+                "status": v.status,
+                "head": v.head,
+                "base": v.base,
+                "path": v.path.as_deref().map(|p| match notes_root {
+                    Some(n) => locate_report(n, p),
+                    None => p.to_string(),
+                }),
+                "findings": v.findings.len(),
+                "error": v.error,
+                "answer_round": v.answer_round,
+                "requested_at": v.requested_at,
+                "finished_at": v.finished_at,
+                "leaks": v.leaks,
+            });
+            // A retry and the review it retried, and why a failed one could not be retried:
+            // only when there is one, so any other review serves what it always has.
+            if let Some(o) = j.as_object_mut() {
+                if let Some(n) = v.retry_of {
+                    o.insert("retry_of".into(), json!(n));
+                }
+                if let Some(n) = v.retried_by {
+                    o.insert("retried_by".into(), json!(n));
+                }
+                if let Some(w) = &v.no_retry {
+                    o.insert("no_retry".into(), json!(w));
+                }
+            }
+            j
+        })
         .collect::<Vec<_>>())
 }
 
@@ -11476,11 +11616,16 @@ pub async fn jesse_run_reply(
 ) -> Result<Response, ApiError> {
     let svc = guard(&st, &headers)?;
     refuse_cloud(&st, &svc, &run_id, &q).await?;
-    let r = svc
-        .reply_and_pump(&run_id, &body.text)
+    let out = svc
+        .reply_full_and_pump(&run_id, &body.text)
         .await
         .map_err(refusal)?;
-    Ok(Json(svc.served_one(&r)).into_response())
+    // A reply held for the run's review (or queued as a message) says so, as the tool does.
+    let mut v = svc.served_one(&out.record);
+    if let (Some(d), Some(o)) = (out.delivery(), v.as_object_mut()) {
+        o.insert("delivery".into(), json!(d));
+    }
+    Ok(Json(v).into_response())
 }
 
 /// `POST /jesse/runs/:run_id/review` with `{ reviewer, focus?, auto_reply? }`: a review of a

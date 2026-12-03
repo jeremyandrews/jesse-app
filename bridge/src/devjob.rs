@@ -1259,6 +1259,13 @@ pub struct ReportPullRequest {
     pub squash: Option<String>,
 }
 
+/// Whether a finished Job pushed work to review: it opened or continued a pull request, named
+/// in its report's `pull_requests` list or its one `pull_request` ([`DevJobReport::pull_requests`]).
+/// GitHub opens no pull request for a branch with nothing beyond its base, so one is work.
+pub fn job_left_work(report: Option<&DevJobReport>) -> bool {
+    report.is_some_and(|r| !r.pull_requests().is_empty())
+}
+
 /// The pull requests a run opened, for a push body: ` · pull requests #4, #5, #6` in order, or
 /// nothing when it opened fewer than two (the push already says a pull request was opened).
 pub fn pull_requests_push_suffix(report: &DevJobReport) -> String {
@@ -3990,10 +3997,7 @@ impl DevJobs {
                 continued_as: continued_job,
                 error: report.as_ref().and_then(|r| r.failure.clone()),
                 leaks,
-                // A Job that opened or continued a pull request pushed work to review.
-                no_work: report
-                    .as_ref()
-                    .is_none_or(|r| r.pull_request_url().is_none()),
+                no_work: !job_left_work(report.as_ref()),
             };
             let s = studio.clone();
             let continuing = end.continued_as.is_some();

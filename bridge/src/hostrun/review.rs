@@ -133,7 +133,7 @@ Nothing was merged. Reply to run the review again.";
 
 /// [`BLOCKED_TEXT`] with its reason.
 pub fn blocked_line(reason: &str) -> String {
-    BLOCKED_TEXT.replace("{reason}", &one_line(reason))
+    BLOCKED_TEXT.replace("{reason}", &flat(reason))
 }
 
 /// What Jeremy is told when his reply reaches a run whose start review has not landed, exactly:
@@ -1310,9 +1310,15 @@ pub fn with_second_line(report: &str, line: &str) -> String {
 
 /// `reason` on one line, trimmed of its final full stop, at most 300 characters.
 pub fn one_line(reason: &str) -> String {
-    let joined = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-    let t: String = joined.chars().take(300).collect();
+    let t: String = flat(reason).chars().take(300).collect();
     t.trim_end_matches('.').to_string()
+}
+
+/// `reason` on one line, whole: its whitespace runs made single spaces, no trailing period.
+/// For a line made of parts each already shortened ([`blocked_line`]).
+pub fn flat(reason: &str) -> String {
+    let joined = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    joined.trim_end_matches('.').to_string()
 }
 
 /// `UNREVIEWED: <reason>` as the report's first line, exactly as recorded: one the session wrote
@@ -1515,6 +1521,10 @@ pub fn worktree_untouched(worktree: &Path, head: &str) -> Result<(), String> {
 /// that with `main_ref` (`origin/<default>`, or a local repository's `main`). When the head is
 /// already in `main_ref` (the run merged), the run's own `base_sha` is used instead, so a merged
 /// run can still be reviewed. `Err` when there is no commit between the two.
+/// [`review_range`]'s error for a head with nothing beyond its base, and only for that: any
+/// other error is a read that failed.
+pub const NO_COMMITS: &str = "it has no commits beyond its base";
+
 pub fn review_range(
     worktree: &Path,
     main_ref: &str,
@@ -1527,12 +1537,12 @@ pub fn review_range(
         Some(b) if b != head => b,
         _ => match base_sha {
             Some(b) if b != head => b.to_string(),
-            _ => return Err("it has no commits beyond its base".into()),
+            _ => return Err(NO_COMMITS.into()),
         },
     };
     let count = git(&["rev-list", "--count", &format!("{base}..{head}")])?;
     if count.trim() == "0" {
-        return Err("it has no commits beyond its base".into());
+        return Err(NO_COMMITS.into());
     }
     Ok((base, head))
 }

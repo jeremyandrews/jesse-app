@@ -2174,3 +2174,215 @@ async fn a_studio_run_gets_the_paragraph_only_for_a_listed_repository() {
     let prompt = std::fs::read_to_string(r.svc.settings.run_dir("s-c").join(PROMPT_MD)).unwrap();
     assert!(!prompt.contains(WORKFLOW_MARKER));
 }
+
+// ---- THE DRIVER ACROSS RESTARTS, REPLIES AND READ FAILURES ---------------------------------
+
+/// The hang limit counts from when the review was asked for, as recorded: a bridge that
+/// restarts with a review already older than the limit ends it at once and retries it, and the
+/// served JSON links the retry to the review it retried.
+#[tokio::test(start_paused = true)]
+async fn a_review_older_than_the_hang_limit_at_a_restart_is_ended_at_once_and_retried() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let hung = || {
+        let r = FakeReviewer::per_reviewer(vec![("kimi", vec![Ok(TWO_FINDINGS.into())])], None);
+        lock(&r.hang).insert("glm".into());
+        r
+    };
+    let first = hung();
+    let r = review_rig(&s, first.clone());
+    r.svc.start(reviewed(item("GD5"), "glm")).await.unwrap();
+    commit(&r, "GD5", "src/calc.rs", "fn sum() {}\n", "Add the sum");
+    finish_round(&r, "GD5", 0, Some("Implemented.\n"), "");
+    r.svc.pass(now_ms()).await;
+    asked(&first, 1).await;
+    // The bridge stops here; the review was asked for 31 minutes before it starts again.
+    let dir = r.svc.settings.run_dir("GD5");
+    update_run(&dir, |x| {
+        x.reviews[0].requested_at = rfc(now_ms() - 31 * 60 * 1000);
+    })
+    .unwrap();
+    let again = review_rig(&s, hung());
+    again.svc.start_reviews();
+    again.svc.reviews_settled().await;
+    let rec = again.svc.get("GD5").unwrap();
+    assert_eq!(rec.reviews[0].status, ReviewStatus::Failed);
+    assert_eq!(rec.reviews[0].error.as_deref(), Some(HANG_ERROR));
+    assert_eq!(rec.reviews[1].reviewer, "kimi");
+    assert_eq!(rec.reviews[1].status, ReviewStatus::HandedOff);
+    let served = again.svc.served_one(&rec);
+    assert_eq!(served["reviews"][0]["retried_by"], json!(2));
+    assert_eq!(served["reviews"][1]["retry_of"], json!(1));
+    assert!(served["reviews"][0].get("no_retry").is_none());
+}
+
+/// The run as a bridge that stopped right after recording a failed start review leaves it:
+/// the review failed, its retry never planned. A bridge starting again runs the retry policy:
+/// a reviewing run is retried and handed off, never sent back to reported unreviewed, and a run
+/// that asked a question gets its retry in the background.
+async fn restored_failed_review_is_retried(asked_question: bool) {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let failing = FakeReviewer::per_reviewer(
+        vec![("glm", vec![Err("the reviewer failed (502)".into())])],
+        None,
+    );
+    let mut st = settings(&s);
+    st.fallback_reviewers = vec![];
+    let r = rig_with(&s, st);
+    r.svc.attach_reviewer(failing);
+    r.svc.start(reviewed(item("GD5"), "glm")).await.unwrap();
+    commit(&r, "GD5", "src/calc.rs", "fn sum() {}\n", "Add the sum");
+    finish_round(&r, "GD5", 0, Some("Implemented.\n"), "");
+    settle(&r).await;
+    settle(&r).await;
+    // Back to the moment between the failure and its retry.
+    let dir = r.svc.settings.run_dir("GD5");
+    update_run(&dir, |x| {
+        x.reviews[0].no_retry = None;
+        x.reviews[0].path = None;
+        if asked_question {
+            x.status = RunStatus::NeedsYou;
+        } else {
+            x.status = RunStatus::Reviewing;
+            let round = x.round_mut().unwrap();
+            round.report_path = None;
+            round.outcome = Some(RunStatus::Reported);
+            round.notified = false;
+        }
+    })
+    .unwrap();
+    let again = review_rig(
+        &s,
+        FakeReviewer::per_reviewer(vec![("kimi", vec![Ok(TWO_FINDINGS.into())])], None),
+    );
+    again.svc.start_reviews();
+    again.svc.reviews_settled().await;
+    let rec = again.svc.get("GD5").unwrap();
+    assert_eq!(rec.reviews.len(), 2, "{asked_question}");
+    assert_eq!(rec.reviews[1].reviewer, "kimi");
+    if asked_question {
+        assert_eq!(rec.reviews[1].status, ReviewStatus::Ready);
+        assert_eq!(
+            rec.status,
+            RunStatus::NeedsYou,
+            "the findings wait for the reply"
+        );
+        assert_eq!(rec.rounds.len(), 1);
+    } else {
+        assert_eq!(rec.reviews[1].status, ReviewStatus::HandedOff);
+        assert_eq!(rec.rounds.len(), 2, "handed off, not reported unreviewed");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_start_review_left_without_its_retry_by_a_restart_is_retried() {
+    restored_failed_review_is_retried(false).await;
+}
+
+#[tokio::test]
+async fn a_failed_background_review_left_without_its_retry_by_a_restart_is_retried() {
+    restored_failed_review_is_retried(true).await;
+}
+
+/// A reply that runs a review that could not run again takes the run from that cycle: the
+/// cycle's own late step to ask Jeremy finds the run moved on and changes nothing. The reply's
+/// caller is told it is held.
+#[tokio::test]
+async fn asking_jeremy_after_a_reply_ran_the_review_again_changes_nothing() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let (reviewer, gate) = gated(vec![
+        Err("the reviewer failed (502)".into()),
+        Ok(TWO_FINDINGS.into()),
+    ]);
+    let mut st = settings(&s);
+    st.fallback_reviewers = vec![];
+    let r = rig_with(&s, st);
+    r.svc.attach_reviewer(reviewer.clone());
+    r.svc.start(reviewed(item("GD5"), "glm")).await.unwrap();
+    commit(&r, "GD5", "src/calc.rs", "fn sum() {}\n", "Add the sum");
+    finish_round(&r, "GD5", 0, Some("Implemented.\n"), "");
+    r.svc.pass(now_ms()).await;
+    asked(&reviewer, 1).await;
+    gate.add_permits(1);
+    r.svc.reviews_settled().await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.status, RunStatus::NeedsYou);
+    let old = rec.reviews[0].cycle_of();
+    let pushed = pushes(&r).len();
+
+    let out = r
+        .svc
+        .reply_full_and_pump("GD5", "Try again.")
+        .await
+        .unwrap();
+    assert_eq!(out.delivery().as_deref(), Some(REPLY_HELD_TEXT));
+    r.svc.pass(now_ms()).await;
+    asked(&reviewer, 2).await;
+    let dir = r.svc.settings.run_dir("GD5");
+    r.svc.block_review(&dir, old, None).await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.status, RunStatus::Reviewing);
+    assert_eq!(pushes(&r).len(), pushed, "nobody asked twice");
+
+    gate.add_permits(1);
+    r.svc.reviews_settled().await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.rounds.len(), 2);
+    assert!(round_text(&r, "GD5", 2).starts_with("Try again.\n\n"));
+}
+
+/// The line that asks Jeremy names every reviewer tried and why, however long one error is.
+#[test]
+fn the_blocked_line_names_every_reviewer_however_long_an_error() {
+    let long = format!("the reviewer failed: {}", "x".repeat(400));
+    let failed = |n: u32, who: &str, e: &str| Review {
+        n,
+        reviewer: who.into(),
+        origin: ORIGIN_START.into(),
+        status: ReviewStatus::Failed,
+        error: Some(crate::hostrun::review::one_line(e)),
+        cycle: Some(1),
+        ..Review::default()
+    };
+    let members = [
+        failed(1, "glm", &long),
+        Review {
+            no_retry: None,
+            ..failed(2, "kimi", "the reviewer failed (503): overloaded")
+        },
+    ];
+    let line = blocked_line(&HostRuns::blocked_reason(&members));
+    assert!(line.contains("glm: the reviewer failed: xxx"), "{line}");
+    assert!(
+        line.contains("; kimi: the reviewer failed (503): overloaded). Nothing was merged."),
+        "{line}"
+    );
+    assert!(!line.contains('\n'));
+}
+
+/// Only an answer of no commits is no work: a worktree whose range cannot be read counts as
+/// work, so its review starts (and asks Jeremy when it cannot read the range either).
+#[tokio::test]
+async fn a_round_whose_range_cannot_be_read_counts_as_work() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = review_rig(&s, FakeReviewer::answering(vec![]));
+    r.svc.start(reviewed(item("GD5"), "glm")).await.unwrap();
+    let dir = r.svc.settings.run_dir("GD5");
+    let rec = r.svc.get("GD5").unwrap();
+    assert!(!left_work(&dir, &rec), "no commits yet");
+    commit(&r, "GD5", "src/calc.rs", "fn sum() {}\n", "Add the sum");
+    assert!(left_work(&dir, &rec));
+    std::fs::write(
+        dir.join(WORKTREE_DIR).join(".git"),
+        "gitdir: /nonexistent/never\n",
+    )
+    .unwrap();
+    assert!(left_work(&dir, &rec), "a failed read is not no work");
+}

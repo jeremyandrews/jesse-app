@@ -1728,7 +1728,9 @@ async fn a_reply_while_the_review_runs_cannot_reach_awaiting_merge_before_the_ha
         .reply_to("s-sa1", "Yes, then wait for my merge.")
         .unwrap();
     assert!(out.held_for_review);
-    settle(&r).await;
+    // A pass, not `settle`: the review is still held at the gate, so waiting for it to settle
+    // would only run out the wait.
+    r.svc.pass(now_ms()).await;
     let rec = r.svc.get("s-sa1").unwrap();
     assert_eq!(rec.rounds.len(), 1);
     assert_eq!(rec.status, RunStatus::Reviewing);

@@ -16,7 +16,7 @@ CI both run it). See the "Versioning" section of `bridge/README.md`.
 
 ## [bridge 0.240.0] - 2026-12-03
 
-**Behavior change: every change is reviewed, and nothing merges before its review is answered, on the Studio and the cloud** ([#PRNUM](https://github.com/jeremyandrews/jesse-app/pull/PRNUM)).
+**Behavior change: every change is reviewed, and nothing merges before its review is answered, on the Studio and the cloud** ([#389](https://github.com/jeremyandrews/jesse-app/pull/389)).
 
 - A start that would leave a run on a repository with pull requests unreviewed is refused. A failed or hung start review (the hang catcher ends one after 30 minutes) is retried once by a fallback, then the run asks Jeremy (`NEEDS YOU: the review of this run could not run (...)`) and nothing merges; it is never handed off `UNREVIEWED:`.
 - The review starts after the first round with work, whether it reported, needs you or awaits a merge. A reply before the hand off is held and sent first in the findings' round (B426). Held cloud rounds run as `REVIEW=continue-hold`, which needs the matching dev-agent image.

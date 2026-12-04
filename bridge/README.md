@@ -995,7 +995,7 @@ memory is reported as `killed at the N Gi memory limit (OOMKilled)`.
 cargo's target directory and registry and npm's cache has a `sizeLimit` of `CLOUD_WORK_DISK`,
 300Gi (was 60Gi, which evicted long trovato runs): the Job has its worker's roughly 394 GB of
 local disk to itself. It is a cap that reserves nothing; the 20Gi `ephemeral-storage` request is
-what the namespace quota counts. A run whose pod the kubelet evicted for that disk (its agent
+what the namespace quota counts. A run whose last pod the kubelet evicted for that disk (its agent
 exited 137 or 143, and the pod's `Evicted` event, or its own status once the event has expired
 (an hour, by Kubernetes' default), names the `work` volume) leads its report and its push with
 `EVICTED: work disk over <limit>`.

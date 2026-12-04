@@ -1503,7 +1503,8 @@ fn only_a_pod_killed_from_outside_and_evicted_for_work_is_named() {
         work_disk_eviction_line(std::slice::from_ref(&killed), &[]),
         None
     );
-    // The event expired, but the evicted pod's own status says the same: named.
+    // The event expired, or the events could not be read, but the evicted pod's own status
+    // says the same: named.
     let mut evicted = killed.clone();
     evicted.status.as_mut().unwrap().reason = Some("Evicted".into());
     evicted.status.as_mut().unwrap().message = Some(WORK_OVER_60.into());
@@ -1539,6 +1540,48 @@ fn only_a_pod_killed_from_outside_and_evicted_for_work_is_named() {
     // Another pod's eviction is not this run's.
     let other = [pod_event("agent-y-fghij-q1", "Evicted", WORK_OVER_60)];
     assert_eq!(work_disk_eviction_line(&[killed], &other), None);
+}
+
+#[test]
+fn only_the_attempt_a_run_ended_on_can_name_a_disk_eviction() {
+    use crate::devjob::work_disk_eviction_line;
+    // The first pod evicted for its work disk, its event still there.
+    let first = exited_pod("agent-x-abcde-q1", "2026-12-04T05:00:00Z", 137, "Error");
+    let events = [pod_event("agent-x-abcde-q1", "Evicted", WORK_OVER_60)];
+    // The retry succeeded: the run is not called evicted.
+    let passed = exited_pod("agent-x-abcde-q2", "2026-12-04T05:50:00Z", 0, "Completed");
+    assert_eq!(
+        work_disk_eviction_line(&[first.clone(), passed], &events),
+        None
+    );
+    // The retry failed on its own: its failure is the run's, not the first pod's eviction.
+    let failed = exited_pod("agent-x-abcde-q2", "2026-12-04T05:50:00Z", 1, "Error");
+    assert_eq!(
+        work_disk_eviction_line(&[first.clone(), failed], &events),
+        None
+    );
+    // The retry killed too, but for something other than its work disk.
+    let killed = exited_pod("agent-x-abcde-q2", "2026-12-04T05:50:00Z", 143, "Error");
+    assert_eq!(work_disk_eviction_line(&[first, killed], &events), None);
+}
+
+#[test]
+fn every_push_of_a_disk_evicted_run_leads_with_the_eviction() {
+    use crate::devjob::eviction_push_body;
+    let line = "EVICTED: work disk over 300Gi";
+    assert_eq!(
+        eviction_push_body(Some(line), "GD5 in the cloud · 2h 10m".into()),
+        "EVICTED: work disk over 300Gi · GD5 in the cloud · 2h 10m"
+    );
+    // The attribution push names it too.
+    assert_eq!(
+        eviction_push_body(Some(line), "gd5-x · a hit".into()),
+        "EVICTED: work disk over 300Gi · gd5-x · a hit"
+    );
+    assert_eq!(
+        eviction_push_body(None, "gd5-x · a hit".into()),
+        "gd5-x · a hit"
+    );
 }
 
 // ---- Postgres and Redis beside the agent ------------------------------------------------

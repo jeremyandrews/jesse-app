@@ -2358,8 +2358,9 @@ pub fn explain_both_pods(pods: &[Pod]) -> Option<String> {
     ))
 }
 
-/// The agent container's terminated exit codes, in its state and its last state.
-fn agent_exit_codes(pod: &Pod) -> Vec<i32> {
+/// Whether `pod`'s agent container was killed from outside: terminated, in its state or its
+/// last state, with exit 137 (SIGKILL) or 143 (SIGTERM).
+fn agent_killed_from_outside(pod: &Pod) -> bool {
     pod.status
         .as_ref()
         .and_then(|s| s.container_statuses.as_ref())
@@ -2369,8 +2370,7 @@ fn agent_exit_codes(pod: &Pod) -> Vec<i32> {
         .flat_map(|c| [c.state.as_ref(), c.last_state.as_ref()])
         .flatten()
         .filter_map(|s| s.terminated.as_ref())
-        .map(|t| t.exit_code)
-        .collect()
+        .any(|t| t.exit_code == 137 || t.exit_code == 143)
 }
 
 /// The `work` volume's `sizeLimit` in `pod`'s own spec.
@@ -2388,9 +2388,11 @@ fn work_size_limit(pod: &Pod) -> Option<String> {
         .map(|q| q.0.clone())
 }
 
-/// When a cloud run's pod was killed from outside (its agent exited 137 or 143) and one of
-/// that pod's `events` is the kubelet's `Evicted` naming the `work` volume, the line its report
-/// leads with: `EVICTED: work disk over 300Gi`. The pod's own status (reason `Evicted`, the same
+/// When a cloud run's newest pod, the attempt the run ended on (`pods` oldest first, as
+/// [`pods_oldest_first`] gives them), was killed from outside ([`agent_killed_from_outside`])
+/// and one of that pod's `events` is the kubelet's `Evicted` naming the `work` volume, the line
+/// its report leads with: `EVICTED: work disk over 300Gi`. An earlier attempt's eviction never
+/// names a run whose retry ended otherwise. The pod's own status (reason `Evicted`, the same
 /// message) counts too, since events expire (an hour, by Kubernetes' default). The limit is the
 /// one the message quotes (`exceeds the limit "300Gi"`), else the pod's own `work` volume's
 /// `sizeLimit`. `None` for any other end, so a run's own failing exit or a memory eviction is
@@ -2399,28 +2401,33 @@ pub fn work_disk_eviction_line(pods: &[Pod], events: &[Event]) -> Option<String>
     fn names_work<'a>(reason: Option<&str>, message: Option<&'a str>) -> Option<&'a str> {
         message.filter(|m| reason == Some("Evicted") && m.contains("volume \"work\""))
     }
-    pods.iter().rev().find_map(|pod| {
-        let name = pod.metadata.name.as_deref()?;
-        if !agent_exit_codes(pod).iter().any(|c| *c == 137 || *c == 143) {
-            return None;
-        }
-        let message = events
-            .iter()
-            .filter(|e| e.involved_object.name.as_deref() == Some(name))
-            .find_map(|e| names_work(e.reason.as_deref(), e.message.as_deref()))
-            .or_else(|| {
-                let s = pod.status.as_ref()?;
-                names_work(s.reason.as_deref(), s.message.as_deref())
-            })?;
-        let quoted = message
-            .split_once("limit \"")
-            .and_then(|(_, rest)| rest.split_once('"'))
-            .map(|(limit, _)| limit.to_string());
-        let limit = quoted
-            .or_else(|| work_size_limit(pod))
-            .unwrap_or_else(|| "its limit".into());
-        Some(format!("EVICTED: work disk over {limit}"))
-    })
+    let pod = pods.last().filter(|p| agent_killed_from_outside(p))?;
+    let name = pod.metadata.name.as_deref()?;
+    let message = events
+        .iter()
+        .filter(|e| e.involved_object.name.as_deref() == Some(name))
+        .find_map(|e| names_work(e.reason.as_deref(), e.message.as_deref()))
+        .or_else(|| {
+            let s = pod.status.as_ref()?;
+            names_work(s.reason.as_deref(), s.message.as_deref())
+        })?;
+    let quoted = message
+        .split_once("limit \"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(limit, _)| limit.to_string());
+    let limit = quoted
+        .or_else(|| work_size_limit(pod))
+        .unwrap_or_else(|| "its limit".into());
+    Some(format!("EVICTED: work disk over {limit}"))
+}
+
+/// A push's body led by a disk eviction ([`work_disk_eviction_line`]) when there was one, so
+/// every push a finished run sends names it as its report does.
+pub fn eviction_push_body(eviction: Option<&str>, body: String) -> String {
+    match eviction {
+        Some(line) => format!("{line} · {body}"),
+        None => body,
+    }
 }
 
 /// Why a pod is not running, from its status: the scheduler's reason while it is unscheduled (a
@@ -3358,28 +3365,28 @@ impl DevJobs {
         .flatten()
     }
 
-    /// For a cloud run's pods, the line its report leads with when the kubelet evicted one for
-    /// its `work` disk ([`work_disk_eviction_line`]). Events are read only when a pod's agent
-    /// exited 137 or 143, through the same client and namespace as [`DevJobs::job_warning`];
-    /// events that cannot be read leave the report as it was, and say so in the bridge's log.
+    /// For a cloud run's pods, the line its report leads with when the kubelet evicted its
+    /// newest pod for its `work` disk ([`work_disk_eviction_line`]). That pod's own `Evicted`
+    /// events are read, only when its agent exited 137 or 143, through the same client and
+    /// namespace as [`DevJobs::job_warning`]. Events that cannot be read are logged, and the
+    /// pod's own status still decides.
     async fn work_disk_eviction(&self, job: &str, pods: &[Pod]) -> Option<String> {
-        if !pods
-            .iter()
-            .any(|p| agent_exit_codes(p).iter().any(|c| *c == 137 || *c == 143))
-        {
-            return None;
-        }
-        let events: Api<Event> = Api::namespaced(self.client.clone(), &self.settings.namespace);
-        match events
-            .list(&ListParams::default().fields("involvedObject.kind=Pod,reason=Evicted"))
+        let pod = pods.last().filter(|p| agent_killed_from_outside(p))?;
+        let name = pod.metadata.name.as_deref()?;
+        let api: Api<Event> = Api::namespaced(self.client.clone(), &self.settings.namespace);
+        let events = match api
+            .list(&ListParams::default().fields(&format!(
+                "involvedObject.kind=Pod,involvedObject.name={name},reason=Evicted"
+            )))
             .await
         {
-            Ok(list) => work_disk_eviction_line(pods, &list.items),
+            Ok(list) => list.items,
             Err(e) => {
-                eprintln!("jesse-bridge: devjob {job}: could not read its pods' events: {e}");
-                None
+                eprintln!("jesse-bridge: devjob {job}: could not read its pod's events: {e}");
+                Vec::new()
             }
-        }
+        };
+        work_disk_eviction_line(pods, &events)
     }
 
     /// The newest Warning event on `job`, for a released Job that has no pod (the quota refused
@@ -3960,7 +3967,9 @@ impl DevJobs {
                     None => text,
                 };
                 // The lead line (capped, continuing or not, or a generic checkpoint pointer)
-                // comes first: applied last, since `lead_with` always inserts at the very top.
+                // comes before the lines above it: applied after them, since `lead_with` always
+                // inserts at the very top. The lines applied below it (the undelivered messages,
+                // the review marks, a disk eviction) come before it in turn.
                 let text = match &lead_line {
                     Some(line) => lead_with(&text, line),
                     None => text,
@@ -4011,7 +4020,7 @@ impl DevJobs {
                     }
                     _ => (text, Vec::new()),
                 };
-                // The eviction comes first of all: applied last, after every other lead line.
+                // A disk eviction comes first of all: applied last, after every other lead line.
                 let text = match &eviction {
                     Some(line) => {
                         eprintln!("jesse-bridge: devjob {}: {line}", v.name);
@@ -4071,10 +4080,7 @@ impl DevJobs {
                         Some(id) => format!("{id} in the cloud · {wall}{prs}"),
                     };
                     // A disk eviction leads the push as it leads the report (DJ51).
-                    let body = match &eviction {
-                        Some(line) => format!("{line} · {body}"),
-                        None => body,
-                    };
+                    let body = eviction_push_body(eviction.as_deref(), body);
                     n.notify(outcome.title().to_string(), body, v.name.clone())
                         .await;
                 }
@@ -4084,10 +4090,13 @@ impl DevJobs {
         if let (Some(line), Some(n)) = (&attribution, &sink.notifier) {
             n.notify(
                 "Dev job needs you".to_string(),
-                format!(
-                    "{} · {}",
-                    v.slug,
-                    line.chars().take(160).collect::<String>()
+                eviction_push_body(
+                    eviction.as_deref(),
+                    format!(
+                        "{} · {}",
+                        v.slug,
+                        line.chars().take(160).collect::<String>()
+                    ),
                 ),
                 v.name.clone(),
             )

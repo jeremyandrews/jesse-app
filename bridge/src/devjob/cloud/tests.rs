@@ -749,7 +749,7 @@ fn the_cloud_job_carries_the_merge_guard_and_the_pool_and_nothing_of_the_home_cl
     assert!(vols
         .iter()
         .all(|v| v.get("persistentVolumeClaim").is_none()));
-    assert_eq!(vols[1]["emptyDir"]["sizeLimit"], "60Gi");
+    assert_eq!(vols[1]["emptyDir"]["sizeLimit"], "300Gi");
     // The deadline: the agent's two hours, plus the 30 minute finish allowance, plus three CI
     // waits — not the cluster's doubled timeout.
     assert_eq!(v["spec"]["activeDeadlineSeconds"], 7200 + 1800 + 3 * 2400);
@@ -1431,6 +1431,159 @@ fn a_job_whose_retry_also_died_is_explained_by_both_its_pods() {
     );
 }
 
+// ---- A run evicted for its work disk (DJ51) ---------------------------------------------
+
+/// A kubelet event on `pod`, shaped as kc1 recorded one on 2026-12-04.
+fn pod_event(pod: &str, reason: &str, message: &str) -> k8s_openapi::api::core::v1::Event {
+    serde_json::from_value(json!({
+        "metadata": { "name": format!("{pod}.18edf756777e7da2"), "namespace": "jesse-dev" },
+        "involvedObject": { "kind": "Pod", "name": pod, "namespace": "jesse-dev" },
+        "reason": reason,
+        "message": message,
+        "type": "Warning",
+    }))
+    .unwrap()
+}
+
+const WORK_OVER_60: &str = "Usage of EmptyDir volume \"work\" exceeds the limit \"60Gi\". ";
+
+#[test]
+fn a_run_evicted_for_its_work_disk_is_named_with_the_limit() {
+    use crate::devjob::work_disk_eviction_line;
+    // The first pod killed (137), its retry terminated (143), both evicted for `work`.
+    let first = exited_pod("agent-x-abcde-q1", "2026-12-04T05:00:00Z", 137, "Error");
+    let retry = exited_pod("agent-x-abcde-q2", "2026-12-04T05:50:00Z", 143, "Error");
+    let events = [
+        pod_event("agent-x-abcde-q1", "Evicted", WORK_OVER_60),
+        pod_event("agent-x-abcde-q2", "Evicted", WORK_OVER_60),
+    ];
+    let pods = [first.clone(), retry.clone()];
+    assert_eq!(
+        work_disk_eviction_line(&pods, &events).as_deref(),
+        Some("EVICTED: work disk over 60Gi")
+    );
+    // Only the retry's own event left (the first's expired): still named.
+    assert_eq!(
+        work_disk_eviction_line(&pods, &events[1..]).as_deref(),
+        Some("EVICTED: work disk over 60Gi")
+    );
+    // A message with no limit in it: the limit is the pod's own `work` volume's.
+    let mut sized = exited_pod("agent-x-abcde-q3", "2026-12-04T06:00:00Z", 137, "Error");
+    sized.spec = Some(
+        serde_json::from_value(json!({
+            "containers": [{ "name": "agent", "image": "img" }],
+            "volumes": [
+                { "name": "prompt", "configMap": { "name": "p" } },
+                { "name": "work", "emptyDir": { "sizeLimit": "300Gi" } },
+            ],
+        }))
+        .unwrap(),
+    );
+    let bare = [pod_event(
+        "agent-x-abcde-q3",
+        "Evicted",
+        "Usage of EmptyDir volume \"work\" exceeds its limit.",
+    )];
+    assert_eq!(
+        work_disk_eviction_line(&[sized], &bare).as_deref(),
+        Some("EVICTED: work disk over 300Gi")
+    );
+}
+
+#[test]
+fn only_a_pod_killed_from_outside_and_evicted_for_work_is_named() {
+    use crate::devjob::work_disk_eviction_line;
+    let killed = exited_pod("agent-x-abcde-q1", "2026-12-04T05:00:00Z", 137, "Error");
+    // The run's own failing exit: never an eviction, whatever an event says.
+    let own = exited_pod("agent-x-abcde-q1", "2026-12-04T05:00:00Z", 1, "Error");
+    let work = [pod_event("agent-x-abcde-q1", "Evicted", WORK_OVER_60)];
+    assert_eq!(work_disk_eviction_line(&[own], &work), None);
+    // Killed, but no event at all (expired, or never recorded): nothing is claimed.
+    assert_eq!(
+        work_disk_eviction_line(std::slice::from_ref(&killed), &[]),
+        None
+    );
+    // The event expired, or the events could not be read, but the evicted pod's own status
+    // says the same: named.
+    let mut evicted = killed.clone();
+    evicted.status.as_mut().unwrap().reason = Some("Evicted".into());
+    evicted.status.as_mut().unwrap().message = Some(WORK_OVER_60.into());
+    assert_eq!(
+        work_disk_eviction_line(&[evicted], &[]).as_deref(),
+        Some("EVICTED: work disk over 60Gi")
+    );
+    // Evicted for another volume, or for the node's memory: not the work disk.
+    let pgdata = [pod_event(
+        "agent-x-abcde-q1",
+        "Evicted",
+        "Usage of EmptyDir volume \"pgdata\" exceeds the limit \"4Gi\". ",
+    )];
+    assert_eq!(
+        work_disk_eviction_line(std::slice::from_ref(&killed), &pgdata),
+        None
+    );
+    let memory = [pod_event(
+        "agent-x-abcde-q1",
+        "Evicted",
+        "The node was low on resource: memory. ",
+    )];
+    assert_eq!(
+        work_disk_eviction_line(std::slice::from_ref(&killed), &memory),
+        None
+    );
+    // The work volume named, but not an eviction.
+    let warned = [pod_event("agent-x-abcde-q1", "FailedMount", WORK_OVER_60)];
+    assert_eq!(
+        work_disk_eviction_line(std::slice::from_ref(&killed), &warned),
+        None
+    );
+    // Another pod's eviction is not this run's.
+    let other = [pod_event("agent-y-fghij-q1", "Evicted", WORK_OVER_60)];
+    assert_eq!(work_disk_eviction_line(&[killed], &other), None);
+}
+
+#[test]
+fn only_the_attempt_a_run_ended_on_can_name_a_disk_eviction() {
+    use crate::devjob::work_disk_eviction_line;
+    // The first pod evicted for its work disk, its event still there.
+    let first = exited_pod("agent-x-abcde-q1", "2026-12-04T05:00:00Z", 137, "Error");
+    let events = [pod_event("agent-x-abcde-q1", "Evicted", WORK_OVER_60)];
+    // The retry succeeded: the run is not called evicted.
+    let passed = exited_pod("agent-x-abcde-q2", "2026-12-04T05:50:00Z", 0, "Completed");
+    assert_eq!(
+        work_disk_eviction_line(&[first.clone(), passed], &events),
+        None
+    );
+    // The retry failed on its own: its failure is the run's, not the first pod's eviction.
+    let failed = exited_pod("agent-x-abcde-q2", "2026-12-04T05:50:00Z", 1, "Error");
+    assert_eq!(
+        work_disk_eviction_line(&[first.clone(), failed], &events),
+        None
+    );
+    // The retry killed too, but for something other than its work disk.
+    let killed = exited_pod("agent-x-abcde-q2", "2026-12-04T05:50:00Z", 143, "Error");
+    assert_eq!(work_disk_eviction_line(&[first, killed], &events), None);
+}
+
+#[test]
+fn every_push_of_a_disk_evicted_run_leads_with_the_eviction() {
+    use crate::devjob::eviction_push_body;
+    let line = "EVICTED: work disk over 300Gi";
+    assert_eq!(
+        eviction_push_body(Some(line), "GD5 in the cloud · 2h 10m".into()),
+        "EVICTED: work disk over 300Gi · GD5 in the cloud · 2h 10m"
+    );
+    // The attribution push names it too.
+    assert_eq!(
+        eviction_push_body(Some(line), "gd5-x · a hit".into()),
+        "EVICTED: work disk over 300Gi · gd5-x · a hit"
+    );
+    assert_eq!(
+        eviction_push_body(None, "gd5-x · a hit".into()),
+        "gd5-x · a hit"
+    );
+}
+
 // ---- Postgres and Redis beside the agent ------------------------------------------------
 
 /// The live kc1 size: 28 Gi and 8 CPU limits, 26 Gi and 7 CPU requests.
@@ -1629,7 +1782,7 @@ fn with_services_off_the_cloud_job_is_byte_for_byte_the_single_container_pod() {
     // Rendered by bridge 0.222.0's build_cloud_job for the same spec and extras, updated for
     // DJ28's and DJ29's JOB_DEADLINE_SECONDS, CONTINUATION and terminationGracePeriodSeconds,
     // DJ33's mailbox (the optional `steer` ConfigMap mount and JESSE_RUN_MAILBOX), and DJ40's
-    // IDLE_WATCHDOG_SECONDS.
+    // IDLE_WATCHDOG_SECONDS, and DJ51's 300Gi `work` volume (CLOUD_WORK_DISK, was 60Gi).
     let today = include_str!("../../../golden/cloud-job-single-container.json");
     let now = serde_json::to_string_pretty(&trovato_job(false)).unwrap() + "\n";
     assert_eq!(now, today);

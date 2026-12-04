@@ -2396,9 +2396,9 @@ fn work_size_limit(pod: &Pod) -> Option<String> {
 /// `sizeLimit`. `None` for any other end, so a run's own failing exit or a memory eviction is
 /// never called a disk one.
 pub fn work_disk_eviction_line(pods: &[Pod], events: &[Event]) -> Option<String> {
-    let names_work = |reason: Option<&str>, message: Option<&str>| {
+    fn names_work<'a>(reason: Option<&str>, message: Option<&'a str>) -> Option<&'a str> {
         message.filter(|m| reason == Some("Evicted") && m.contains("volume \"work\""))
-    };
+    }
     pods.iter().rev().find_map(|pod| {
         let name = pod.metadata.name.as_deref()?;
         if !agent_exit_codes(pod).iter().any(|c| *c == 137 || *c == 143) {

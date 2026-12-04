@@ -1499,7 +1499,10 @@ fn only_a_pod_killed_from_outside_and_evicted_for_work_is_named() {
     let work = [pod_event("agent-x-abcde-q1", "Evicted", WORK_OVER_60)];
     assert_eq!(work_disk_eviction_line(&[own], &work), None);
     // Killed, but no event at all (expired, or never recorded): nothing is claimed.
-    assert_eq!(work_disk_eviction_line(&[killed.clone()], &[]), None);
+    assert_eq!(
+        work_disk_eviction_line(std::slice::from_ref(&killed), &[]),
+        None
+    );
     // The event expired, but the evicted pod's own status says the same: named.
     let mut evicted = killed.clone();
     evicted.status.as_mut().unwrap().reason = Some("Evicted".into());
@@ -1514,16 +1517,25 @@ fn only_a_pod_killed_from_outside_and_evicted_for_work_is_named() {
         "Evicted",
         "Usage of EmptyDir volume \"pgdata\" exceeds the limit \"4Gi\". ",
     )];
-    assert_eq!(work_disk_eviction_line(&[killed.clone()], &pgdata), None);
+    assert_eq!(
+        work_disk_eviction_line(std::slice::from_ref(&killed), &pgdata),
+        None
+    );
     let memory = [pod_event(
         "agent-x-abcde-q1",
         "Evicted",
         "The node was low on resource: memory. ",
     )];
-    assert_eq!(work_disk_eviction_line(&[killed.clone()], &memory), None);
+    assert_eq!(
+        work_disk_eviction_line(std::slice::from_ref(&killed), &memory),
+        None
+    );
     // The work volume named, but not an eviction.
     let warned = [pod_event("agent-x-abcde-q1", "FailedMount", WORK_OVER_60)];
-    assert_eq!(work_disk_eviction_line(&[killed.clone()], &warned), None);
+    assert_eq!(
+        work_disk_eviction_line(std::slice::from_ref(&killed), &warned),
+        None
+    );
     // Another pod's eviction is not this run's.
     let other = [pod_event("agent-y-fghij-q1", "Evicted", WORK_OVER_60)];
     assert_eq!(work_disk_eviction_line(&[killed], &other), None);

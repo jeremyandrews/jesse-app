@@ -14,6 +14,10 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.241.0] - 2026-12-04
+
+**Behavior change:** a cloud run's `work` volume is capped at 300Gi (`CLOUD_WORK_DISK`, was 60Gi, which evicted long Trovato runs), and a run evicted for that disk leads its report and its push with `EVICTED: work disk over <limit>`, read from its pod's `Evicted` event when the agent exited 137 or 143.
+
 ## [bridge 0.240.0] - 2026-12-03
 
 **Behavior change:** every change to a repository with pull requests is reviewed, and no round merges before its review is answered, on the Studio and the cloud (`REVIEW=continue-hold`, which needs the matching dev-agent image); a review that cannot run asks Jeremy instead of going on unreviewed, and `[devjob] workflow_repos` appends the standing review and merge paragraph; `calamine` 0.39.0 for RUSTSEC-2026-0628 ([#389](https://github.com/jeremyandrews/jesse-app/pull/389)).

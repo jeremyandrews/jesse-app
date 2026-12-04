@@ -249,7 +249,7 @@
           },
           {
             "emptyDir": {
-              "sizeLimit": "60Gi"
+              "sizeLimit": "300Gi"
             },
             "name": "work"
           },

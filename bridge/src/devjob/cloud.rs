@@ -45,6 +45,13 @@ pub const DEFAULT_KUBECONFIG: &str = ".kube/kc1-devjob.yaml";
 pub const DEFAULT_KC_BURST_CONFIG: &str = ".config/kc-burst/config.toml";
 /// The default `[devjob.cloud] max_concurrent`: the namespace quota's two pods.
 pub const DEFAULT_MAX_CONCURRENT: usize = 2;
+/// The cloud Job's `work` `emptyDir` `sizeLimit`: the run's checkout, cargo's target directory
+/// and registry, npm's cache and whatever its tests write all live on it. 300Gi because a cloud
+/// Job has its burst worker to itself (one job per worker, the required pod anti affinity in
+/// [`super::build_cloud_job`]) and a worker has about 394 GB of local disk; at 60Gi the kubelet
+/// evicted long Trovato runs on 2026-12-04 (exit 137, then 143 on the retry). It is only a cap
+/// and reserves nothing: the 20Gi `ephemeral-storage` request is what the namespace quota counts.
+pub const CLOUD_WORK_DISK: &str = "300Gi";
 /// Where `kc-burst` is installed on the Studio.
 pub const DEFAULT_KC_BURST: &str = "/usr/local/bin/kc-burst";
 /// DigitalOcean's 4 vCPU, 16 GB general purpose worker: one dev job per worker, with room for

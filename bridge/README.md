@@ -991,6 +991,15 @@ with `services = false`, `job_cpu` less the sidecars' 750m otherwise (3 on the d
 as it), not the cluster's 240. A pod killed for
 memory is reported as `killed at the N Gi memory limit (OOMKilled)`.
 
+**The cloud Job's work disk is 300Gi (0.241.0).** The `work` `emptyDir` holding the checkout,
+cargo's target directory and registry and npm's cache has a `sizeLimit` of `CLOUD_WORK_DISK`,
+300Gi (was 60Gi, which evicted long trovato runs): the Job has its worker's roughly 394 GB of
+local disk to itself. It is a cap that reserves nothing; the 20Gi `ephemeral-storage` request is
+what the namespace quota counts. A run whose pod the kubelet evicted for that disk (its agent
+exited 137 or 143, and the pod's `Evicted` event, or its own status once the event has expired
+(an hour, by Kubernetes' default), names the `work` volume) leads its report and its push with
+`EVICTED: work disk over <limit>`.
+
 **Every cloud pod runs Postgres 16 and Redis 7 beside the agent (0.223.0).** Two native sidecars
 (`initContainers` with `restartPolicy: Always`), started and probed before the agent, non-root,
 on the pod's loopback only, give the agent trovato CI's

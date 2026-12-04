@@ -1773,8 +1773,9 @@ pub struct ChainExtras {
 /// The Job for kc1: `cloud/infrastructure/jesse-dev/job-template.yaml` in the k3s repository,
 /// field for field. Against [`build_job`]: the dev job pool's node selector and toleration, one
 /// job per burst worker (a required pod anti-affinity on the hostname, whatever the requests),
-/// no cache claim (the workers are disposable, so the caches live on the
-/// run's 60Gi `emptyDir`), debug info and incremental builds off, and the merge path's variables.
+/// no cache claim (the workers are disposable, so the caches live on the run's
+/// [`cloud::CLOUD_WORK_DISK`] `emptyDir`), debug info and incremental builds off, and the merge
+/// path's variables.
 /// Memory and CPU, request and limit, come from `extras.resources`: `[devjob.cloud]`
 /// `job_memory_gi`, `job_memory_request_gi`, `job_cpu` and `job_cpu_request`, sized to its
 /// `burst_size`. With `extras.services` the pod also runs Postgres 16 and Redis 7 as native
@@ -1952,7 +1953,7 @@ pub fn build_cloud_job(
                     }],
                     "volumes": [
                         { "name": "prompt", "configMap": { "name": config_map } },
-                        { "name": "work", "emptyDir": { "sizeLimit": "60Gi" } },
+                        { "name": "work", "emptyDir": { "sizeLimit": cloud::CLOUD_WORK_DISK } },
                         { "name": "steer", "configMap": { "name": steer, "optional": true } },
                     ],
                 },
@@ -2355,6 +2356,71 @@ pub fn explain_both_pods(pods: &[Pod]) -> Option<String> {
         pod_end_reason(first),
         pod_end_reason(retry)
     ))
+}
+
+/// The agent container's terminated exit codes, in its state and its last state.
+fn agent_exit_codes(pod: &Pod) -> Vec<i32> {
+    pod.status
+        .as_ref()
+        .and_then(|s| s.container_statuses.as_ref())
+        .into_iter()
+        .flatten()
+        .filter(|c| c.name == "agent")
+        .flat_map(|c| [c.state.as_ref(), c.last_state.as_ref()])
+        .flatten()
+        .filter_map(|s| s.terminated.as_ref())
+        .map(|t| t.exit_code)
+        .collect()
+}
+
+/// The `work` volume's `sizeLimit` in `pod`'s own spec.
+fn work_size_limit(pod: &Pod) -> Option<String> {
+    pod.spec
+        .as_ref()?
+        .volumes
+        .as_ref()?
+        .iter()
+        .find(|v| v.name == "work")?
+        .empty_dir
+        .as_ref()?
+        .size_limit
+        .as_ref()
+        .map(|q| q.0.clone())
+}
+
+/// When a cloud run's pod was killed from outside (its agent exited 137 or 143) and one of
+/// that pod's `events` is the kubelet's `Evicted` naming the `work` volume, the line its report
+/// leads with: `EVICTED: work disk over 300Gi`. The pod's own status (reason `Evicted`, the same
+/// message) counts too, since events expire (an hour, by Kubernetes' default). The limit is the
+/// one the message quotes (`exceeds the limit "300Gi"`), else the pod's own `work` volume's
+/// `sizeLimit`. `None` for any other end, so a run's own failing exit or a memory eviction is
+/// never called a disk one.
+pub fn work_disk_eviction_line(pods: &[Pod], events: &[Event]) -> Option<String> {
+    let names_work = |reason: Option<&str>, message: Option<&str>| {
+        message.filter(|m| reason == Some("Evicted") && m.contains("volume \"work\""))
+    };
+    pods.iter().rev().find_map(|pod| {
+        let name = pod.metadata.name.as_deref()?;
+        if !agent_exit_codes(pod).iter().any(|c| *c == 137 || *c == 143) {
+            return None;
+        }
+        let message = events
+            .iter()
+            .filter(|e| e.involved_object.name.as_deref() == Some(name))
+            .find_map(|e| names_work(e.reason.as_deref(), e.message.as_deref()))
+            .or_else(|| {
+                let s = pod.status.as_ref()?;
+                names_work(s.reason.as_deref(), s.message.as_deref())
+            })?;
+        let quoted = message
+            .split_once("limit \"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(limit, _)| limit.to_string());
+        let limit = quoted
+            .or_else(|| work_size_limit(pod))
+            .unwrap_or_else(|| "its limit".into());
+        Some(format!("EVICTED: work disk over {limit}"))
+    })
 }
 
 /// Why a pod is not running, from its status: the scheduler's reason while it is unscheduled (a
@@ -3292,6 +3358,30 @@ impl DevJobs {
         .flatten()
     }
 
+    /// For a cloud run's pods, the line its report leads with when the kubelet evicted one for
+    /// its `work` disk ([`work_disk_eviction_line`]). Events are read only when a pod's agent
+    /// exited 137 or 143, through the same client and namespace as [`DevJobs::job_warning`];
+    /// events that cannot be read leave the report as it was, and say so in the bridge's log.
+    async fn work_disk_eviction(&self, job: &str, pods: &[Pod]) -> Option<String> {
+        if !pods
+            .iter()
+            .any(|p| agent_exit_codes(p).iter().any(|c| *c == 137 || *c == 143))
+        {
+            return None;
+        }
+        let events: Api<Event> = Api::namespaced(self.client.clone(), &self.settings.namespace);
+        match events
+            .list(&ListParams::default().fields("involvedObject.kind=Pod,reason=Evicted"))
+            .await
+        {
+            Ok(list) => work_disk_eviction_line(pods, &list.items),
+            Err(e) => {
+                eprintln!("jesse-bridge: devjob {job}: could not read its pods' events: {e}");
+                None
+            }
+        }
+    }
+
     /// The newest Warning event on `job`, for a released Job that has no pod (the quota refused
     /// one, say).
     async fn job_warning(&self, job: &str) -> Option<String> {
@@ -3662,7 +3752,7 @@ impl DevJobs {
         let rel = match existing {
             Some(rel) => {
                 eprintln!("jesse-bridge: devjob {}: already reported at {rel}", v.name);
-                (rel, None, None, None, Vec::new())
+                (rel, None, None, None, Vec::new(), None)
             }
             None => {
                 let pods = self.pods_of(&v.name).await;
@@ -3714,6 +3804,12 @@ impl DevJobs {
                     v.failure_reason.as_deref(),
                     explained.as_deref(),
                 );
+                // A cloud run evicted for its work disk (DJ51): named first in its report and its
+                // push, not left as a bare exit 137.
+                let eviction = match cloud_run {
+                    Some(_) => self.work_disk_eviction(&v.name, &pods).await,
+                    None => None,
+                };
                 if v.cancelled {
                     let f = report.failure.take().unwrap_or_default();
                     report.status = "failed".into();
@@ -3915,16 +4011,31 @@ impl DevJobs {
                     }
                     _ => (text, Vec::new()),
                 };
+                // The eviction comes first of all: applied last, after every other lead line.
+                let text = match &eviction {
+                    Some(line) => {
+                        eprintln!("jesse-bridge: devjob {}: {line}", v.name);
+                        lead_with(&text, line)
+                    }
+                    None => text,
+                };
                 let rel = write_report(sink, &v.name, &date, &stem, &text).await?;
                 eprintln!(
                     "jesse-bridge: devjob REPORT {} outcome={} at {rel}",
                     v.name,
                     RunOutcome::of(&report).label()
                 );
-                (rel, Some(report), attribution, continued_as, leaks)
+                (
+                    rel,
+                    Some(report),
+                    attribution,
+                    continued_as,
+                    leaks,
+                    eviction,
+                )
             }
         };
-        let (rel, report, attribution, continued_as, leaks) = rel;
+        let (rel, report, attribution, continued_as, leaks, eviction) = rel;
         // A reviewed cloud run's implementing Job that opened its pull request: nothing is sent,
         // as for a Studio run's implementing round; the push is the answer's.
         let held = matches!(
@@ -3958,6 +4069,11 @@ impl DevJobs {
                     let body = match cloud_run {
                         None => format!("{} · {wall}{prs}", v.slug),
                         Some(id) => format!("{id} in the cloud · {wall}{prs}"),
+                    };
+                    // A disk eviction leads the push as it leads the report (DJ51).
+                    let body = match &eviction {
+                        Some(line) => format!("{line} · {body}"),
+                        None => body,
                     };
                     n.notify(outcome.title().to_string(), body, v.name.clone())
                         .await;

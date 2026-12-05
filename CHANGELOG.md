@@ -14,6 +14,16 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.242.0] - 2026-12-05
+
+**Any number of cloud pools on kc1, each with its own Claude account.** With only `[devjob.cloud]` nothing changes: the Job, the placement, the ledger path and the messages are what they were.
+
+- **Pools.** `[devjob.cloud]` is pool `main`; each `[devjob.cloud.pools.<name>]` is a partial table overlaid on it, with its own namespace, Secret (new key `secret`, default `jesse-dev-agent-keys`), `max_concurrent`, usage limit hold and `daily_cost_cap_eur`, and its own ledger (`~/.jesse-bridge/devjob-cloud-ledger-<name>.json`; `main` keeps its file). The bridge refuses to boot on a pool name that is not a lowercase DNS label, two pools in one namespace or on one Secret there, a shared ledger, a pool with no slots, or a pool that changes a key of the shared burst workers.
+- **Placement.** `host: "cloud"` puts a queued run on a pool with a free slot, not held and under its cap, the most free slots first, ties in config order; `host: "cloud:<pool>"` pins it (an unknown pool is refused with the list). A cloud Job's `secretRef` is its pool's Secret.
+- **Holds and credentials per pool.** A usage limit refusal holds only its pool (`Cloud pool <name> paused` for a pool other than `main`); a held, retried or answered run may go to any eligible pool, and the held pool resumes at its own `resume_at`. A failed credential puts its agent out on that pool alone, and the push names the pool, its namespace and its Secret.
+- **One pass.** Pool `main`'s watcher reports every pool's Jobs and plans the shared workers from every pool's pods and Jobs; each `up`, resume and extension is charged to its pool's ledger.
+- **Seen.** Run records name the pool each round ran on (`cloud.pool`, `rounds[].pool`; older records read as `main`); `devjob_list` and `devjob_status` carry `pool` (`cloud:b`) on each cloud run, and `devjob_list`'s `cloud.pools` has a line per pool with running, queued, slots and any hold with its `resume_at`.
+
 ## [bridge 0.241.0] - 2026-12-04
 
 **Behavior change:** a cloud run's `work` volume is capped at 300Gi (`CLOUD_WORK_DISK`, was 60Gi, which evicted long Trovato runs), and a run evicted for that disk leads its report and its push with `EVICTED: work disk over <limit>`, read from its pod's `Evicted` event when the agent exited 137 or 143.

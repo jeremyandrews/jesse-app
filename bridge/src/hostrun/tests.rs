@@ -2123,6 +2123,7 @@ async fn a_round_on_the_usage_limit_pauses_until_the_reset_with_one_push_and_hol
     );
     let reset_secs = now_ms() / 1000 + 2 * 3600;
     let stream = LIMIT_FIXTURE.replace(&FIXTURE_RESET_SECS.to_string(), &reset_secs.to_string());
+    agent_spawned(&r, "GD5");
     finish_round(&r, "GD5", 1, None, &stream);
     r.svc.pass(now_ms()).await;
     let rec = r.svc.get("GD5").unwrap();

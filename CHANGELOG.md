@@ -14,6 +14,15 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.245.0] - 2026-12-05
+
+**The "Run <id> started" strand turn is sent when a run starts, not when it is queued.** Root cause: `HostRuns::start_as` sent the start turn right after the run was created, before the queue decided whether the run could start, so a run waiting behind a busy repository slot, a full cloud pool or a usage limit hold was reported as started, and the turn model wrote that into the strand note.
+
+- **Studio.** The turn goes from the watcher's pass once the runner has spawned the agent, which it records as the agent's process group; a launch clears that first. A runner that cannot spawn the agent sends no start turn, and a round that ends before a pass sees it still sends its start turn ahead of its report. The turn arrives within one watcher interval (15 s) of the agent starting.
+- **Cloud.** The turn goes when the cloud's watcher sees the run's Job running on a worker: its pod running, or, for a Job that started and ended between two passes, its `agent` container started. Not when the run is created, queued, taken by a slot or its Job made, and not for a Job whose agent never started. The watcher reads only that run's record.
+- **Once per run.** A run's record gains `start_turn`: `due` from creation for a strand item's run, `sent` once the turn is handed to the turn sender. It is marked before the hand off, so a bridge stopped between the two loses that one turn rather than ever sending it twice; a turn the sender refuses, or that has no sender, is `due` again and goes on the next pass that sees the run started. A reply, a review answer, a usage limit resume, a continuation or a restart never sends a second one, and a run cancelled while queued never sends one. A record from before 0.245.0 that already started sends nothing more; one still queued sends its turn when it starts. The field is the bridge's own bookkeeping and is left out of the Runs JSON.
+- The turn's words are unchanged (`Run <id> started for <item> in Strands/<note>.`), and `devjob_start` still answers at once with `status` and `waiting_for`. `StartedRun` no longer carries the item, which nothing read.
+
 ## [bridge 0.244.0] - 2026-12-05
 
 **A reviewed Studio run's review round says "merge now" or "do not merge".** Root cause: the bridge gave reviewed runs two contradicting merge instructions and asked the agent to choose between them. Round 1 ended with a hold that claimed to override everything ("do not merge it and do not mark it ready, whatever the paragraph above says"), and the review round ended "merge it if and only if the original prompt said to merge". The agent reread its prompt, found the hold as its last word on merging, and left green pull requests unmerged in repositories that merge themselves.

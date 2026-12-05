@@ -691,6 +691,19 @@ async fn a_reviewed_run_implements_is_reviewed_hands_off_and_finishes_once() {
     let prompt = std::fs::read_to_string(dir.join(PROMPT_MD)).unwrap();
     assert!(prompt.ends_with(&format!("\n\n{REVIEWED_RUN_SENTENCE}\n")));
 
+    // The agent spawns: the run's one start turn.
+    agent_spawned(&r, "GD5");
+    settle(&r).await;
+    let start = vec![start_turn_text("GD5", "GD5", "Gd")];
+    let starts = |r: &Rig| -> Vec<String> {
+        lock(&r.rec.turns)
+            .iter()
+            .filter(|t| t.contains(" started for "))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(starts(&r), start);
+
     // 1. The implementing round reports: nothing is posted and nobody is told.
     let base = rec.base_sha.clone().unwrap();
     let head = commit(&r, "GD5", "src/calc.rs", "fn sum() {}\n", "Add the sum");
@@ -785,6 +798,11 @@ async fn a_reviewed_run_implements_is_reviewed_hands_off_and_finishes_once() {
     assert_eq!(served["reviews"][0]["path"], json!(note_rel));
     assert_eq!(served["reviews"][0]["findings"], 2);
     assert_eq!(served["reviewer"], "codex-write");
+
+    // The answering round's agent spawns: no second start turn.
+    agent_spawned(&r, "GD5");
+    settle(&r).await;
+    assert_eq!(starts(&r), start);
 
     // 4. The answering round: its report is the one Jeremy sees, once; the note is archived.
     commit(

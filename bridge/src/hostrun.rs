@@ -1019,6 +1019,16 @@ pub struct Round {
     pub author_reason: Option<String>,
 }
 
+/// Where a run's start turn stands ([`RunRecord::start_turn`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartTurn {
+    /// Not sent yet: it goes when the run's first round starts.
+    Due,
+    /// Sent, or never to be sent for this run.
+    Sent,
+}
+
 /// What cleanup did to a run.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Cleanup {
@@ -1092,6 +1102,12 @@ pub struct RunRecord {
     /// The `claude` the runner runs, resolved at creation.
     pub claude: String,
     pub permission_mode: String,
+    /// The strand turn that says the run started (DJ58): `due` from creation for a strand
+    /// item's run, `sent` once its first round has started and the turn went out. Absent on a run
+    /// with no strand item, and on a record from before 0.245.0 until it next starts
+    /// ([`settle_start_turn`]). Bookkeeping only: the routes leave it out ([`run_json`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_turn: Option<StartTurn>,
     /// The run's launchd label, set when its round is started.
     pub label: Option<String>,
     /// The agent's process group, while it runs.
@@ -3282,6 +3298,8 @@ pub enum Effect {
         body: String,
         run_id: String,
     },
+    /// A run's start turn ([`start_turn_text`]), claimed for `run_id` ([`claim_start_turn`]).
+    StartTurn { run_id: String, text: String },
 }
 
 /// Whether the run's round left work to review: its worktree's head has commits beyond the merge
@@ -3530,6 +3548,47 @@ pub fn round_status(round: &Round, exit: &ExitInfo, report: &str) -> RunStatus {
 /// The turn a start sends, exactly.
 pub fn start_turn_text(run_id: &str, item_id: &str, note: &str) -> String {
     format!("Run {run_id} started for {item_id} in Strands/{note}.")
+}
+
+/// Settle the start turn of a record written before 0.245.0, which has none: called just before
+/// a queue records a round's start, so `started_at` still says whether the run ever started. A
+/// strand item's run that never started, in its first round, is due (the queue sends its turn
+/// when it starts); any other is taken as sent, so a restart never repeats one.
+fn settle_start_turn(x: &mut RunRecord) {
+    if x.start_turn.is_some() || x.step().is_none() {
+        return;
+    }
+    let never_started = x.started_at.is_none()
+        && x.rounds.len() <= 1
+        && x.round()
+            .is_none_or(|r| r.started_at.is_none() && r.outcome.is_none())
+        && x.cloud
+            .as_ref()
+            .is_none_or(|c| c.jobs.is_empty() && c.limit_refused.is_empty());
+    x.start_turn = Some(if never_started {
+        StartTurn::Due
+    } else {
+        StartTurn::Sent
+    });
+}
+
+/// The run in `dir` has started its round: when its start turn is due, mark it sent and answer
+/// its text, once. Nothing when the record cannot be written, so a turn is never sent unrecorded.
+/// Marked before it is sent, so a bridge that stops between the two loses that one turn rather
+/// than ever sending it twice; a send that fails puts it back ([`HostRuns::send_start_turn`]).
+fn claim_start_turn(dir: &Path) -> Option<String> {
+    let mut text = None;
+    update_run(dir, |x| {
+        if x.start_turn != Some(StartTurn::Due) {
+            return;
+        }
+        if let Some((strand, item)) = x.step() {
+            text = Some(start_turn_text(&x.run_id, item, strand));
+        }
+        x.start_turn = Some(StartTurn::Sent);
+    })
+    .ok()?;
+    text
 }
 
 /// The turn a report sends, exactly.
@@ -4140,8 +4199,6 @@ pub struct StartedRun {
     pub run_id: String,
     pub status: RunStatus,
     pub waiting_for: Option<String>,
-    #[serde(skip)]
-    pub step: Option<(String, String)>,
 }
 
 /// Why a start, reply or cancel was refused, and how a route should answer.
@@ -5159,6 +5216,7 @@ impl HostRuns {
             run_id: run_id.clone(),
             strand: step.as_ref().map(|s| s.0.clone()),
             item_id: step.as_ref().map(|s| s.1.clone()),
+            start_turn: step.as_ref().map(|_| StartTurn::Due),
             prompt_path,
             item_text: branch_text.clone(),
             repo,
@@ -5266,7 +5324,6 @@ impl HostRuns {
             run_id,
             status: RunStatus::Queued,
             waiting_for: rec.waiting_for.clone(),
-            step,
         })
     }
 
@@ -5280,8 +5337,9 @@ impl HostRuns {
             .unwrap_or_else(|| base.to_string())
     }
 
-    /// Create and queue a run, start what the queue allows, and send the start turn for a
-    /// strand item. Every entry point (the route, the tool, a schedule entry) comes here.
+    /// Create and queue a run and start what the queue allows. A strand item's start turn goes
+    /// when its first round starts, not here. Every entry point (the route, the tool, a
+    /// schedule entry) comes here.
     pub async fn start(self: &Arc<Self>, req: StartRequest) -> Result<StartedRun, Refusal> {
         self.start_on(req, None).await
     }
@@ -5307,10 +5365,9 @@ impl HostRuns {
         let created = tokio::task::spawn_blocking(move || this.create_as(&req, cloud, agent))
             .await
             .map_err(|e| Refusal::Internal(format!("the start task failed: {e}")))??;
-        if let Some((strand, item)) = &created.step {
-            self.send_turn(start_turn_text(&created.run_id, item, strand))
-                .await;
-        }
+        // The start turn waits for the run's first round to start: on the Studio the watcher
+        // sends it once the runner has spawned the agent ([`HostRuns::scan`]), on the cloud once
+        // its Job runs on a worker ([`HostRuns::cloud_job_running`]).
         let effects = self.pump_blocking().await;
         self.send_effects(effects).await;
         self.wake();
@@ -5335,14 +5392,32 @@ impl HostRuns {
         effects
     }
 
-    async fn send_turn(&self, text: String) {
+    /// Send one agent turn. Whether the sender accepted it.
+    async fn send_turn(&self, text: String) -> bool {
         let Some(turns) = self.sink.get().and_then(|s| s.turns.clone()) else {
             eprintln!("jesse-bridge: hostrun: no turn sender attached; not sent: {text:?}");
-            return;
+            return false;
         };
-        if let Err(e) = turns.send(text.clone()).await {
-            eprintln!("jesse-bridge: WARNING: hostrun turn {text:?}: {e}");
+        match turns.send(text.clone()).await {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("jesse-bridge: WARNING: hostrun turn {text:?}: {e}");
+                false
+            }
         }
+    }
+
+    /// Send the start turn [`claim_start_turn`] claimed for `run_id`. One the sender refused, or
+    /// that had no sender, is due again, so the next pass that sees the run started tries again.
+    async fn send_start_turn(&self, run_id: &str, text: String) {
+        if self.send_turn(text).await || !valid_run_id(run_id) {
+            return;
+        }
+        let _ = update_run(&self.settings.run_dir(run_id), |x| {
+            if x.start_turn == Some(StartTurn::Sent) {
+                x.start_turn = Some(StartTurn::Due);
+            }
+        });
     }
 
     async fn send_effects(&self, effects: Vec<Effect>) {
@@ -5359,6 +5434,7 @@ impl HostRuns {
                         "jesse-bridge: hostrun PUSH {run_id}: {title}: {body} (no notifier)"
                     ),
                 },
+                Effect::StartTurn { run_id, text } => self.send_start_turn(&run_id, text).await,
             }
         }
     }
@@ -5672,6 +5748,7 @@ impl HostRuns {
         let label_for_record = self.settings.label(&rec.run_id);
         let draft_env = self.draft_agent_env(rec);
         let _ = update_run(dir, |r| {
+            settle_start_turn(r);
             // The draft's own build and temp folders, unless the record already names them.
             for (k, v) in &draft_env {
                 r.agent_env.entry(k.clone()).or_insert_with(|| v.clone());
@@ -7261,6 +7338,7 @@ impl HostRuns {
                     x.resume_at = None;
                 }
                 x.pace_override = false;
+                settle_start_turn(x);
                 x.status = RunStatus::Running;
                 x.waiting_for = None;
                 x.started_at = Some(now.clone());
@@ -7597,6 +7675,33 @@ impl HostRuns {
             run_id: rec.run_id.clone(),
         }])
         .await;
+    }
+
+    /// The cloud's watcher saw the Job `job` of run `run_id` running on a worker (its pod
+    /// running, or its agent container started in a pod that has since ended): the run has
+    /// started, and its start turn goes now if it is still due (DJ58). Reads only that run's
+    /// record. A later round's Job, a Job seen again and a Job that is not the run's current one
+    /// send nothing.
+    pub async fn cloud_job_running(self: &Arc<Self>, run_id: &str, job: &str) {
+        if !valid_run_id(run_id) {
+            return;
+        }
+        let dir = self.settings.run_dir(run_id);
+        let due = |r: &RunRecord| {
+            r.status == RunStatus::Running
+                && r.start_turn == Some(StartTurn::Due)
+                && r.cloud.as_ref().and_then(|c| c.job_name.as_deref()) == Some(job)
+        };
+        if !read_run(&dir).is_ok_and(|r| due(&r)) {
+            return;
+        }
+        let text = tokio::task::spawn_blocking(move || claim_start_turn(&dir))
+            .await
+            .ok()
+            .flatten();
+        if let Some(text) = text {
+            self.send_start_turn(run_id, text).await;
+        }
     }
 
     /// Whether author `a` may overflow in the cloud at `now`: not out of use for a failed
@@ -10043,6 +10148,17 @@ impl HostRuns {
             let Some(round) = r.round().cloned() else {
                 continue;
             };
+            // The runner records the agent's process group once the agent has spawned (a launch
+            // clears it first): the run has started, and its start turn goes now, ahead of the
+            // report of a round that already ended. The record is touched only while one is due.
+            if r.start_turn == Some(StartTurn::Due) && r.pgid.is_some() {
+                if let Some(text) = claim_start_turn(&dir) {
+                    effects.push(Effect::StartTurn {
+                        run_id: r.run_id.clone(),
+                        text,
+                    });
+                }
+            }
             if read_exit(&dir).is_some_and(|e| e.round == round.n) {
                 finished.push(r.run_id.clone());
                 continue;
@@ -11718,6 +11834,8 @@ pub fn reviews_json(r: &RunRecord, notes_root: Option<&Path>) -> Value {
 pub fn run_json(r: &RunRecord) -> Value {
     let mut v = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
     if let Some(o) = v.as_object_mut() {
+        // The bridge's own bookkeeping (DJ58): the app has no use for it.
+        o.remove("start_turn");
         o.insert("host".into(), json!(r.served_host()));
         // A cloud run names its Job, as a cloud row always has.
         if let Some(job) = r.cloud.as_ref().and_then(|c| c.job_name.as_deref()) {

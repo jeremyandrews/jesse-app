@@ -327,7 +327,9 @@ report lists them in order under its title, and the push ends `· pull requests 
 
 ## Lifecycle
 
-The Studio's, on the run's record: strand and item launch (the start turn, the Job carrying the
+The Studio's, on the run's record: strand and item launch (the start turn, sent once when the Job first runs on a worker: its pod seen
+running, or its agent container started in a pod that has since ended; never when the run is
+queued or its Job made, 0.245.0; the Job carrying the
 strand labels and the report the strand keys), `queued → running → reported / failed /
 cancelled`, `devjob_status` by run id (or Job name), `devjob_list` (the record under `studio`,
 with `host: "cloud"` and `job_name`, once: its Jobs are not listed again under `cloud`, 0.227.0),

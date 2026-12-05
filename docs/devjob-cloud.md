@@ -691,7 +691,9 @@ limit hold and its own daily cost cap and ledger. `[devjob.cloud]` is the base t
 `main`; each `[devjob.cloud.pools.<name>]` is a partial table overlaid on it. With only
 `[devjob.cloud]` the bridge has the one pool it always had: the same Job (a test compares it
 with the Job built before pools existed), the same placement, the same ledger file and the same
-messages. The code is `bridge/src/devjob/cloud/pools.rs`.
+pushes, refusals and log lines. The tools' JSON gains keys only: `pool` on each cloud run
+(`cloud:main`), `cloud.pools` in `devjob_list` (one line), and `cloud.pool` and `rounds[].pool`
+in new run records. The code is `bridge/src/devjob/cloud/pools.rs`.
 
 **The tables.** A pool table takes every `[devjob.cloud]` key and one more, `secret` (default
 `jesse-dev-agent-keys`), which `[devjob.cloud]` takes too. A key the pool does not set is the
@@ -710,13 +712,20 @@ Pools are on whenever `[devjob.cloud]` is. The bridge refuses to boot when:
 - a pool sets a worker key differently from the base: `kc_burst`, `kc_burst_config`,
   `burst_size`, `burst_ttl_minutes`, `idle_minutes`, `worker_life_minutes`, `hourly_cost_eur`.
   The burst workers are shared by every pool (one kc-burst, one node pool, one Job per worker
-  whatever its namespace), so they are sized, priced and timed once.
+  whatever its namespace), so they are sized, priced and timed once;
+- a pool sets a key that applies to every run differently from the base: `merge_deny` and
+  `max_timeout_minutes` (a start is told its merge decision and granted timeout before any pool
+  takes it), `overflow_agents` and `credential_retry_minutes` (read for the whole cloud);
+- `secret` is not a Kubernetes Secret name (a DNS subdomain: lowercase `a-z`, `0-9`, `-` and
+  `.`, at most 253).
 
 **Placement.** `host: "cloud"` means any pool. Each pass, a queued cloud run goes to a pool with
 a free slot (its active and queued Jobs under its `max_concurrent`), not on a usage limit hold,
 and under its cost cap (an idle worker is free for it, or a new one fits its own cap); with
 several, the one with the most free slots, ties in config order (`main` first, then the pool
-tables as written). With none it stays queued. A held pool still takes its own hold's probe,
+tables as written). With several pools, an idle worker counts for a pool only while its cap
+still lets it resume a Job, so a pool past its cap never takes a run another pool could start.
+With none it stays queued. A held pool still takes its own hold's probe,
 after every pool that is not held. `host: "cloud:<pool>"` pins a run to one pool; a pool the
 bridge does not have is refused with the list of the pools it has. The run record says which
 pool its Job runs on (`cloud.pool`) and which pool each round ran on (`rounds[].pool`); a record
@@ -728,7 +737,9 @@ as before, and `Cloud pool <name> paused` for another. A held, retried or answer
 hold's resume, a credential retry, a review's answer round, a reply) may go to any eligible pool,
 because its state is its `-wip` branch, not the pool: another pool takes it at once, and the
 pool that held it stays held until its own `resume_at`, then takes runs again (its next Job is
-its probe). A credential that fails puts its agent out of overflow on that pool alone, for
+its probe). That hold is written on the run that left (`cloud.left_holds`), so a restart keeps
+it. A run pinned to a held pool waits for that pool's limit (`waiting_for`), whatever the other
+pools do. A credential that fails puts its agent out of overflow on that pool alone, for
 `credential_retry_minutes`; the push names the pool, its namespace and its Secret when there are
 several pools. A capped run's continuation (`-c2`) stays in its pool's namespace, as its Job
 chain does.
@@ -738,12 +749,17 @@ places runs, and plans the shared workers from every pool's pods and Jobs, so a 
 pool's Job holds is never seen idle. If any pool's pods or Jobs cannot be listed (its namespace
 missing, say) the whole pass waits and says why in the log, as `main`'s own failure always did:
 a worker is never stopped or given away on a partial view. Each `up` is admitted against the cap
-of the pool whose queued Job needs it, each resume against its Job's pool, and each extension is
-charged to the pool whose Job holds the worker.
+of the pool whose queued Job needs it (a pool whose cap refuses it gets none, and no other pool
+buys one for it), each resume against its Job's pool (a resume a pool's cap refuses leaves the
+idle worker to the pools after it), and each extension is charged to the pool whose Job holds
+the worker. Steering a run whose pool the bridge no longer has is refused: its message is
+written in no other pool's namespace.
 
 **`devjob_list` and `devjob_status`.** Each cloud run carries `pool` (`cloud:b`), and
 `devjob_list`'s `cloud.pools` has a line per pool: `pool`, `namespace`, `slots`, `running`,
-`queued` (Jobs made and waiting for a worker), `held`, and `resume_at` while held.
+`queued` (Jobs made and waiting for a worker), `pinned_waiting` (runs pinned to it, still in the
+queue with no Job), `held`, and `resume_at` while held. `devjob_status` asked by a Job's name
+names its pool too.
 
 ### Adding pool `b`
 

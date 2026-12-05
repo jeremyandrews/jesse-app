@@ -6,11 +6,12 @@
 //! is a partial table overlaid on it ([`CloudPools::from_toml`]): a key it does not set is the
 //! base's, except `ledger`, which defaults to a file of the pool's own so its cap counts its own
 //! spend. With no pool table the bridge has exactly the one pool it always had, and every Job,
-//! decision, path and message is what it was.
+//! decision, path and message is what it was; the tools' JSON gains `pool` keys only.
 //!
 //! The burst workers are shared: one kc-burst, one node pool, one Job per worker whatever its
 //! namespace. So a pool may not size, price or time them differently from the base
-//! ([`SHARED_WORKER_KEYS`]); pool `main`'s server plans them for every pool.
+//! ([`SHARED_WORKER_KEYS`]); pool `main`'s server plans them for every pool. The keys that
+//! apply to every run, whichever pool takes it, are shared the same way ([`BRIDGE_WIDE_KEYS`]).
 
 use super::*;
 
@@ -28,6 +29,15 @@ pub const SHARED_WORKER_KEYS: [&str; 7] = [
     "idle_minutes",
     "worker_life_minutes",
     "hourly_cost_eur",
+];
+/// The keys every pool shares with the base because they apply to every cloud run, whichever
+/// pool takes it: what a start is told before a pool takes it, and the overflow agents and
+/// their credential retry.
+pub const BRIDGE_WIDE_KEYS: [&str; 4] = [
+    "merge_deny",
+    "max_timeout_minutes",
+    "overflow_agents",
+    "credential_retry_minutes",
 ];
 
 /// `[devjob.cloud.pools]`, in config order: a map visitor keeps the order the deserializer
@@ -227,6 +237,29 @@ impl CloudPools {
                 if !ok {
                     out.push(format!(
                         "{} {key} must be [devjob.cloud]'s: every pool shares the burst workers",
+                        pool_table(&p.name)
+                    ));
+                }
+            }
+            // What a run is told when it is queued, before any pool takes it, and what decides
+            // its overflow agent: one value for the cloud, or the answer could change with the
+            // pool that takes it.
+            let bridge_wide = [
+                ("merge_deny", s.merge_deny == main.merge_deny),
+                (
+                    "max_timeout_minutes",
+                    s.max_timeout_minutes == main.max_timeout_minutes,
+                ),
+                ("overflow_agents", s.overflow_agents == main.overflow_agents),
+                (
+                    "credential_retry_minutes",
+                    s.credential_retry_minutes == main.credential_retry_minutes,
+                ),
+            ];
+            for (key, ok) in bridge_wide {
+                if !ok {
+                    out.push(format!(
+                        "{} {key} must be [devjob.cloud]'s: it applies to every pool",
                         pool_table(&p.name)
                     ));
                 }

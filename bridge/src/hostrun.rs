@@ -1337,6 +1337,28 @@ pub struct CloudPart {
     /// `host: "cloud:<pool>"`: the one pool the run may go to. Absent: any pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_pool: Option<String>,
+    /// The usage limit holds this run left behind when another pool took it while held
+    /// (DJ55): the pool that held it stays held until its reset, across a restart too
+    /// ([`HostRuns::cloud_pool_held`]). Cleared when that pool's hold lifts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_holds: Vec<PoolHold>,
+}
+
+/// One pool's state for `devjob_list` ([`HostRuns::cloud_pool_states`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloudPoolState {
+    pub held: bool,
+    pub resume_at: Option<String>,
+    /// Queued runs pinned to the pool (`host: "cloud:<pool>"`).
+    pub pinned_waiting: usize,
+}
+
+/// A pool's usage limit hold a run carried away from it ([`CloudPart::left_holds`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolHold {
+    pub pool: String,
+    /// The pool's reset: the held run's `resume_at`.
+    pub until: String,
 }
 
 /// One failed cloud credential ([`CloudPart::credential_failures`]).
@@ -3697,9 +3719,30 @@ fn cloud_claude_held_text(holding: bool, paced: Option<&PaceHold>, now: u64) -> 
 /// Say why each queued run only the cloud may start waits: [`WAITING_CLOUD_LIMIT`] while the
 /// cloud's usage limit hold is on (`holding`), [`WAITING_CLOUD`] again once it is not. A run
 /// the Studio may start is left to the Studio's queue pass.
-fn mark_cloud_waits(runs: &[(PathBuf, RunRecord)], holding: bool) {
+/// The Jobs a usage limit hold lets run: its probes and the runs no Claude account serves.
+fn probes_in(runs: &[(PathBuf, RunRecord)]) -> HashSet<String> {
+    runs.iter()
+        .filter(|(_, r)| {
+            r.status == RunStatus::Running
+                && (r.cloud_limit().is_some_and(|l| l.probe) || r.claude_free())
+        })
+        .filter_map(|(_, r)| r.cloud.as_ref().and_then(|c| c.job_name.clone()))
+        .collect()
+}
+
+/// When pool `pool`'s hold that `r` carried away from it ends ([`CloudPart::left_holds`]).
+fn left_hold_until(r: &RunRecord, pool: &str) -> Option<u64> {
+    r.cloud
+        .as_ref()?
+        .left_holds
+        .iter()
+        .filter(|h| h.pool == pool)
+        .find_map(|h| ms_of(&h.until))
+}
+
+fn mark_cloud_waits(runs: &[(PathBuf, RunRecord)], held: impl Fn(&RunRecord) -> bool) {
     for (dir, r) in runs.iter().filter(|(_, r)| r.status == RunStatus::Queued) {
-        let want = if holding && r.is_cloud() && !r.claude_free() {
+        let want = if r.is_cloud() && !r.claude_free() && held(r) {
             WAITING_CLOUD_LIMIT
         } else if r.waiting_for.as_deref() == Some(WAITING_CLOUD_LIMIT) {
             WAITING_CLOUD
@@ -4097,11 +4140,6 @@ pub struct HostRuns {
     /// The cloud's pools (DJ55), `main` first ([`HostRuns::set_cloud_pools`]). One `main` until
     /// the cloud attaches its list.
     cloud_pools: Mutex<Vec<CloudPoolInfo>>,
-    /// A pool's usage limit hold that outlives its held runs (DJ55): when another pool takes a
-    /// run the pool held, the pool stays held until the run's `resume_at`, in milliseconds.
-    /// Never set with one pool. Memory only: a restart forgets it, and the pool's next Job is
-    /// then its probe.
-    pool_holds: Mutex<HashMap<String, u64>>,
 }
 
 /// The cloud's overflow state ([`HostRuns::set_cloud_overflow`]).
@@ -4358,7 +4396,6 @@ impl HostRuns {
             ),
             cloud_overflow: Mutex::new(CloudOverflow::default()),
             cloud_pools: Mutex::new(vec![CloudPoolInfo::default()]),
-            pool_holds: Mutex::new(HashMap::new()),
         }
     }
 
@@ -4382,8 +4419,8 @@ impl HostRuns {
     }
 
     fn pool_held_in(&self, runs: &[(PathBuf, RunRecord)], pool: &str, now: u64) -> bool {
-        runs.iter().any(|(_, r)| r.holds_pool(pool))
-            || lock(&self.pool_holds).get(pool).is_some_and(|&t| t > now)
+        runs.iter()
+            .any(|(_, r)| r.holds_pool(pool) || left_hold_until(r, pool).is_some_and(|t| t > now))
     }
 
     /// When pool `pool`'s hold ends, as far as is known: the latest `resume_at` of its held
@@ -4393,12 +4430,51 @@ impl HostRuns {
         if !self.pool_held_in(&runs, pool, now) {
             return None;
         }
+        self.resume_at_in(&runs, pool, now)
+    }
+
+    fn resume_at_in(&self, runs: &[(PathBuf, RunRecord)], pool: &str, now: u64) -> Option<String> {
         runs.iter()
             .filter(|(_, r)| r.holds_pool(pool))
             .filter_map(|(_, r)| ms_opt(&r.resume_at))
-            .chain(lock(&self.pool_holds).get(pool).copied())
+            .chain(
+                runs.iter()
+                    .filter_map(|(_, r)| left_hold_until(r, pool))
+                    .filter(|&t| t > now),
+            )
             .max()
             .map(rfc)
+    }
+
+    /// Every pool's hold, its `resume_at` and its pinned runs still queued, from one read of
+    /// the runs, for `devjob_list`'s pool lines.
+    pub fn cloud_pool_states(&self, now: u64) -> HashMap<String, CloudPoolState> {
+        let runs = self.runs();
+        self.cloud_pools()
+            .into_iter()
+            .map(|p| {
+                let held = self.pool_held_in(&runs, &p.name, now);
+                let resume_at = held
+                    .then(|| self.resume_at_in(&runs, &p.name, now))
+                    .flatten();
+                let pinned_waiting = runs
+                    .iter()
+                    .filter(|(_, r)| {
+                        r.status == RunStatus::Queued
+                            && r.cloud.as_ref().and_then(|c| c.pinned_pool.as_deref())
+                                == Some(p.name.as_str())
+                    })
+                    .count();
+                (
+                    p.name,
+                    CloudPoolState {
+                        held,
+                        resume_at,
+                        pinned_waiting,
+                    },
+                )
+            })
+            .collect()
     }
 
     /// Where Codex and Kimi authors get their launch material. Once; a later call is ignored.
@@ -6753,7 +6829,7 @@ impl HostRuns {
         let _gate = lock(&self.gate);
         let runs = self.runs();
         let holding = self.pool_held_in(&runs, pool, now);
-        mark_cloud_waits(&runs, self.all_pools_held(&runs, now));
+        self.mark_waits(&runs, now);
         let mine = |r: &RunRecord| r.cloud_limit().is_some_and(|l| pool_name(&l.pool) == pool);
         let probe_out = runs.iter().any(|(_, r)| {
             r.status == RunStatus::Running && mine(r) && r.cloud_limit().is_some_and(|l| l.probe)
@@ -6876,7 +6952,6 @@ impl HostRuns {
             }
             let now = rfc(now);
             let mut took = false;
-            let mut moved_from: Option<(String, Option<u64>)> = None;
             let rec = update_run(&dir, |x| {
                 if x.status != RunStatus::Queued
                     || !(x.host == RunHost::Cloud || drainable(x) || x.on_cloud())
@@ -6916,7 +6991,13 @@ impl HostRuns {
                 if let Some(other) = other {
                     part.limit = None;
                     x.resume_at = None;
-                    moved_from = Some((other, resume_ms));
+                    if let Some(until) = resume_ms {
+                        part.left_holds.retain(|h| h.pool != other);
+                        part.left_holds.push(PoolHold {
+                            pool: other.clone(),
+                            until: rfc(until),
+                        });
+                    }
                 } else if let Some(l) = part.limit.as_mut().filter(|_| holding) {
                     l.probe = true;
                     l.released = false;
@@ -6928,11 +7009,6 @@ impl HostRuns {
                 took = true;
             })
             .ok()?;
-            if let Some((other, Some(until))) = moved_from.filter(|_| took) {
-                let mut holds = lock(&self.pool_holds);
-                let t = holds.entry(other).or_insert(until);
-                *t = (*t).max(until);
-            }
             if took {
                 eprintln!(
                     "jesse-bridge: hostrun {}: taken by a cloud slot{}{}",
@@ -7545,28 +7621,20 @@ impl HostRuns {
     /// Every held pool's probes together, for the watcher's log reads: `None` while no pool is
     /// held.
     pub fn cloud_hold_probes_any(&self) -> Option<HashSet<String>> {
-        let mut out: Option<HashSet<String>> = None;
-        for p in self.cloud_pools() {
-            if let Some(jobs) = self.cloud_hold_probes_in(&p.name) {
-                out.get_or_insert_with(HashSet::new).extend(jobs);
-            }
-        }
-        out
+        let runs = self.runs();
+        let now = now_ms();
+        self.cloud_pools()
+            .iter()
+            .any(|p| self.pool_held_in(&runs, &p.name, now))
+            .then(|| probes_in(&runs))
     }
 
     /// [`HostRuns::cloud_hold_probes`] for pool `pool` (DJ55): `None` while its own hold is off.
     /// The set may name Jobs of other pools; a pool's caller looks up only its own.
     pub fn cloud_hold_probes_in(&self, pool: &str) -> Option<HashSet<String>> {
         let runs = self.runs();
-        self.pool_held_in(&runs, pool, now_ms()).then(|| {
-            runs.iter()
-                .filter(|(_, r)| {
-                    r.status == RunStatus::Running
-                        && (r.cloud_limit().is_some_and(|l| l.probe) || r.claude_free())
-                })
-                .filter_map(|(_, r)| r.cloud.as_ref().and_then(|c| c.job_name.clone()))
-                .collect()
-        })
+        self.pool_held_in(&runs, pool, now_ms())
+            .then(|| probes_in(&runs))
     }
 
     /// The cloud's watcher read the running Job `job`'s log at `now`: whether its agent has
@@ -7612,9 +7680,21 @@ impl HostRuns {
     pub fn cloud_hold_pass(&self) -> bool {
         let _gate = lock(&self.gate);
         let runs = self.runs();
-        let holding = self.all_pools_held(&runs, now_ms());
-        mark_cloud_waits(&runs, holding);
-        holding
+        self.mark_waits(&runs, now_ms())
+    }
+
+    /// Each queued run only the cloud may start says whether it waits for a usage limit
+    /// ([`mark_cloud_waits`]): a run pinned to a pool, for that pool's hold; any other, while
+    /// every pool is held. Whether every pool is held.
+    fn mark_waits(&self, runs: &[(PathBuf, RunRecord)], now: u64) -> bool {
+        let every = self.all_pools_held(runs, now);
+        mark_cloud_waits(runs, |r| {
+            match r.cloud.as_ref().and_then(|c| c.pinned_pool.as_deref()) {
+                Some(p) => self.pool_held_in(runs, p, now),
+                None => every,
+            }
+        });
+        every
     }
 
     /// Whether every pool's usage limit hold is on: only then does a queued cloud run wait for
@@ -7630,7 +7710,17 @@ impl HostRuns {
     fn lift_cloud_limit_locked(&self, by: &str, pool: &str) {
         let runs = self.runs();
         let of_pool = |r: &RunRecord| r.cloud_limit().is_some_and(|l| pool_name(&l.pool) == pool);
-        lock(&self.pool_holds).remove(pool);
+        // The holds runs carried away from this pool are over too.
+        for (dir, _) in runs
+            .iter()
+            .filter(|(_, r)| left_hold_until(r, pool).is_some())
+        {
+            let _ = update_run(dir, |x| {
+                if let Some(c) = x.cloud.as_mut() {
+                    c.left_holds.retain(|h| h.pool != pool);
+                }
+            });
+        }
         // The held runs still queued start again: one "Runs resumed" push at the next pass.
         lock(&self.resumed).extend(
             runs.iter()
@@ -7652,7 +7742,7 @@ impl HostRuns {
             );
         }
         let runs = self.runs();
-        mark_cloud_waits(&runs, self.all_pools_held(&runs, now_ms()));
+        self.mark_waits(&runs, now_ms());
         if pool == crate::devjob::cloud::MAIN_POOL {
             eprintln!(
                 "jesse-bridge: hostrun {by} got past the cloud's usage limit; the hold is lifted"

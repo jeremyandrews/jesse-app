@@ -222,6 +222,70 @@ fn validation_refuses_shared_namespaces_and_secrets_empty_pools_and_bad_names() 
 }
 
 #[test]
+fn what_a_run_is_told_before_a_pool_takes_it_is_the_same_on_every_pool() {
+    // The merge decision and the granted timeout are answered at the start, before placement;
+    // the overflow agents and their credential retry are read for the whole cloud.
+    for (extra, key) in [
+        ("merge_deny = [\"o/secret\"]\n", "merge_deny"),
+        ("max_timeout_minutes = 60\n", "max_timeout_minutes"),
+        ("overflow_agents = [\"kimi\"]\n", "overflow_agents"),
+        ("credential_retry_minutes = 5\n", "credential_retry_minutes"),
+    ] {
+        let p = problems_of(&pool_b(extra));
+        assert!(
+            has(
+                &p,
+                &format!("[devjob.cloud.pools.b] {key} must be [devjob.cloud]'s: it applies to every pool")
+            ),
+            "{key}: {p:?}"
+        );
+    }
+    // Set to the base's own value, or not set at all, is fine.
+    assert!(problems_of(&pool_b("")).is_empty());
+    assert!(problems_of(&pool_b("credential_retry_minutes = 60\n")).is_empty());
+}
+
+#[test]
+fn a_secret_is_any_kubernetes_secret_name_and_is_kept_as_written() {
+    let p = parse(&pool_b("").replace(
+        "secret = \"jesse-dev-agent-keys\"",
+        "secret = \"agent.keys\"",
+    ));
+    let b = &p.get("b").unwrap().settings;
+    assert_eq!(b.secret, "agent.keys");
+    assert!(
+        p.problems(true).iter().all(|m| !m.contains("Secret name")),
+        "{:?}",
+        p.problems(true)
+    );
+    let extras = job_extras(b, "r-1", MergeDecision::No, None, None);
+    assert_eq!(extras.secret, "agent.keys");
+    for good in ["agent.keys", "a", "keys-b", "x.y-z.0"] {
+        assert!(valid_secret_name(good), "{good}");
+    }
+    let long = "a".repeat(254);
+    for bad in [
+        "",
+        "Keys",
+        "keys_b",
+        "-keys",
+        "keys-",
+        ".keys",
+        "keys..b",
+        "keys.",
+        long.as_str(),
+    ] {
+        assert!(!valid_secret_name(bad), "{bad}");
+    }
+    let p = parse(&pool_b("").replace("secret = \"jesse-dev-agent-keys\"", "secret = \"Keys\""));
+    assert!(
+        has(&p.problems(true), "secret \"Keys\" is not a Secret name"),
+        "{:?}",
+        p.problems(true)
+    );
+}
+
+#[test]
 fn a_pool_s_boot_problems_name_its_own_table() {
     let p = parse(&pool_b("").replace("max_concurrent = 2", "max_concurrent = 0"));
     let all = p.problems(true);

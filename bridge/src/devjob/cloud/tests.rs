@@ -4201,6 +4201,25 @@ fn pool_server(
     base: &Path,
     main: Option<&CloudRuntime>,
 ) -> DevJobs {
+    pool_server_on(
+        client,
+        (pool, namespace, secret),
+        slots,
+        base,
+        main,
+        Arc::new(NoBurst),
+    )
+}
+
+/// [`pool_server`] with the burst workers `burst`.
+fn pool_server_on(
+    client: kube::Client,
+    (pool, namespace, secret): (&str, &str, &str),
+    slots: usize,
+    base: &Path,
+    main: Option<&CloudRuntime>,
+    burst: Arc<dyn Burst>,
+) -> DevJobs {
     let mut s = cap_settings(&base.join(format!("ledger-{pool}.json")), 10.0);
     s.pool = pool.into();
     s.namespace = namespace.into();
@@ -4208,8 +4227,8 @@ fn pool_server(
     s.max_concurrent = slots;
     s.image = format!("ghcr.io/x/agent@sha256:{}", "c".repeat(64));
     let rt = match main {
-        Some(m) => CloudRuntime::sharing(s.clone(), Arc::new(NoBurst), m),
-        None => CloudRuntime::new(s.clone(), Arc::new(NoBurst)),
+        Some(m) => CloudRuntime::sharing(s.clone(), burst, m),
+        None => CloudRuntime::new(s.clone(), burst),
     };
     DevJobs {
         settings: DevJobSettings {
@@ -4243,6 +4262,16 @@ struct PoolRig {
 /// Pool `main` with `main_slots` and pool `b` (namespace `jesse-dev-b`, Secret `keys-b`)
 /// with `b_slots`, on one fake API, a Studio queue and a vault attached.
 fn pool_rig(main_slots: usize, b_slots: usize) -> PoolRig {
+    pool_rig_on(main_slots, b_slots, two_pool_kube, Arc::new(NoBurst))
+}
+
+/// [`pool_rig`] on the fake API `answer`, with the burst workers `burst`.
+fn pool_rig_on(
+    main_slots: usize,
+    b_slots: usize,
+    answer: fn(&str, &str) -> (u16, String),
+    burst: Arc<dyn Burst>,
+) -> PoolRig {
     use crate::hostrun::{HostRunSettings, HostRunToml, HostRuns};
     let base = std::env::temp_dir().join(format!("jesse-pools-{}", random_hex()));
     std::fs::create_dir_all(base.join("notes")).unwrap();
@@ -4256,24 +4285,22 @@ fn pool_rig(main_slots: usize, b_slots: usize) -> PoolRig {
         "/bin/echo",
     );
     let studio = Arc::new(HostRuns::production(st, base.join("notes")));
-    let (client, seen) = fake_kube(two_pool_kube);
-    let main = pool_server(
+    let (client, seen) = fake_kube(answer);
+    let main = pool_server_on(
         client.clone(),
-        MAIN_POOL,
-        "jesse-dev",
-        DEFAULT_SECRET,
+        (MAIN_POOL, "jesse-dev", DEFAULT_SECRET),
         main_slots,
         &base,
         None,
+        burst.clone(),
     );
-    let mut b = pool_server(
+    let mut b = pool_server_on(
         client,
-        "b",
-        "jesse-dev-b",
-        "keys-b",
+        ("b", "jesse-dev-b", "keys-b"),
         b_slots,
         &base,
         main.rt.as_ref(),
+        burst,
     );
     b.wake = main.wake.clone();
     let _ = main.peers.set(vec![Arc::new(b)]);
@@ -4323,6 +4350,23 @@ impl PoolRig {
     async fn pass(&self) {
         let rt = self.main.rt.as_ref().unwrap();
         self.main.cloud_pass(rt).await;
+    }
+}
+
+impl PoolRig {
+    fn b(&self) -> &DevJobs {
+        &self.main.peers.get().unwrap()[0]
+    }
+
+    /// Pool `pool`'s day spent past its cap.
+    fn spend_cap_of(&self, pool: &str) {
+        let srv = if pool == MAIN_POOL {
+            &self.main
+        } else {
+            self.b()
+        };
+        let rt = srv.rt.as_ref().unwrap();
+        rt.charge(rt.settings.daily_cost_cap_eur + 1.0).unwrap();
     }
 }
 
@@ -4532,4 +4576,207 @@ fn the_tools_name_the_pools_only_when_there_are_several() {
     let d = start["description"].as_str().unwrap();
     assert!(d.contains("The cloud has 2 pools (main, b)"), "{d}");
     assert!(d.contains("host \"cloud:<pool>\""), "{d}");
+}
+
+/// The burst workers of [`PoolBurst`]: one idle worker, ready, ten minutes old, with 225
+/// minutes to its expiry, enough for a 705 minute Job once extended.
+fn one_idle_worker() -> Arc<dyn Burst> {
+    Arc::new(PoolBurst {
+        workers: vec![("kcb-bbbbbb-1", "bbbbbb", 225 * 60, 10 * 60)],
+        delay: Duration::ZERO,
+        extended: Mutex::new(Vec::new()),
+    })
+}
+
+/// [`two_pool_kube`] with the one idle worker of [`one_idle_worker`] as a node.
+fn idle_worker_kube(method: &str, path: &str) -> (u16, String) {
+    match (method, path) {
+        ("GET", "/api/v1/nodes") => (
+            200,
+            kube_list("NodeList", vec![pool_node("kcb-bbbbbb-1", "bbbbbb")]),
+        ),
+        _ => two_pool_kube(method, path),
+    }
+}
+
+/// A queued 705 minute Job `name`.
+fn queued_705(name: &str) -> Value {
+    let (job, _) = pinned_job(name, None, true, false);
+    let mut j = serde_json::to_value(&job).unwrap();
+    j["spec"]["activeDeadlineSeconds"] = json!(705 * 60);
+    j
+}
+
+/// [`idle_worker_kube`] with a queued Job in each pool: `m` in `jesse-dev`, `n` in
+/// `jesse-dev-b`.
+fn queued_in_both_kube(method: &str, path: &str) -> (u16, String) {
+    match (method, path) {
+        ("GET", "/apis/batch/v1/namespaces/jesse-dev/jobs") => {
+            (200, kube_list("JobList", vec![queued_705("m")]))
+        }
+        ("GET", "/apis/batch/v1/namespaces/jesse-dev-b/jobs") => {
+            (200, kube_list("JobList", vec![queued_705("n")]))
+        }
+        ("GET", "/apis/batch/v1/namespaces/jesse-dev-b/jobs/n") => {
+            (200, queued_705("n").to_string())
+        }
+        ("PATCH", "/apis/batch/v1/namespaces/jesse-dev/jobs/m") => {
+            (200, queued_705("m").to_string())
+        }
+        ("PATCH", "/apis/batch/v1/namespaces/jesse-dev-b/jobs/n") => {
+            (200, queued_705("n").to_string())
+        }
+        _ => idle_worker_kube(method, path),
+    }
+}
+
+/// No worker yet, and two queued Jobs in pool `b`, none in `main`.
+fn two_queued_in_b_kube(method: &str, path: &str) -> (u16, String) {
+    match (method, path) {
+        ("GET", "/apis/batch/v1/namespaces/jesse-dev-b/jobs") => (
+            200,
+            kube_list("JobList", vec![queued_705("n1"), queued_705("n2")]),
+        ),
+        _ => two_pool_kube(method, path),
+    }
+}
+
+fn patched(seen: &Seen) -> Vec<String> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.starts_with("PATCH /apis/batch/v1/"))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn an_idle_worker_does_not_send_a_run_to_a_pool_past_its_cap() {
+    // b has the most free slots, but its day is spent: the run goes to main, which may still
+    // resume a Job onto the idle worker.
+    let r = pool_rig_on(1, 2, idle_worker_kube, one_idle_worker());
+    r.spend_cap_of("b");
+    let id = r.queue("a", crate::hostrun::CloudPart::default());
+    r.pass().await;
+    assert_eq!(
+        r.made_in(),
+        ["POST /apis/batch/v1/namespaces/jesse-dev/jobs"]
+    );
+    assert_eq!(r.studio.get(&id).unwrap().cloud_pool(), Some("main"));
+}
+
+#[tokio::test]
+async fn with_one_pool_an_idle_worker_still_takes_a_run_past_the_cap_as_before() {
+    // One pool has nowhere else to send it: its Job is made and waits for the cap, as today.
+    let mut r = pool_rig_on(2, 1, idle_worker_kube, one_idle_worker());
+    r.main.peers = std::sync::OnceLock::new();
+    let _ = r.main.peers.set(Vec::new());
+    r.studio
+        .set_cloud_pools(vec![crate::hostrun::CloudPoolInfo::default()]);
+    r.spend_cap_of(MAIN_POOL);
+    r.queue("a", crate::hostrun::CloudPart::default());
+    r.pass().await;
+    assert_eq!(
+        r.made_in(),
+        ["POST /apis/batch/v1/namespaces/jesse-dev/jobs"]
+    );
+}
+
+#[tokio::test]
+async fn a_pool_past_its_cap_leaves_the_idle_worker_to_a_pool_that_may_use_it() {
+    let r = pool_rig_on(1, 1, queued_in_both_kube, one_idle_worker());
+    r.spend_cap_of(MAIN_POOL);
+    r.pass().await;
+    assert_eq!(
+        patched(&r.seen),
+        ["PATCH /apis/batch/v1/namespaces/jesse-dev-b/jobs/n"]
+    );
+    let main_rt = r.main.rt.as_ref().unwrap();
+    assert!(
+        main_rt.queued_reason().contains("daily cost cap"),
+        "{}",
+        main_rt.queued_reason()
+    );
+    // And with main's budget back, main is first again: its Job takes the worker.
+    let r = pool_rig_on(1, 1, queued_in_both_kube, one_idle_worker());
+    r.pass().await;
+    assert_eq!(
+        patched(&r.seen),
+        ["PATCH /apis/batch/v1/namespaces/jesse-dev/jobs/m"]
+    );
+}
+
+#[tokio::test]
+async fn a_worker_a_capped_pool_needs_is_never_bought_on_another_pool_s_ledger() {
+    let r = pool_rig_on(1, 2, two_queued_in_b_kube, Arc::new(NoBurst));
+    r.spend_cap_of("b");
+    let main_rt = r.main.rt.as_ref().unwrap();
+    let before = Ledger::load(&main_rt.settings.ledger).committed_eur;
+    r.pass().await;
+    assert_eq!(
+        main_rt.starting.load(Ordering::SeqCst),
+        0,
+        "no worker started"
+    );
+    assert!(
+        (Ledger::load(&main_rt.settings.ledger).committed_eur - before).abs() < 1e-9,
+        "main paid nothing"
+    );
+    let b_rt = r.b().rt.as_ref().unwrap();
+    assert!(
+        b_rt.queued_reason().contains("daily cost cap"),
+        "{}",
+        b_rt.queued_reason()
+    );
+}
+
+#[tokio::test]
+async fn steering_a_run_on_a_pool_the_bridge_no_longer_has_is_refused_and_writes_nothing() {
+    let r = pool_rig(1, 1);
+    let id = r.queue("a", crate::hostrun::CloudPart::default());
+    let dir = r.studio.settings.run_dir(&id);
+    crate::hostrun::update_run(&dir, |x| {
+        x.cloud.get_or_insert_with(Default::default).pool = Some("gone".into());
+    })
+    .unwrap();
+    let e = crate::hostrun::CloudJobs::steer(&r.main, &id, "m-1", "hello")
+        .await
+        .unwrap_err();
+    assert!(e.contains("cloud pool \"gone\""), "{e}");
+    assert!(e.contains("its pools are main, b"), "{e}");
+    assert!(
+        !r.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|q| q.contains("configmaps")),
+        "{:?}",
+        r.seen.lock().unwrap()
+    );
+    // A pool it has: the mailbox is written in that pool's namespace.
+    crate::hostrun::update_run(&dir, |x| {
+        x.cloud.as_mut().unwrap().pool = Some("b".into());
+    })
+    .unwrap();
+    crate::hostrun::CloudJobs::steer(&r.main, &id, "m-1", "hello")
+        .await
+        .unwrap();
+    assert!(
+        r.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|q| q.starts_with("PATCH /api/v1/namespaces/jesse-dev-b/configmaps/")),
+        "{:?}",
+        r.seen.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn devjob_status_by_job_name_names_the_pool_of_the_namespace_it_is_in() {
+    let r = pool_rig_on(1, 1, queued_in_both_kube, Arc::new(NoBurst));
+    let out = r.main.cloud_job_status("n").await.unwrap().expect("found");
+    assert_eq!(out["host"], "cloud");
+    assert_eq!(out["pool"], "cloud:b");
+    assert!(r.main.cloud_job_status("zz").await.unwrap().is_none());
 }

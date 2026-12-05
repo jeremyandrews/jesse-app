@@ -945,8 +945,8 @@ key are in `docs/devjob-cloud.md`; `src/devjob/cloud.rs` is the code.
 namespace, its own Secret (so its own Claude account), slots, usage limit hold and daily cost cap.
 `[devjob.cloud]` is pool `main`; each `[devjob.cloud.pools.<name>]` overlays it, with one new key,
 `secret` (default `jesse-dev-agent-keys`). `host: "cloud"` places a run on the eligible pool with
-the most free slots; `host: "cloud:<pool>"` pins it to one. With only `[devjob.cloud]` nothing
-changes. To add pool `b` (namespace `jesse-dev-b`, Secret `jesse-dev-agent-keys`, 2 slots, its
+the most free slots; `host: "cloud:<pool>"` pins it to one. With only `[devjob.cloud]` the Job,
+placement, ledger and messages are unchanged; the tools' JSON gains `pool` keys only. To add pool `b` (namespace `jesse-dev-b`, Secret `jesse-dev-agent-keys`, 2 slots, its
 own cap), in this order: merge the k3s change that declares `jesse-dev-b`, then seal the new
 account's Secret there and let Flux apply it, then add the table, then restart:
 

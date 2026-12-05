@@ -3082,12 +3082,11 @@ impl DevJobs {
             .collect()
     }
 
-    /// The server of pool `pool`: this one when no peer runs it.
-    pub fn server_of_pool(&self, pool: &str) -> &DevJobs {
+    /// The server of pool `pool`, if this bridge has that pool.
+    pub fn server_of_pool(&self, pool: &str) -> Option<&DevJobs> {
         self.pool_servers()
             .into_iter()
             .find(|s| s.pool_name() == Some(pool))
-            .unwrap_or(self)
     }
 
     async fn connect_with(
@@ -5204,10 +5203,18 @@ impl DevJobs {
     }
 
     /// One line per cloud pool for `devjob_list` (DJ55): its name, namespace and slots, its
-    /// Jobs running and queued (made, waiting for a worker), and its usage limit hold with the
-    /// `resume_at` it waits for. A pool whose Jobs cannot be listed says why.
+    /// Jobs running and queued (made, waiting for a worker), the queued runs pinned to it that
+    /// have no Job yet (`pinned_waiting`), and its usage limit hold with the `resume_at` it
+    /// waits for. A pool whose Jobs cannot be listed says why.
     pub async fn pool_lines(&self) -> Vec<Value> {
         let now = crate::hostrun::now_ms();
+        // Every pool's hold from one read of the runs.
+        let states = match self.studio.get().cloned() {
+            Some(studio) => tokio::task::spawn_blocking(move || studio.cloud_pool_states(now))
+                .await
+                .ok(),
+            None => None,
+        };
         let mut out = Vec::new();
         for srv in self.pool_servers() {
             let Some(rt) = srv.rt.as_ref() else {
@@ -5227,20 +5234,14 @@ impl DevJobs {
                 }
                 Err(e) => line["error"] = json!(e),
             }
-            if let Some(studio) = self.studio.get().cloned() {
-                let p = pool.clone();
-                let (held, resume_at) = tokio::task::spawn_blocking(move || {
-                    (
-                        studio.cloud_pool_held(&p, now),
-                        studio.cloud_pool_resume_at(&p, now),
-                    )
-                })
-                .await
-                .unwrap_or((false, None));
-                line["held"] = json!(held);
-                if held {
-                    line["resume_at"] = json!(resume_at);
+            if let Some(st) = states.as_ref() {
+                let state = st.get(&pool).cloned().unwrap_or_default();
+                line["held"] = json!(state.held);
+                if state.held {
+                    line["resume_at"] = json!(state.resume_at);
                 }
+                // Runs pinned to this pool and still waiting in the queue: no Job yet.
+                line["pinned_waiting"] = json!(state.pinned_waiting);
             }
             out.push(line);
         }
@@ -5527,13 +5528,8 @@ impl crate::gateway::InProcessServer for DevJobs {
                         }
                     }
                     if let Some(c) = self.cloud.get() {
-                        if let Ok(Some(v)) = c.find_cloud_job(args.job_name.trim()).await {
-                            if let Ok(Some(r)) = c.run(&v.name).await {
-                                let mut out = json!(r);
-                                out["host"] = json!("cloud");
-                                out["run_id"] = json!(v.run_id);
-                                return Ok(text_result(&out, false));
-                            }
+                        if let Ok(Some(out)) = c.cloud_job_status(args.job_name.trim()).await {
+                            return Ok(text_result(&out, false));
                         }
                     }
                     match self.run(args.job_name.trim()).await {

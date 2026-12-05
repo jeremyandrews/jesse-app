@@ -266,14 +266,95 @@ async fn a_credential_failure_on_b_passes_the_agent_over_on_b_alone_and_names_b_
 
 #[test]
 fn with_one_pool_the_credential_message_is_todays() {
-    let before = cloud_credential_body(Author::Codex, "job-k", NOW + HOUR, NOW);
+    // Today's words, written out as the bridge before pools wrote them.
+    let today = format!(
+        "Codex's cloud credential ({} in Secret jesse-dev-agent-keys) is missing or was refused \
+         on job-k; no cloud run overflows to Codex until {}",
+        author::cloud_credential_keys(Author::Codex),
+        local_clock(NOW + HOUR, NOW)
+    );
     let main = pools(&[("main", "jesse-dev", "jesse-dev-agent-keys")]);
     assert_eq!(
         cloud_credential_body_in(Author::Codex, "job-k", NOW + HOUR, NOW, &main, "main"),
-        before
+        today
     );
-    assert!(
-        before.contains("in Secret jesse-dev-agent-keys)"),
-        "{before}"
+    assert_eq!(
+        cloud_credential_body(Author::Codex, "job-k", NOW + HOUR, NOW),
+        today
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pool_held_when_another_pool_took_its_run_stays_held_across_a_restart() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    let r = rig_wide(&s);
+    let a = queued_cloud(&r, "a", 1, CloudPart::default());
+    take(&r, &s, "main", NOW, "job-a").unwrap();
+    let reset = NOW + 3 * HOUR;
+    r.svc
+        .cloud_held_and_push("job-a", Some(reset), NOW)
+        .await
+        .unwrap()
+        .expect("held");
+    // b takes main's only held run: nothing main holds is left on a run of its own.
+    assert_eq!(take(&r, &s, "b", NOW + MINUTE, "job-a2").unwrap().run_id, a);
+    // The bridge restarts: a new queue over the same runs.
+    drop(r);
+    let r = rig_wide(&s);
+    assert!(r.svc.cloud_pool_held("main", NOW + HOUR));
+    assert_eq!(
+        r.svc.cloud_pool_resume_at("main", NOW + HOUR),
+        Some(rfc(reset))
+    );
+    queued_cloud(&r, "c", 2, CloudPart::default());
+    assert!(r
+        .svc
+        .take_for_cloud_in(&s.notes(), NOW + HOUR, "main")
+        .is_none());
+    // At its reset it takes runs again.
+    assert!(!r.svc.cloud_pool_held("main", reset + MINUTE));
+    assert!(r
+        .svc
+        .take_for_cloud_in(&s.notes(), reset + MINUTE, "main")
+        .is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_pinned_to_a_held_pool_waits_for_that_pool_s_limit_and_is_counted_on_its_line() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    let r = rig_wide(&s);
+    // b's account is held, main's is not.
+    queued_cloud(&r, "a", 1, CloudPart::default());
+    take(&r, &s, "b", NOW, "job-a").unwrap();
+    r.svc
+        .cloud_held_and_push("job-a", Some(NOW + 2 * HOUR), NOW)
+        .await
+        .unwrap()
+        .expect("held");
+    let pinned = queued_cloud(
+        &r,
+        "p",
+        2,
+        CloudPart {
+            pinned_pool: Some("b".into()),
+            ..CloudPart::default()
+        },
+    );
+    let free = queued_cloud(&r, "f", 3, CloudPart::default());
+    assert!(!r.svc.cloud_hold_pass(), "not every pool is held");
+    assert_eq!(
+        r.svc.get(&pinned).unwrap().waiting_for.as_deref(),
+        Some(WAITING_CLOUD_LIMIT)
+    );
+    assert_ne!(
+        r.svc.get(&free).unwrap().waiting_for.as_deref(),
+        Some(WAITING_CLOUD_LIMIT)
+    );
+    let states = r.svc.cloud_pool_states(NOW);
+    assert!(states["b"].held);
+    assert_eq!(states["b"].pinned_waiting, 1);
+    assert!(!states["main"].held);
+    assert_eq!(states["main"].pinned_waiting, 0);
 }

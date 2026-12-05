@@ -310,6 +310,22 @@ pub const ANN_CONTINUED_AS: &str = "jesse.dev/continued-as";
 
 // ---- SETTINGS ------------------------------------------------------------------------
 
+/// Whether `s` is a Kubernetes Secret name: a DNS subdomain (RFC 1123), lowercase letters,
+/// digits, `-` and `.`, at most 253 characters, each `.` separated label non-empty and starting
+/// and ending with a letter or digit.
+pub fn valid_secret_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.split('.').all(|label| {
+            let b = label.as_bytes();
+            !b.is_empty()
+                && b.iter()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+                && b[0] != b'-'
+                && b[b.len() - 1] != b'-'
+        })
+}
+
 /// `[devjob.cloud]` in the bridge TOML.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -560,9 +576,10 @@ impl CloudSettings {
         if self.max_concurrent == 0 {
             out.push("[devjob.cloud] max_concurrent must be at least 1".into());
         }
-        if !super::valid_slug(&self.secret) {
+        if !valid_secret_name(&self.secret) {
             out.push(format!(
-                "[devjob.cloud] secret {:?} is not a Secret name",
+                "[devjob.cloud] secret {:?} is not a Secret name (lowercase a-z, 0-9, - and ., \
+                 at most 253, each dot separated part starting and ending with a letter or digit)",
                 self.secret
             ));
         }
@@ -2131,6 +2148,13 @@ impl CloudRuntime {
         }
     }
 
+    /// Whether a queued Job could be resumed onto an idle worker now: today's spend and
+    /// `reserve` leave room under the cap, before the resume's own extension, which only the
+    /// worker it lands on decides ([`Self::admit`] with nothing committed). Writes nothing.
+    fn can_resume(&self, reserve: &Reserve) -> bool {
+        self.admit(0.0, reserve, 0).unwrap_or(false)
+    }
+
     /// Whether one more worker could be started now: no recent refusal, and a fresh worker's
     /// whole worst case fits beside today's spend and `reserve` ([`Self::admit`]'s check).
     fn can_add_worker(&self, reserve: &Reserve) -> bool {
@@ -2794,6 +2818,25 @@ impl DevJobs {
         Ok(self.find_cloud_job_at(key).await?.map(|(_, v)| v))
     }
 
+    /// `devjob_status` of a cloud Job asked for by its name or run id: the Job as it runs,
+    /// `host` `cloud`, its run id and its pool (`cloud:<pool>`), as a run record's status says
+    /// it. `None` when no pool has it.
+    pub async fn cloud_job_status(&self, key: &str) -> Result<Option<Value>, String> {
+        let Some((srv, v)) = self.find_cloud_job_at(key).await? else {
+            return Ok(None);
+        };
+        let Some(r) = srv.run_here(&v.name).await? else {
+            return Ok(None);
+        };
+        let mut out = json!(r);
+        out["host"] = json!("cloud");
+        out["run_id"] = json!(v.run_id);
+        if let Some(p) = srv.pool_name() {
+            out["pool"] = json!(format!("cloud:{p}"));
+        }
+        Ok(Some(out))
+    }
+
     /// [`DevJobs::find_cloud_job`], with the server of the pool whose namespace has it.
     pub async fn find_cloud_job_at(
         &self,
@@ -2837,10 +2880,7 @@ impl DevJobs {
         let Some((srv, v)) = self.find_cloud_job_at(key).await? else {
             return Err(format!("no cloud run is named {key:?}"));
         };
-        if !std::ptr::eq(srv, self) {
-            return srv.stop_found(v).await;
-        }
-        self.stop_found(v).await
+        srv.stop_found(v).await
     }
 
     /// [`DevJobs::stop_job`] of the Job `v`, found in this server's own namespace.
@@ -2971,14 +3011,20 @@ impl DevJobs {
                 ));
             }
             // An idle worker not already promised to a queued cloud run, or room for one more.
+            // With several pools, an idle worker is room only for a pool whose cap still lets
+            // it resume a Job: a pool past its cap would hold the run in its namespace while
+            // another pool could run it.
             let idle_left = idle_ready.saturating_sub(waiting) > 0;
+            let several = servers.len() > 1;
             let loads: Vec<PoolLoad> = loads
                 .into_iter()
                 .zip(servers.iter().zip(reserves))
                 .map(|((free, held), ((_, rt), reserve))| PoolLoad {
                     free,
                     held,
-                    under_cap: free > 0 && (idle_left || rt.can_add_worker(reserve)),
+                    under_cap: free > 0
+                        && ((idle_left && (!several || rt.can_resume(reserve)))
+                            || rt.can_add_worker(reserve)),
                 })
                 .collect();
             let mut taken = None;
@@ -3367,51 +3413,14 @@ impl DevJobs {
             .filter(|w| w.ready && !w.busy)
             .cloned()
             .collect();
-        // Each pool in turn matches its queued Jobs to the idle workers no released Job and no
-        // earlier pool took ([`cloud_resumable`]).
-        let unplaced: usize = view.unplaced.iter().sum();
-        let mut free: Vec<PoolWorker> = idle_ready.into_iter().skip(unplaced).collect();
-        let mut resumes: Vec<Vec<(String, String)>> = Vec::new();
-        let mut short = false;
-        for ((_, srt), views) in servers.iter().zip(&views_by) {
-            let p = cloud_resumable(
-                views,
-                srt.settings.max_concurrent,
-                &free,
-                0,
-                rt.settings.effective_worker_life_minutes(),
-            );
-            short |= !p.spent.is_empty();
-            free.retain(|w| !p.resume.iter().any(|(_, n)| *n == w.name));
-            resumes.push(p.resume);
-        }
-        let spent: Vec<String> = if short {
-            free.iter().map(|w| w.name.clone()).collect()
-        } else {
-            Vec::new()
-        };
-        let all_resumed: Vec<(String, String)> = resumes.iter().flatten().cloned().collect();
-        let workers = with_resumed_not_idle(view.workers.clone(), &all_resumed);
-        let starting: usize = servers
-            .iter()
-            .map(|(_, r)| r.starting.load(Ordering::SeqCst))
-            .sum();
-        let slots: usize = servers.iter().map(|(_, r)| r.settings.max_concurrent).sum();
-        let plan = plan_pass(
-            &workers,
-            &spent,
-            starting,
-            demand,
-            slots,
-            Duration::from_secs(rt.settings.idle_minutes * 60),
-        );
         // The reserve of every run already going, fresh from this pass: a run that ended frees
         // its own at once. Each pool's own: its Jobs' workers, its own starting workers.
         // An `up` is for a queued Job: its worst case, and a still starting worker's, is a fresh
-        // worker's to the longest queued deadline.
+        // worker's to the longest queued deadline. A worker a Job is resumed onto is idle, so
+        // no pool's: the reserve is the same before and after the resumes are matched.
         let owned: Vec<Vec<PoolWorker>> = (0..servers.len())
             .map(|i| {
-                workers
+                view.workers
                     .iter()
                     .filter(|w| view.owner.get(&w.name) == Some(&i))
                     .cloned()
@@ -3428,24 +3437,94 @@ impl DevJobs {
             .enumerate()
             .map(|(i, (_, r))| r.reserve_of(&owned[i], up_secs[i]))
             .collect();
+        // What resuming Job `name` of pool `i` onto `worker` may add in extensions.
+        let resume_secs = |i: usize, name: &str, worker: &str| {
+            let deadline = views_by[i]
+                .iter()
+                .find(|v| v.name == name)
+                .and_then(|v| v.active_deadline_secs)
+                .unwrap_or(0)
+                .max(0) as u64;
+            extension_secs(
+                view.workers
+                    .iter()
+                    .find(|w| w.name == worker)
+                    .and_then(|w| w.expires_in),
+                Duration::from_secs(deadline),
+            )
+        };
+        // Each pool in turn matches its queued Jobs to the idle workers no released Job and no
+        // earlier pool took ([`cloud_resumable`]). With several pools, a resume the pool's cap
+        // refuses leaves its worker to the pools after it, so a pool past its cap never keeps
+        // an idle worker from one that may use it.
+        let several = servers.len() > 1;
+        let mut resume_blocked: Vec<Option<String>> = vec![None; servers.len()];
+        let mut refused_on: Vec<(String, String)> = Vec::new();
+        let unplaced: usize = view.unplaced.iter().sum();
+        let mut free: Vec<PoolWorker> = idle_ready.into_iter().skip(unplaced).collect();
+        let mut resumes: Vec<Vec<(String, String)>> = Vec::new();
+        let mut short = false;
+        for (i, ((_, srt), views)) in servers.iter().zip(&views_by).enumerate() {
+            let p = cloud_resumable(
+                views,
+                srt.settings.max_concurrent,
+                &free,
+                0,
+                rt.settings.effective_worker_life_minutes(),
+            );
+            short |= !p.spent.is_empty();
+            let mut mine = Vec::new();
+            let mut trial = reserve[i].clone();
+            for (name, worker) in p.resume {
+                if several {
+                    let secs = resume_secs(i, &name, &worker);
+                    if !srt.admit(0.0, &trial, secs).unwrap_or(false) {
+                        resume_blocked[i] = Some(srt.cap_reason(&trial));
+                        refused_on.push((name, worker));
+                        continue;
+                    }
+                    trial.admit(secs);
+                }
+                mine.push((name, worker));
+            }
+            free.retain(|w| !mine.iter().any(|(_, n)| *n == w.name));
+            resumes.push(mine);
+        }
+        // A worker a refused resume asked for and no later pool took is still promised to that
+        // Job, as with one pool: not spent, not idle.
+        refused_on.retain(|(_, n)| free.iter().any(|w| w.name == *n));
+        free.retain(|w| !refused_on.iter().any(|(_, n)| *n == w.name));
+        let spent: Vec<String> = if short {
+            free.iter().map(|w| w.name.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let resumed_counts: Vec<usize> = resumes.iter().map(Vec::len).collect();
+        let all_resumed: Vec<(String, String)> = resumes
+            .iter()
+            .flatten()
+            .chain(&refused_on)
+            .cloned()
+            .collect();
+        let workers = with_resumed_not_idle(view.workers.clone(), &all_resumed);
+        let starting: usize = servers
+            .iter()
+            .map(|(_, r)| r.starting.load(Ordering::SeqCst))
+            .sum();
+        let slots: usize = servers.iter().map(|(_, r)| r.settings.max_concurrent).sum();
+        let plan = plan_pass(
+            &workers,
+            &spent,
+            starting,
+            demand,
+            slots,
+            Duration::from_secs(rt.settings.idle_minutes * 60),
+        );
         // Resumes first: their workers are already paid for, so they take the room before a
         // fresh worker does.
-        let mut resume_blocked: Vec<Option<String>> = vec![None; servers.len()];
         for (i, ((srv, srt), resume)) in servers.iter().zip(resumes).enumerate() {
             for (name, worker) in resume {
-                let deadline = views_by[i]
-                    .iter()
-                    .find(|v| v.name == name)
-                    .and_then(|v| v.active_deadline_secs)
-                    .unwrap_or(0)
-                    .max(0) as u64;
-                let secs = extension_secs(
-                    workers
-                        .iter()
-                        .find(|w| w.name == worker)
-                        .and_then(|w| w.expires_in),
-                    Duration::from_secs(deadline),
-                );
+                let secs = resume_secs(i, &name, &worker);
                 match srt.admit(0.0, &reserve[i], secs) {
                     Ok(true) => {}
                     Ok(false) => {
@@ -3483,7 +3562,7 @@ impl DevJobs {
         let needs: Vec<usize> = views_by
             .iter()
             .map(|v| v.iter().filter(|v| v.is_queued()).count())
-            .zip(all_resumed_counts(&servers, &views_by, &all_resumed))
+            .zip(resumed_counts)
             .map(|(q, r)| q.saturating_sub(r))
             .collect();
         let up_blocked = self
@@ -3509,8 +3588,8 @@ impl DevJobs {
     /// watcher when it is done. Returns why a queued run is still waiting, if it is, by pool.
     ///
     /// Each `up` is charged to the first pool, in config order, with a queued Job still
-    /// without a worker (`needs`), else to `main`; a pool whose cap refuses one gets no more
-    /// this pass. An extension is charged to the pool whose Job holds the worker (`owner`).
+    /// without a worker (`needs`), else, when no pool has one, to `main`; a pool whose cap
+    /// refuses one gets no more this pass, and no other pool buys one for its Jobs. An extension is charged to the pool whose Job holds the worker (`owner`).
     #[allow(clippy::too_many_arguments)]
     async fn carry_out_pools(
         &self,
@@ -3533,9 +3612,11 @@ impl DevJobs {
                 }
                 break;
             }
+            // A worker no pool's queued Job asks for (the plan's own margin) is main's; one a
+            // refused pool's Job asks for is bought for no other pool.
             let i = match (0..servers.len()).find(|&i| needs[i] > 0 && !refused.contains(&i)) {
                 Some(i) => i,
-                None if !refused.contains(&0) => 0,
+                None if !refused.contains(&0) && needs.iter().all(|&n| n == 0) => 0,
                 None => break,
             };
             let srt = servers[i].1;
@@ -3661,22 +3742,6 @@ impl DevJobs {
         *reserve = r[0].clone();
         out.into_iter().next().flatten()
     }
-}
-
-/// How many of each pool's Jobs were resumed onto a worker this pass.
-fn all_resumed_counts(
-    servers: &[(&DevJobs, &CloudRuntime)],
-    views_by: &[Vec<JobView>],
-    resumed: &[(String, String)],
-) -> Vec<usize> {
-    (0..servers.len())
-        .map(|i| {
-            views_by[i]
-                .iter()
-                .filter(|v| resumed.iter().any(|(n, _)| *n == v.name))
-                .count()
-        })
-        .collect()
 }
 
 /// One pool's Jobs and pods, as [`DevJobs::pool`] read them.
@@ -3943,8 +4008,20 @@ impl crate::hostrun::CloudJobs for DevJobs {
                 .get()
                 .and_then(|s| s.get(run_id))
                 .and_then(|r| r.cloud_pool().map(str::to_string));
+            // A run on a pool this bridge no longer has: its Job is in a namespace no server
+            // reaches, and no other pool's namespace may hold its message.
             let srv = match &pool {
-                Some(p) => self.server_of_pool(p),
+                Some(p) => self.server_of_pool(p).ok_or_else(|| {
+                    format!(
+                        "{run_id} runs on cloud pool {p:?}, which this bridge no longer has; \
+                         its pools are {}",
+                        self.pool_servers()
+                            .iter()
+                            .filter_map(|s| s.pool_name())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })?,
                 None => self,
             };
             srv.put_steer(run_id, &data).await

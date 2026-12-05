@@ -1007,6 +1007,16 @@ pub struct Round {
     /// cloud round from before pools, which ran on `main`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
+    /// Who authored the round (DJ57), set when it starts: an `any` run picks its author again
+    /// at every round ([`author::round_author`]). Absent on a round from before 0.243.0, and on
+    /// one that never started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<author::Author>,
+    /// Why the round's author is not the previous round's (or, for a first round on an overflow
+    /// agent, why it overflowed): `Claude free again`, or what held Claude. Absent when the
+    /// author did not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_reason: Option<String>,
 }
 
 /// What cleanup did to a run.
@@ -1198,15 +1208,16 @@ pub struct RunRecord {
     /// reads as it always behaved until its first start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<author::AgentChoice>,
-    /// Who authors the run, fixed at its first start and never changed ([`author::Author`]).
-    /// Written only when not Claude, so a Claude run is byte for byte what it was; a run that
-    /// has started with none is Claude's ([`RunRecord::author`]).
+    /// Who authors the run ([`author::Author`]): its latest round's. Fixed for a run asked for
+    /// an agent by name; picked again at every round of an `any` run (DJ57). Written only when
+    /// not Claude; a run that has started with none is Claude's ([`RunRecord::author`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<author::Author>,
     /// What the runner starts a Codex or Kimi author with. Never a key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_launch: Option<author::AuthorLaunch>,
-    /// Why an `any` run started on an overflow agent: what held Claude then.
+    /// Why an `any` run is on an overflow agent: what held Claude when that agent took its
+    /// round. Cleared when the run returns to Claude.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overflow: Option<String>,
     /// Jeremy's reply to a run whose start review had not landed yet (still running, retrying,
@@ -1670,14 +1681,24 @@ impl RunRecord {
         })
     }
 
-    /// Whether the run never waits on Claude's account: it runs Gemini, or its author is fixed
-    /// and is not Claude. Only a Claude run waits on Claude (DJ44), in the cloud as on the
-    /// Studio (DJ45).
+    /// Whether the run does not wait on Claude's account now: it runs Gemini, it was asked for
+    /// Codex or Kimi by name, or it is an `any` run whose round runs on Codex or Kimi now. Only
+    /// a Claude round waits on Claude (DJ44), in the cloud as on the Studio (DJ45); a queued
+    /// `any` run picks its round's author when it starts (DJ57), so it may wait on Claude.
     pub fn claude_free(&self) -> bool {
         self.cloud_gemini()
-            || self
-                .fixed_author()
-                .is_some_and(|a| a != author::Author::Claude)
+            || match self.pinned_author() {
+                Some(a) => a != author::Author::Claude,
+                None => {
+                    self.status == RunStatus::Running && self.author() != author::Author::Claude
+                }
+            }
+    }
+
+    /// The author the run was asked for by name (`claude`, `codex` or `kimi`): it never
+    /// changes. `None` for an `any` run, whose author is picked again at every round (DJ57).
+    pub fn pinned_author(&self) -> Option<author::Author> {
+        self.agent_choice().and_then(author::AgentChoice::fixed)
     }
 
     /// Whether a cloud run runs Gemini, the cloud's own agent: no [`author::Author`] is.
@@ -3689,6 +3710,98 @@ fn close_run(
     Ok(Some(rec))
 }
 
+/// A round's author to record before it starts ([`round_change`]).
+#[derive(Debug, Clone)]
+struct RoundChange {
+    author: author::Author,
+    /// What held Claude, when the author is an overflow agent of an `any` run.
+    why: Option<String>,
+    /// Why the round's author is not the previous round's ([`author::switch_reason`]).
+    reason: Option<String>,
+    /// The run's first start: the "Run started on" push.
+    first: bool,
+}
+
+/// What a queue records before round `r.round()` starts. A run asked for Codex or Kimi by name
+/// (`pinned`) has its author fixed once, at its first start, as before DJ57. An `any` run's
+/// author for this round is `round_as` (Claude, or the overflow agent picked while Claude is
+/// held, `held` saying why): recorded when it is not the run's current author, or is one with
+/// no launch material yet. `None` when nothing changes: the round runs on the run's author.
+fn round_change(
+    r: &RunRecord,
+    pinned: Option<author::Author>,
+    round_as: Option<author::Author>,
+    held: Option<&str>,
+) -> Option<RoundChange> {
+    let started = r.started_at.is_some()
+        || r.cloud
+            .as_ref()
+            .is_some_and(|c| !c.jobs.is_empty() || !c.limit_refused.is_empty());
+    if let Some(a) = pinned {
+        return (a != author::Author::Claude && r.author_launch.is_none()).then_some(RoundChange {
+            author: a,
+            why: None,
+            reason: None,
+            first: true,
+        });
+    }
+    let a = round_as?;
+    let current = r.author();
+    if a == current && (a == author::Author::Claude || r.author_launch.is_some()) {
+        return None;
+    }
+    let why = (a != author::Author::Claude).then(|| held.unwrap_or_default().to_string());
+    let reason = if started {
+        author::switch_reason(current, a, held.unwrap_or_default())
+    } else {
+        why.clone()
+    };
+    Some(RoundChange {
+        author: a,
+        why,
+        reason,
+        first: !started,
+    })
+}
+
+/// Whether a Studio run is paused for the usage limit among `runs`.
+fn studio_paused_in(runs: &[(PathBuf, RunRecord)]) -> bool {
+    runs.iter().any(|(_, r)| r.status == RunStatus::Paused)
+}
+
+/// The reviewer the run asked for that `id` stands for: back through each substitution that
+/// stood a reviewer down for being the run's author ([`review::AUTHOR_STAND_DOWN`]), to the
+/// first that was not. `id` itself when no author stood it in.
+fn asked_reviewer(r: &RunRecord, id: &str) -> String {
+    let mut id = id.to_string();
+    for _ in 0..r.substituted.len() {
+        match r.substituted.iter().rfind(|s| s.to == id) {
+            Some(s) if s.reason.ends_with(review::AUTHOR_STAND_DOWN) => id = s.from.clone(),
+            _ => break,
+        }
+    }
+    id
+}
+
+/// Each stood down reviewer of `subs` ([`HostRuns::stand_down_author`]) replaced on `r`, or
+/// taken off it.
+fn apply_stand_down(
+    r: &mut RunRecord,
+    subs: &[(Result<review::Substitution, review::Skipped>, String)],
+) {
+    for (sub, label) in subs {
+        match sub {
+            Ok(s) => r.substitute_reviewer(s, label),
+            // EVERY CHANGE IS REVIEWED: the last reviewer of a run on a repository with pull
+            // requests stays on it. Its review then fails for being the author's own
+            // ([`HostRuns::author_conflict`]), is retried by a fallback, and asks Jeremy if none
+            // can stand in: the run never goes on unreviewed.
+            Err(_) if r.reviewer_ids().len() == 1 && !is_local_repo(&r.repo) => {}
+            Err(sk) => r.drop_reviewer(sk.clone()),
+        }
+    }
+}
+
 /// A run a cloud slot fixed an author for, given back before any Job of it ran (DJ45): the
 /// cloud's launch material goes, and an overflow's author with it, so whichever host takes it
 /// next decides again. A Codex or Kimi run asked for by name stays that agent's.
@@ -3699,6 +3812,10 @@ fn forget_cloud_author(x: &mut RunRecord) {
     x.author_launch = None;
     if x.overflow.take().is_some() {
         x.author = None;
+        if let Some(cur) = x.round_mut() {
+            cur.author = None;
+            cur.author_reason = None;
+        }
     }
 }
 
@@ -5242,7 +5359,7 @@ impl HostRuns {
         // reactive hold's probe included, unless Jeremy overrode it for that run.
         let paced = self.pace_hold_now(PaceAccount::Studio, now);
         let mut disk_checked: Option<bool> = None;
-        // No overflow agent could take a run this pass ([`HostRuns::pick_overflow`]).
+        // No overflow agent could take a run this pass ([`HostRuns::pick_round_author`]).
         let mut no_overflow = false;
         for (dir, r) in queued {
             let probe = r.round().and_then(|x| x.auto.as_deref()) == Some(AUTO_LIMIT);
@@ -5254,13 +5371,19 @@ impl HostRuns {
             } else {
                 None
             };
-            // Only a Claude run waits on Claude ([`author`]): a Codex or Kimi run never does, and
-            // an `any` run not yet started overflows to the first healthy overflow agent when
-            // one can take it, else waits as a Claude run does.
-            let mut overflow_to: Option<author::Author> = None;
-            let held = match r.fixed_author() {
+            // Only a Claude round waits on Claude ([`author`]): a run asked for Codex or Kimi by
+            // name never does, and an `any` run picks its round's author at every round start
+            // (DJ57): Claude when Claude is not held, else its current overflow agent while
+            // healthy, else the first healthy one, else it waits as a Claude run does.
+            let pinned = r.pinned_author();
+            let mut round_as: Option<author::Author> = None;
+            let held = match pinned {
                 Some(author::Author::Claude) => claude_hold,
                 Some(_) => None,
+                None if claude_hold.is_none() => {
+                    round_as = Some(author::Author::Claude);
+                    None
+                }
                 // Overflow is looked for only when the run could take a slot now, and not again
                 // in this pass once no agent could take an unconstrained run.
                 None => claude_hold.filter(|_| {
@@ -5269,10 +5392,10 @@ impl HostRuns {
                             < self.settings.repo_cap(&r.repo);
                     let named = r.source_of_reviewers() == review::SOURCE_EXPLICIT;
                     if room && !(no_overflow && !named) {
-                        overflow_to = self.pick_overflow(r);
-                        no_overflow |= overflow_to.is_none() && !named;
+                        round_as = self.pick_round_author(r, true);
+                        no_overflow |= round_as.is_none() && !named;
                     }
-                    overflow_to.is_none()
+                    round_as.is_none()
                 }),
             };
             let waiting = if let Some(h) = held {
@@ -5361,23 +5484,23 @@ impl HostRuns {
                             }
                         });
                     }
-                    // A Codex or Kimi run's author is fixed at its first start: its launch
-                    // material recorded, and its own reviewer stood down.
-                    let first_as = match (r.fixed_author(), overflow_to) {
-                        (_, Some(a)) => Some(a),
-                        (Some(a), None)
-                            if a != author::Author::Claude && r.author_launch.is_none() =>
-                        {
-                            Some(a)
-                        }
-                        _ => None,
-                    };
-                    let why = overflow_to
+                    // The round's author is recorded before it starts: a Codex or Kimi run's
+                    // at its first start, an `any` run's whenever it changes (DJ57), with its
+                    // launch material and its own reviewer stood down.
+                    let held_text = claude_hold
                         .map(|_| self.claude_held_text(claude_hold, paced.as_ref(), now));
+                    let change = round_change(r, pinned, round_as, held_text.as_deref());
                     let fixed;
-                    let started: &RunRecord = match first_as {
-                        Some(a) => {
-                            match self.fix_author(dir, a, why.clone(), claude_hold.is_some()) {
+                    let started: &RunRecord = match &change {
+                        Some(c) => {
+                            let a = c.author;
+                            match self.fix_author(
+                                dir,
+                                a,
+                                c.why.clone(),
+                                c.reason.clone(),
+                                claude_hold.is_some(),
+                            ) {
                                 Ok(rec) => fixed = rec,
                                 // Not recorded, so not started: launching now would run it on
                                 // whatever the old record says. The next pass tries again.
@@ -5395,12 +5518,13 @@ impl HostRuns {
                         }
                         None => r,
                     };
-                    // The push says who took it only once the job has started.
+                    // The push says who took it only once the job has started, and only at
+                    // the run's first start.
                     if self.launch(dir, started, now) {
-                        if let Some(a) = first_as {
+                        if let Some(c) = change.filter(|c| c.first) {
                             effects.push(Effect::Push {
-                                title: format!("Run started on {}", a.label()),
-                                body: started_on_body(started, why.as_deref()),
+                                title: format!("Run started on {}", c.author.label()),
+                                body: started_on_body(started, c.why.as_deref()),
                                 run_id: started.run_id.clone(),
                             });
                         }
@@ -5517,9 +5641,11 @@ impl HostRuns {
                 r.base_sha = Some(b.base_sha.clone());
                 r.default_branch = Some(b.default_branch.clone());
             }
+            let author = r.author();
             if let Some(cur) = r.round_mut() {
                 cur.started_at = Some(started.clone());
                 cur.stream_offset = offset;
+                cur.author = Some(author);
             }
             r.cleanup.kept = true;
         });
@@ -5620,19 +5746,23 @@ impl HostRuns {
         }
     }
 
-    /// The first of `[devjob] overflow_agents` that can author `r` now: healthy by the
-    /// reviewer's own check of its registry entry, its launch material at hand, and not one of
-    /// the reviewers the run named (an author never reviews its own run). `None` with no author
-    /// agents attached.
-    fn pick_overflow(&self, r: &RunRecord) -> Option<author::Author> {
-        let kits = self.authors.get()?;
+    /// Who authors the next round of the `any` run `r` on the Studio ([`author::round_author`]):
+    /// Claude unless `claude_held`, else its current author or the first of `[devjob]
+    /// overflow_agents` that can author it now: healthy by the reviewer's own check of its
+    /// registry entry, its launch material at hand, and not one of the reviewers the run named
+    /// (an author never reviews its own run). `None` while Claude is held with no author agents
+    /// attached or none healthy.
+    fn pick_round_author(&self, r: &RunRecord, claude_held: bool) -> Option<author::Author> {
+        let kits = self.authors.get();
         let named = self.named_authors(r);
         let agents = lock(&self.overflow_agents).clone();
-        agents.into_iter().find(|a| {
-            !named.contains(a)
-                && a.registry_id()
-                    .is_some_and(|id| self.check_reviewer(id).is_ok())
-                && kits.kit(*a).is_ok()
+        author::round_author(claude_held, r.author, &agents, |a| {
+            kits.is_some_and(|k| {
+                !named.contains(&a)
+                    && a.registry_id()
+                        .is_some_and(|id| self.check_reviewer(id).is_ok())
+                    && k.kit(a).is_ok()
+            })
         })
     }
 
@@ -5648,12 +5778,13 @@ impl HostRuns {
         }
     }
 
-    /// The first of `[devjob.cloud] overflow_agents` that can author the cloud run `r` at `now`
-    /// (DJ45): not out of use for a failed cloud credential, and not one of the reviewers the
-    /// run named. The cloud's agents run on the cluster's credentials, so the Studio's health
+    /// Who authors the next round of the cloud `any` run `r` while Claude is held in the cloud
+    /// ([`author::round_author`], DJ57): its current author, else the first of `[devjob.cloud]
+    /// overflow_agents`, that can author it at `now` (DJ45): not out of use for a failed cloud
+    /// credential, and not one of the reviewers the run named. The cloud's agents run on the cluster's credentials, so the Studio's health
     /// checks of its own Codex and Kimi do not apply. `None` with no author agents attached,
     /// as on the Studio.
-    fn pick_cloud_overflow(
+    fn pick_cloud_round_author(
         &self,
         r: &RunRecord,
         runs: &[(PathBuf, RunRecord)],
@@ -5666,9 +5797,9 @@ impl HostRuns {
             let c = lock(&self.cloud_overflow);
             (c.agents.clone(), c.retry_ms)
         };
-        agents.into_iter().find(|a| {
-            !named.contains(a)
-                && cloud_down_until(runs, *a, retry_ms, pool).is_none_or(|until| until <= now)
+        author::round_author(true, r.author, &agents, |a| {
+            !named.contains(&a)
+                && cloud_down_until(runs, a, retry_ms, pool).is_none_or(|until| until <= now)
         })
     }
 
@@ -5737,18 +5868,23 @@ impl HostRuns {
         }
     }
 
-    /// Fix `a` as the author of the run in `dir` at its first start: its launch material, why it
-    /// overflowed, and a reviewer that is the author replaced ([`HostRuns::stand_down_author`]).
-    /// The record as written. Launch material that cannot be had is left absent, and the round
-    /// fails saying why.
+    /// Fix `a` as the author of the run in `dir` for the round about to start: at its first
+    /// start, or at a later round of an `any` run whose author changes (DJ57). Its launch
+    /// material, why it overflowed, why the round's author changed (`reason`), and a reviewer
+    /// that is the author replaced ([`HostRuns::stand_down_author`]). The record as written.
+    /// Launch material that cannot be had is left absent, and the round fails saying why.
     fn fix_author(
         &self,
         dir: &Path,
         a: author::Author,
         why: Option<String>,
+        reason: Option<String>,
         claude_held: bool,
     ) -> Result<RunRecord, String> {
-        let launch = match self.authors.get().map(|k| k.kit(a)) {
+        let kit = (a != author::Author::Claude)
+            .then(|| self.authors.get().map(|k| k.kit(a)))
+            .flatten();
+        let launch = match kit {
             Some(Ok(kit)) => Some(kit.launch),
             Some(Err(e)) => {
                 eprintln!(
@@ -5759,45 +5895,148 @@ impl HostRuns {
             }
             None => None,
         };
-        self.fix_author_with(dir, a, launch, why, claude_held)
+        self.fix_author_with(dir, a, launch, why, reason, claude_held)
     }
 
     /// [`HostRuns::fix_author`] with the launch material given: the Studio's from its kit, a
-    /// cloud run's from [`HostRuns::cloud_launch`].
+    /// cloud run's from [`HostRuns::cloud_launch`]. A new author starts a session of its own:
+    /// the earlier author's session or thread is forgotten, and the worktree, the branch and
+    /// its saved work carry the run across.
     fn fix_author_with(
         &self,
         dir: &Path,
         a: author::Author,
         launch: Option<author::AuthorLaunch>,
         why: Option<String>,
+        reason: Option<String>,
         claude_held: bool,
     ) -> Result<RunRecord, String> {
         let subs = self.stand_down_author(&read_run(dir)?, a, claude_held);
         let rec = update_run(dir, |r| {
+            if r.author() != a {
+                r.session_id = None;
+                r.desk_command = None;
+            }
             r.author = (a != author::Author::Claude).then_some(a);
             r.author_launch = launch.clone();
             r.overflow = why.clone();
-            for (sub, label) in &subs {
-                match sub {
-                    Ok(s) => r.substitute_reviewer(s, label),
-                    // EVERY CHANGE IS REVIEWED: the last reviewer of a run on a repository with
-                    // pull requests stays on it. Its review then fails for being the author's
-                    // own ([`HostRuns::author_conflict`]), is retried by a fallback, and asks
-                    // Jeremy if none can stand in: the run never goes on unreviewed.
-                    Err(_) if r.reviewer_ids().len() == 1 && !is_local_repo(&r.repo) => {}
-                    Err(sk) => r.drop_reviewer(sk.clone()),
-                }
+            if let Some(cur) = r.round_mut() {
+                cur.author = Some(a);
+                cur.author_reason = reason.clone();
             }
+            apply_stand_down(r, &subs);
         })?;
         eprintln!(
-            "jesse-bridge: hostrun {} AUTHOR {}{}",
+            "jesse-bridge: hostrun {} round {} AUTHOR {}{}",
             rec.run_id,
+            rec.rounds.len(),
             a.id(),
-            why.as_deref()
-                .map(|w| format!(" (overflow: {w})"))
+            reason
+                .as_deref()
+                .or(why.as_deref())
+                .map(|w| format!(" ({w})"))
                 .unwrap_or_default()
         );
         Ok(rec)
+    }
+
+    /// Whether Claude is held on the Studio now: a run paused for the usage limit, or pacing.
+    /// What a reviewer standing in for an author is picked against ([`HostRuns::stand_down_author`]).
+    fn studio_claude_held(&self, now: u64) -> bool {
+        studio_paused_in(&self.runs()) || self.pace_hold_now(PaceAccount::Studio, now).is_some()
+    }
+
+    /// The reviewers for the review the head of `rec`'s last round is about to get, picked now
+    /// against the author of that round (DJ57), in [`author::Author::stand_in_reviewers`]
+    /// order: each reviewer stands for the one the run asked for ([`asked_reviewer`]), before
+    /// any author stood it down. One asked for that is the head's author is replaced by the
+    /// first stand-in that can review now; one asked for that is not is put back where an
+    /// earlier author had it stood down. `claude_held` is asked only when a stand-in is picked.
+    /// Applied to the record with [`apply_stand_down`] where the review cycle opens.
+    #[allow(clippy::type_complexity)]
+    fn stand_down_for_head(
+        &self,
+        rec: &RunRecord,
+        claude_held: impl FnOnce() -> bool,
+    ) -> Vec<(Result<review::Substitution, review::Skipped>, String)> {
+        let a = rec
+            .round()
+            .and_then(|r| r.author)
+            .unwrap_or_else(|| rec.author());
+        let ids = rec.reviewer_ids();
+        let asked: Vec<String> = ids.iter().map(|id| asked_reviewer(rec, id)).collect();
+        let is_author =
+            |id: &str| a != author::Author::Claude && self.reviewer_author(id) == Some(a);
+        if asked == ids && !asked.iter().any(|id| is_author(id)) {
+            return Vec::new();
+        }
+        let mut held = None;
+        let mut claude_held = Some(claude_held);
+        let mut on = ids.clone();
+        let mut out = Vec::new();
+        for (cur, orig) in ids.iter().zip(&asked) {
+            if is_author(orig) {
+                let h = *held.get_or_insert_with(|| claude_held.take().is_some_and(|f| f()));
+                let stand_in = a.stand_in_reviewers(h).into_iter().find_map(|c| {
+                    if c != cur && on.iter().any(|x| x == c) {
+                        return None;
+                    }
+                    let info = self.check_reviewer(c).ok()?;
+                    (author::author_of_reviewer(&info.id, &info.harness) != Some(a)).then_some(info)
+                });
+                let reason = format!(
+                    "{} authors the run, and {}",
+                    a.label(),
+                    review::AUTHOR_STAND_DOWN
+                );
+                match stand_in {
+                    Some(info) if &info.id == cur => {}
+                    Some(info) => {
+                        on.retain(|x| x != cur);
+                        on.push(info.id.clone());
+                        out.push((
+                            Ok(review::Substitution {
+                                from: cur.clone(),
+                                to: info.id.clone(),
+                                reason,
+                                retry: false,
+                            }),
+                            info.label,
+                        ));
+                    }
+                    // Nobody to stand in: a reviewer that is not the author stays.
+                    None if !is_author(cur) => {}
+                    None => out.push((
+                        Err(review::Skipped {
+                            reviewer: cur.clone(),
+                            reason: format!("{reason}, and no other reviewer could stand in"),
+                        }),
+                        String::new(),
+                    )),
+                }
+            } else if cur != orig && !on.iter().any(|x| x == orig) {
+                // Stood down for an earlier round's author: the reviewer asked for reviews this
+                // head, when it can.
+                let Ok(info) = self.check_reviewer(orig) else {
+                    continue;
+                };
+                on.retain(|x| x != cur);
+                on.push(info.id.clone());
+                out.push((
+                    Ok(review::Substitution {
+                        from: cur.clone(),
+                        to: info.id.clone(),
+                        reason: format!(
+                            "{} wrote the head under review, so the reviewer asked for reviews it",
+                            a.label()
+                        ),
+                        retry: false,
+                    }),
+                    info.label,
+                ));
+            }
+        }
+        out
     }
 
     /// Each of `r`'s reviewers that is the author `a`, and who reviews in its place: the first
@@ -5817,8 +6056,9 @@ impl HostRuns {
                 continue;
             }
             let reason = format!(
-                "{} authors the run, and an author never reviews its own run",
-                a.label()
+                "{} authors the run, and {}",
+                a.label(),
+                review::AUTHOR_STAND_DOWN
             );
             let stand_in = a.stand_in_reviewers(claude_held).into_iter().find_map(|c| {
                 if on.iter().any(|x| x == c) {
@@ -6868,7 +7108,7 @@ impl HostRuns {
                 });
             }
         }
-        // No overflow agent could take a run this pass ([`HostRuns::pick_cloud_overflow`]).
+        // No overflow agent could take a run this pass ([`HostRuns::pick_cloud_round_author`]).
         let mut no_overflow = false;
         for (dir, r) in queued {
             if !r.may_go_to_pool(pool) {
@@ -6879,21 +7119,31 @@ impl HostRuns {
             let claude_held = (holding
                 && (probe_out || !due(&r) || (prefer_released && !released(&r))))
                 || (paced.is_some() && !r.pace_override);
-            // Only a Claude run waits on Claude (DJ45, as on the Studio): a Codex, Kimi or
-            // Gemini run never does, and an `any` run never started overflows to the first
-            // available cloud overflow agent, else waits as a Claude run does.
-            let mut overflow_to: Option<author::Author> = None;
-            let waits = if !claude_held || r.claude_free() {
+            // Only a Claude round waits on Claude (DJ45, as on the Studio): a Gemini run or one
+            // asked for Codex or Kimi by name never does, and an `any` run picks its round's
+            // author at every round start (DJ57): Claude when Claude is not held, else its
+            // current cloud overflow agent while available, else the first available one, else
+            // it waits as a Claude run does.
+            let pinned = r.pinned_author();
+            let mut round_as: Option<author::Author> = None;
+            let waits = if r.cloud_gemini() {
                 false
-            } else if r.fixed_author().is_some() {
+            } else if let Some(a) = pinned {
+                a == author::Author::Claude && claude_held
+            } else if !claude_held {
+                round_as = Some(author::Author::Claude);
+                false
+            } else if r.cloud_limit().is_some() {
+                // The round the usage limit refused is the hold's own: it waits for its reset
+                // and is the hold's probe on Claude, as a paused Studio run resumes on Claude.
                 true
             } else {
                 let named = r.source_of_reviewers() == review::SOURCE_EXPLICIT;
                 if !(no_overflow && !named) && cloud_may_take(&r, notes_root) {
-                    overflow_to = self.pick_cloud_overflow(&r, &all, now, pool);
-                    no_overflow |= overflow_to.is_none() && !named;
+                    round_as = self.pick_cloud_round_author(&r, &all, now, pool);
+                    no_overflow |= round_as.is_none() && !named;
                 }
-                overflow_to.is_none()
+                round_as.is_none()
             };
             if waits {
                 continue;
@@ -6901,19 +7151,16 @@ impl HostRuns {
             if !cloud_may_take(&r, notes_root) {
                 continue;
             }
-            // A Codex or Kimi run's author is fixed at its first start, as on the Studio: its
-            // launch material recorded, its own reviewer stood down. Not recorded, not taken.
-            let first_as = match (r.fixed_author(), overflow_to) {
-                (_, Some(a)) => Some(a),
-                (Some(a), None) if a != author::Author::Claude && r.author_launch.is_none() => {
-                    Some(a)
-                }
-                _ => None,
-            };
-            if let Some(a) = first_as {
-                // An overflow keeps its reviewers as asked, for a credential that fails before
-                // its author ran ([`HostRuns::cloud_credential_failed`]).
-                if overflow_to.is_some() {
+            // The round's author is recorded before it is taken, as on the Studio: a Codex or
+            // Kimi run's at its first start, an `any` run's whenever it changes, with its launch
+            // material and its own reviewer stood down. Not recorded, not taken.
+            let held_text =
+                claude_held.then(|| cloud_claude_held_text(holding, paced.as_ref(), now));
+            if let Some(c) = round_change(&r, pinned, round_as, held_text.as_deref()) {
+                let a = c.author;
+                // A first start on an overflow agent keeps its reviewers as asked, for a
+                // credential that fails before its author ran ([`HostRuns::cloud_credential_failed`]).
+                if c.first && c.why.is_some() {
                     let snapshot = ReviewerSnapshot::of(&r);
                     if let Err(e) = update_run(&dir, |x| {
                         if let Some(c) = x.cloud.as_mut() {
@@ -6924,20 +7171,23 @@ impl HostRuns {
                         continue;
                     }
                 }
-                let why = overflow_to.map(|_| cloud_claude_held_text(holding, paced.as_ref(), now));
                 let studio_held =
                     studio_paused || self.pace_hold_now(PaceAccount::Studio, now).is_some();
+                let launch = (a != author::Author::Claude).then(|| self.cloud_launch(a));
                 match self.fix_author_with(
                     &dir,
                     a,
-                    Some(self.cloud_launch(a)),
-                    why.clone(),
+                    launch,
+                    c.why.clone(),
+                    c.reason.clone(),
                     studio_held,
                 ) {
                     Ok(_) => {
-                        lock(&self.cloud_overflow)
-                            .started
-                            .insert(r.run_id.clone(), why);
+                        if c.first {
+                            lock(&self.cloud_overflow)
+                                .started
+                                .insert(r.run_id.clone(), c.why.clone());
+                        }
                     }
                     Err(e) => {
                         eprintln!(
@@ -6974,8 +7224,11 @@ impl HostRuns {
                         cur.outcome = None;
                     }
                 }
+                // A Gemini run's round has no [`author::Author`]: Gemini is the cloud's own.
+                let author = (!x.cloud_gemini()).then(|| x.author());
                 if let Some(cur) = x.round_mut() {
                     cur.pool = Some(pool.to_string());
+                    cur.author = author;
                 }
                 let resume_ms = ms_opt(&x.resume_at);
                 let part = x.cloud.get_or_insert_with(CloudPart::default);
@@ -7161,10 +7414,18 @@ impl HostRuns {
     /// the new Job. `None` when no run owns the Job (one an earlier bridge created).
     pub fn cloud_ended(&self, end: &CloudEnd) -> Option<RunRecord> {
         let _gate = lock(&self.gate);
-        let (dir, _) = self
-            .runs()
-            .into_iter()
-            .find(|(_, r)| r.owns_job(&end.job))?;
+        let runs = self.runs();
+        let (dir, owner) = runs.iter().find(|(_, r)| r.owns_job(&end.job)).cloned()?;
+        // A review this end opens is picked against the author of the round that made the head.
+        let head_subs =
+            if end.continued_as.is_none() && owner.starts_review(end.status, !end.no_work) {
+                self.stand_down_for_head(&owner, || {
+                    studio_paused_in(&runs)
+                        || self.pace_hold_now(PaceAccount::Studio, now_ms()).is_some()
+                })
+            } else {
+                Vec::new()
+            };
         let now = rfc(now_ms());
         let mut changed = false;
         let mut reviewing = false;
@@ -7191,6 +7452,7 @@ impl HostRuns {
             // reported as usual and stays Jeremy's to answer; its review runs meanwhile.
             if end.continued_as.is_none() && x.starts_review(end.status, !end.no_work) {
                 reviewing = true;
+                apply_stand_down(x, &head_subs);
                 if end.status == RunStatus::NeedsYou {
                     x.push_start_cycle(&now);
                 } else {
@@ -7217,12 +7479,15 @@ impl HostRuns {
             }
             match &end.continued_as {
                 Some(next) => {
+                    // The same round going on as the next Job: the same author.
                     let n = x.rounds.len() as u32 + 1;
+                    let author = (!x.cloud_gemini()).then(|| x.author());
                     x.rounds.push(Round {
                         n,
                         queued_at: now.clone(),
                         started_at: Some(now.clone()),
                         auto: Some(AUTO_CONTINUATION.to_string()),
+                        author,
                         ..Round::default()
                     });
                     if let Some(c) = x.cloud.as_mut() {
@@ -7386,6 +7651,9 @@ impl HostRuns {
                 if let Some(cur) = x.round_mut() {
                     cur.finished_at = Some(at.clone());
                     cur.outcome = Some(RunStatus::Held);
+                    // Its author is picked again when it is taken again.
+                    cur.author = None;
+                    cur.author_reason = None;
                 }
                 let before = x
                     .cloud
@@ -8155,10 +8423,13 @@ impl HostRuns {
         let at = exit.ended_at.clone();
         let (code, signal) = (exit.code, exit.signal);
         let now = rfc(now_ms());
+        // The reviewers are picked now, against the author of the round that made the head.
+        let subs = self.stand_down_for_head(&read_run(dir)?, || self.studio_claude_held(now_ms()));
         let rec = update_run(dir, |r| {
             if r.reviews.iter().any(|v| v.origin == review::ORIGIN_START) {
                 return;
             }
+            apply_stand_down(r, &subs);
             r.open_start_review(&at, code, signal, outcome, &now);
         })?;
         eprintln!(
@@ -9897,6 +10168,13 @@ impl HostRuns {
             }
             review_meanwhile = true;
         }
+        // The review it opens meanwhile is picked against the author of the round that made
+        // the head.
+        let head_subs = if review_meanwhile {
+            self.stand_down_for_head(&rec, || self.studio_claude_held(now_ms()))
+        } else {
+            Vec::new()
+        };
         // NOTHING LOST: a message the hook never delivered is named in the report, and goes at
         // the head of the next round when there is one.
         let rec = self.sync_messages(run_id).unwrap_or(rec);
@@ -10003,6 +10281,7 @@ impl HostRuns {
             }
             r.mark_answered_at(&answering, &at, &leaks);
             if review_meanwhile && !r.reviews.iter().any(|v| v.origin == review::ORIGIN_START) {
+                apply_stand_down(r, &head_subs);
                 r.push_start_cycle(&rfc(now_ms()));
             }
         })?;
@@ -11440,6 +11719,20 @@ pub fn served_agent(r: &RunRecord) -> Value {
         "model": r.author_model(),
         "overflow": r.overflow,
     })
+}
+
+/// What the previous round of `rec` reported, when its current round's author is not that
+/// round's (DJ57): read from the notes directory, for the cloud Job of a switched round, which
+/// starts with nothing of the earlier author's session. `None` otherwise.
+pub fn switched_round_report(rec: &RunRecord, notes_root: &Path) -> Option<String> {
+    let cur = rec.round()?;
+    if cur.n < 2 || cur.author_reason.is_none() {
+        return None;
+    }
+    // The round just before it only, as a Studio round reads `report-r<n-1>.md`: an older
+    // round's report is never passed off as the previous one.
+    let rel = rec.rounds.iter().rev().nth(1)?.report_path.as_deref()?;
+    std::fs::read_to_string(notes_root.join(locate_report(notes_root, rel))).ok()
 }
 
 /// What `POST /jesse/runs` answers: the run, its status and why it waits, if it does.

@@ -205,6 +205,11 @@ pub fn workflow_text(prompt: &str, host_line: &str) -> Option<String> {
     (!prompt.contains(WORKFLOW_MARKER)).then(|| format!("{WORKFLOW_PARAGRAPH}\n\n{host_line}"))
 }
 
+/// How a substitution that stood a reviewer down for being the run's author ends its reason
+/// (`Codex authors the run, and an author never reviews its own run`): what tells such a
+/// substitution from a fallback when a review is picked against the head's author.
+pub const AUTHOR_STAND_DOWN: &str = "an author never reviews its own run";
+
 /// [`REVIEWED_RUN_SENTENCE`] for a local repository, exactly.
 pub const REVIEWED_RUN_SENTENCE_LOCAL: &str =
     "Commit on your branch and do not merge it into main \

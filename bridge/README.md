@@ -1276,13 +1276,22 @@ reviewer runs).
   overflow off). Healthy is the reviewer's own check of the agent's registry entry (`codex-write`
   for Codex, `kimi` for Kimi). With none healthy the run waits exactly as a Claude run does. Slots,
   per repository caps, priority, disk and the cost cap apply unchanged.
-- **Fixed for life.** The author is chosen at the run's first start and recorded (`author`,
-  `author_launch`, and `overflow` saying what held Claude). A run started on Codex finishes on
-  Codex, its later rounds resuming its Codex thread (or, with none to resume, a new thread given
-  the prompt and the last round's report); a run started on Claude that is later paused stays on
-  Claude. A Codex or Kimi round is never paused for Claude's limit, never lifts it, and never
-  waits on pacing. Messages to a running Codex round wait for its next round (it has no steer
-  hook).
+- **Picked again at every round (0.243.0).** An `any` run's author is picked at the start of
+  every round, not only its first (a reply, a review's answer, a limit hold's resume): Claude
+  whenever Claude is not held; else the round's current author while it is a healthy overflow
+  agent; else the first healthy agent of `overflow_agents`; else the round waits for Claude as
+  before. A run that names `claude`, `codex` or `kimi` keeps that agent for life. The switch
+  happens only between rounds, never mid round. The worktree, the branch and its saved work
+  carry the run across; no session crosses agents: the new author starts a fresh session (Claude
+  or Kimi) or thread (Codex) given the first prompt, the last round's report and the reply
+  (`fresh_round_text`, the hold sentence handled as for a Codex run with no thread). Each round
+  records its author (`rounds[].author`) and, when it differs from the previous round's, why
+  (`rounds[].author_reason`: `Claude free again`, or what held Claude); the run's `author`,
+  `author_launch` and `overflow` are the latest round's, so `overflow` is set only while the run
+  is on an overflow agent. **Run started on Codex** (or Kimi) is pushed at the first start only.
+  A paused Claude run resumes on Claude: its resume is the limit hold's probe. A Codex or Kimi
+  round is never paused for Claude's limit, never lifts it, and never waits on pacing. Messages to
+  a running Codex round wait for its next round (it has no steer hook).
 - **How each runs.** Same worktree, branch, prompt, report contract (`JESSE_RUN_REPORT`),
   checkpointing and rounds as a Claude run, and the same git hooks against attribution. Codex runs
   `codex -C <worktree> <posture> <model args> exec --json -` (or `exec resume --json <thread> -`)
@@ -1300,7 +1309,10 @@ reviewer runs).
   the author is replaced at the first start (recorded as a substitution); a start or draft that
   names the author itself as reviewer is refused, and an `any` run that names Codex as reviewer
   overflows to Kimi. The same holds later: `devjob_review` refuses the author, and a review time
-  fallback never picks it.
+  fallback never picks it. The start review's reviewers are picked again when it opens, against
+  the author of the round that made the head under review, each standing for the reviewer the
+  run asked for (0.243.0); a review already handed off
+  when the author changes stands, and its answer round goes to the new author.
 - **Visibility.** `devjob_list` and `devjob_status` carry `agent` (asked), `author` (`null`
   while an `any` run waits) and `author_model` for every run, and `overflow` when it applies;
   a Codex or Kimi run's Runs JSON and Inbox front matter add `author:`, `author-model:` and `overflow:` (a Claude run's are unchanged; `devjob_list` and `devjob_status` name the author of every run). A run that

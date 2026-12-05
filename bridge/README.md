@@ -941,6 +941,27 @@ head is green, and never for a repository on the deny list. Only a draft that sa
 whichever of a Studio slot and a cloud slot frees first. The design, the failure modes and every
 key are in `docs/devjob-cloud.md`; `src/devjob/cloud.rs` is the code.
 
+**Cloud pools (0.242.0).** The cloud may run any number of named pools on kc1, each its own
+namespace, its own Secret (so its own Claude account), slots, usage limit hold and daily cost cap.
+`[devjob.cloud]` is pool `main`; each `[devjob.cloud.pools.<name>]` overlays it, with one new key,
+`secret` (default `jesse-dev-agent-keys`). `host: "cloud"` places a run on the eligible pool with
+the most free slots; `host: "cloud:<pool>"` pins it to one. With only `[devjob.cloud]` the Job,
+placement, ledger and messages are unchanged; the tools' JSON gains `pool` keys only. To add pool `b` (namespace `jesse-dev-b`, Secret `jesse-dev-agent-keys`, 2 slots, its
+own cap), in this order: merge the k3s change that declares `jesse-dev-b`, then seal the new
+account's Secret there and let Flux apply it, then add the table, then restart:
+
+```toml
+[devjob.cloud.pools.b]
+namespace = "jesse-dev-b"
+secret = "jesse-dev-agent-keys"
+max_concurrent = 2
+daily_cost_cap_eur = 4.0
+```
+
+The table never comes before the namespace: a pool whose namespace is missing stops every cloud
+pass until it exists. The rules and the rest are in `docs/devjob-cloud.md`, "Cloud pools";
+`src/devjob/cloud/pools.rs` is the code.
+
 **`timeout_minutes` has its own, usually higher, cap: `max_timeout_minutes` (default 555, not
 the cluster's 240).** The Job's own deadline is the agent timeout plus a 30 minute finish
 allowance (the entrypoint's rebase, test command, push and pull request after the agent exits)

@@ -330,6 +330,9 @@ pub struct CloudStart {
     /// The strand item a draft or a free prompt names beside it (strand slug, item id), as on
     /// the Studio ([`crate::hostrun::StartKind::Free`]); `None` for a strand item's own start.
     pub item: Option<(String, String)>,
+    /// `host: "cloud:<pool>"` (DJ55): the one pool the run may go to. `None`, plain `cloud`:
+    /// any pool.
+    pub pool: Option<String>,
 }
 
 /// Decide a start. Without `host` (or with `cluster`) this is [`DevJobSpec::validate`] and
@@ -341,7 +344,27 @@ pub struct CloudStart {
 /// goes to a Studio only `local/<name>` one ([`crate::hostrun`]); the cluster refuses
 /// `local/<name>` and a start with no repository ([`LOCAL_ONLY_STUDIO`]). A Studio run has no clock, so `timeout_minutes` is refused, and it runs Claude Code,
 /// so `agent` may only be `claude`.
-pub fn plan_start(args: DevJobArgs, default_agent: Agent) -> Result<StartPlan, String> {
+pub fn plan_start(mut args: DevJobArgs, default_agent: Agent) -> Result<StartPlan, String> {
+    // `cloud:<pool>` is a cloud start pinned to one pool (DJ55); the pool is checked against
+    // the bridge's own when the run is made.
+    let pinned = args
+        .host
+        .as_deref()
+        .map(str::trim)
+        .and_then(|h| h.strip_prefix("cloud:"))
+        .map(|p| p.trim().to_string());
+    if let Some(p) = &pinned {
+        if p.is_empty() {
+            return Err("host \"cloud:\" names no pool: use cloud, or cloud:<pool>".into());
+        }
+        args.host = Some("cloud".into());
+    }
+    if let Some(pool) = pinned {
+        return plan_cloud(args, default_agent).map(|mut c| {
+            c.pool = Some(pool);
+            StartPlan::Cloud(c)
+        });
+    }
     match args.host.as_deref().map(str::trim) {
         None | Some("cluster") | Some("studio") if args.merge.is_some() => Err(
             "merge applies only with host \"cloud\": a Studio run merges as its prompt \
@@ -577,6 +600,7 @@ fn plan_cloud(args: DevJobArgs, default_agent: Agent) -> Result<CloudStart, Stri
                 _ => item.clone(),
             },
             kind,
+            pool: None,
         })
     };
     if let Some(draft) = args.draft.clone() {
@@ -630,6 +654,7 @@ fn plan_cloud(args: DevJobArgs, default_agent: Agent) -> Result<CloudStart, Stri
                 reviewer,
                 review_focus,
                 item,
+                pool: None,
             })
         }
         _ => Err("strand and item_id go together".into()),
@@ -944,8 +969,11 @@ pub struct DevJobSettings {
     pub default_agent: Result<Agent, String>,
     /// The running service, filled at startup when enabled. Cloning shares it.
     pub service: DevJobSlot,
-    /// `[devjob.cloud]`, resolved; off unless it says `enabled = true`.
+    /// `[devjob.cloud]`, resolved; off unless it says `enabled = true`. Pool `main`.
     pub cloud: cloud::CloudSettings,
+    /// Every cloud pool (DJ55): `main` (the settings in [`Self::cloud`] as loaded) and each
+    /// `[devjob.cloud.pools.<name>]`, in config order.
+    pub cloud_pools: cloud::CloudPools,
     /// `pace_five_hour_pct` and `pace_seven_day_pct`, resolved. They pace the Studio's runs
     /// whether or not this table is enabled.
     pub pace: crate::hostrun::pace::PaceSettings,
@@ -1007,6 +1035,7 @@ impl DevJobSettings {
                 Some(a) => Agent::parse(&a).map_err(|_| a),
             },
             service: DevJobSlot::default(),
+            cloud_pools: cloud::CloudPools::from_toml(t.cloud.clone(), home),
             cloud: cloud::CloudSettings::from_toml(t.cloud, home),
             pace: crate::hostrun::pace::PaceSettings {
                 five_hour_pct: t
@@ -1037,6 +1066,15 @@ impl DevJobSettings {
         crate::hostrun::author::parse_overflow(&self.overflow_agents).unwrap_or_default()
     }
 
+    /// `[devjob.cloud]`'s problems, and each further pool's ([`cloud::CloudPools::problems`]).
+    /// Pool `main` is [`Self::cloud`] as it is now, so a caller that changed it is checked as
+    /// changed; with no pool table this is exactly [`cloud::CloudSettings::problems`].
+    fn cloud_problems(&self, devjob_enabled: bool) -> Vec<String> {
+        let mut pools = self.cloud_pools.clone();
+        pools.pools[0].settings = self.cloud.clone();
+        pools.problems(devjob_enabled)
+    }
+
     /// The running service, when `[devjob] enabled` and startup built it.
     pub fn service(&self) -> Option<Arc<DevJobs>> {
         self.service.0.get().cloned()
@@ -1058,10 +1096,10 @@ impl DevJobSettings {
         }
         if !self.enabled {
             // Only the cloud table and pacing can be wrong now: the cloud needs this one on.
-            out.extend(self.cloud.problems(false));
+            out.extend(self.cloud_problems(false));
             return out;
         }
-        out.extend(self.cloud.problems(true));
+        out.extend(self.cloud_problems(true));
         if !gateway_enabled {
             out.push(
                 "[devjob] enabled needs [gateway] enabled: the kubeconfig must stay in the \
@@ -1706,6 +1744,9 @@ pub struct CloudJobExtras {
     pub chain: Option<ChainExtras>,
     /// A reviewed run's Job: its `REVIEW` env and [`cloud::ANN_REVIEW`].
     pub review: Option<cloud::ReviewMode>,
+    /// The pool's Secret ([`cloud::CloudSettings::secret`]): the agent's credentials, so the
+    /// pool's Claude account (DJ55).
+    pub secret: String,
 }
 
 /// One earlier link of a continuation chain, as [`cloud::ANN_CHAIN`] keeps it (JSON).
@@ -1931,7 +1972,7 @@ pub fn build_cloud_job(
                             { "name": "CARGO_BUILD_JOBS", "value": agent.build_jobs().to_string() },
                             { "name": crate::hostrun::mailbox::MAILBOX_ENV, "value": crate::hostrun::mailbox::CLOUD_MAILBOX_PATH },
                         ],
-                        "envFrom": [{ "secretRef": { "name": "jesse-dev-agent-keys" } }],
+                        "envFrom": [{ "secretRef": { "name": extras.secret } }],
                         "resources": {
                             "requests": {
                                 "cpu": cloud::cpu_quantity(agent.cpu_request_milli),
@@ -2954,6 +2995,11 @@ pub struct DevJobs {
     /// On the cloud host's own server only: its workers, its ledger and its settings. `None` is
     /// the home cluster, whose every path is exactly what it was before the cloud existed.
     rt: Option<cloud::CloudRuntime>,
+    /// On pool `main`'s server only: every further pool's server, in config order (DJ55). Each
+    /// is a cloud server of its own namespace, Secret, slots and ledger, sharing this one's
+    /// watcher and wake: this server's pass reports their Jobs, places runs on them and plans
+    /// the workers they all share. Empty with one pool.
+    peers: OnceLock<Vec<Arc<DevJobs>>>,
 }
 
 impl std::fmt::Debug for DevJobs {
@@ -2991,8 +3037,56 @@ impl DevJobs {
         home: &DevJobSettings,
         burst: Arc<dyn cloud::Burst>,
     ) -> Result<DevJobs, String> {
-        let rt = cloud::CloudRuntime::new(home.cloud.clone(), burst);
-        DevJobs::connect_with(home.cloud.cluster_settings(home), Some(rt)).await
+        let rt = cloud::CloudRuntime::new(home.cloud.clone(), burst.clone());
+        let main = DevJobs::connect_with(home.cloud.cluster_settings(home), Some(rt)).await?;
+        let mut peers = Vec::new();
+        for p in home.cloud_pools.pools.iter().skip(1) {
+            let mut settings = p.settings.clone();
+            settings.kc_burst_max_ttl_minutes = home.cloud.kc_burst_max_ttl_minutes;
+            let rt = main
+                .rt
+                .as_ref()
+                .map(|m| cloud::CloudRuntime::sharing(settings.clone(), burst.clone(), m));
+            let mut peer = DevJobs::connect_with(settings.cluster_settings(home), rt)
+                .await
+                .map_err(|e| format!("pool {}: {e}", p.name))?;
+            peer.wake = main.wake.clone();
+            peers.push(Arc::new(peer));
+        }
+        let _ = main.peers.set(peers);
+        Ok(main)
+    }
+
+    /// Every cloud pool's server, `main` (this one) first: on any other server, itself alone.
+    pub fn pool_servers(&self) -> Vec<&DevJobs> {
+        std::iter::once(self)
+            .chain(self.peers.get().into_iter().flatten().map(|p| p.as_ref()))
+            .collect()
+    }
+
+    /// The pool this cloud server runs, by name. `None` on the home cluster.
+    pub fn pool_name(&self) -> Option<&str> {
+        self.rt.as_ref().map(|rt| rt.settings.pool.as_str())
+    }
+
+    /// The pools, as the run queue knows them ([`crate::hostrun::HostRuns::set_cloud_pools`]).
+    pub fn pool_infos(&self) -> Vec<crate::hostrun::CloudPoolInfo> {
+        self.pool_servers()
+            .into_iter()
+            .filter_map(|s| s.rt.as_ref())
+            .map(|rt| crate::hostrun::CloudPoolInfo {
+                name: rt.settings.pool.clone(),
+                namespace: rt.settings.namespace.clone(),
+                secret: rt.settings.secret.clone(),
+            })
+            .collect()
+    }
+
+    /// The server of pool `pool`, if this bridge has that pool.
+    pub fn server_of_pool(&self, pool: &str) -> Option<&DevJobs> {
+        self.pool_servers()
+            .into_iter()
+            .find(|s| s.pool_name() == Some(pool))
     }
 
     async fn connect_with(
@@ -3019,6 +3113,7 @@ impl DevJobs {
             studio: OnceLock::new(),
             cloud: OnceLock::new(),
             rt,
+            peers: OnceLock::new(),
         })
     }
 
@@ -3053,6 +3148,13 @@ impl DevJobs {
             c.attach_studio(studio.clone());
             studio.attach_cloud(c.clone());
         }
+        if self.rt.is_some() {
+            studio.set_cloud_pools(self.pool_infos());
+        }
+        // A further pool's server shares the queue; the pool list is this one's to give.
+        for p in self.peers.get().into_iter().flatten() {
+            let _ = p.studio.set(studio.clone());
+        }
         let _ = self.studio.set(studio);
     }
 
@@ -3061,6 +3163,9 @@ impl DevJobs {
     pub fn attach(&self, sink: ReportSink) {
         if let Some(c) = self.cloud.get() {
             c.attach(sink.clone());
+        }
+        for p in self.peers.get().into_iter().flatten() {
+            p.attach(sink.clone());
         }
         let _ = self.sink.set(sink);
         self.wake.notify_one();
@@ -3439,8 +3544,26 @@ impl DevJobs {
             .map(|j| JobView::of(&j)))
     }
 
-    /// One run, by Job name. `Ok(None)` when no labelled Job has that name.
+    /// One run, by Job name. `Ok(None)` when no labelled Job has that name. On pool `main`'s
+    /// server, in any pool's namespace.
     pub async fn run(&self, name: &str) -> Result<Option<DevJobRun>, String> {
+        let servers = self.pool_servers();
+        if servers.len() == 1 {
+            return self.run_here(name).await;
+        }
+        let mut failed = None;
+        for srv in servers {
+            match srv.run_here(name).await {
+                Ok(Some(r)) => return Ok(Some(r)),
+                Ok(None) => {}
+                Err(e) => failed = Some(e),
+            }
+        }
+        failed.map_or(Ok(None), Err)
+    }
+
+    /// [`DevJobs::run`] in this server's own namespace.
+    async fn run_here(&self, name: &str) -> Result<Option<DevJobRun>, String> {
         let Some(job) = self
             .jobs()
             .get_opt(name)
@@ -3542,7 +3665,10 @@ impl DevJobs {
     /// Every run `devjob_list` lists ([`ListedViews::of`]), as views. What the app's Runs list
     /// shows of the cloud (`GET /jesse/runs`), so the two keep the same window.
     pub async fn listed(&self) -> Result<Vec<JobView>, String> {
-        let views: Vec<JobView> = self.views().await?.into_iter().map(|(_, v)| v).collect();
+        let mut views: Vec<JobView> = Vec::new();
+        for srv in self.pool_servers() {
+            views.extend(srv.views().await?.into_iter().map(|(_, v)| v));
+        }
         let l = ListedViews::of(&views);
         Ok(l.running
             .into_iter()
@@ -3563,7 +3689,16 @@ impl DevJobs {
 
     /// Running, queued and the last [`LIST_FINISHED`] finished runs.
     pub async fn list(&self) -> Result<Value, String> {
-        let views: Vec<JobView> = self.views().await?.into_iter().map(|(_, v)| v).collect();
+        // Each cloud Job with its pool (DJ55): on pool `main`'s server, every pool's.
+        let mut pool_of: HashMap<String, String> = HashMap::new();
+        let mut views: Vec<JobView> = Vec::new();
+        for srv in self.pool_servers() {
+            let mine: Vec<JobView> = srv.views().await?.into_iter().map(|(_, v)| v).collect();
+            if let Some(p) = srv.pool_name() {
+                pool_of.extend(mine.iter().map(|v| (v.name.clone(), p.to_string())));
+            }
+            views.extend(mine);
+        }
         let ListedViews {
             running,
             queued,
@@ -3586,6 +3721,9 @@ impl DevJobs {
             if cloud_host {
                 b["host"] = json!("cloud");
                 b["run_id"] = json!(v.run_id);
+                if let Some(p) = pool_of.get(&v.name) {
+                    b["pool"] = json!(format!("cloud:{p}"));
+                }
             }
             b
         };
@@ -3597,13 +3735,50 @@ impl DevJobs {
     }
 
     /// One watcher pass: report every finished, unreported run, then resume what the queue
-    /// allows. Errors are logged and the next pass tries again.
+    /// allows. Errors are logged and the next pass tries again. On pool `main`'s server the
+    /// other pools' Jobs are followed and reported too, then one pass places runs and plans
+    /// workers for every pool ([`DevJobs::cloud_pass`]).
     pub async fn reconcile(&self) {
+        if !self.follow_and_report().await {
+            return;
+        }
+        if let Some(rt) = &self.rt {
+            for p in self.peers.get().into_iter().flatten() {
+                p.follow_and_report().await;
+            }
+            self.cloud_pass(rt).await;
+            return;
+        }
+        let _gate = self.gate.lock().await;
+        // Re-listed under the gate, so a start that landed meanwhile is counted.
+        let views: Vec<JobView> = match self.views().await {
+            Ok(v) => v.into_iter().map(|(_, v)| v).collect(),
+            Err(e) => {
+                eprintln!("jesse-bridge: devjob watcher: {e}");
+                return;
+            }
+        };
+        for name in to_resume(&views, self.settings.max_concurrent) {
+            let patch = json!({ "spec": { "suspend": false } });
+            match self
+                .jobs()
+                .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+            {
+                Ok(_) => eprintln!("jesse-bridge: devjob RESUME {name}"),
+                Err(e) => eprintln!("jesse-bridge: devjob {name}: could not resume: {e}"),
+            }
+        }
+    }
+
+    /// The first half of a pass, on this server's own namespace: follow every running pod's
+    /// log and report every finished, unreported Job. `false` when its Jobs could not be listed.
+    async fn follow_and_report(&self) -> bool {
         let views = match self.views().await {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("jesse-bridge: devjob watcher: {e}");
-                return;
+                return false;
             }
         };
         // Follow every running pod: keep its log tail. A Job that no longer exists keeps none.
@@ -3628,7 +3803,7 @@ impl DevJobs {
         // for the agent's start ([`DevJobs::probe_progress`]).
         let probes = match (&self.rt, self.studio.get().cloned()) {
             (Some(_), Some(studio)) => {
-                tokio::task::spawn_blocking(move || studio.cloud_hold_probes())
+                tokio::task::spawn_blocking(move || studio.cloud_hold_probes_any())
                     .await
                     .ok()
                     .flatten()
@@ -3681,30 +3856,7 @@ impl DevJobs {
                 }
             }
         }
-        if let Some(rt) = &self.rt {
-            self.cloud_pass(rt).await;
-            return;
-        }
-        let _gate = self.gate.lock().await;
-        // Re-listed under the gate, so a start that landed meanwhile is counted.
-        let views: Vec<JobView> = match self.views().await {
-            Ok(v) => v.into_iter().map(|(_, v)| v).collect(),
-            Err(e) => {
-                eprintln!("jesse-bridge: devjob watcher: {e}");
-                return;
-            }
-        };
-        for name in to_resume(&views, self.settings.max_concurrent) {
-            let patch = json!({ "spec": { "suspend": false } });
-            match self
-                .jobs()
-                .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
-                .await
-            {
-                Ok(_) => eprintln!("jesse-bridge: devjob RESUME {name}"),
-                Err(e) => eprintln!("jesse-bridge: devjob {name}: could not resume: {e}"),
-            }
-        }
+        true
     }
 
     /// The cloud's usage limit hold: whether the running Job `job`, when it is the hold's probe,
@@ -4893,6 +5045,9 @@ fn studio_status(svc: &crate::hostrun::HostRuns, r: &crate::hostrun::RunRecord) 
     v["agent"] = agent;
     v["author"] = author;
     v["author_model"] = model;
+    if let Some(p) = cloud_pool_label(r) {
+        v["pool"] = json!(p);
+    }
     v
 }
 
@@ -4939,7 +5094,20 @@ fn studio_brief(r: &crate::hostrun::RunRecord) -> Value {
     if let Some(job) = r.cloud.as_ref().and_then(|c| c.job_name.as_deref()) {
         v["job_name"] = json!(job);
     }
+    // And the pool it runs on, or ran on last (DJ55), or the one it is pinned to.
+    if let Some(p) = cloud_pool_label(r) {
+        v["pool"] = json!(p);
+    }
     v
+}
+
+/// A cloud run's pool, as `devjob_list` and `devjob_status` say it: `cloud:<pool>` where its
+/// Job runs or last ran, else the pool `host: "cloud:<pool>"` pinned it to. `None` for a run
+/// no cloud slot has taken and no pool pins.
+pub fn cloud_pool_label(r: &crate::hostrun::RunRecord) -> Option<String> {
+    r.cloud_pool()
+        .or_else(|| r.cloud.as_ref().and_then(|c| c.pinned_pool.as_deref()))
+        .map(|p| format!("cloud:{p}"))
 }
 
 /// `devjob_list`'s Studio `active`: the running, paused and reviewing runs, newest first as `runs` gives them, then the queued runs in the order the queue
@@ -5030,7 +5198,54 @@ impl DevJobs {
             .unwrap_or_default();
             drop_owned(&mut listed, &owned);
         }
+        listed["pools"] = json!(c.pool_lines().await);
         v["cloud"] = listed;
+    }
+
+    /// One line per cloud pool for `devjob_list` (DJ55): its name, namespace and slots, its
+    /// Jobs running and queued (made, waiting for a worker), the queued runs pinned to it that
+    /// have no Job yet (`pinned_waiting`), and its usage limit hold with the `resume_at` it
+    /// waits for. A pool whose Jobs cannot be listed says why.
+    pub async fn pool_lines(&self) -> Vec<Value> {
+        let now = crate::hostrun::now_ms();
+        // Every pool's hold from one read of the runs.
+        let states = match self.studio.get().cloned() {
+            Some(studio) => tokio::task::spawn_blocking(move || studio.cloud_pool_states(now))
+                .await
+                .ok(),
+            None => None,
+        };
+        let mut out = Vec::new();
+        for srv in self.pool_servers() {
+            let Some(rt) = srv.rt.as_ref() else {
+                continue;
+            };
+            let pool = rt.settings.pool.clone();
+            let mut line = json!({
+                "pool": format!("cloud:{pool}"),
+                "namespace": rt.settings.namespace,
+                "slots": rt.settings.max_concurrent,
+            });
+            match srv.views().await {
+                Ok(views) => {
+                    let views: Vec<&JobView> = views.iter().map(|(_, v)| v).collect();
+                    line["running"] = json!(views.iter().filter(|v| v.is_active()).count());
+                    line["queued"] = json!(views.iter().filter(|v| v.is_queued()).count());
+                }
+                Err(e) => line["error"] = json!(e),
+            }
+            if let Some(st) = states.as_ref() {
+                let state = st.get(&pool).cloned().unwrap_or_default();
+                line["held"] = json!(state.held);
+                if state.held {
+                    line["resume_at"] = json!(state.resume_at);
+                }
+                // Runs pinned to this pool and still waiting in the queue: no Job yet.
+                line["pinned_waiting"] = json!(state.pinned_waiting);
+            }
+            out.push(line);
+        }
+        out
     }
 }
 
@@ -5050,7 +5265,18 @@ pub fn drop_owned(listed: &mut Value, owned: &HashSet<String>) {
 /// `max_timeout_minutes` is the cloud's own cap on `timeout_minutes`: `[devjob.cloud]
 /// max_timeout_minutes`, or less when kc-burst's own live `max_ttl` leaves less
 /// ([`cloud::CloudSettings::effective_max_timeout_minutes`]).
-pub fn with_cloud(mut tools: Vec<Value>, max_timeout_minutes: u64) -> Vec<Value> {
+pub fn with_cloud(tools: Vec<Value>, max_timeout_minutes: u64) -> Vec<Value> {
+    with_cloud_pools(tools, max_timeout_minutes, &[])
+}
+
+/// [`with_cloud`] on a bridge with several cloud pools (DJ55), `pools` their names, `main`
+/// first: `host` also takes `cloud:<pool>` for each, and `devjob_start`'s description says how
+/// a run is placed. With one pool (or none named) the tools are exactly [`with_cloud`]'s.
+pub fn with_cloud_pools(
+    mut tools: Vec<Value>,
+    max_timeout_minutes: u64,
+    pools: &[String],
+) -> Vec<Value> {
     if let Some(start) = tools.iter_mut().find(|t| t["name"] == TOOL_START) {
         let d = start["description"]
             .as_str()
@@ -5092,6 +5318,25 @@ pub fn with_cloud(mut tools: Vec<Value>, max_timeout_minutes: u64) -> Vec<Value>
              keeps that agent for its life, and is never reviewed by its own author, as on the \
              Studio."
         ));
+        if pools.len() > 1 {
+            let d = start["description"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            start["description"] = json!(format!(
+                "{d} The cloud has {} pools ({}), each its own namespace, Claude account, slots, \
+                 usage limit hold and daily cost cap. With host \"cloud\" a queued run goes \
+                 to a pool with a free slot that is not held for its usage limit and is under \
+                 its cost cap, the one with the most free slots first, ties in that order, and \
+                 waits while none is; a usage limit on one pool holds that pool alone. With \
+                 host \"cloud:<pool>\" it goes only to that pool (an unknown pool is refused \
+                 with the list). A held, retried or answered run may go to any pool, since its \
+                 work is its branch; devjob_list and devjob_status name each cloud run's pool \
+                 (cloud:<pool>) and each pool's running, queued, slots and hold.",
+                pools.len(),
+                pools.join(", ")
+            ));
+        }
         let props = &mut start["inputSchema"]["properties"];
         let hosts = match props.get("host") {
             Some(_) => json!(["cluster", "studio", "cloud"]),
@@ -5099,6 +5344,19 @@ pub fn with_cloud(mut tools: Vec<Value>, max_timeout_minutes: u64) -> Vec<Value>
         };
         props["host"] = json!({ "type": "string", "enum": hosts,
                                 "description": "where the run goes; default cluster" });
+        if pools.len() > 1 {
+            let mut hosts: Vec<Value> = props["host"]["enum"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            hosts.extend(pools.iter().map(|p| json!(format!("cloud:{p}"))));
+            props["host"]["enum"] = json!(hosts);
+            props["host"]["description"] = json!(format!(
+                "where the run goes; default cluster. cloud is any cloud pool ({}); \
+                 cloud:<pool> pins the run to that pool alone",
+                pools.join(", ")
+            ));
+        }
         props["agent"] = json!({ "type": "string",
                                  "enum": ["claude", "codex", "gemini", "kimi", "any"],
                                  "description": "who writes the code. Cluster: claude, codex or \
@@ -5180,7 +5438,8 @@ impl crate::gateway::InProcessServer for DevJobs {
                 c.rt.as_ref()
                     .map(|rt| rt.settings.effective_max_timeout_minutes())
                     .unwrap_or(cloud::DEFAULT_MAX_TIMEOUT_MINUTES);
-            with_cloud(tools, max)
+            let pools: Vec<String> = c.pool_infos().into_iter().map(|p| p.name).collect();
+            with_cloud_pools(tools, max, &pools)
         } else {
             tools
         }
@@ -5269,13 +5528,8 @@ impl crate::gateway::InProcessServer for DevJobs {
                         }
                     }
                     if let Some(c) = self.cloud.get() {
-                        if let Ok(Some(v)) = c.find_cloud_job(args.job_name.trim()).await {
-                            if let Ok(Some(r)) = c.run(&v.name).await {
-                                let mut out = json!(r);
-                                out["host"] = json!("cloud");
-                                out["run_id"] = json!(v.run_id);
-                                return Ok(text_result(&out, false));
-                            }
+                        if let Ok(Some(out)) = c.cloud_job_status(args.job_name.trim()).await {
+                            return Ok(text_result(&out, false));
                         }
                     }
                     match self.run(args.job_name.trim()).await {

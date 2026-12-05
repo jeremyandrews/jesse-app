@@ -1,0 +1,411 @@
+{
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "annotations": {
+      "jesse.dev/merge": "true",
+      "jesse.dev/origin": "turn",
+      "jesse.dev/spec": "{\"repo\":\"jeremyandrews/jesse-app\",\"agent\":\"claude\",\"model\":null,\"branch_slug\":\"dj55-x\",\"test_command\":null,\"timeout_minutes\":120}"
+    },
+    "labels": {
+      "jesse.dev/devjob": "true",
+      "jesse.dev/run-id": "DJ55",
+      "jesse.dev/slug": "dj55-x"
+    },
+    "name": "agent-dj55-x-abcde",
+    "namespace": "jesse-dev"
+  },
+  "spec": {
+    "activeDeadlineSeconds": 16200,
+    "backoffLimit": 1,
+    "podFailurePolicy": {
+      "rules": [
+        {
+          "action": "FailJob",
+          "onExitCodes": {
+            "containerName": "agent",
+            "operator": "NotIn",
+            "values": [
+              137,
+              143
+            ]
+          }
+        }
+      ]
+    },
+    "suspend": true,
+    "template": {
+      "metadata": {
+        "labels": {
+          "jesse.dev/devjob": "true",
+          "jesse.dev/run-id": "DJ55",
+          "jesse.dev/slug": "dj55-x"
+        }
+      },
+      "spec": {
+        "affinity": {
+          "podAntiAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": [
+              {
+                "labelSelector": {
+                  "matchExpressions": [
+                    {
+                      "key": "jesse.dev/run-id",
+                      "operator": "Exists"
+                    }
+                  ]
+                },
+                "topologyKey": "kubernetes.io/hostname"
+              }
+            ]
+          }
+        },
+        "containers": [
+          {
+            "env": [
+              {
+                "name": "REPO",
+                "value": "jeremyandrews/jesse-app"
+              },
+              {
+                "name": "AGENT",
+                "value": "claude"
+              },
+              {
+                "name": "MODEL",
+                "value": ""
+              },
+              {
+                "name": "BRANCH_SLUG",
+                "value": "dj55-x"
+              },
+              {
+                "name": "PR_TITLE",
+                "value": "dj55-x"
+              },
+              {
+                "name": "TEST_COMMAND",
+                "value": ""
+              },
+              {
+                "name": "PROMPT_FILE",
+                "value": "/prompt/prompt.md"
+              },
+              {
+                "name": "AGENT_TIMEOUT_SECONDS",
+                "value": "7200"
+              },
+              {
+                "name": "JOB_DEADLINE_SECONDS",
+                "value": "16200"
+              },
+              {
+                "name": "IDLE_WATCHDOG_SECONDS",
+                "value": "2700"
+              },
+              {
+                "name": "JOB_UID",
+                "valueFrom": {
+                  "fieldRef": {
+                    "fieldPath": "metadata.labels['batch.kubernetes.io/controller-uid']"
+                  }
+                }
+              },
+              {
+                "name": "RUN_ID",
+                "value": "DJ55"
+              },
+              {
+                "name": "CONTINUATION",
+                "value": "0"
+              },
+              {
+                "name": "JESSE_RUN_REPORT",
+                "value": "/home/agent/work/report.md"
+              },
+              {
+                "name": "PR_TITLE_FILE",
+                "value": "/home/agent/work/pr-title.txt"
+              },
+              {
+                "name": "AGENT_GITHUB",
+                "value": "none"
+              },
+              {
+                "name": "REBASE_ON_MAIN",
+                "value": "true"
+              },
+              {
+                "name": "AUTO_MERGE",
+                "value": "true"
+              },
+              {
+                "name": "MERGE_DENY",
+                "value": "tag1consulting/scolta* tag1consulting/goose"
+              },
+              {
+                "name": "MERGE_WAIT_SECONDS",
+                "value": "2400"
+              },
+              {
+                "name": "CARGO_PROFILE_DEV_DEBUG",
+                "value": "0"
+              },
+              {
+                "name": "CARGO_PROFILE_TEST_DEBUG",
+                "value": "0"
+              },
+              {
+                "name": "CARGO_INCREMENTAL",
+                "value": "0"
+              },
+              {
+                "name": "CARGO_BUILD_JOBS",
+                "value": "3"
+              },
+              {
+                "name": "JESSE_RUN_MAILBOX",
+                "value": "/jesse/steer"
+              },
+              {
+                "name": "DATABASE_URL",
+                "value": "postgres://trovato:trovato@localhost:5432/trovato_test"
+              },
+              {
+                "name": "REDIS_URL",
+                "value": "redis://127.0.0.1:6379"
+              }
+            ],
+            "envFrom": [
+              {
+                "secretRef": {
+                  "name": "jesse-dev-agent-keys"
+                }
+              }
+            ],
+            "image": "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "agent",
+            "resources": {
+              "limits": {
+                "cpu": "3250m",
+                "memory": "13056Mi"
+              },
+              "requests": {
+                "cpu": "2250m",
+                "ephemeral-storage": "20Gi",
+                "memory": "11648Mi"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false
+            },
+            "volumeMounts": [
+              {
+                "mountPath": "/prompt",
+                "name": "prompt",
+                "readOnly": true
+              },
+              {
+                "mountPath": "/jesse/steer",
+                "name": "steer",
+                "readOnly": true
+              },
+              {
+                "mountPath": "/home/agent/work",
+                "name": "work"
+              },
+              {
+                "mountPath": "/home/agent/.cargo/registry",
+                "name": "work",
+                "subPath": "cargo-registry"
+              },
+              {
+                "mountPath": "/home/agent/.npm",
+                "name": "work",
+                "subPath": "npm"
+              }
+            ]
+          }
+        ],
+        "initContainers": [
+          {
+            "args": [
+              "postgres",
+              "-c",
+              "listen_addresses=localhost"
+            ],
+            "env": [
+              {
+                "name": "POSTGRES_USER",
+                "value": "trovato"
+              },
+              {
+                "name": "POSTGRES_PASSWORD",
+                "value": "trovato"
+              },
+              {
+                "name": "POSTGRES_DB",
+                "value": "trovato_test"
+              },
+              {
+                "name": "PGDATA",
+                "value": "/var/lib/postgresql/data/pgdata"
+              }
+            ],
+            "image": "postgres:16",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "postgres",
+            "resources": {
+              "limits": {
+                "cpu": "500m",
+                "memory": "1Gi"
+              },
+              "requests": {
+                "cpu": "500m",
+                "memory": "512Mi"
+              }
+            },
+            "restartPolicy": "Always",
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "runAsGroup": 999,
+              "runAsNonRoot": true,
+              "runAsUser": 999,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "startupProbe": {
+              "exec": {
+                "command": [
+                  "pg_isready",
+                  "-h",
+                  "127.0.0.1",
+                  "-U",
+                  "trovato",
+                  "-d",
+                  "trovato_test"
+                ]
+              },
+              "failureThreshold": 150,
+              "periodSeconds": 2,
+              "timeoutSeconds": 5
+            },
+            "volumeMounts": [
+              {
+                "mountPath": "/var/lib/postgresql/data",
+                "name": "pgdata"
+              }
+            ]
+          },
+          {
+            "args": [
+              "--save",
+              "",
+              "--appendonly",
+              "no",
+              "--bind",
+              "127.0.0.1",
+              "-::1"
+            ],
+            "image": "redis:7",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "redis",
+            "resources": {
+              "limits": {
+                "cpu": "250m",
+                "memory": "256Mi"
+              },
+              "requests": {
+                "cpu": "250m",
+                "memory": "128Mi"
+              }
+            },
+            "restartPolicy": "Always",
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "runAsGroup": 999,
+              "runAsNonRoot": true,
+              "runAsUser": 999,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "startupProbe": {
+              "exec": {
+                "command": [
+                  "redis-cli",
+                  "-h",
+                  "127.0.0.1",
+                  "ping"
+                ]
+              },
+              "failureThreshold": 150,
+              "periodSeconds": 2,
+              "timeoutSeconds": 5
+            }
+          }
+        ],
+        "nodeSelector": {
+          "kc.pozza/burst": "true",
+          "kc.pozza/pool": "devjob"
+        },
+        "restartPolicy": "Never",
+        "securityContext": {
+          "fsGroup": 1000,
+          "runAsGroup": 1000,
+          "runAsNonRoot": true,
+          "runAsUser": 1000
+        },
+        "terminationGracePeriodSeconds": 120,
+        "tolerations": [
+          {
+            "effect": "NoSchedule",
+            "key": "kc.pozza/burst",
+            "operator": "Equal",
+            "value": "true"
+          }
+        ],
+        "volumes": [
+          {
+            "configMap": {
+              "name": "prompt-dj55-x-abcde"
+            },
+            "name": "prompt"
+          },
+          {
+            "emptyDir": {
+              "sizeLimit": "300Gi"
+            },
+            "name": "work"
+          },
+          {
+            "configMap": {
+              "name": "steer-dj55",
+              "optional": true
+            },
+            "name": "steer"
+          },
+          {
+            "emptyDir": {
+              "sizeLimit": "4Gi"
+            },
+            "name": "pgdata"
+          }
+        ]
+      }
+    },
+    "ttlSecondsAfterFinished": 172800
+  }
+}

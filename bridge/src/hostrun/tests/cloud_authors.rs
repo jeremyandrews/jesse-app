@@ -84,7 +84,7 @@ fn cloud_rig_with(s: &Scratch, defaults: &[&str]) -> Rig {
     r
 }
 
-fn cloud_rig(s: &Scratch) -> Rig {
+pub(super) fn cloud_rig(s: &Scratch) -> Rig {
     cloud_rig_with(s, &[])
 }
 
@@ -96,7 +96,7 @@ fn part(agent: Option<&str>) -> Option<CloudPart> {
 }
 
 /// A queued cloud run asking for `agent`, its wait pinned to `at` seconds past a fixed instant.
-fn queued(r: &Rig, slug: &str, agent: Option<&str>, at: u64) -> String {
+pub(super) fn queued(r: &Rig, slug: &str, agent: Option<&str>, at: u64) -> String {
     let id = r
         .svc
         .create_on(&free_in("o/n", slug), part(agent))
@@ -166,6 +166,7 @@ fn job_env(r: &Rig, rec: &RunRecord) -> (DevJobSpec, BTreeMap<String, String>, V
         agent_idle_minutes: dc::DEFAULT_AGENT_IDLE_MINUTES,
         chain: run.chain.clone(),
         review: run.review,
+        secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
     };
     let job =
         crate::devjob::build_cloud_job("jesse-dev", "job", "cm", "img", &run.spec, &extras, "turn");
@@ -524,6 +525,7 @@ async fn a_started_cloud_run_keeps_its_agent_across_continuations() {
         agent_idle_minutes: dc::DEFAULT_AGENT_IDLE_MINUTES,
         chain: None,
         review: None,
+        secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
     };
     let job = serde_json::to_value(crate::devjob::build_cloud_job(
         "jesse-dev",

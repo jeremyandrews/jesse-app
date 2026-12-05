@@ -683,6 +683,112 @@ just the newest's. A retried pod that itself goes on to hit the Job's own time l
 run exactly as if it had never retried (see "Continuing a capped run"): it may continue as
 `<run_id>-c2`.
 
+## Cloud pools (0.242.0)
+
+The cloud may have any number of named **pools** on kc1. Each pool is its own namespace, its own
+Kubernetes Secret (so its own Claude account), its own slots (`max_concurrent`), its own usage
+limit hold and its own daily cost cap and ledger. `[devjob.cloud]` is the base table and pool
+`main`; each `[devjob.cloud.pools.<name>]` is a partial table overlaid on it. With only
+`[devjob.cloud]` the bridge has the one pool it always had: the same Job (a test compares it
+with the Job built before pools existed), the same placement, the same ledger file and the same
+pushes, refusals and log lines. The tools' JSON gains keys only: `pool` on each cloud run
+(`cloud:main`), `cloud.pools` in `devjob_list` (one line), and `cloud.pool` and `rounds[].pool`
+in new run records. The code is `bridge/src/devjob/cloud/pools.rs`.
+
+**The tables.** A pool table takes every `[devjob.cloud]` key and one more, `secret` (default
+`jesse-dev-agent-keys`), which `[devjob.cloud]` takes too. A key the pool does not set is the
+base's, with two exceptions: `ledger`, which defaults to
+`~/.jesse-bridge/devjob-cloud-ledger-<name>.json` so each cap counts only its pool's spend (pool
+`main` keeps `devjob-cloud-ledger.json`, so its history carries over), and a pool table inside a
+pool table, which is refused. A pool that omits `kubeconfig` uses the base's (the same cluster
+and the same `jesse:devjob` ServiceAccount, which needs the same Role in the pool's namespace).
+Pools are on whenever `[devjob.cloud]` is. The bridge refuses to boot when:
+
+- a pool name is not a lowercase DNS label (`a-z`, `0-9` and `-`, at most 63), or is `main`;
+- two pools share a namespace, or a Secret in one namespace (one account would be two pools);
+- two pools share a ledger file;
+- a pool has `max_concurrent = 0`, or any other problem `[devjob.cloud]` itself would be refused
+  for, named under the pool's own table (`[devjob.cloud.pools.b] ...`);
+- a pool sets a worker key differently from the base: `kc_burst`, `kc_burst_config`,
+  `burst_size`, `burst_ttl_minutes`, `idle_minutes`, `worker_life_minutes`, `hourly_cost_eur`.
+  The burst workers are shared by every pool (one kc-burst, one node pool, one Job per worker
+  whatever its namespace), so they are sized, priced and timed once;
+- a pool sets a key that applies to every run differently from the base: `merge_deny` and
+  `max_timeout_minutes` (a start is told its merge decision and granted timeout before any pool
+  takes it), `overflow_agents` and `credential_retry_minutes` (read for the whole cloud);
+- `secret` is not a Kubernetes Secret name (a DNS subdomain: lowercase `a-z`, `0-9`, `-` and
+  `.`, at most 253).
+
+**Placement.** `host: "cloud"` means any pool. Each pass, a queued cloud run goes to a pool with
+a free slot (its active and queued Jobs under its `max_concurrent`), not on a usage limit hold,
+and under its cost cap (an idle worker is free for it, or a new one fits its own cap); with
+several, the one with the most free slots, ties in config order (`main` first, then the pool
+tables as written). With several pools, an idle worker counts for a pool only while its cap
+still lets it resume a Job, so a pool past its cap never takes a run another pool could start.
+With none it stays queued. A held pool still takes its own hold's probe,
+after every pool that is not held. `host: "cloud:<pool>"` pins a run to one pool; a pool the
+bridge does not have is refused with the list of the pools it has. The run record says which
+pool its Job runs on (`cloud.pool`) and which pool each round ran on (`rounds[].pool`); a record
+written before pools reads as pool `main`. Total cloud slots are the sum of the pools'.
+
+**Holds and credentials are per pool.** A usage limit refusal holds the pool whose account
+refused it, alone (`cloud.limit.pool`; absent is `main`): its push is `Cloud paused` for `main`,
+as before, and `Cloud pool <name> paused` for another. A held, retried or answered run (a limit
+hold's resume, a credential retry, a review's answer round, a reply) may go to any eligible pool,
+because its state is its `-wip` branch, not the pool: another pool takes it at once, and the
+pool that held it stays held until its own `resume_at`, then takes runs again (its next Job is
+its probe). That hold is written on the run that left (`cloud.left_holds`), so a restart keeps
+it. A run pinned to a held pool waits for that pool's limit (`waiting_for`), whatever the other
+pools do. A credential that fails puts its agent out of overflow on that pool alone, for
+`credential_retry_minutes`; the push names the pool, its namespace and its Secret when there are
+several pools. A capped run's continuation (`-c2`) stays in its pool's namespace, as its Job
+chain does.
+
+**Workers and costs.** Pool `main`'s server runs the one watcher: it reports every pool's Jobs,
+places runs, and plans the shared workers from every pool's pods and Jobs, so a worker another
+pool's Job holds is never seen idle. If any pool's pods or Jobs cannot be listed (its namespace
+missing, say) the whole pass waits and says why in the log, as `main`'s own failure always did:
+a worker is never stopped or given away on a partial view. Each `up` is admitted against the cap
+of the pool whose queued Job needs it (a pool whose cap refuses it gets none, and no other pool
+buys one for it), each resume against its Job's pool (a resume a pool's cap refuses leaves the
+idle worker to the pools after it), and each extension is charged to the pool whose Job holds
+the worker. Steering a run whose pool the bridge no longer has is refused: its message is
+written in no other pool's namespace.
+
+**`devjob_list` and `devjob_status`.** Each cloud run carries `pool` (`cloud:b`), and
+`devjob_list`'s `cloud.pools` has a line per pool: `pool`, `namespace`, `slots`, `running`,
+`queued` (Jobs made and waiting for a worker), `pinned_waiting` (runs pinned to it, still in the
+queue with no Job), `held`, and `resume_at` while held. `devjob_status` asked by a Job's name
+names its pool too.
+
+### Adding pool `b`
+
+Pool `b`: namespace `jesse-dev-b`, its own Claude account in Secret `jesse-dev-agent-keys` in
+that namespace, 2 slots, its own 4 EUR a day. In this order:
+
+1. **The namespace.** Merge the `jeremyandrews/k3s` change that declares `jesse-dev-b` (the
+   namespace, the `jesse:devjob` ServiceAccount's Role and RoleBinding there, its ResourceQuota,
+   LimitRange and NetworkPolicy) and let Flux apply it.
+2. **The Secret.** Mint the new account's token and seal it as
+   `cloud/infrastructure/jesse-dev-b/jesse-dev-agent-keys.secret.sops.yaml` (the steps are in
+   that repository's README), merge, and reconcile Flux on kc1.
+3. **The table.** Add to the bridge TOML, beside `[devjob.cloud]`:
+
+   ```toml
+   [devjob.cloud.pools.b]
+   namespace = "jesse-dev-b"
+   secret = "jesse-dev-agent-keys"
+   max_concurrent = 2
+   daily_cost_cap_eur = 4.0
+   ```
+
+4. **Restart** the bridge. Its log says `devjob cloud pool b ON (namespace jesse-dev-b, ...)`,
+   and `devjob_list` shows a `cloud:b` line.
+
+The table never comes first: a pool whose namespace does not exist yet stops every cloud pass
+(the bridge cannot tell an empty namespace from a missing one), until the namespace exists or
+the table goes. A third pool is `jesse-dev-c`, the same way.
+
 ## Failure modes
 
 | What | What happens |
@@ -690,7 +796,7 @@ run exactly as if it had never retried (see "Continuing a capped run"): it may c
 | `kc-burst up` refused (caps, fra1 out of the size, Tailscale) | The Jobs stay queued; `waiting_reason` names the error; the next `up` is tried after 5 minutes |
 | Daily cost cap reached | No `up`, and no resume onto an idle worker; queued Jobs wait, with that reason and the EUR committed and reserved. A running Job's worker is still extended |
 | Quota (2 pods) | Cannot bite: a Job is resumed only onto an idle ready worker, at most `max_concurrent` |
-| Secret missing | The pod stops at `CreateContainerConfigError` (`secret "jesse-dev-agent-keys" not found`), which `devjob_status` shows as its waiting reason; the Job fails at its deadline and is reported, or is cancelled sooner |
+| Secret missing | The pod stops at `CreateContainerConfigError` (`secret "jesse-dev-agent-keys" not found`, or the pool's own `secret`), which `devjob_status` shows as its waiting reason; the Job fails at its deadline and is reported, or is cancelled sooner |
 | kubeconfig missing or unreadable | The bridge refuses to boot with `[devjob.cloud] enabled` |
 | Worker reaped mid run | The pod leaves no exit code, so it retries once (see "A killed pod retries once"); the retry is pinned to the same worker, so with that worker gone the Job is ended within minutes, `its worker <node> is gone`, with the end of the full log the bridge kept (see "A run that stops making progress") |
 | Agent or test idle (no output, no checkpoint, idle CPU) for `agent_idle_minutes` | The entrypoint ends the run as `failed`, `idle 45 min: …`, with the process tree in the report |
@@ -725,6 +831,14 @@ image = "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:<amd64 digest>"
 # worker_life_minutes = 720  # the burst system's own ceiling; raise that first to go higher, at most 720
 # kc_burst_config = "~/.config/kc-burst/config.toml"  # read once at boot for its live max_ttl
 # max_continuations = 3      # a capped run's chain length (<run_id>-c2, -c3, …); 0 turns it off
+# secret = "jesse-dev-agent-keys"  # the Secret, in namespace, the agent's credentials come from
+
+# Further pools (0.242.0), each overlaid on the table above; see "Cloud pools".
+# [devjob.cloud.pools.b]
+# namespace = "jesse-dev-b"
+# secret = "jesse-dev-agent-keys"
+# max_concurrent = 2
+# daily_cost_cap_eur = 4.0
 ```
 
 `[devjob.cloud]` needs `[devjob] enabled` (the server it is part of). A strand schedule entry (`kind = "devjob"`) still takes `devjob-host` `studio` or the cluster only: scheduling cloud runs is not part of this change.

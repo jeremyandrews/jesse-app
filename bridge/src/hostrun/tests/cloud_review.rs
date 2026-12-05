@@ -63,6 +63,7 @@ fn job_of(
         agent_idle_minutes: crate::devjob::cloud::DEFAULT_AGENT_IDLE_MINUTES,
         chain: run.chain.clone(),
         review: run.review,
+        secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
     };
     let job =
         crate::devjob::build_cloud_job("jesse-dev", "job", "cm", "img", &run.spec, &extras, "turn");

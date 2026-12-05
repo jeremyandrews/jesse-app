@@ -148,7 +148,10 @@ async fn the_space_pass_keeps_a_worktree_it_cannot_save_and_removes_a_pushed_one
         title,
         body,
         run_id,
-    } = &fx[0];
+    } = &fx[0]
+    else {
+        panic!("not a push");
+    };
     assert_eq!((title.as_str(), run_id.as_str()), ("Disk low", "s-unsaved"));
     // What each step freed follows (0.230.2).
     assert!(

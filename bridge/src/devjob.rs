@@ -3822,6 +3822,13 @@ impl DevJobs {
             if let Some(p) = self.pod_of(&v.name).await {
                 let running = p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running");
                 if let (true, Some(name)) = (running, p.metadata.name.as_deref()) {
+                    // Its pod runs on a worker: a run's first round has started, and its start
+                    // turn goes now, once (DJ58).
+                    if self.rt.is_some() {
+                        if let Some(studio) = self.studio.get().cloned() {
+                            studio.cloud_job_running(&v.name).await;
+                        }
+                    }
                     // A cloud run's whole log, so it outlives a pod its deadline or its worker
                     // takes (DJ40); the home cluster keeps the tail it always has.
                     let lines = match self.rt {

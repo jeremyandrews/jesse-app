@@ -582,17 +582,31 @@ pub fn clear_codex_login(run_dir: &Path) {
 }
 
 /// A later round with no session to resume (a Codex run with no thread, or a round whose author
-/// changed, DJ57): the first prompt, what the last round reported, then the reply. The first prompt's hold sentence
-/// ([`super::review::REVIEWED_RUN_SENTENCE`] or its local form) is left out: it held round 1
-/// only, and a round that is still held carries its own ([`super::HostRuns::queue_round_with`]),
-/// so the new session is told once while the run is held and never once it may finish.
-pub fn fresh_round_text(prompt: &str, last_report: Option<&str>, reply: &str) -> String {
+/// changed, DJ57): the first prompt, what the last round reported, then the reply. The first
+/// prompt's hold sentence ([`super::review::REVIEWED_RUN_SENTENCE`] or its local form) held
+/// round 1 only. While the run is still held a round carries its own
+/// ([`super::HostRuns::queue_round_with`]), so the hold is left out; once the review is
+/// answered, `answered` is the run's finish ([`super::review::handoff_finish`]) and takes the
+/// hold's place, unless the reply already ends with it (the hand off itself). So the new session
+/// is told once while the run is held, and never again after.
+pub fn fresh_round_text(
+    prompt: &str,
+    last_report: Option<&str>,
+    reply: &str,
+    answered: Option<&str>,
+) -> String {
+    let finish = answered.filter(|f| !reply.contains(f));
     let mut s = prompt.trim_end().to_string();
-    for hold in [
+    let holds = [
         super::review::REVIEWED_RUN_SENTENCE,
         super::review::REVIEWED_RUN_SENTENCE_LOCAL,
-    ] {
-        s = s.replace(&format!("\n\n{hold}"), "");
+    ];
+    for hold in holds.iter().chain(super::review::LEGACY_HOLDS.iter()) {
+        let with = match finish {
+            Some(f) => format!("\n\n{f}"),
+            None => String::new(),
+        };
+        s = s.replace(&format!("\n\n{hold}"), &with);
     }
     if let Some(r) = last_report.filter(|r| !r.trim().is_empty()) {
         s.push_str("\n\n## What the previous round reported\n\n");

@@ -11,15 +11,15 @@
 //! own note, and the session gets one hand off with every finding, ids tagged (`A.F1`), and
 //! answers it in one round. Every round before the hand off is served
 //! [`REVIEWED_RUN_SENTENCE`] (or [`REVIEWED_RUN_SENTENCE_LOCAL`]) once: CI green, draft pull
-//! request, no merge, a further round follows. The review starts at the end of the first round
-//! that left work, whether it ended reported, needs you or awaiting merge. A reported or
-//! awaiting merge round posts nothing and tells nobody; a needs you round is reported at once and
-//! its review runs in the background, and a reply before the hand off waits for the findings
-//! ([`REPLY_HELD_TEXT`]) and goes first in their round. The run goes `reviewing`, the reviewer
-//! reads the diff from
-//! the merge base with the default branch to the head, read only, in its own detached worktree,
-//! and answers JSON ([`parse_review`]). The bridge renders the findings into an Inbox note
-//! ([`render_note`]) and hands them to the run's own session as the next round
+//! request, no merge until the review round, which says whether to merge ([`handoff_finish`]).
+//! The review starts at the end of the first round that left work, whether it ended reported,
+//! needs you or awaiting merge. A reported or awaiting merge round posts nothing and tells nobody;
+//! a needs you round is reported at once and its review runs in the background, and a reply
+//! before the hand off waits for the findings ([`REPLY_HELD_TEXT`]) and goes first in their
+//! round. The run goes `reviewing`, the reviewer reads the diff from the merge base with the
+//! default branch to the head, read only, in its own detached worktree, and answers JSON
+//! ([`parse_review`]). The bridge renders the findings into an Inbox note ([`render_note`]) and
+//! hands them to the run's own session as the next round
 //! ([`handoff_reply`]): verify each one, fix what holds, say nothing about any of it outside the
 //! report. That answering round is the one Jeremy is told about.
 //!
@@ -112,11 +112,23 @@ pub const LEAK_WORDS: [&str; 3] = ["reviewer", "code review", "review finding"];
 
 /// What a reviewed run's served prompt says after its generated paragraph, exactly, and what
 /// every Studio round of it says until its review is answered (the HOLD): CI green, the pull
-/// request left a draft, no merge.
+/// request held as a draft until the review round, which says whether to merge
+/// ([`handoff_finish`]).
 pub const REVIEWED_RUN_SENTENCE: &str = "Get CI green on the head commit of any pull request \
-you open, and leave it open as a draft: do not merge it and do not mark it ready, whatever the \
-paragraph above says. Then write your report as usual: a further round will follow before you \
-finish.";
+you open, and hold it as a draft until the review round: do not merge it and do not mark it \
+ready yet. That round follows this one and will say whether to merge. Then write your report as \
+usual.";
+
+/// The hold sentences runs created before 0.244.0 were served, exactly: a fresh session of
+/// such a run leaves them out as it does [`REVIEWED_RUN_SENTENCE`]
+/// ([`super::author::fresh_round_text`]).
+pub const LEGACY_HOLDS: [&str; 2] = [
+    "Get CI green on the head commit of any pull request you open, and leave it open as a \
+     draft: do not merge it and do not mark it ready, whatever the paragraph above says. Then \
+     write your report as usual: a further round will follow before you finish.",
+    "Commit on your branch and do not merge it into main yet, whatever the paragraph above \
+     says, and write your report as usual: a further round will follow before you finish.",
+];
 
 /// How long one review attempt may run before the bridge ends it: a catcher for a reviewer that
 /// hung, not a size for a slow review. A review still running at this age is failed with
@@ -211,10 +223,9 @@ pub fn workflow_text(prompt: &str, host_line: &str) -> Option<String> {
 pub const AUTHOR_STAND_DOWN: &str = "an author never reviews its own run";
 
 /// [`REVIEWED_RUN_SENTENCE`] for a local repository, exactly.
-pub const REVIEWED_RUN_SENTENCE_LOCAL: &str =
-    "Commit on your branch and do not merge it into main \
-yet, whatever the paragraph above says, and write your report as usual: a further round will \
-follow before you finish.";
+pub const REVIEWED_RUN_SENTENCE_LOCAL: &str = "Commit on your branch and hold it until the review \
+round: do not merge it into main yet. That round follows this one and will say what to do. Then \
+write your report as usual.";
 
 /// The reviewer's instructions, exactly. [`reviewer_prompt`] puts the task, the focus and the
 /// diff after them.
@@ -315,15 +326,68 @@ Put a table of finding id, verdict and reason only in the report file named by \
 JESSE_RUN_REPORT. That report is your final one: carry everything the original prompt asked you \
 to report, and the table.";
 
-/// What a REVIEWED run's hand off ends with, exactly: finish what the original prompt asked.
-pub const HANDOFF_FINISH: &str = "Once your fixes are green, finish what the original prompt \
-asked: mark the pull request ready, and merge it if and only if the original prompt said to \
-merge.";
+/// What a REVIEWED Studio run's hand off ends with when the run merges its own pull request
+/// ([`super::RunRecord::merges`]), exactly: the round 1 hold is lifted, and how to merge.
+pub const HANDOFF_FINISH_MERGE: &str = "The hold from your first prompt is lifted now: this run \
+merges its own pull request. Once CI is green on the new head, merge `origin/main` into the \
+branch if it moved and get CI green again, mark the pull request ready, run `gh pr merge <n> \
+--squash --delete-branch --admin`, and confirm CI on `main` is green on the merge commit.";
 
-/// [`HANDOFF_FINISH`] for a local repository, exactly.
-pub const HANDOFF_FINISH_LOCAL: &str = "Once your fixes pass, finish what the original prompt \
-asked: merge your branch into main of this repository as the paragraph on local repositories \
-said, then report the main commit.";
+/// What a REVIEWED Studio run's hand off ends with when the run does not merge, exactly.
+pub const HANDOFF_FINISH_NO_MERGE: &str = "The hold from your first prompt ends here, but this \
+run does not merge: once CI is green on the new head, mark the pull request ready and do not \
+merge it. A human reviews and merges it.";
+
+/// What a REVIEWED cloud run's hand off ends with, exactly: the Job, not the agent, merges, as
+/// the run's cloud section says ([`crate::devjob::cloud::cloud_paragraph`]).
+pub const HANDOFF_FINISH_CLOUD: &str = "Once your fixes are green, finish what the original \
+prompt asked: mark the pull request ready, and merge it if and only if the original prompt said \
+to merge.";
+
+/// The hand off's finish for a local repository, exactly.
+pub const HANDOFF_FINISH_LOCAL: &str = "The hold from your first prompt is lifted now: once your \
+fixes pass, merge your branch into main of this repository with a fast forward (rebase onto main \
+first if it moved), then report the main commit.";
+
+/// The finish a Studio run is told once its review is answered: [`HANDOFF_FINISH_LOCAL`] for a
+/// local repository, else [`HANDOFF_FINISH_MERGE`] or [`HANDOFF_FINISH_NO_MERGE`] by `merges`.
+pub fn handoff_finish(merges: bool, local: bool) -> &'static str {
+    match (local, merges) {
+        (true, _) => HANDOFF_FINISH_LOCAL,
+        (false, true) => HANDOFF_FINISH_MERGE,
+        (false, false) => HANDOFF_FINISH_NO_MERGE,
+    }
+}
+
+/// What a section's own `**Who merges:**` line says: `Some(true)` for `you`, `Some(false)` for
+/// anyone else, `None` with no such line.
+pub fn section_who_merges(section: &str) -> Option<bool> {
+    section.lines().find_map(|l| {
+        l.trim_start()
+            .strip_prefix("**Who merges:**")
+            .map(|rest| rest.trim_start().starts_with("you"))
+    })
+}
+
+/// Whether a run merges its own pull request ([`super::RunRecord::merges`]), decided once when
+/// it is created. Never for a `local/` repository or one on the merge deny list (`deny`, with
+/// [`crate::devjob::cloud::DEFAULT_MERGE_DENY`]). Otherwise, first match wins: the start's
+/// `merge` (`start`), `true` or `false`; the draft's `devjob-merge: true` (`draft`); the
+/// section's own `**Who merges:**` line; membership of `[devjob] workflow_repos` (`workflow`),
+/// whose standing paragraph names the run as its merger ([`WHO_MERGES_STUDIO`]).
+pub fn decide_merges(
+    repo: &str,
+    start: Option<bool>,
+    draft: bool,
+    section: &str,
+    workflow: bool,
+    deny: &[String],
+) -> bool {
+    if repo.starts_with("local/") || crate::devjob::cloud::denied_by(repo, deny).is_some() {
+        return false;
+    }
+    start.unwrap_or_else(|| draft || section_who_merges(section).unwrap_or(workflow))
+}
 
 // ---- THE RECORD ------------------------------------------------------------------------------
 
@@ -1186,7 +1250,7 @@ pub fn render_findings(findings: &[Finding]) -> String {
 }
 
 /// The hand off reply, exactly: [`HANDOFF_INTRO`], the findings, [`HANDOFF_RULES`], and `finish`
-/// ([`HANDOFF_FINISH`] or [`HANDOFF_FINISH_LOCAL`]) for a reviewed run.
+/// ([`handoff_finish`] or [`HANDOFF_FINISH_CLOUD`]) for a reviewed run.
 pub fn handoff_reply(findings: &[Finding], finish: Option<&str>) -> String {
     let mut s = format!("{HANDOFF_INTRO}\n\n{}", render_findings(findings));
     if !s.ends_with("\n\n") {

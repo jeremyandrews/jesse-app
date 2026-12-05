@@ -7,7 +7,9 @@
 use super::review::{findings, settle, FakeReviewer, TWO_FINDINGS};
 use super::*;
 use crate::devjob::cloud::{self as dc, MergeDecision};
-use crate::hostrun::review::{handoff_reply, ReviewStatus, HANDOFF_FINISH, REVIEWER_PROMPT};
+use crate::hostrun::review::{
+    handoff_reply, ReviewStatus, HANDOFF_FINISH_CLOUD, HANDOFF_FINISH_NO_MERGE, REVIEWER_PROMPT,
+};
 use std::collections::BTreeMap;
 
 fn rig_reviewing(s: &Scratch, defaults: &[&str], reviewer: Arc<FakeReviewer>) -> Rig {
@@ -236,7 +238,7 @@ async fn a_reviewed_cloud_run_is_not_merged_before_its_review_is_answered_then_i
     assert_eq!(rec.status, RunStatus::Queued);
     assert!(rec.on_cloud());
     assert_eq!(rec.waiting_for.as_deref(), Some(WAITING_CLOUD));
-    let text = handoff_reply(&findings(), Some(HANDOFF_FINISH));
+    let text = handoff_reply(&findings(), Some(HANDOFF_FINISH_CLOUD));
     assert_eq!(
         rec.round().unwrap().auto.as_deref(),
         Some(crate::hostrun::review::AUTO_REVIEW)
@@ -485,7 +487,7 @@ async fn the_studio_and_the_cloud_resolve_reviewers_by_one_rule() {
 
 /// The review prompt and the hand off have one implementation: a Studio run and a cloud run
 /// with the same task and the same change are reviewed with the same prompt (but for the head
-/// commit's id) and handed the same text.
+/// commit's id) and handed the same findings and rules, each ending with who merges.
 #[tokio::test]
 async fn a_studio_run_and_a_cloud_run_are_reviewed_and_handed_off_alike() {
     let s = Scratch::new();
@@ -533,10 +535,15 @@ async fn a_studio_run_and_a_cloud_run_are_reviewed_and_handed_off_alike() {
     );
     let (a, b) = (r.svc.get(&studio).unwrap(), r.svc.get(&cloud).unwrap());
     assert_eq!(a.round().unwrap().auto, b.round().unwrap().auto);
-    assert_eq!(a.round().unwrap().text, b.round().unwrap().text);
+    // The same findings and rules; only the finish differs: the Studio run is told its own
+    // merge decision, the cloud run that its Job merges.
+    assert_eq!(
+        a.round().unwrap().text.as_deref(),
+        Some(handoff_reply(&findings(), Some(HANDOFF_FINISH_NO_MERGE)).as_str())
+    );
     assert_eq!(
         b.round().unwrap().text.as_deref(),
-        Some(handoff_reply(&findings(), Some(HANDOFF_FINISH)).as_str())
+        Some(handoff_reply(&findings(), Some(HANDOFF_FINISH_CLOUD)).as_str())
     );
     // Each goes on where it runs: the Studio's on its runner, the cloud's to the cloud.
     assert_eq!(a.status, RunStatus::Running);

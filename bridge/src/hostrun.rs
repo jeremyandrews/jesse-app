@@ -1225,6 +1225,11 @@ pub struct RunRecord {
     /// review's findings off ([`HostRuns::reply_to`]). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_reply: Option<String>,
+    /// Whether the run merges its own pull request, decided once when it is created
+    /// ([`review::decide_merges`]): the review round says "merge now" or "do not merge" by it
+    /// ([`review::handoff_finish`]). A record from before 0.244.0 has no field and reads as no.
+    #[serde(default)]
+    pub merges: bool,
 }
 
 /// One message to a running run ([`RunRecord::messages`]).
@@ -4251,6 +4256,9 @@ pub struct HostRuns {
     /// `[devjob] workflow_repos`: the repositories whose runs get the standing review and merge
     /// paragraph ([`review::WORKFLOW_PARAGRAPH`]).
     workflow_repos: Mutex<Vec<String>>,
+    /// The merge deny list (`[devjob.cloud] merge_deny`, with its defaults): a repository on it
+    /// never merges ([`RunRecord::merges`]).
+    merge_deny: Mutex<Vec<String>>,
     /// The cloud's own overflow (DJ45): its agents, which of them a failed credential has put
     /// out of use, and the "Run started on" pushes waiting for their Job.
     cloud_overflow: Mutex<CloudOverflow>,
@@ -4511,6 +4519,12 @@ impl HostRuns {
                     .map(|r| r.to_string())
                     .collect(),
             ),
+            merge_deny: Mutex::new(
+                crate::devjob::cloud::DEFAULT_MERGE_DENY
+                    .iter()
+                    .map(|r| r.to_string())
+                    .collect(),
+            ),
             cloud_overflow: Mutex::new(CloudOverflow::default()),
             cloud_pools: Mutex::new(vec![CloudPoolInfo::default()]),
         }
@@ -4607,6 +4621,12 @@ impl HostRuns {
     /// `[devjob] workflow_repos`, as set.
     pub fn workflow_repos(&self) -> Vec<String> {
         lock(&self.workflow_repos).clone()
+    }
+
+    /// `[devjob.cloud] merge_deny`, defaults included. Until it is set,
+    /// [`crate::devjob::cloud::DEFAULT_MERGE_DENY`].
+    pub fn set_merge_deny(&self, deny: Vec<String>) {
+        *lock(&self.merge_deny) = deny;
     }
 
     /// `[devjob] overflow_agents`.
@@ -5108,6 +5128,17 @@ impl HostRuns {
                 crate::devjob::cloud::cloud_slug(&run_id, branch_text.as_deref())
             ),
         };
+        // ONE MERGE DECISION, made here and never again: the review round tells the run by it.
+        let merges = review::decide_merges(
+            &repo,
+            cloud.as_ref().and_then(|c| c.merge),
+            draft_host
+                .as_ref()
+                .is_some_and(|(_, src)| crate::devjob::cloud::draft_merge(src)),
+            &prompt_for,
+            review::in_workflow(&repo, &self.workflow_repos()),
+            &lock(&self.merge_deny),
+        );
         let rec = RunRecord {
             run_id: run_id.clone(),
             strand: step.as_ref().map(|s| s.0.clone()),
@@ -5155,6 +5186,7 @@ impl HostRuns {
             // A start with `again` is Jeremy asking for it now: pacing does not hold it.
             pace_override: req.again,
             agent: agent.filter(|a| *a != author::AgentChoice::Any),
+            merges,
             ..RunRecord::default()
         };
         // `prompt.md` is rendered when the first round starts, once the worktree names the
@@ -9423,15 +9455,18 @@ impl HostRuns {
     /// What the hand off says for the review cycle `members` of `rec`: every finding of every
     /// review that ran, one block per reviewer when there are several, and what could not run.
     /// Only a cycle at least one of whose reviews ran is handed off ([`HostRuns::hand_off`]).
+    /// A start review's hand off ends with the run's own merge decision, in plain words
+    /// ([`review::handoff_finish`]); a cloud run's Job does its merging
+    /// ([`review::HANDOFF_FINISH_CLOUD`]).
     fn handoff_text(rec: &RunRecord, members: &[Review]) -> String {
         let finish = members
             .first()
             .is_some_and(|v| v.origin == review::ORIGIN_START)
             .then(|| {
-                if is_local_repo(&rec.repo) {
-                    review::HANDOFF_FINISH_LOCAL
+                if rec.on_cloud() {
+                    review::HANDOFF_FINISH_CLOUD
                 } else {
-                    review::HANDOFF_FINISH
+                    review::handoff_finish(rec.merges, is_local_repo(&rec.repo))
                 }
             });
         let ran: Vec<&Review> = members

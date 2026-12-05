@@ -463,7 +463,10 @@ async fn default_reviewers_stand_aside_for_the_author() {
         .contains("never reviews its own run"));
     // The served prompt still says the run is reviewed.
     let prompt = std::fs::read_to_string(r.svc.settings.run_dir("s-a").join(PROMPT_MD)).unwrap();
-    assert!(prompt.contains("leave it open as a draft"), "{prompt}");
+    assert!(
+        prompt.contains("hold it as a draft until the review round"),
+        "{prompt}"
+    );
 
     // Codex asked for while Claude is free: Claude reviews.
     let s2 = Scratch::new();
@@ -697,7 +700,7 @@ fn the_codex_and_kimi_rounds_are_built_as_the_reviewer_runs_them() {
         ["codex-write", "opus"]
     );
     // A round 2 with no thread to resume carries the prompt and the last report.
-    let t = fresh_round_text("Do X.\n", Some("Did half of X."), "Finish X.");
+    let t = fresh_round_text("Do X.\n", Some("Did half of X."), "Finish X.", None);
     assert_eq!(
         t,
         "Do X.\n\n## What the previous round reported\n\nDid half of X.\n\n## The next message\n\nFinish X."
@@ -705,43 +708,71 @@ fn the_codex_and_kimi_rounds_are_built_as_the_reviewer_runs_them() {
 }
 
 /// A Codex round with no thread to resume starts a fresh session from the first prompt. That
-/// prompt held round 1, so its hold is left out: a held round carries its own, once, and the
-/// round that answers the review carries none.
+/// prompt held round 1, so its hold is left out: a held round carries its own, once; the round
+/// that answers the review carries its finish once, from the hand off; and every round after it
+/// is told the finish where the hold was, never the hold.
 #[test]
 fn a_fresh_codex_session_is_held_once_while_held_and_never_after() {
+    use crate::hostrun::review::{
+        HANDOFF_FINISH_LOCAL, HANDOFF_FINISH_MERGE, HANDOFF_FINISH_NO_MERGE, LEGACY_HOLDS,
+        REVIEWED_RUN_SENTENCE, REVIEWED_RUN_SENTENCE_LOCAL,
+    };
     let prompt = |hold: &str| format!("Do X.\n\n### Run ID and report\n\nRules.\n\n{hold}\n");
-    let held_reply = format!(
-        "Yes, go on.\n\n{}",
-        crate::hostrun::review::REVIEWED_RUN_SENTENCE
-    );
+    let held_reply = format!("Yes, go on.\n\n{REVIEWED_RUN_SENTENCE}");
     let held = fresh_round_text(
-        &prompt(crate::hostrun::review::REVIEWED_RUN_SENTENCE),
+        &prompt(REVIEWED_RUN_SENTENCE),
         Some("Asked."),
         &held_reply,
+        None,
     );
-    assert_eq!(
-        held.matches(crate::hostrun::review::REVIEWED_RUN_SENTENCE)
-            .count(),
-        1,
-        "{held}"
-    );
+    assert_eq!(held.matches(REVIEWED_RUN_SENTENCE).count(), 1, "{held}");
     assert!(held.ends_with(&held_reply));
+    // The hand off itself ends with the finish: it is not told twice.
+    let handoff = format!("Verify each finding.\n\n{HANDOFF_FINISH_NO_MERGE}\n");
     let answer = fresh_round_text(
-        &prompt(crate::hostrun::review::REVIEWED_RUN_SENTENCE),
+        &prompt(REVIEWED_RUN_SENTENCE),
         Some("Done."),
-        "Verify each finding, then finish.",
+        &handoff,
+        Some(HANDOFF_FINISH_NO_MERGE),
     );
-    assert!(
-        !answer.contains(crate::hostrun::review::REVIEWED_RUN_SENTENCE),
+    assert!(!answer.contains(REVIEWED_RUN_SENTENCE), "{answer}");
+    assert_eq!(
+        answer.matches(HANDOFF_FINISH_NO_MERGE).count(),
+        1,
         "{answer}"
     );
     assert!(answer.starts_with("Do X.\n\n### Run ID and report\n\nRules.\n\n## What"));
+    // A reply after the review is answered: the finish where the hold was, and no hold.
+    let later = fresh_round_text(
+        &prompt(REVIEWED_RUN_SENTENCE),
+        Some("Fixed, CI red."),
+        "Continue where you left off.",
+        Some(HANDOFF_FINISH_MERGE),
+    );
+    assert!(!later.contains(REVIEWED_RUN_SENTENCE), "{later}");
+    assert!(
+        later.starts_with(&format!(
+            "Do X.\n\n### Run ID and report\n\nRules.\n\n{HANDOFF_FINISH_MERGE}\n\n## What"
+        )),
+        "{later}"
+    );
+    assert_eq!(later.matches(HANDOFF_FINISH_MERGE).count(), 1);
+    // A prompt served before the hold was reworded loses its hold the same way.
+    for old in LEGACY_HOLDS {
+        let t = fresh_round_text(&prompt(old), None, "Go on.", Some(HANDOFF_FINISH_MERGE));
+        assert!(!t.contains(old), "{t}");
+        assert!(t.contains(HANDOFF_FINISH_MERGE), "{t}");
+    }
+    let local = fresh_round_text(&prompt(REVIEWED_RUN_SENTENCE_LOCAL), None, "Finish.", None);
+    assert!(!local.contains(REVIEWED_RUN_SENTENCE_LOCAL));
     let local = fresh_round_text(
-        &prompt(crate::hostrun::review::REVIEWED_RUN_SENTENCE_LOCAL),
+        &prompt(REVIEWED_RUN_SENTENCE_LOCAL),
         None,
         "Finish.",
+        Some(HANDOFF_FINISH_LOCAL),
     );
-    assert!(!local.contains(crate::hostrun::review::REVIEWED_RUN_SENTENCE_LOCAL));
+    assert!(!local.contains(REVIEWED_RUN_SENTENCE_LOCAL));
+    assert!(local.contains(HANDOFF_FINISH_LOCAL));
 }
 
 #[test]
@@ -1219,7 +1250,12 @@ async fn an_any_run_on_codex_goes_back_to_claude_once_claude_is_free() {
     let prompt = std::fs::read_to_string(dir.join(PROMPT_MD)).unwrap();
     assert_eq!(
         text,
-        fresh_round_text(&prompt, Some("NEEDS YOU: question 1?\n"), "Call it Ada.")
+        fresh_round_text(
+            &prompt,
+            Some("NEEDS YOU: question 1?\n"),
+            "Call it Ada.",
+            None
+        )
     );
     let args = runner::claude_args_with(&rec, new, "s", None);
     assert!(args.contains(&"--session-id".to_string()), "{args:?}");
@@ -1266,7 +1302,7 @@ async fn an_any_run_on_claude_goes_to_codex_when_claude_is_held_at_its_next_roun
     let prompt = std::fs::read_to_string(r.svc.settings.run_dir("s-a").join(PROMPT_MD)).unwrap();
     assert_eq!(
         text,
-        fresh_round_text(&prompt, Some("NEEDS YOU: question 1?\n"), "Go on.")
+        fresh_round_text(&prompt, Some("NEEDS YOU: question 1?\n"), "Go on.", None)
     );
     let launch = rec.author_launch.clone().unwrap();
     let args = codex_args(&launch, &[], Path::new("/w"), rec.session_id.as_deref());

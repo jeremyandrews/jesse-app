@@ -5083,6 +5083,7 @@ fn studio_brief(r: &crate::hostrun::RunRecord) -> Value {
         "reviews": crate::hostrun::reviews_json(r, None),
         "report_paths": r.rounds.iter().filter_map(|x| x.report_path.clone()).collect::<Vec<_>>(),
         "desk_command": r.desk_command,
+        "merges": r.merges,
     });
     let (agent, author, model) = r.served_author();
     v["agent"] = agent;

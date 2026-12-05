@@ -1002,6 +1002,11 @@ pub struct Round {
     /// Who queued the round when no person did: [`AUTO_LIMIT`] or [`AUTO_RESTART`].
     #[serde(default)]
     pub auto: Option<String>,
+    /// The cloud pool the round's Job ran on (DJ55), set when a cloud slot takes it; the last
+    /// one when a hold or a credential sent it to another. Absent on a Studio round and on a
+    /// cloud round from before pools, which ran on `main`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
 }
 
 /// What cleanup did to a run.
@@ -1325,6 +1330,13 @@ pub struct CloudPart {
     /// the next author is judged against the reviewers the run asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewers_before_author: Option<ReviewerSnapshot>,
+    /// The cloud pool the run's Job runs on now, or ran on last (DJ55). Absent on a record from
+    /// before pools, which ran on `main` ([`RunRecord::cloud_pool`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// `host: "cloud:<pool>"`: the one pool the run may go to. Absent: any pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_pool: Option<String>,
 }
 
 /// One failed cloud credential ([`CloudPart::credential_failures`]).
@@ -1333,6 +1345,10 @@ pub struct CredentialFailure {
     pub agent: author::Author,
     /// When it was reported (RFC 3339).
     pub at: String,
+    /// The pool whose Secret failed (DJ55): the agent sits out that pool alone. Absent is
+    /// `main`, and every failure from before pools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
 }
 
 /// A run's reviewers, as [`CloudPart::reviewers_before_author`] keeps them.
@@ -1384,11 +1400,12 @@ fn cloud_down_until(
     runs: &[(PathBuf, RunRecord)],
     a: author::Author,
     retry_ms: u64,
+    pool: &str,
 ) -> Option<u64> {
     runs.iter()
         .filter_map(|(_, r)| r.cloud.as_ref())
         .flat_map(|c| c.credential_failures.iter())
-        .filter(|f| f.agent == a)
+        .filter(|f| f.agent == a && pool_name(&f.pool) == pool)
         .filter_map(|f| ms_opt(&Some(f.at.clone())))
         .max()
         .map(|t| t.saturating_add(retry_ms))
@@ -1413,6 +1430,40 @@ pub struct CloudLimit {
     /// other held run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub released: bool,
+    /// The pool whose account refused it (DJ55): only that pool is held. Absent is `main`, so
+    /// a hold from before pools, and every hold on a bridge with one pool, reads as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+}
+
+/// One cloud pool as the run queue knows it (DJ55): enough to place a run and to name the pool
+/// in a message. [`HostRuns::set_cloud_pools`] gives the list, `main` first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudPoolInfo {
+    pub name: String,
+    pub namespace: String,
+    pub secret: String,
+}
+
+impl Default for CloudPoolInfo {
+    fn default() -> Self {
+        CloudPoolInfo {
+            name: crate::devjob::cloud::MAIN_POOL.to_string(),
+            namespace: crate::devjob::cloud::DEFAULT_NAMESPACE.to_string(),
+            secret: crate::devjob::cloud::DEFAULT_SECRET.to_string(),
+        }
+    }
+}
+
+/// `pool` as a record stores it: `None` for `main`, so a bridge with one pool writes what it
+/// always wrote.
+fn stored_pool(pool: &str) -> Option<String> {
+    (pool != crate::devjob::cloud::MAIN_POOL).then(|| pool.to_string())
+}
+
+/// The pool a stored value names: `main` when absent.
+fn pool_name(stored: &Option<String>) -> &str {
+    stored.as_deref().unwrap_or(crate::devjob::cloud::MAIN_POOL)
 }
 
 /// Why a queued cloud run waits while the cloud's usage limit hold is on.
@@ -1422,6 +1473,16 @@ pub const WAITING_CLOUD_LIMIT: &str = "cloud limit";
 pub const CLOUD_PROBE_PAST_MS: u64 = 5 * 60 * 1000;
 /// The push the first run held for the cloud's usage limit sends, once for the whole pause.
 pub const CLOUD_PAUSED_TITLE: &str = "Cloud paused";
+
+/// The title of the one push a pool's hold sends: [`CLOUD_PAUSED_TITLE`] for `main`, as it
+/// always was, else `Cloud pool <name> paused`.
+pub fn cloud_paused_title(pool: &str) -> String {
+    if pool == crate::devjob::cloud::MAIN_POOL {
+        CLOUD_PAUSED_TITLE.to_string()
+    } else {
+        format!("Cloud pool {pool} paused")
+    }
+}
 
 /// The body of the one "Cloud paused" push: `<n> cloud run(s) held for the Claude usage limit
 /// until <local time>`.
@@ -1443,6 +1504,8 @@ pub struct CloudHeld {
     pub held: usize,
     /// When the hold's probe may start (epoch milliseconds).
     pub until_ms: u64,
+    /// The pool whose account refused it, the one pool held (DJ55).
+    pub pool: String,
 }
 
 /// The automatic round a cloud run gets when its Job hit its time limit and continues from its
@@ -1684,6 +1747,36 @@ impl RunRecord {
     pub fn holds_cloud(&self) -> bool {
         self.cloud_limit().is_some()
             && matches!(self.status, RunStatus::Queued | RunStatus::Running)
+    }
+
+    /// Whether the run keeps pool `pool`'s usage limit hold on ([`Self::holds_cloud`]).
+    pub fn holds_pool(&self, pool: &str) -> bool {
+        self.holds_cloud()
+            && self
+                .cloud_limit()
+                .is_some_and(|l| pool_name(&l.pool) == pool)
+    }
+
+    /// The cloud pool the run's Job runs on now, or ran on last (DJ55): `main` for a record
+    /// from before pools. `None` for a run no cloud slot has taken.
+    pub fn cloud_pool(&self) -> Option<&str> {
+        let c = self.cloud.as_ref()?;
+        if c.pool.is_some() {
+            return c.pool.as_deref();
+        }
+        let ran = c.taken_at.is_some()
+            || !c.jobs.is_empty()
+            || !c.limit_refused.is_empty()
+            || !c.credential_refused.is_empty();
+        ran.then_some(crate::devjob::cloud::MAIN_POOL)
+    }
+
+    /// Whether a slot of pool `pool` may take the run: it is pinned to no other pool.
+    pub fn may_go_to_pool(&self, pool: &str) -> bool {
+        self.cloud
+            .as_ref()
+            .and_then(|c| c.pinned_pool.as_deref())
+            .is_none_or(|p| p == pool)
     }
 
     /// Whether a round that ended `status` starts the run's one review: it is the first round
@@ -4001,6 +4094,14 @@ pub struct HostRuns {
     /// The cloud's own overflow (DJ45): its agents, which of them a failed credential has put
     /// out of use, and the "Run started on" pushes waiting for their Job.
     cloud_overflow: Mutex<CloudOverflow>,
+    /// The cloud's pools (DJ55), `main` first ([`HostRuns::set_cloud_pools`]). One `main` until
+    /// the cloud attaches its list.
+    cloud_pools: Mutex<Vec<CloudPoolInfo>>,
+    /// A pool's usage limit hold that outlives its held runs (DJ55): when another pool takes a
+    /// run the pool held, the pool stays held until the run's `resume_at`, in milliseconds.
+    /// Never set with one pool. Memory only: a restart forgets it, and the pool's next Job is
+    /// then its probe.
+    pool_holds: Mutex<HashMap<String, u64>>,
 }
 
 /// The cloud's overflow state ([`HostRuns::set_cloud_overflow`]).
@@ -4035,6 +4136,8 @@ pub struct CredentialFailed {
     pub first: bool,
     /// Until when the agent is passed over in the cloud.
     pub until_ms: u64,
+    /// The pool whose Secret failed: the agent sits out that pool alone (DJ55).
+    pub pool: String,
 }
 
 /// How a cloud run's Job was stopped ([`CloudJobs::cancel`]).
@@ -4254,7 +4357,48 @@ impl HostRuns {
                     .collect(),
             ),
             cloud_overflow: Mutex::new(CloudOverflow::default()),
+            cloud_pools: Mutex::new(vec![CloudPoolInfo::default()]),
+            pool_holds: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The cloud's pools, `main` first (DJ55). An empty list leaves the one `main` it had.
+    pub fn set_cloud_pools(&self, pools: Vec<CloudPoolInfo>) {
+        if !pools.is_empty() {
+            *lock(&self.cloud_pools) = pools;
+        }
+    }
+
+    /// The cloud's pools, `main` first.
+    pub fn cloud_pools(&self) -> Vec<CloudPoolInfo> {
+        lock(&self.cloud_pools).clone()
+    }
+
+    /// Whether pool `pool`'s usage limit hold is on at `now`: a run it holds, or the hold it
+    /// keeps until its reset once another pool took its held runs.
+    pub fn cloud_pool_held(&self, pool: &str, now: u64) -> bool {
+        let runs = self.runs();
+        self.pool_held_in(&runs, pool, now)
+    }
+
+    fn pool_held_in(&self, runs: &[(PathBuf, RunRecord)], pool: &str, now: u64) -> bool {
+        runs.iter().any(|(_, r)| r.holds_pool(pool))
+            || lock(&self.pool_holds).get(pool).is_some_and(|&t| t > now)
+    }
+
+    /// When pool `pool`'s hold ends, as far as is known: the latest `resume_at` of its held
+    /// runs, else the reset it keeps. `None` when it is not held or no reset is known.
+    pub fn cloud_pool_resume_at(&self, pool: &str, now: u64) -> Option<String> {
+        let runs = self.runs();
+        if !self.pool_held_in(&runs, pool, now) {
+            return None;
+        }
+        runs.iter()
+            .filter(|(_, r)| r.holds_pool(pool))
+            .filter_map(|(_, r)| ms_opt(&r.resume_at))
+            .chain(lock(&self.pool_holds).get(pool).copied())
+            .max()
+            .map(rfc)
     }
 
     /// Where Codex and Kimi authors get their launch material. Once; a later call is ignored.
@@ -5438,6 +5582,7 @@ impl HostRuns {
         r: &RunRecord,
         runs: &[(PathBuf, RunRecord)],
         now: u64,
+        pool: &str,
     ) -> Option<author::Author> {
         self.authors.get()?;
         let named = self.named_authors(r);
@@ -5447,7 +5592,7 @@ impl HostRuns {
         };
         agents.into_iter().find(|a| {
             !named.contains(a)
-                && cloud_down_until(runs, *a, retry_ms).is_none_or(|until| until <= now)
+                && cloud_down_until(runs, *a, retry_ms, pool).is_none_or(|until| until <= now)
         })
     }
 
@@ -6595,12 +6740,23 @@ impl HostRuns {
     /// held run whose `resume_at` has come, the first in [`queue_order`], as the hold's probe,
     /// and none while a probe is out. A run the Studio may start waits for the Studio meanwhile.
     pub fn take_for_cloud_at(&self, notes_root: &Path, now: u64) -> Option<RunRecord> {
+        self.take_for_cloud_in(notes_root, now, crate::devjob::cloud::MAIN_POOL)
+    }
+
+    /// [`HostRuns::take_for_cloud_at`] for a slot of pool `pool` (DJ55). The hold, its probe and
+    /// a failed credential are the pool's own: while `pool` is held it takes only its own
+    /// probe, and a pool that is not held takes the queue as it comes, a run another pool holds
+    /// among them (its state is its branch's, not the pool's), which then keeps that pool held
+    /// until the run's `resume_at`. A run pinned to another pool (`host: "cloud:<pool>"`) is
+    /// passed over. The run's record, and its round, name the pool.
+    pub fn take_for_cloud_in(&self, notes_root: &Path, now: u64, pool: &str) -> Option<RunRecord> {
         let _gate = lock(&self.gate);
         let runs = self.runs();
-        let holding = runs.iter().any(|(_, r)| r.holds_cloud());
-        mark_cloud_waits(&runs, holding);
+        let holding = self.pool_held_in(&runs, pool, now);
+        mark_cloud_waits(&runs, self.all_pools_held(&runs, now));
+        let mine = |r: &RunRecord| r.cloud_limit().is_some_and(|l| pool_name(&l.pool) == pool);
         let probe_out = runs.iter().any(|(_, r)| {
-            r.status == RunStatus::Running && r.cloud_limit().is_some_and(|l| l.probe)
+            r.status == RunStatus::Running && mine(r) && r.cloud_limit().is_some_and(|l| l.probe)
         });
         // Whether the Studio's Claude is paused: with pacing, whether Claude may stand in as a
         // reviewer for a Codex author, since the Studio's reviewers review cloud runs too.
@@ -6611,10 +6767,8 @@ impl HostRuns {
             .filter(|(_, r)| r.status == RunStatus::Queued)
             .collect();
         queued.sort_by(|a, b| queue_order(&a.1, &b.1));
-        let due = |r: &RunRecord| {
-            r.cloud_limit().is_some() && ms_opt(&r.resume_at).is_none_or(|t| t <= now)
-        };
-        let released = |r: &RunRecord| r.cloud_limit().is_some_and(|l| l.released);
+        let due = |r: &RunRecord| mine(r) && ms_opt(&r.resume_at).is_none_or(|t| t <= now);
+        let released = |r: &RunRecord| mine(r) && r.cloud_limit().is_some_and(|l| l.released);
         // A run a reply released goes first, whichever other held runs are due too.
         let prefer_released = holding && queued.iter().any(|(_, r)| due(r) && released(r));
         // Pacing on the cloud's account: nothing new is taken but a run Jeremy overrode it for.
@@ -6641,6 +6795,9 @@ impl HostRuns {
         // No overflow agent could take a run this pass ([`HostRuns::pick_cloud_overflow`]).
         let mut no_overflow = false;
         for (dir, r) in queued {
+            if !r.may_go_to_pool(pool) {
+                continue;
+            }
             // What holds Claude in the cloud for this run: the usage limit hold (all but the
             // probe it takes, none while one is out), or pacing.
             let claude_held = (holding
@@ -6657,7 +6814,7 @@ impl HostRuns {
             } else {
                 let named = r.source_of_reviewers() == review::SOURCE_EXPLICIT;
                 if !(no_overflow && !named) && cloud_may_take(&r, notes_root) {
-                    overflow_to = self.pick_cloud_overflow(&r, &all, now);
+                    overflow_to = self.pick_cloud_overflow(&r, &all, now, pool);
                     no_overflow |= overflow_to.is_none() && !named;
                 }
                 overflow_to.is_none()
@@ -6719,6 +6876,7 @@ impl HostRuns {
             }
             let now = rfc(now);
             let mut took = false;
+            let mut moved_from: Option<(String, Option<u64>)> = None;
             let rec = update_run(&dir, |x| {
                 if x.status != RunStatus::Queued
                     || !(x.host == RunHost::Cloud || drainable(x) || x.on_cloud())
@@ -6741,9 +6899,25 @@ impl HostRuns {
                         cur.outcome = None;
                     }
                 }
+                if let Some(cur) = x.round_mut() {
+                    cur.pool = Some(pool.to_string());
+                }
+                let resume_ms = ms_opt(&x.resume_at);
                 let part = x.cloud.get_or_insert_with(CloudPart::default);
                 part.taken_at = Some(now.clone());
-                if let Some(l) = part.limit.as_mut().filter(|_| holding) {
+                part.pool = Some(pool.to_string());
+                // Held by another pool's account: this pool's is not, so the run goes, and that
+                // pool stays held until the run's reset.
+                let other = part
+                    .limit
+                    .as_ref()
+                    .map(|l| pool_name(&l.pool).to_string())
+                    .filter(|p| p != pool);
+                if let Some(other) = other {
+                    part.limit = None;
+                    x.resume_at = None;
+                    moved_from = Some((other, resume_ms));
+                } else if let Some(l) = part.limit.as_mut().filter(|_| holding) {
                     l.probe = true;
                     l.released = false;
                     l.agent_seen_at = None;
@@ -6754,10 +6928,20 @@ impl HostRuns {
                 took = true;
             })
             .ok()?;
+            if let Some((other, Some(until))) = moved_from.filter(|_| took) {
+                let mut holds = lock(&self.pool_holds);
+                let t = holds.entry(other).or_insert(until);
+                *t = (*t).max(until);
+            }
             if took {
                 eprintln!(
-                    "jesse-bridge: hostrun {}: taken by a cloud slot{}",
+                    "jesse-bridge: hostrun {}: taken by a cloud slot{}{}",
                     rec.run_id,
+                    if pool == crate::devjob::cloud::MAIN_POOL {
+                        String::new()
+                    } else {
+                        format!(" of pool {pool}")
+                    },
                     if rec.cloud_limit().is_some_and(|l| l.probe) {
                         " as the probe of the cloud's usage limit"
                     } else if let Some(a) = rec.author.filter(|_| holding) {
@@ -6909,6 +7093,7 @@ impl HostRuns {
         let mut changed = false;
         let mut reviewing = false;
         let mut probe_past = false;
+        let mut probe_pool = crate::devjob::cloud::MAIN_POOL.to_string();
         let rec = update_run(&dir, |x| {
             if x.status != RunStatus::Running
                 || x.cloud.as_ref().and_then(|c| c.job_name.as_deref()) != Some(end.job.as_str())
@@ -6921,7 +7106,7 @@ impl HostRuns {
             // continues) got past the limit; one that failed or was cancelled says nothing of
             // it, so the next held run is the probe instead.
             if let Some(c) = x.cloud.as_mut().filter(|c| c.limit.is_some()) {
-                c.limit = None;
+                probe_pool = pool_name(&c.limit.take().and_then(|l| l.pool)).to_string();
                 probe_past = end.continued_as.is_some()
                     || !matches!(end.status, RunStatus::Failed | RunStatus::Cancelled);
             }
@@ -6995,7 +7180,7 @@ impl HostRuns {
             );
         }
         if probe_past {
-            self.lift_cloud_limit_locked(&rec.run_id);
+            self.lift_cloud_limit_locked(&rec.run_id, &probe_pool);
         }
         if reviewing {
             self.wake();
@@ -7027,8 +7212,14 @@ impl HostRuns {
     /// Whether author `a` may overflow in the cloud at `now`: not out of use for a failed
     /// cloud credential ([`HostRuns::cloud_credential_failed`]).
     pub fn cloud_agent_available(&self, a: author::Author, now: u64) -> bool {
+        self.cloud_agent_available_in(a, now, crate::devjob::cloud::MAIN_POOL)
+    }
+
+    /// [`HostRuns::cloud_agent_available`] on pool `pool` (DJ55): each pool's Secret is its own,
+    /// so a credential that failed on one pool says nothing of another's.
+    pub fn cloud_agent_available_in(&self, a: author::Author, now: u64, pool: &str) -> bool {
         let retry_ms = lock(&self.cloud_overflow).retry_ms;
-        cloud_down_until(&self.runs(), a, retry_ms).is_none_or(|until| until <= now)
+        cloud_down_until(&self.runs(), a, retry_ms, pool).is_none_or(|until| until <= now)
     }
 
     /// The Job `job`'s agent `a` reported `failure_kind: credential` (DJ45): its cloud credential
@@ -7055,6 +7246,10 @@ impl HostRuns {
             return Ok(None);
         };
         let retry_ms = lock(&self.cloud_overflow).retry_ms;
+        let pool = rec
+            .cloud_pool()
+            .unwrap_or(crate::devjob::cloud::MAIN_POOL)
+            .to_string();
         // A Job already set aside for its credential (a pass that stopped before marking it
         // reported): set aside again, nothing recorded or pushed twice.
         if rec
@@ -7063,10 +7258,11 @@ impl HostRuns {
             .is_some_and(|c| c.credential_refused.iter().any(|j| j == job))
         {
             return Ok(Some(CredentialFailed {
-                until_ms: cloud_down_until(&runs, a, retry_ms).unwrap_or(now),
+                until_ms: cloud_down_until(&runs, a, retry_ms, &pool).unwrap_or(now),
                 record: rec,
                 requeued: true,
                 first: false,
+                pool,
             }));
         }
         if rec.status != RunStatus::Running
@@ -7087,7 +7283,7 @@ impl HostRuns {
             return Ok(None);
         }
         let until = now.saturating_add(retry_ms);
-        let first = cloud_down_until(&runs, a, retry_ms).is_none_or(|u| u <= now);
+        let first = cloud_down_until(&runs, a, retry_ms, &pool).is_none_or(|u| u <= now);
         let requeue = rec.author == Some(a)
             && rec.overflow.is_some()
             && rec.rounds.len() == 1
@@ -7099,6 +7295,7 @@ impl HostRuns {
         let failure = CredentialFailure {
             agent: a,
             at: at.clone(),
+            pool: stored_pool(&pool),
         };
         let record = if requeue {
             update_run(&dir, |x| {
@@ -7154,6 +7351,7 @@ impl HostRuns {
             requeued: requeue,
             first,
             until_ms: until,
+            pool,
         }))
     }
 
@@ -7176,7 +7374,14 @@ impl HostRuns {
         if out.first {
             self.send_effects(vec![Effect::Push {
                 title: format!("Cloud {} credential failed", a.label()),
-                body: cloud_credential_body(a, job, out.until_ms, now),
+                body: cloud_credential_body_in(
+                    a,
+                    job,
+                    out.until_ms,
+                    now,
+                    &self.cloud_pools(),
+                    &out.pool,
+                ),
                 run_id: out.record.run_id.clone(),
             }])
             .await;
@@ -7214,9 +7419,14 @@ impl HostRuns {
         {
             return Ok(None);
         }
+        // Only the pool whose account refused it is held (DJ55).
+        let pool = rec
+            .cloud_pool()
+            .unwrap_or(crate::devjob::cloud::MAIN_POOL)
+            .to_string();
         let others: Vec<&(PathBuf, RunRecord)> = runs
             .iter()
-            .filter(|(_, r)| r.run_id != rec.run_id && r.holds_cloud())
+            .filter(|(_, r)| r.run_id != rec.run_id && r.holds_pool(&pool))
             .collect();
         let probe = rec.cloud_limit().is_some_and(|l| l.probe);
         let own = resets_at_ms
@@ -7255,6 +7465,7 @@ impl HostRuns {
                     .map_or_else(|| at.clone(), |l| l.since.clone());
                 c.limit = Some(CloudLimit {
                     since,
+                    pool: stored_pool(&pool),
                     ..CloudLimit::default()
                 });
             }
@@ -7270,9 +7481,14 @@ impl HostRuns {
             }
         }
         eprintln!(
-            "jesse-bridge: hostrun {}: its Job {job} was refused by the cloud's usage limit; HELD \
+            "jesse-bridge: hostrun {}: its Job {job} was refused by {} usage limit; HELD \
              until {resume}{}",
             rec.run_id,
+            if pool == crate::devjob::cloud::MAIN_POOL {
+                "the cloud's".to_string()
+            } else {
+                format!("pool {pool}'s")
+            },
             if probe {
                 " (the probe, refused again)"
             } else {
@@ -7284,6 +7500,7 @@ impl HostRuns {
             first,
             held: others.len() + 1,
             until_ms: until,
+            pool,
         }))
     }
 
@@ -7306,7 +7523,7 @@ impl HostRuns {
         };
         if held.first {
             self.send_effects(vec![Effect::Push {
-                title: CLOUD_PAUSED_TITLE.to_string(),
+                title: cloud_paused_title(&held.pool),
                 body: cloud_paused_body(held.held, held.until_ms, now),
                 run_id: held.record.run_id.clone(),
             }])
@@ -7322,8 +7539,26 @@ impl HostRuns {
     /// Only those Jobs may be released onto a worker while it is on; a Claude Job made before
     /// the refusal waits.
     pub fn cloud_hold_probes(&self) -> Option<HashSet<String>> {
+        self.cloud_hold_probes_in(crate::devjob::cloud::MAIN_POOL)
+    }
+
+    /// Every held pool's probes together, for the watcher's log reads: `None` while no pool is
+    /// held.
+    pub fn cloud_hold_probes_any(&self) -> Option<HashSet<String>> {
+        let mut out: Option<HashSet<String>> = None;
+        for p in self.cloud_pools() {
+            if let Some(jobs) = self.cloud_hold_probes_in(&p.name) {
+                out.get_or_insert_with(HashSet::new).extend(jobs);
+            }
+        }
+        out
+    }
+
+    /// [`HostRuns::cloud_hold_probes`] for pool `pool` (DJ55): `None` while its own hold is off.
+    /// The set may name Jobs of other pools; a pool's caller looks up only its own.
+    pub fn cloud_hold_probes_in(&self, pool: &str) -> Option<HashSet<String>> {
         let runs = self.runs();
-        runs.iter().any(|(_, r)| r.holds_cloud()).then(|| {
+        self.pool_held_in(&runs, pool, now_ms()).then(|| {
             runs.iter()
                 .filter(|(_, r)| {
                     r.status == RunStatus::Running
@@ -7361,7 +7596,10 @@ impl HostRuns {
                 false
             }
             Some(seen) if now >= seen.saturating_add(CLOUD_PROBE_PAST_MS) => {
-                self.lift_cloud_limit_locked(&rec.run_id);
+                let pool = rec
+                    .cloud_limit()
+                    .map_or(crate::devjob::cloud::MAIN_POOL, |l| pool_name(&l.pool));
+                self.lift_cloud_limit_locked(&rec.run_id, pool);
                 true
             }
             Some(_) => false,
@@ -7374,23 +7612,32 @@ impl HostRuns {
     pub fn cloud_hold_pass(&self) -> bool {
         let _gate = lock(&self.gate);
         let runs = self.runs();
-        let holding = runs.iter().any(|(_, r)| r.holds_cloud());
+        let holding = self.all_pools_held(&runs, now_ms());
         mark_cloud_waits(&runs, holding);
         holding
+    }
+
+    /// Whether every pool's usage limit hold is on: only then does a queued cloud run wait for
+    /// the limit ([`WAITING_CLOUD_LIMIT`]) rather than for a slot. With one pool, its hold.
+    fn all_pools_held(&self, runs: &[(PathBuf, RunRecord)], now: u64) -> bool {
+        let pools = self.cloud_pools();
+        pools.iter().all(|p| self.pool_held_in(runs, &p.name, now))
     }
 
     /// The hold is over (its probe got past the limit, `by`): every held run loses its hold and
     /// its `resume_at`, and every queued run only the cloud may start waits for a cloud slot as
     /// usual, under the usual slot and cost rules. The caller holds the gate.
-    fn lift_cloud_limit_locked(&self, by: &str) {
+    fn lift_cloud_limit_locked(&self, by: &str, pool: &str) {
         let runs = self.runs();
+        let of_pool = |r: &RunRecord| r.cloud_limit().is_some_and(|l| pool_name(&l.pool) == pool);
+        lock(&self.pool_holds).remove(pool);
         // The held runs still queued start again: one "Runs resumed" push at the next pass.
         lock(&self.resumed).extend(
             runs.iter()
-                .filter(|(_, r)| r.status == RunStatus::Queued && r.cloud_limit().is_some())
+                .filter(|(_, r)| r.status == RunStatus::Queued && of_pool(r))
                 .map(|(_, r)| r.run_id.clone()),
         );
-        for (dir, r) in runs.iter().filter(|(_, r)| r.cloud_limit().is_some()) {
+        for (dir, r) in runs.iter().filter(|(_, r)| of_pool(r)) {
             let _ = update_run(dir, |x| {
                 if let Some(c) = x.cloud.as_mut() {
                     c.limit = None;
@@ -7404,10 +7651,17 @@ impl HostRuns {
                 r.run_id
             );
         }
-        mark_cloud_waits(&self.runs(), false);
-        eprintln!(
-            "jesse-bridge: hostrun {by} got past the cloud's usage limit; the hold is lifted"
-        );
+        let runs = self.runs();
+        mark_cloud_waits(&runs, self.all_pools_held(&runs, now_ms()));
+        if pool == crate::devjob::cloud::MAIN_POOL {
+            eprintln!(
+                "jesse-bridge: hostrun {by} got past the cloud's usage limit; the hold is lifted"
+            );
+        } else {
+            eprintln!(
+                "jesse-bridge: hostrun {by} got past pool {pool}'s usage limit; its hold is lifted"
+            );
+        }
         self.wake.notify_one();
         if let Some(c) = self.cloud_jobs.get() {
             c.wake();
@@ -11128,11 +11382,55 @@ pub fn started_on_body(rec: &RunRecord, why: Option<&str>) -> String {
 /// The push when an agent's cloud credential failed (DJ45): which agent, which Secret keys,
 /// the Job, and until when no cloud run overflows to it.
 pub fn cloud_credential_body(a: author::Author, job: &str, until_ms: u64, now: u64) -> String {
+    cloud_credential_body_in(
+        a,
+        job,
+        until_ms,
+        now,
+        &[CloudPoolInfo::default()],
+        crate::devjob::cloud::MAIN_POOL,
+    )
+}
+
+/// [`cloud_credential_body`] on pool `pool` of `pools` (DJ55): the pool's own Secret. With
+/// several pools it names the pool, its namespace and its Secret, and says the agent sits out
+/// that pool alone; with one, the words are what they always were.
+pub fn cloud_credential_body_in(
+    a: author::Author,
+    job: &str,
+    until_ms: u64,
+    now: u64,
+    pools: &[CloudPoolInfo],
+    pool: &str,
+) -> String {
+    let info = pools
+        .iter()
+        .find(|p| p.name == pool)
+        .cloned()
+        .unwrap_or_else(|| CloudPoolInfo {
+            name: pool.to_string(),
+            ..CloudPoolInfo::default()
+        });
+    if pools.len() <= 1 {
+        return format!(
+            "{}'s cloud credential ({} in Secret {}) is missing or was refused on {job}; no \
+             cloud run overflows to {} until {}",
+            a.label(),
+            author::cloud_credential_keys(a),
+            info.secret,
+            a.label(),
+            local_clock(until_ms, now)
+        );
+    }
     format!(
-        "{}'s cloud credential ({} in Secret jesse-dev-agent-keys) is missing or was refused \
-         on {job}; no cloud run overflows to {} until {}",
+        "{}'s cloud credential on pool {} ({} in Secret {} in namespace {}) is missing or was \
+         refused on {job}; no run on pool {} overflows to {} until {}",
         a.label(),
+        info.name,
         author::cloud_credential_keys(a),
+        info.secret,
+        info.namespace,
+        info.name,
         a.label(),
         local_clock(until_ms, now)
     )

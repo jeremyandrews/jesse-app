@@ -944,8 +944,11 @@ pub struct DevJobSettings {
     pub default_agent: Result<Agent, String>,
     /// The running service, filled at startup when enabled. Cloning shares it.
     pub service: DevJobSlot,
-    /// `[devjob.cloud]`, resolved; off unless it says `enabled = true`.
+    /// `[devjob.cloud]`, resolved; off unless it says `enabled = true`. Pool `main`.
     pub cloud: cloud::CloudSettings,
+    /// Every cloud pool (DJ55): `main` (the settings in [`Self::cloud`] as loaded) and each
+    /// `[devjob.cloud.pools.<name>]`, in config order.
+    pub cloud_pools: cloud::CloudPools,
     /// `pace_five_hour_pct` and `pace_seven_day_pct`, resolved. They pace the Studio's runs
     /// whether or not this table is enabled.
     pub pace: crate::hostrun::pace::PaceSettings,
@@ -1007,6 +1010,7 @@ impl DevJobSettings {
                 Some(a) => Agent::parse(&a).map_err(|_| a),
             },
             service: DevJobSlot::default(),
+            cloud_pools: cloud::CloudPools::from_toml(t.cloud.clone(), home),
             cloud: cloud::CloudSettings::from_toml(t.cloud, home),
             pace: crate::hostrun::pace::PaceSettings {
                 five_hour_pct: t
@@ -1037,6 +1041,15 @@ impl DevJobSettings {
         crate::hostrun::author::parse_overflow(&self.overflow_agents).unwrap_or_default()
     }
 
+    /// `[devjob.cloud]`'s problems, and each further pool's ([`cloud::CloudPools::problems`]).
+    /// Pool `main` is [`Self::cloud`] as it is now, so a caller that changed it is checked as
+    /// changed; with no pool table this is exactly [`cloud::CloudSettings::problems`].
+    fn cloud_problems(&self, devjob_enabled: bool) -> Vec<String> {
+        let mut pools = self.cloud_pools.clone();
+        pools.pools[0].settings = self.cloud.clone();
+        pools.problems(devjob_enabled)
+    }
+
     /// The running service, when `[devjob] enabled` and startup built it.
     pub fn service(&self) -> Option<Arc<DevJobs>> {
         self.service.0.get().cloned()
@@ -1058,10 +1071,10 @@ impl DevJobSettings {
         }
         if !self.enabled {
             // Only the cloud table and pacing can be wrong now: the cloud needs this one on.
-            out.extend(self.cloud.problems(false));
+            out.extend(self.cloud_problems(false));
             return out;
         }
-        out.extend(self.cloud.problems(true));
+        out.extend(self.cloud_problems(true));
         if !gateway_enabled {
             out.push(
                 "[devjob] enabled needs [gateway] enabled: the kubeconfig must stay in the \
@@ -1706,6 +1719,9 @@ pub struct CloudJobExtras {
     pub chain: Option<ChainExtras>,
     /// A reviewed run's Job: its `REVIEW` env and [`cloud::ANN_REVIEW`].
     pub review: Option<cloud::ReviewMode>,
+    /// The pool's Secret ([`cloud::CloudSettings::secret`]): the agent's credentials, so the
+    /// pool's Claude account (DJ55).
+    pub secret: String,
 }
 
 /// One earlier link of a continuation chain, as [`cloud::ANN_CHAIN`] keeps it (JSON).
@@ -1931,7 +1947,7 @@ pub fn build_cloud_job(
                             { "name": "CARGO_BUILD_JOBS", "value": agent.build_jobs().to_string() },
                             { "name": crate::hostrun::mailbox::MAILBOX_ENV, "value": crate::hostrun::mailbox::CLOUD_MAILBOX_PATH },
                         ],
-                        "envFrom": [{ "secretRef": { "name": "jesse-dev-agent-keys" } }],
+                        "envFrom": [{ "secretRef": { "name": extras.secret } }],
                         "resources": {
                             "requests": {
                                 "cpu": cloud::cpu_quantity(agent.cpu_request_milli),

@@ -663,6 +663,7 @@ fn the_cloud_job_carries_the_merge_guard_and_the_pool_and_nothing_of_the_home_cl
         agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
         chain: None,
         review: None,
+        secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
     };
     let image = format!(
         "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:{}",
@@ -1238,6 +1239,7 @@ fn the_cloud_job_takes_its_resources_from_config_and_never_literals() {
         agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
         chain: None,
         review: None,
+        secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
     };
     let job = build_cloud_job("jesse-dev", "a", "p", "img", &spec, &extras, "turn");
     let v = serde_json::to_value(&job).unwrap();
@@ -1611,6 +1613,7 @@ fn trovato_job(services: bool) -> Value {
         agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
         chain: None,
         review: None,
+        secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
     };
     let job = build_cloud_job(
         "jesse-dev",
@@ -1811,6 +1814,7 @@ fn chain_spec(timeout_minutes: u64) -> (DevJobSpec, CloudJobExtras) {
         agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
         chain: None,
         review: None,
+        secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
     };
     (spec, extras)
 }
@@ -2474,6 +2478,7 @@ fn job_deadline_seconds_always_equals_active_deadline_seconds() {
             agent_idle_minutes: DEFAULT_AGENT_IDLE_MINUTES,
             chain: None,
             review: None,
+            secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
         };
         let image = format!(
             "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:{}",
@@ -2656,6 +2661,7 @@ fn a_continuation_mounts_the_mailbox_of_the_chains_run() {
             chain_json: "[]".into(),
         }),
         review: None,
+        secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
     };
     let job = build_cloud_job("jesse-dev", "a", "p", "img", &spec, &extras, "turn");
     let v = serde_json::to_value(&job).unwrap();

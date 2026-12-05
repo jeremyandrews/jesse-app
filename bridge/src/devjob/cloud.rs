@@ -356,6 +356,13 @@ pub struct CloudToml {
     /// How long an overflow agent whose cloud credential failed is passed over, in minutes.
     /// Default 60.
     pub credential_retry_minutes: Option<u64>,
+    /// The Kubernetes Secret, in [`Self::namespace`], the Job's agent reads its credentials
+    /// from (DJ55): one Claude account per Secret. Default [`DEFAULT_SECRET`].
+    pub secret: Option<String>,
+    /// `[devjob.cloud.pools.<name>]`, in config order (DJ55): each a partial table overlaid on
+    /// this one ([`CloudPools::from_toml`]). Empty: the one pool `main`, which is this table.
+    #[serde(default, deserialize_with = "pools::ordered_pools")]
+    pub pools: Vec<(String, CloudToml)>,
 }
 
 /// A cloud Job's container resources, from [`CloudSettings`]: what [`super::build_cloud_job`]
@@ -422,6 +429,10 @@ pub struct CloudSettings {
     pub overflow_agents: Option<Vec<String>>,
     /// `credential_retry_minutes`, resolved.
     pub credential_retry_minutes: u64,
+    /// `secret`, resolved: the Secret the pool's Jobs read their credentials from.
+    pub secret: String,
+    /// The pool these settings are (DJ55): [`MAIN_POOL`] for `[devjob.cloud]` itself.
+    pub pool: String,
 }
 
 impl Default for CloudSettings {
@@ -498,6 +509,11 @@ impl CloudSettings {
             credential_retry_minutes: t
                 .credential_retry_minutes
                 .unwrap_or(crate::hostrun::author::DEFAULT_CREDENTIAL_RETRY_MINUTES),
+            secret: t
+                .secret
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| DEFAULT_SECRET.to_string()),
+            pool: MAIN_POOL.to_string(),
         }
     }
 
@@ -543,6 +559,12 @@ impl CloudSettings {
         }
         if self.max_concurrent == 0 {
             out.push("[devjob.cloud] max_concurrent must be at least 1".into());
+        }
+        if !super::valid_slug(&self.secret) {
+            out.push(format!(
+                "[devjob.cloud] secret {:?} is not a Secret name",
+                self.secret
+            ));
         }
         if let Some(raw) = &self.overflow_agents {
             if let Err(e) = crate::hostrun::author::parse_overflow_in("[devjob.cloud]", raw) {
@@ -788,6 +810,7 @@ impl CloudSettings {
             default_agent: home.default_agent.clone(),
             service: DevJobSlot::default(),
             cloud: CloudSettings::default(),
+            cloud_pools: CloudPools::default(),
             pace: home.pace,
             overflow_agents: home.overflow_agents.clone(),
             workflow_repos: home.workflow_repos.clone(),
@@ -2722,16 +2745,13 @@ impl DevJobs {
     /// Create a resolved cloud run's ConfigMap and Job, suspended until a worker is idle.
     pub async fn create_cloud_run(&self, run: &CloudRun, origin: &str) -> Result<Started, String> {
         let rt = self.runtime()?;
-        let extras = CloudJobExtras {
-            run_id: run.run_id.clone(),
-            merge: run.merge.clone(),
-            merge_deny: rt.settings.merge_deny_env(),
-            resources: rt.settings.job_resources(),
-            services: rt.settings.services,
-            agent_idle_minutes: rt.settings.agent_idle_minutes,
-            chain: run.chain.clone(),
-            review: run.review,
-        };
+        let extras = job_extras(
+            &rt.settings,
+            &run.run_id,
+            run.merge.clone(),
+            run.chain.clone(),
+            run.review,
+        );
         self.create_run(&run.spec, origin, run.strand.as_ref(), Some(&extras))
             .await
     }
@@ -3621,6 +3641,9 @@ impl crate::hostrun::CloudJobs for DevJobs {
         })
     }
 }
+
+pub mod pools;
+pub use pools::*;
 
 #[cfg(test)]
 mod tests;

@@ -597,16 +597,19 @@ pub fn fresh_round_text(
 ) -> String {
     let finish = answered.filter(|f| !reply.contains(f));
     let mut s = prompt.trim_end().to_string();
+    // Only the generated section holds a hold: the task above it is left byte for byte, even
+    // when it quotes one.
+    let tail_at = s.rfind(super::GENERATED_HEADING).unwrap_or(0);
     let holds = [
         super::review::REVIEWED_RUN_SENTENCE,
         super::review::REVIEWED_RUN_SENTENCE_LOCAL,
     ];
     for hold in holds.iter().chain(super::review::LEGACY_HOLDS.iter()) {
-        let with = match finish {
-            Some(f) => format!("\n\n{f}"),
-            None => String::new(),
-        };
-        s = s.replace(&format!("\n\n{hold}"), &with);
+        let needle = format!("\n\n{hold}");
+        if let Some(i) = s[tail_at..].find(&needle).map(|i| i + tail_at) {
+            let with = finish.map(|f| format!("\n\n{f}")).unwrap_or_default();
+            s.replace_range(i..i + needle.len(), &with);
+        }
     }
     if let Some(r) = last_report.filter(|r| !r.trim().is_empty()) {
         s.push_str("\n\n## What the previous round reported\n\n");

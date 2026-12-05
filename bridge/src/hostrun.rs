@@ -2453,9 +2453,12 @@ pub struct RunPlace<'a> {
     pub pr_title_tag: bool,
     /// A reviewed run: [`review::REVIEWED_RUN_SENTENCE`] (or its local form) follows the rules.
     pub reviewed: bool,
-    /// A repository in `[devjob] workflow_repos`: [`review::WORKFLOW_PARAGRAPH`] and
-    /// [`review::WHO_MERGES_STUDIO`] come last.
+    /// A repository in `[devjob] workflow_repos`: [`review::WORKFLOW_PARAGRAPH`] and who merges
+    /// come last.
     pub workflow: bool,
+    /// The run merges its own pull request ([`RunRecord::merges`]): who merges is
+    /// [`review::WHO_MERGES_STUDIO`], else [`review::WHO_MERGES_HUMAN`].
+    pub merges: bool,
 }
 
 /// The generated section's first paragraph, exactly: where the run is, and that this replaces
@@ -2564,11 +2567,15 @@ pub fn generated_paragraph_local(run_id: &str) -> String {
     )
 }
 
+/// The heading the generated section of a served prompt opens with ([`served_prompt`]).
+pub const GENERATED_HEADING: &str = "### Run ID and report";
+
 /// The prompt a run is served: the section byte for byte, a blank line, then the generated
 /// section (where the run is, then the run's rules, then [`BUILD_DIRS_SENTENCE`], then for a
 /// reviewed run [`review::REVIEWED_RUN_SENTENCE`] or [`review::REVIEWED_RUN_SENTENCE_LOCAL`], then
 /// for a repository in `[devjob] workflow_repos` [`review::WORKFLOW_PARAGRAPH`] and
-/// [`review::WHO_MERGES_STUDIO`], unless the section already carries the paragraph) and nothing
+/// [`review::WHO_MERGES_STUDIO`], or [`review::WHO_MERGES_HUMAN`] for a run that does not merge,
+/// unless the section already carries the paragraph) and nothing
 /// else. Every later round resumes this session, and a round that starts a fresh one is given
 /// this prompt again ([`author::fresh_round_text`]), so each session sees the paragraph once.
 pub fn served_prompt(section: &str, place: &RunPlace) -> String {
@@ -2579,7 +2586,8 @@ pub fn served_prompt(section: &str, place: &RunPlace) -> String {
     if !s.ends_with("\n\n") {
         s.push('\n');
     }
-    s.push_str("### Run ID and report\n\n");
+    s.push_str(GENERATED_HEADING);
+    s.push_str("\n\n");
     s.push_str(&place_paragraph(place));
     s.push_str("\n\n");
     if is_local_repo(place.repo) {
@@ -2598,7 +2606,12 @@ pub fn served_prompt(section: &str, place: &RunPlace) -> String {
         });
     }
     if place.workflow && !is_local_repo(place.repo) {
-        if let Some(w) = review::workflow_text(section, review::WHO_MERGES_STUDIO) {
+        let who = if place.merges {
+            review::WHO_MERGES_STUDIO
+        } else {
+            review::WHO_MERGES_HUMAN
+        };
+        if let Some(w) = review::workflow_text(section, who) {
             s.push_str("\n\n");
             s.push_str(&w);
         }
@@ -4116,6 +4129,9 @@ pub struct StartRequest {
     /// How soon the run wants a slot. Wins over the draft's `devjob-priority:`; with neither,
     /// `normal`.
     pub priority: Option<Priority>,
+    /// Whether the run merges its own pull request: wins over the draft's `devjob-merge` and
+    /// `workflow_repos` ([`review::decide_merges`]). A cloud start's is on its [`CloudPart`].
+    pub merge: Option<bool>,
 }
 
 /// What a start answers.
@@ -5100,6 +5116,17 @@ impl HostRuns {
         if let Some(p) = &env_file {
             read_env_file(p).map_err(|e| Refusal::Invalid(format!("{repo}: {e}")))?;
         }
+        // ONE MERGE DECISION, made here and never again: the review round tells the run by it.
+        let merges = review::decide_merges(
+            &repo,
+            req.merge.or(cloud.as_ref().and_then(|c| c.merge)),
+            draft_host
+                .as_ref()
+                .is_some_and(|(_, src)| crate::devjob::cloud::draft_merge(src)),
+            &prompt_for,
+            review::in_workflow(&repo, &self.workflow_repos()),
+            &lock(&self.merge_deny),
+        );
         let _gate = lock(&self.gate);
         if let Some((strand, item_id)) = &step {
             if let Some(live) = self.live_run_of(strand, item_id) {
@@ -5128,17 +5155,6 @@ impl HostRuns {
                 crate::devjob::cloud::cloud_slug(&run_id, branch_text.as_deref())
             ),
         };
-        // ONE MERGE DECISION, made here and never again: the review round tells the run by it.
-        let merges = review::decide_merges(
-            &repo,
-            cloud.as_ref().and_then(|c| c.merge),
-            draft_host
-                .as_ref()
-                .is_some_and(|(_, src)| crate::devjob::cloud::draft_merge(src)),
-            &prompt_for,
-            review::in_workflow(&repo, &self.workflow_repos()),
-            &lock(&self.merge_deny),
-        );
         let rec = RunRecord {
             run_id: run_id.clone(),
             strand: step.as_ref().map(|s| s.0.clone()),
@@ -5628,6 +5644,7 @@ impl HostRuns {
                         pr_title_tag: self.settings.pr_title_tag(&rec.repo),
                         reviewed: !rec.reviewer_ids().is_empty(),
                         workflow: review::in_workflow(&rec.repo, &self.workflow_repos()),
+                        merges: rec.merges,
                     },
                 );
                 write_atomic(&dir.join(PROMPT_MD), served.as_bytes())
@@ -12248,6 +12265,7 @@ pub async fn jesse_runs_start(
             review_focus,
             // The app sets no priority yet: the draft's `devjob-priority:`, else `normal`.
             priority: None,
+            merge: None,
         })
         .await
         .map_err(refusal)?;

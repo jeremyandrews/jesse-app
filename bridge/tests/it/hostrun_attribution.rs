@@ -276,6 +276,7 @@ printf 'Pushed the change.\n' > "$JESSE_RUN_REPORT"
                 reviewer: None,
                 review_focus: None,
                 priority: None,
+                merge: None,
             })
             .await
             .unwrap();

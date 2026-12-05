@@ -318,6 +318,7 @@ async fn claude_never_overflows() {
             reviewer: None,
             review_focus: None,
             priority: None,
+            merge: None,
         })
         .await
         .unwrap();
@@ -757,6 +758,20 @@ fn a_fresh_codex_session_is_held_once_while_held_and_never_after() {
         "{later}"
     );
     assert_eq!(later.matches(HANDOFF_FINISH_MERGE).count(), 1);
+    // A task that quotes a hold keeps it byte for byte: only the generated section changes.
+    let quoting = format!(
+        "Quote:\n\n{}\n\n### Run ID and report\n\nRules.\n\n{REVIEWED_RUN_SENTENCE}\n",
+        LEGACY_HOLDS[0]
+    );
+    let t = fresh_round_text(&quoting, None, "Go on.", Some(HANDOFF_FINISH_MERGE));
+    assert!(
+        t.starts_with(&format!(
+            "Quote:\n\n{}\n\n### Run ID and report\n\nRules.\n\n{HANDOFF_FINISH_MERGE}\n\n",
+            LEGACY_HOLDS[0]
+        )),
+        "{t}"
+    );
+    assert!(!t.contains(REVIEWED_RUN_SENTENCE), "{t}");
     // A prompt served before the hold was reworded loses its hold the same way.
     for old in LEGACY_HOLDS {
         let t = fresh_round_text(&prompt(old), None, "Go on.", Some(HANDOFF_FINISH_MERGE));

@@ -536,7 +536,7 @@ async fn a_studio_run_and_a_cloud_run_are_reviewed_and_handed_off_alike() {
     let (a, b) = (r.svc.get(&studio).unwrap(), r.svc.get(&cloud).unwrap());
     assert_eq!(a.round().unwrap().auto, b.round().unwrap().auto);
     // The same findings and rules; only the finish differs: the Studio run is told its own
-    // merge decision, the cloud run that its Job merges.
+    // merge decision, the cloud run keeps the finish it always had.
     assert_eq!(
         a.round().unwrap().text.as_deref(),
         Some(handoff_reply(&findings(), Some(HANDOFF_FINISH_NO_MERGE)).as_str())

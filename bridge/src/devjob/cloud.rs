@@ -2805,6 +2805,7 @@ impl DevJobs {
                     reviewer: req.reviewer,
                     review_focus: req.review_focus,
                     priority: req.priority,
+                    merge: None,
                 },
                 Some(part),
             )

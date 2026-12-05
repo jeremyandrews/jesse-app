@@ -301,6 +301,7 @@ fn a_reviewed_run_is_served_one_more_sentence_and_nothing_else() {
         pr_title_tag: true,
         reviewed,
         workflow: false,
+        merges: false,
     };
     for repo in ["o/n", "local/xr1t"] {
         let plain = served_prompt("Do it.\n", &place(repo, false));
@@ -2143,6 +2144,7 @@ fn a_workflow_repositorys_studio_prompt_ends_with_the_paragraph_and_the_studio_l
         pr_title_tag: true,
         reviewed,
         workflow,
+        merges: workflow,
     };
     let tail = format!("\n\n{WORKFLOW_PARAGRAPH}\n\n{WHO_MERGES_STUDIO}\n");
     for repo in ["jeremyandrews/trovato", "jeremyandrews/jesse-app"] {
@@ -2446,6 +2448,22 @@ fn the_merge_decision_follows_its_sources_in_order() {
         "Do it.\n\n**Who merges:** Jeremy.\n",
         true
     ));
+    // `you` as a word: a line naming someone else's role is not the run.
+    assert!(!d(
+        "o/n",
+        None,
+        false,
+        "**Who merges:** your maintainer.\n",
+        false
+    ));
+    assert!(!d(
+        "o/n",
+        None,
+        false,
+        "**Who merges:** youth team.\n",
+        true
+    ));
+    assert!(d("o/n", None, false, "**Who merges:** you.\n", false));
     // A local repository and a repository on the deny list never merge, however asked.
     for repo in [
         "local/scratch",
@@ -2591,20 +2609,35 @@ async fn the_review_round_of_a_merging_run_says_merge_now() {
     assert_eq!(fresh.matches(HANDOFF_FINISH_MERGE).count(), 1, "{fresh}");
 }
 
-/// The review round of a run that does not merge says so plainly.
+/// A run in a workflow repository started with `merge: false` on the Studio stays a Studio run
+/// that does not merge, and nothing it is served says otherwise: its prompt names a human as the
+/// merger, its review round says do not merge, and a fresh session after that is told the same.
 #[tokio::test]
-async fn the_review_round_of_a_run_that_does_not_merge_says_do_not_merge() {
+async fn a_studio_start_with_merge_false_is_never_told_to_merge() {
     let s = Scratch::new();
     vault_fixture(&s);
     remote_fixture(&s);
     let reviewer = FakeReviewer::answering(vec![Ok(TWO_FINDINGS.to_string())]);
     let r = review_rig(&s, reviewer);
-    r.svc.set_workflow_repos(vec![]);
+    r.svc.set_workflow_repos(vec!["o/n".into()]);
     r.svc
-        .start(reviewed(item("GD5"), "codex-write"))
+        .start(StartRequest {
+            merge: Some(false),
+            ..reviewed(item("GD5"), "codex-write")
+        })
         .await
         .unwrap();
-    assert!(!r.svc.get("GD5").unwrap().merges);
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.host, RunHost::Studio);
+    assert!(rec.cloud.is_none());
+    assert!(!rec.merges);
+    let dir = r.svc.settings.run_dir("GD5");
+    let prompt = std::fs::read_to_string(dir.join(PROMPT_MD)).unwrap();
+    assert!(
+        prompt.ends_with(&format!("\n\n{WORKFLOW_PARAGRAPH}\n\n{WHO_MERGES_HUMAN}\n")),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("gh pr merge"), "{prompt}");
     commit(&r, "GD5", "src/calc.rs", "fn sum() {}\n", "Add the sum");
     finish_round(&r, "GD5", 0, Some("Implemented. Draft PR opened.\n"), "");
     settle(&r).await;
@@ -2617,11 +2650,24 @@ async fn the_review_round_of_a_run_that_does_not_merge_says_do_not_merge() {
         .text
         .clone()
         .unwrap();
-    assert!(
-        text.ends_with(&format!("{HANDOFF_FINISH_NO_MERGE}\n")),
-        "{text}"
+    assert_eq!(
+        text,
+        handoff_reply(&findings(), Some(HANDOFF_FINISH_NO_MERGE))
     );
-    assert!(text.contains("do not merge it"));
-    assert!(!text.contains("gh pr merge"));
-    assert!(!text.contains("if and only if"));
+    finish_round(&r, "GD5", 0, Some("Fixed. CI red on a flake.\n"), "");
+    settle(&r).await;
+    r.svc.reply("GD5", "Continue where you left off.").unwrap();
+    let rec = r.svc.get("GD5").unwrap();
+    let fresh = runner::round_input(
+        &dir,
+        &RunRecord {
+            session_id: None,
+            ..rec.clone()
+        },
+        rec.round().unwrap(),
+    )
+    .unwrap();
+    assert!(!fresh.contains("gh pr merge"), "{fresh}");
+    assert!(!fresh.contains(REVIEWED_RUN_SENTENCE), "{fresh}");
+    assert_eq!(fresh.matches(HANDOFF_FINISH_NO_MERGE).count(), 1, "{fresh}");
 }

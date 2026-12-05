@@ -156,6 +156,7 @@ fn free(slug: &str) -> StartRequest {
         reviewer: None,
         review_focus: None,
         priority: None,
+        merge: None,
     }
 }
 

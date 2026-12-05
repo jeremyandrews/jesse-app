@@ -181,6 +181,11 @@ stop and report.";
 pub const WHO_MERGES_STUDIO: &str = "**Who merges:** you, with `gh pr merge <n> --squash \
 --delete-branch --admin`, after the review round.";
 
+/// Who merges, after [`WORKFLOW_PARAGRAPH`], on a Studio run that does not merge
+/// ([`super::RunRecord::merges`]), exactly.
+pub const WHO_MERGES_HUMAN: &str = "**Who merges:** a human, after the review round; you do not \
+merge this pull request.";
+
 /// Who merges, after [`WORKFLOW_PARAGRAPH`], on a cloud Job, exactly.
 pub const WHO_MERGES_CLOUD: &str = "**Who merges:** the job, after the review round; you have no \
 GitHub credential, so never try to push, open or merge yourself.";
@@ -359,13 +364,15 @@ pub fn handoff_finish(merges: bool, local: bool) -> &'static str {
     }
 }
 
-/// What a section's own `**Who merges:**` line says: `Some(true)` for `you`, `Some(false)` for
-/// anyone else, `None` with no such line.
+/// What a section's own `**Who merges:**` line says: `Some(true)` when it names `you` (the word
+/// alone, so not `your maintainer`), `Some(false)` for anyone else, `None` with no such line.
 pub fn section_who_merges(section: &str) -> Option<bool> {
     section.lines().find_map(|l| {
-        l.trim_start()
-            .strip_prefix("**Who merges:**")
-            .map(|rest| rest.trim_start().starts_with("you"))
+        l.trim_start().strip_prefix("**Who merges:**").map(|rest| {
+            rest.trim_start()
+                .strip_prefix("you")
+                .is_some_and(|after| !after.starts_with(|c: char| c.is_alphanumeric()))
+        })
     })
 }
 

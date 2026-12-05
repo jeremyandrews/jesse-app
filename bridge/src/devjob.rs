@@ -2478,6 +2478,25 @@ pub fn eviction_push_body(eviction: Option<&str>, body: String) -> String {
     }
 }
 
+/// Whether the pod's `agent` container ever started: running now, or ended after a start. A pod
+/// whose agent never got going (its image never pulled, its worker gone before it ran) did not.
+pub(crate) fn agent_container_started(p: &Pod) -> bool {
+    p.status
+        .as_ref()
+        .and_then(|s| s.container_statuses.as_ref())
+        .into_iter()
+        .flatten()
+        .filter(|c| c.name == "agent")
+        .filter_map(|c| c.state.as_ref())
+        .any(|st| {
+            st.running.is_some()
+                || st
+                    .terminated
+                    .as_ref()
+                    .is_some_and(|t| t.started_at.is_some())
+        })
+}
+
 /// Why a pod is not running, from its status: the scheduler's reason while it is unscheduled (a
 /// taint, the quota, no fitting node), else a waiting container's reason (an image pull).
 pub fn pod_pending_reason(pod: &Pod) -> Option<String> {
@@ -3824,11 +3843,7 @@ impl DevJobs {
                 if let (true, Some(name)) = (running, p.metadata.name.as_deref()) {
                     // Its pod runs on a worker: a run's first round has started, and its start
                     // turn goes now, once (DJ58).
-                    if self.rt.is_some() {
-                        if let Some(studio) = self.studio.get().cloned() {
-                            studio.cloud_job_running(&v.name).await;
-                        }
-                    }
+                    self.job_ran(v).await;
                     // A cloud run's whole log, so it outlives a pod its deadline or its worker
                     // takes (DJ40); the home cluster keeps the tail it always has.
                     let lines = match self.rt {
@@ -3857,6 +3872,22 @@ impl DevJobs {
                 }
             }
         }
+        // A Job that started and ended between two passes was never seen running: when its agent
+        // container started, its run started, and its start turn goes ahead of its report.
+        if self.rt.is_some() {
+            for (_, v) in views
+                .iter()
+                .filter(|(_, v)| v.finished.is_some() && !v.reported && v.run_id.is_some())
+            {
+                if self
+                    .pod_of(&v.name)
+                    .await
+                    .is_some_and(|p| agent_container_started(&p))
+                {
+                    self.job_ran(v).await;
+                }
+            }
+        }
         if let Some(sink) = self.sink.get() {
             for (job, v) in views
                 .iter()
@@ -3871,6 +3902,17 @@ impl DevJobs {
             }
         }
         true
+    }
+
+    /// A cloud run's Job ran on a worker: the Studio's record of its run sends its start turn,
+    /// once ([`crate::hostrun::HostRuns::cloud_job_running`]). Nothing on the home cluster.
+    async fn job_ran(&self, v: &JobView) {
+        let (Some(_), Some(run_id), Some(studio)) =
+            (&self.rt, v.run_id.as_deref(), self.studio.get().cloned())
+        else {
+            return;
+        };
+        studio.cloud_job_running(run_id, &v.name).await;
     }
 
     /// The cloud's usage limit hold: whether the running Job `job`, when it is the hold's probe,

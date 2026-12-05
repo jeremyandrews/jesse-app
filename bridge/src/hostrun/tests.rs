@@ -325,6 +325,15 @@ fn free(slug: &str) -> StartRequest {
     }
 }
 
+/// The runner's part, faked: it spawned the agent and recorded the agent's process group, as
+/// the runner does right after the spawn. A process group that does not exist.
+fn agent_spawned(r: &Rig, run_id: &str) {
+    update_run(&r.svc.settings.run_dir(run_id), |x| {
+        x.pgid = Some(999_999_999)
+    })
+    .unwrap();
+}
+
 /// The runner's part, faked: the session, the stream, the report and the exit.
 fn finish_round(r: &Rig, run_id: &str, code: i32, report: Option<&str>, stream: &str) {
     let dir = r.svc.settings.run_dir(run_id);
@@ -410,6 +419,8 @@ async fn a_second_start_of_a_live_item_is_refused_without_again() {
     let first = r.svc.start(item("GD5")).await.unwrap();
     assert_eq!(first.run_id, "GD5");
     assert_eq!(first.status, RunStatus::Running);
+    agent_spawned(&r, "GD5");
+    r.svc.pass(now_ms()).await;
     let e = r.svc.start(item("GD5")).await.unwrap_err();
     assert!(matches!(e, Refusal::Live(_)), "{e:?}");
     assert_eq!(e.message(), "GD5 is still running. Start GD5b too?");
@@ -431,6 +442,8 @@ async fn a_second_start_of_a_live_item_is_refused_without_again() {
     );
     // After GD5 and GD5b are reported, the next is GD5c.
     finish_round(&r, "GD5", 0, Some("done\n"), "");
+    r.svc.pass(now_ms()).await;
+    agent_spawned(&r, "GD5b");
     r.svc.pass(now_ms()).await;
     // GD5b took the slot and started: the start turn, exactly, once per run.
     let starts: Vec<String> = lock(&r.rec.turns)
@@ -2531,7 +2544,7 @@ async fn extra_outlives_a_merge_and_never_goes_while_the_run_is_live() {
         .iter()
         .map(|e| match e {
             Effect::Push { body, .. } => body.clone(),
-            Effect::Turn(t) => panic!("a turn, not a push: {t}"),
+            Effect::StartTurn { text, .. } => panic!("a turn, not a push: {text}"),
         })
         .collect();
     assert_eq!(
@@ -2893,10 +2906,14 @@ async fn again_closes_the_earlier_waiting_runs_of_the_item_and_leaves_live_ones(
         Some("superseded by GD5b")
     );
     assert!(r.svc.get("GD5").unwrap().closed_at.is_some());
+    agent_spawned(&r, "GD5b");
+    r.svc.pass(now_ms()).await;
     // GD5b is interrupted; GD5c supersedes it.
     to_interrupted(&r, "GD5b");
     assert_eq!(r.svc.start(again("GD5")).await.unwrap().run_id, "GD5c");
     assert_eq!(r.svc.get("GD5c").unwrap().status, RunStatus::Running);
+    agent_spawned(&r, "GD5c");
+    r.svc.pass(now_ms()).await;
     assert_eq!(
         closed_reason(&r, "GD5b").as_deref(),
         Some("superseded by GD5c")

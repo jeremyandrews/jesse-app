@@ -4790,3 +4790,212 @@ async fn devjob_status_by_job_name_names_the_pool_of_the_namespace_it_is_in() {
     assert_eq!(out["pool"], "cloud:b");
     assert!(r.main.cloud_job_status("zz").await.unwrap().is_none());
 }
+
+// ---- the start turn, from the watcher's pass (DJ58) ------------------------------------------
+
+/// Every turn the Studio sent.
+#[derive(Default)]
+struct Turns(Mutex<Vec<String>>);
+
+impl crate::hostrun::TurnSender for Turns {
+    fn send(
+        &self,
+        text: String,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
+        self.0.lock().unwrap().push(text);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The Job `job-a` of the run `GD5` (strand item GD5 of `Gd`), as the API lists it: released,
+/// and `Complete` when `finished`.
+fn start_job_list(finished: bool) -> String {
+    let status = if finished {
+        json!({ "succeeded": 1, "conditions": [
+            { "type": "Complete", "status": "True",
+              "lastTransitionTime": "2026-12-05T10:00:00Z" } ] })
+    } else {
+        json!({ "active": 1 })
+    };
+    json!({
+        "apiVersion": "batch/v1", "kind": "JobList", "metadata": {},
+        "items": [{
+            "apiVersion": "batch/v1", "kind": "Job",
+            "metadata": {
+                "name": "job-a",
+                "labels": { crate::devjob::LABEL_DEVJOB: "true", LABEL_RUN_ID: "GD5" }
+            },
+            "spec": { "suspend": false, "template": { "spec": { "containers": [] } } },
+            "status": status
+        }]
+    })
+    .to_string()
+}
+
+/// The Job's one pod, in `phase`, with its `agent` container in `state`.
+fn start_pod_list(phase: &str, state: Value) -> String {
+    json!({
+        "apiVersion": "v1", "kind": "PodList", "metadata": {},
+        "items": [{
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": { "name": "job-a-x1y2z", "labels": { "job-name": "job-a" } },
+            "status": { "phase": phase,
+                        "containerStatuses": [{ "name": "agent", "ready": false,
+                            "restartCount": 0, "image": "i", "imageID": "",
+                            "state": state }] }
+        }]
+    })
+    .to_string()
+}
+
+fn answer_pod(method: &str, path: &str, jobs: String, pods: String) -> (u16, String) {
+    match (method, path) {
+        ("GET", "/apis/batch/v1/namespaces/jesse-dev/jobs") => (200, jobs),
+        ("GET", "/api/v1/namespaces/jesse-dev/pods") => (200, pods),
+        ("GET", p) if p.ends_with("/log") => (200, "working\n".into()),
+        _ => status(404),
+    }
+}
+
+/// A cloud server on the fake API, with a Studio holding the strand run `GD5` running on the Job
+/// `job-a`, its start turn still due.
+fn start_rig(answer: fn(&str, &str) -> (u16, String)) -> (DevJobs, Arc<Turns>, PathBuf) {
+    use crate::hostrun::{HostRunSettings, HostRunToml, HostRuns, RunRecord, RunSink, StartTurn};
+    let base = std::env::temp_dir().join(format!("jesse-start-kube-{}", random_hex()));
+    let st = HostRunSettings::from_toml(
+        Some(HostRunToml {
+            enabled: true,
+            root: Some(base.join("root")),
+            ..HostRunToml::default()
+        }),
+        &base.to_string_lossy(),
+        "/bin/echo",
+    );
+    let dir = st.run_dir("GD5");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rec = RunRecord {
+        run_id: "GD5".into(),
+        strand: Some("Gd".into()),
+        item_id: Some("GD5".into()),
+        repo: "o/n".into(),
+        status: crate::hostrun::RunStatus::Running,
+        start_turn: Some(StartTurn::Due),
+        cloud: Some(crate::hostrun::CloudPart {
+            job_name: Some("job-a".into()),
+            jobs: vec!["job-a".into()],
+            ..Default::default()
+        }),
+        ..RunRecord::default()
+    };
+    std::fs::write(dir.join("run.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+    let studio = Arc::new(HostRuns::production(st, base.join("notes")));
+    let turns = Arc::new(Turns::default());
+    studio.attach(RunSink {
+        broker: Arc::new(crate::LockBroker::new()),
+        notifier: None,
+        turns: Some(turns.clone()),
+    });
+    let (client, _) = fake_kube(answer);
+    let jobs = DevJobs {
+        settings: DevJobSettings {
+            namespace: "jesse-dev".into(),
+            ..DevJobSettings::default()
+        },
+        default_agent: Agent::Claude,
+        client,
+        sink: std::sync::OnceLock::new(),
+        tails: Mutex::new(HashMap::new()),
+        full_logs: Mutex::new(HashMap::new()),
+        unowned_logs: Mutex::new(std::collections::HashSet::new()),
+        wake: Arc::new(tokio::sync::Notify::new()),
+        gate: tokio::sync::Mutex::new(()),
+        studio: std::sync::OnceLock::new(),
+        cloud: std::sync::OnceLock::new(),
+        rt: Some(CloudRuntime::new(
+            CloudSettings::default(),
+            Arc::new(NoBurst),
+        )),
+        peers: std::sync::OnceLock::new(),
+    };
+    let _ = jobs.studio.set(studio);
+    (jobs, turns, base)
+}
+
+const GD5_STARTED: &str = "Run GD5 started for GD5 in Strands/Gd.";
+
+#[tokio::test]
+async fn the_watcher_sends_a_cloud_runs_start_turn_once_its_pod_runs() {
+    let (jobs, turns, base) = start_rig(|m, p| {
+        answer_pod(
+            m,
+            p,
+            start_job_list(false),
+            start_pod_list(
+                "Running",
+                json!({ "running": { "startedAt": "2026-12-05T10:00:00Z" } }),
+            ),
+        )
+    });
+    assert!(jobs.follow_and_report().await);
+    assert_eq!(*turns.0.lock().unwrap(), vec![GD5_STARTED.to_string()]);
+    // The next pass sees the same pod: nothing more.
+    assert!(jobs.follow_and_report().await);
+    assert_eq!(*turns.0.lock().unwrap(), vec![GD5_STARTED.to_string()]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[tokio::test]
+async fn the_watcher_sends_nothing_while_the_pod_waits_for_a_worker() {
+    let (jobs, turns, base) = start_rig(|m, p| {
+        answer_pod(
+            m,
+            p,
+            start_job_list(false),
+            start_pod_list(
+                "Pending",
+                json!({ "waiting": { "reason": "ContainerCreating" } }),
+            ),
+        )
+    });
+    assert!(jobs.follow_and_report().await);
+    assert!(turns.0.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[tokio::test]
+async fn a_job_that_ran_and_ended_between_two_passes_still_sends_its_start_turn() {
+    let (jobs, turns, base) = start_rig(|m, p| {
+        answer_pod(
+            m,
+            p,
+            start_job_list(true),
+            start_pod_list(
+                "Succeeded",
+                json!({ "terminated": { "exitCode": 0,
+                    "startedAt": "2026-12-05T10:00:00Z",
+                    "finishedAt": "2026-12-05T10:00:05Z" } }),
+            ),
+        )
+    });
+    assert!(jobs.follow_and_report().await);
+    assert_eq!(*turns.0.lock().unwrap(), vec![GD5_STARTED.to_string()]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[tokio::test]
+async fn a_job_whose_agent_never_started_sends_no_start_turn() {
+    let (jobs, turns, base) = start_rig(|m, p| {
+        answer_pod(
+            m,
+            p,
+            start_job_list(true),
+            start_pod_list(
+                "Failed",
+                json!({ "waiting": { "reason": "ImagePullBackOff" } }),
+            ),
+        )
+    });
+    assert!(jobs.follow_and_report().await);
+    assert!(turns.0.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}

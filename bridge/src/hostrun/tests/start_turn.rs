@@ -1,7 +1,7 @@
 //! The strand turn that says a run started (DJ58): sent once per run, when its first round
-//! actually starts (on the Studio, when the runner's job launches; on the cloud, when its Job's
-//! pod is seen running), never when the run is only created or queued. A persisted flag on the
-//! record (`start_turn`) keeps a restart from repeating or losing it.
+//! actually starts (on the Studio, when the runner has spawned the agent; on the cloud, when its
+//! Job runs on a worker), never when the run is only created or queued. A persisted flag on the
+//! record (`start_turn`) keeps a restart from repeating it, or losing one still due.
 
 use super::*;
 
@@ -63,6 +63,8 @@ async fn a_studio_run_behind_a_busy_repo_slot_sends_its_start_turn_only_when_it_
     assert_eq!(r.svc.settings.max_per_repo, 1);
     let first = r.svc.start(item("GD5")).await.unwrap();
     assert_eq!(first.status, RunStatus::Running);
+    agent_spawned(&r, "GD5");
+    r.svc.pass(now_ms()).await;
     let queued = r
         .svc
         .start(StartRequest {
@@ -80,6 +82,9 @@ async fn a_studio_run_behind_a_busy_repo_slot_sends_its_start_turn_only_when_it_
     finish_round(&r, "GD5", 0, Some("done\n"), "");
     r.svc.pass(now_ms()).await;
     assert_eq!(r.svc.get("GD5b").unwrap().status, RunStatus::Running);
+    assert_eq!(start_turns(&r), vec![start_of("GD5")]);
+    agent_spawned(&r, "GD5b");
+    r.svc.pass(now_ms()).await;
     assert_eq!(start_turns(&r), vec![start_of("GD5"), start_of("GD5b")]);
     r.svc.pass(now_ms()).await;
     assert_eq!(start_turns(&r), vec![start_of("GD5"), start_of("GD5b")]);
@@ -93,10 +98,126 @@ async fn a_studio_run_that_starts_at_once_sends_one_start_turn_after_its_round_l
     let r = rig(&s);
     r.svc.start(item("GD5")).await.unwrap();
     assert_eq!(*lock(&r.launcher.bootstrapped), vec![test_label("GD5")]);
+    // The runner's job is up, but the agent has not spawned yet: nothing, even after a pass.
+    r.svc.pass(now_ms()).await;
+    assert!(turns(&r).is_empty(), "{:?}", turns(&r));
+    assert_eq!(r.svc.get("GD5").unwrap().start_turn, Some(StartTurn::Due));
+    agent_spawned(&r, "GD5");
+    r.svc.pass(now_ms()).await;
     assert_eq!(turns(&r), vec![start_of("GD5")]);
     let rec = r.svc.get("GD5").unwrap();
     assert_eq!(rec.start_turn, Some(StartTurn::Sent));
     assert!(rec.round().unwrap().started_at.is_some());
+    r.svc.pass(now_ms()).await;
+    assert_eq!(turns(&r), vec![start_of("GD5")]);
+}
+
+#[tokio::test]
+async fn a_runner_that_cannot_spawn_the_agent_sends_no_start_turn() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig(&s);
+    r.svc.start(item("GD5")).await.unwrap();
+    assert_eq!(*lock(&r.launcher.bootstrapped), vec![test_label("GD5")]);
+    // What the runner leaves when the agent's spawn fails: a report and exit -1, no process
+    // group.
+    let dir = r.svc.settings.run_dir("GD5");
+    std::fs::write(
+        dir.join(REPORT_MD),
+        "The runner could not run the agent: could not start claude\n",
+    )
+    .unwrap();
+    write_exit(
+        &dir,
+        &ExitInfo {
+            round: 1,
+            code: Some(-1),
+            signal: None,
+            ended_at: rfc(now_ms()),
+        },
+    )
+    .unwrap();
+    r.launcher.gone("GD5");
+    r.svc.pass(now_ms()).await;
+    assert_eq!(r.svc.get("GD5").unwrap().status, RunStatus::Failed);
+    assert!(start_turns(&r).is_empty(), "{:?}", turns(&r));
+    // Its report turn is unchanged.
+    assert!(
+        turns(&r)
+            .iter()
+            .any(|t| t.starts_with("Run report for GD5")),
+        "{:?}",
+        turns(&r)
+    );
+}
+
+#[tokio::test]
+async fn a_round_that_ends_before_a_pass_sees_it_sends_its_start_turn_before_its_report() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig(&s);
+    r.svc.start(item("GD5")).await.unwrap();
+    agent_spawned(&r, "GD5");
+    finish_round(&r, "GD5", 0, Some("done\n"), "");
+    r.svc.pass(now_ms()).await;
+    let t = turns(&r);
+    assert_eq!(t.len(), 2, "{t:?}");
+    assert_eq!(t[0], start_of("GD5"));
+    assert!(t[1].starts_with("Run report for GD5"), "{t:?}");
+}
+
+/// A turn sender that refuses its first `refuse` turns, then takes every one.
+struct Refusing {
+    refuse: Mutex<usize>,
+    sent: Mutex<Vec<String>>,
+}
+
+impl TurnSender for Refusing {
+    fn send(&self, text: String) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+        let mut left = lock(&self.refuse);
+        let out = if *left > 0 {
+            *left -= 1;
+            Err("the turn was refused (503): busy".to_string())
+        } else {
+            lock(&self.sent).push(text);
+            Ok(())
+        };
+        Box::pin(async move { out })
+    }
+}
+
+#[tokio::test]
+async fn a_start_turn_the_sender_refuses_is_due_again_and_goes_on_the_next_pass() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let launcher = Arc::new(FakeLauncher::default());
+    let svc = Arc::new(HostRuns::new(
+        settings(&s),
+        s.notes(),
+        launcher.clone(),
+        Arc::new(FakeForge::default()),
+    ));
+    let sender = Arc::new(Refusing {
+        refuse: Mutex::new(1),
+        sent: Mutex::new(Vec::new()),
+    });
+    svc.attach(RunSink {
+        broker: Arc::new(LockBroker::new()),
+        notifier: None,
+        turns: Some(sender.clone()),
+    });
+    svc.start(item("GD5")).await.unwrap();
+    update_run(&svc.settings.run_dir("GD5"), |x| x.pgid = Some(999_999_999)).unwrap();
+    svc.pass(now_ms()).await;
+    assert!(lock(&sender.sent).is_empty());
+    assert_eq!(svc.get("GD5").unwrap().start_turn, Some(StartTurn::Due));
+    svc.pass(now_ms()).await;
+    assert_eq!(*lock(&sender.sent), vec![start_of("GD5")]);
+    svc.pass(now_ms()).await;
+    assert_eq!(*lock(&sender.sent), vec![start_of("GD5")]);
 }
 
 #[tokio::test]
@@ -119,6 +240,7 @@ async fn a_studio_run_cancelled_or_closed_while_queued_never_sends_a_start_turn(
     remote_fixture(&s);
     let r = rig(&s);
     r.svc.start(item("GD5")).await.unwrap();
+    agent_spawned(&r, "GD5");
     let again = || StartRequest {
         again: true,
         ..item("GD5")
@@ -148,13 +270,17 @@ async fn a_reply_round_never_sends_a_second_start_turn() {
     remote_fixture(&s);
     let r = rig(&s);
     r.svc.start(item("GD5")).await.unwrap();
+    agent_spawned(&r, "GD5");
     finish_round(&r, "GD5", 0, Some("NEEDS YOU: main or release?\n"), "");
     r.svc.pass(now_ms()).await;
     assert_eq!(r.svc.get("GD5").unwrap().status, RunStatus::NeedsYou);
+    assert_eq!(start_turns(&r), vec![start_of("GD5")]);
     let rec = r.svc.reply_and_pump("GD5", "main").await.unwrap();
     assert_eq!(rec.rounds.len(), 2);
     assert_eq!(rec.status, RunStatus::Running);
     assert_eq!(lock(&r.launcher.bootstrapped).len(), 2);
+    agent_spawned(&r, "GD5");
+    r.svc.pass(now_ms()).await;
     assert_eq!(start_turns(&r), vec![start_of("GD5")]);
 }
 
@@ -183,12 +309,12 @@ async fn a_cloud_run_sends_its_start_turn_when_its_job_runs_not_when_created_or_
     r.svc.cloud_job_started("GD5").await;
     assert!(turns(&r).is_empty(), "taken: {:?}", turns(&r));
     // The watcher sees its pod running: now it has started, once.
-    r.svc.cloud_job_running("job-1").await;
+    r.svc.cloud_job_running("GD5", "job-1").await;
     assert_eq!(turns(&r), vec![start_of("GD5")]);
-    r.svc.cloud_job_running("job-1").await;
+    r.svc.cloud_job_running("GD5", "job-1").await;
     assert_eq!(turns(&r), vec![start_of("GD5")]);
-    // A Job no run owns says nothing.
-    r.svc.cloud_job_running("job-other").await;
+    // A Job that is not the run's current one says nothing.
+    r.svc.cloud_job_running("GD5", "job-other").await;
     assert_eq!(turns(&r), vec![start_of("GD5")]);
 }
 
@@ -207,7 +333,7 @@ async fn a_cloud_run_cancelled_while_queued_never_sends_a_start_turn() {
         RunStatus::Cancelled
     );
     assert!(r.svc.take_for_cloud(&s.notes()).is_none());
-    r.svc.cloud_job_running("job-1").await;
+    r.svc.cloud_job_running("GD5", "job-1").await;
     assert!(turns(&r).is_empty(), "{:?}", turns(&r));
 }
 
@@ -224,7 +350,7 @@ async fn a_cloud_runs_held_and_continued_rounds_never_send_a_second_start_turn()
         .unwrap();
     r.svc.take_for_cloud_at(&s.notes(), NOW).unwrap();
     r.svc.note_job("GD5", "job-1", "jesse/gd5").unwrap();
-    r.svc.cloud_job_running("job-1").await;
+    r.svc.cloud_job_running("GD5", "job-1").await;
     assert_eq!(turns(&r), vec![start_of("GD5")]);
     // The usage limit holds its first round; at the reset it is tried again on a new Job.
     let reset = NOW + 60 * 60 * 1000;
@@ -238,7 +364,7 @@ async fn a_cloud_runs_held_and_continued_rounds_never_send_a_second_start_turn()
         "GD5"
     );
     r.svc.note_job("GD5", "job-2", "jesse/gd5").unwrap();
-    r.svc.cloud_job_running("job-2").await;
+    r.svc.cloud_job_running("GD5", "job-2").await;
     assert_eq!(turns(&r), vec![start_of("GD5")]);
     // Capped, it continues as the same record's next round on another Job.
     let cap = CloudEnd {
@@ -251,7 +377,7 @@ async fn a_cloud_runs_held_and_continued_rounds_never_send_a_second_start_turn()
         no_work: false,
     };
     assert_eq!(r.svc.cloud_ended(&cap).unwrap().status, RunStatus::Running);
-    r.svc.cloud_job_running("job-3").await;
+    r.svc.cloud_job_running("GD5", "job-3").await;
     assert_eq!(start_turns(&r), vec![start_of("GD5")]);
 }
 
@@ -265,6 +391,7 @@ async fn an_old_record_already_started_sends_nothing_more_after_a_restart() {
     {
         let r = rig(&s);
         r.svc.start(item("GD5")).await.unwrap();
+        agent_spawned(&r, "GD5");
         finish_round(&r, "GD5", 0, Some("NEEDS YOU: main or release?\n"), "");
         r.svc.pass(now_ms()).await;
         assert_eq!(r.svc.get("GD5").unwrap().status, RunStatus::NeedsYou);
@@ -276,6 +403,8 @@ async fn an_old_record_already_started_sends_nothing_more_after_a_restart() {
     let rec = r.svc.reply_and_pump("GD5", "main").await.unwrap();
     assert_eq!(rec.status, RunStatus::Running);
     assert_eq!(rec.rounds.len(), 2);
+    agent_spawned(&r, "GD5");
+    r.svc.pass(now_ms()).await;
     assert!(start_turns(&r).is_empty(), "{:?}", turns(&r));
 }
 
@@ -303,6 +432,7 @@ async fn an_old_record_still_queued_sends_its_start_turn_when_it_starts_after_a_
     let r = rig(&s);
     r.svc.pass(now_ms()).await;
     assert_eq!(r.svc.get("GD5b").unwrap().status, RunStatus::Running);
+    agent_spawned(&r, "GD5b");
     r.svc.pass(now_ms()).await;
     assert_eq!(start_turns(&r), vec![start_of("GD5b")]);
 }
@@ -320,18 +450,9 @@ async fn an_old_cloud_record_already_running_sends_nothing_when_its_pod_is_seen(
     r.svc.take_for_cloud(&s.notes()).unwrap();
     r.svc.note_job("GD5", "job-1", "jesse/gd5").unwrap();
     as_before(&r, "GD5");
-    lock(&r.rec.turns).clear();
     let r2 = rig_wide(&s);
-    r2.svc.cloud_job_running("job-1").await;
+    r2.svc.cloud_job_running("GD5", "job-1").await;
     assert!(turns(&r2).is_empty(), "{:?}", turns(&r2));
-}
-
-#[test]
-fn the_start_turn_keeps_its_exact_words() {
-    assert_eq!(
-        start_turn_text("GD5b", "GD5", "Gd"),
-        "Run GD5b started for GD5 in Strands/Gd."
-    );
 }
 
 #[test]

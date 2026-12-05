@@ -527,8 +527,8 @@ cluster Secret `jesse-dev-agent-keys`, never the bridge.
   same as `devjob-agent:`. The start wins over the draft; with neither, `any` (or the agent
   `[devjob] default_agent` names, when it names one other than Claude). The cluster refuses
   `kimi` and `any`.
-- **Overflow.** An `any` cloud run that never started, and that would wait only because Claude
-  is held in the cloud (the usage limit hold, or pacing on the cloud's account), starts on the
+- **Overflow.** An `any` cloud run whose round would wait only because Claude
+  is held in the cloud (the usage limit hold, or pacing on the cloud's account), runs that round on the
   first available agent of `[devjob.cloud] overflow_agents` (default `[devjob] overflow_agents`,
   itself `["codex", "kimi"]`; `[]` turns it off). Available means a cloud credential for it has
   not failed in the last `[devjob.cloud] credential_retry_minutes` (default 60); the Studio's
@@ -537,12 +537,17 @@ cluster Secret `jesse-dev-agent-keys`, never the bridge.
   cloud run that names none runs that agent, as it always has; with the default (Claude) it is
   `any`, as on the Studio. Slots, the per repository cap, priority, the cost cap and
   continuations are unchanged.
-- **Fixed for life.** The author is fixed when a cloud slot first takes the run and recorded as
-  on the Studio (`author`, `author_launch` with the image's program and the model, `overflow`). A
-  continuation and a further round run the same agent and model. A Claude run that the limit
-  refused stays Claude's. Only a Claude run waits on the hold: a Codex, Kimi or Gemini run is
-  taken while it is on, its Job is released onto a worker, and it is never the hold's probe,
-  never lifts it and is never held by it.
+- **Picked again at every round (0.243.0).** As on the Studio, an `any` run's author is picked
+  each time a cloud slot takes a round of it: Claude whenever Claude is not held in the cloud,
+  else its current author while available, else the first available overflow agent, else it
+  waits. It is recorded as on the Studio (`author`, `author_launch` with the image's program and
+  the model, `overflow`, and `rounds[].author` with `rounds[].author_reason` when it changed). A
+  round on a new author is a fresh Job given the task, what the previous round reported and the
+  reply. A continuation (a capped Job going on as the next) is the same round: same agent and
+  model. A run named for one agent keeps it. A round the limit refused waits for its reset and is
+  the hold's probe, on Claude. Only a Claude round waits on the hold: a Codex, Kimi or Gemini
+  round is taken while it is on, its Job is released onto a worker, and it is never the hold's
+  probe, never lifts it and is never held by it.
 - **The Job.** `AGENT` is the author (`claude`, `codex`, `kimi`, or `gemini`). A Codex Job gets
   `CODEX_MODEL` and a Kimi Job `KIMI_MODEL`, the model the Studio's author resolution names (the
   `codex-write` and `kimi` registry entries), so one setting names the model on both hosts;

@@ -7,16 +7,23 @@
 //! `agent` asks for one ([`AgentChoice`]); `any`, the default, means Claude unless Claude is
 //! held.
 //!
-//! **Overflow.** When a queued `any` run would wait only because Claude is held (a run paused
-//! for the usage limit, or pacing), the queue starts it on the first healthy agent of
-//! `[devjob] overflow_agents` (default [`DEFAULT_OVERFLOW_AGENTS`]). Health is the reviewer's:
-//! the registry entry [`Author::registry_id`] names must pass [`super::Reviewer::check`]. The
-//! author is fixed at the run's first start and never changes: a run started on Codex finishes
-//! on Codex, and a Claude run that is later paused stays on Claude.
+//! **Overflow, at every round (DJ57).** An `any` run's author is picked at the start of every
+//! round, not only its first ([`round_author`]): Claude whenever Claude is not held (a run
+//! paused for the usage limit, or pacing); else the run's current author while it is a healthy
+//! agent of `[devjob] overflow_agents` (default [`DEFAULT_OVERFLOW_AGENTS`]); else the first
+//! healthy one; else the round waits for Claude. Health is the reviewer's: the registry entry
+//! [`Author::registry_id`] names must pass [`super::Reviewer::check`]. So a run that overflowed to
+//! Codex returns to Claude at its next round once Claude is free, and a Claude run whose next
+//! round finds Claude held goes on on Codex rather than waiting. The switch happens only between
+//! rounds; the worktree, the branch and its saved work carry the run across, and the new author
+//! starts a session of its own ([`fresh_round_text`]). Each round records its author and why it
+//! changed ([`switch_reason`]). A run asked for `claude`, `codex` or `kimi` by name keeps that
+//! author for life. A paused Claude run resumes on Claude: its resume is the hold's probe.
 //!
 //! **Who reviews.** An author never reviews its own run: a Codex run is reviewed by Claude
 //! ([`CLAUDE_REVIEWER`]) when Claude is not held, else by Kimi; a Kimi run by Codex. A start or
-//! draft that names the author itself as a reviewer is refused.
+//! draft that names the author itself as a reviewer is refused. The start review's reviewers are
+//! checked again when it opens, against the author of the round that made the head.
 //!
 //! What the runner needs to start the author is on the run's record ([`AuthorLaunch`]): the
 //! program, the model, its arguments and, for Kimi, the base URL. Never a key: the Kimi key goes
@@ -117,6 +124,39 @@ impl Author {
     }
 }
 
+/// Who authors the next round of an `any` run (DJ57), picked at every round start on both
+/// hosts: Claude whenever Claude is not held (`claude_held`), else the run's current author
+/// when it is an overflow agent of `overflow` that is still `healthy`, else the first healthy
+/// agent of `overflow`. `None` when Claude is held and no overflow agent is healthy: the round
+/// waits for Claude, as it always has.
+pub fn round_author(
+    claude_held: bool,
+    current: Option<Author>,
+    overflow: &[Author],
+    healthy: impl Fn(Author) -> bool,
+) -> Option<Author> {
+    if !claude_held {
+        return Some(Author::Claude);
+    }
+    current
+        .filter(|c| *c != Author::Claude && overflow.contains(c) && healthy(*c))
+        .or_else(|| overflow.iter().copied().find(|a| healthy(*a)))
+}
+
+/// Why round `n`'s author `to` is not the previous round's `from` (DJ57): `Claude free again`
+/// on a return to Claude, else what held Claude (`held`), naming an overflow agent that is no
+/// longer available. `None` when the author did not change.
+pub fn switch_reason(from: Author, to: Author, held: &str) -> Option<String> {
+    if from == to {
+        return None;
+    }
+    Some(match (from, to) {
+        (_, Author::Claude) => "Claude free again".to_string(),
+        (Author::Claude, _) => held.to_string(),
+        (prev, _) => format!("{held}, and {} is not available", prev.label()),
+    })
+}
+
 /// What a start or a draft asks to author a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -124,7 +164,8 @@ pub enum AgentChoice {
     Claude,
     Codex,
     Kimi,
-    /// Claude, or an overflow agent while Claude is held. The default.
+    /// Claude, or an overflow agent while Claude is held, picked again at every round. The
+    /// default.
     Any,
 }
 
@@ -271,8 +312,8 @@ pub fn author_of_reviewer(id: &str, harness: &str) -> Option<Author> {
     }
 }
 
-/// What the runner needs to start a Codex or Kimi author, recorded on the run at its first
-/// start. Never a key.
+/// What the runner needs to start a Codex or Kimi author, recorded on the run when that author
+/// takes a round. Never a key.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorLaunch {
     /// The program: `codex` for Codex, `claude` for Kimi.
@@ -533,8 +574,8 @@ pub fn clear_codex_login(run_dir: &Path) {
     let _ = std::fs::remove_file(run_dir.join(CODEX_HOME_DIR).join("auth.json"));
 }
 
-/// Round 2 on a Codex run with no thread to resume: the first prompt, what the last round
-/// reported, then the reply. The first prompt's hold sentence
+/// A later round with no session to resume (a Codex run with no thread, or a round whose author
+/// changed, DJ57): the first prompt, what the last round reported, then the reply. The first prompt's hold sentence
 /// ([`super::review::REVIEWED_RUN_SENTENCE`] or its local form) is left out: it held round 1
 /// only, and a round that is still held carries its own ([`super::HostRuns::queue_round_with`]),
 /// so the new session is told once while the run is held and never once it may finish.

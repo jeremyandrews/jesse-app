@@ -21,8 +21,8 @@ use super::author::{
 };
 use super::disk::{CARGO_TARGET_DIR_ENV, RUN_TMP_DIR, TMPDIR_ENV};
 use super::{
-    mailbox, now_ms, read_env_file, read_run, rfc, update_run, write_exit, ExitInfo, RunRecord,
-    ENV_ALLOWLIST, PROMPT_MD, REPORT_MD, STREAM, TARGET_DIR, WORKTREE_DIR,
+    mailbox, now_ms, read_env_file, read_run, rfc, update_run, write_exit, ExitInfo, Round,
+    RunRecord, ENV_ALLOWLIST, PROMPT_MD, REPORT_MD, STREAM, TARGET_DIR, WORKTREE_DIR,
 };
 
 /// `last_event_at` is written at most this often.
@@ -329,6 +329,34 @@ fn boot_out_self(rec: &RunRecord) {
         .status();
 }
 
+/// Whether round `round` of `rec` starts a new agent session rather than resuming one: the
+/// run has none yet, at its first round or because its author changed at this one (DJ57), and
+/// no session or thread of another agent is ever resumed.
+pub fn new_session(rec: &RunRecord, _round: &Round) -> bool {
+    rec.session_id.is_none()
+}
+
+/// The text round `round` of the run in `dir` is given on stdin: `prompt.md` for round 1, the
+/// round's own text after it, and for a later round with no session to resume (a Codex run
+/// with no thread, or a round whose author changed, DJ57) the first prompt, what the last
+/// round reported and the round's text ([`super::author::fresh_round_text`]).
+pub fn round_input(dir: &Path, rec: &RunRecord, round: &Round) -> Result<String, String> {
+    Ok(match &round.text {
+        // No session to resume: a new one, given the first prompt and what the last round
+        // reported.
+        Some(t) if round.n > 1 && rec.session_id.is_none() => {
+            let prompt = std::fs::read_to_string(dir.join(PROMPT_MD))
+                .map_err(|e| format!("could not read prompt.md: {e}"))?;
+            let last =
+                std::fs::read_to_string(dir.join(format!("report-r{}.md", round.n - 1))).ok();
+            super::author::fresh_round_text(&prompt, last.as_deref(), t)
+        }
+        Some(t) if round.n > 1 => t.clone(),
+        _ => std::fs::read_to_string(dir.join(PROMPT_MD))
+            .map_err(|e| format!("could not read prompt.md: {e}"))?,
+    })
+}
+
 fn run_round(dir: &Path) -> Result<ExitInfo, String> {
     let rec = read_run(dir)?;
     let round = rec
@@ -337,7 +365,7 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
         .ok_or_else(|| "run.json has no round".to_string())?;
     let author = rec.author();
     let codex = author == Author::Codex;
-    let first = round.n == 1 && rec.session_id.is_none();
+    let first = new_session(&rec, &round);
     // Claude Code (Claude or Kimi) is told its session id; Codex names its own thread on its
     // stream, read below.
     let session = match (&rec.session_id, codex) {
@@ -355,20 +383,7 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
             Some(s)
         }
     };
-    let input = match &round.text {
-        // A Codex run with no thread to resume starts a new one, given the first prompt and
-        // what the last round reported.
-        Some(t) if round.n > 1 && codex && session.is_none() => {
-            let prompt = std::fs::read_to_string(dir.join(PROMPT_MD))
-                .map_err(|e| format!("could not read prompt.md: {e}"))?;
-            let last =
-                std::fs::read_to_string(dir.join(format!("report-r{}.md", round.n - 1))).ok();
-            super::author::fresh_round_text(&prompt, last.as_deref(), t)
-        }
-        Some(t) if round.n > 1 => t.clone(),
-        _ => std::fs::read_to_string(dir.join(PROMPT_MD))
-            .map_err(|e| format!("could not read prompt.md: {e}"))?,
-    };
+    let input = round_input(dir, &rec, &round)?;
     let worktree = dir.join(WORKTREE_DIR);
     if !worktree.is_dir() {
         return Err(format!("the worktree {} is missing", worktree.display()));

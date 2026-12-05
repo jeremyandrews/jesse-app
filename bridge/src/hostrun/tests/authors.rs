@@ -334,7 +334,7 @@ async fn claude_never_overflows() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_started_run_keeps_its_agent_across_rounds() {
+async fn a_started_any_run_returns_to_claude_and_a_paused_claude_run_resumes_on_claude() {
     let s = Scratch::new();
     let (r, _) = author_rig(&s);
     let usage = Arc::new(ShownUsage {
@@ -347,16 +347,22 @@ async fn a_started_run_keeps_its_agent_across_rounds() {
     finish_round(&r, "s-a", 0, Some("NEEDS YOU: which name?\n"), "");
     r.svc.pass(now_ms()).await;
     assert_eq!(r.svc.get("s-a").unwrap().status, RunStatus::NeedsYou);
-    // Claude is no longer held; the run is Codex's all the same.
+    // Claude is no longer held: the `any` run's next round is Claude's (DJ57).
     *lock(&usage.five) = 10.0;
     r.svc.reply("s-a", "Call it Ada.").unwrap();
     r.svc.pass(now_ms()).await;
     let rec = r.svc.get("s-a").unwrap();
     assert_eq!(rec.status, RunStatus::Running);
     assert_eq!(rec.rounds.len(), 2);
-    assert_eq!(rec.author, Some(Author::Codex));
-    assert_eq!(rec.author_model().as_deref(), Some("gpt-test"));
-    assert_eq!(started_pushes(&r).len(), 1, "the author is fixed once");
+    assert_eq!(rec.author, None);
+    assert_eq!(rec.rounds[0].author, Some(Author::Codex));
+    assert_eq!(rec.rounds[1].author, Some(Author::Claude));
+    assert_eq!(rec.author_model(), None);
+    assert_eq!(
+        started_pushes(&r).len(),
+        1,
+        "\"Run started on\" once, at the first start"
+    );
     // A Claude run that gets paused stays on Claude when it resumes, overflow agents healthy.
     let s2 = Scratch::new();
     let (r2, _) = author_rig(&s2);
@@ -1072,4 +1078,407 @@ fn the_codex_login_copy_never_outlives_the_login_or_the_round() {
         "a removed login is not reused"
     );
     let _ = std::fs::remove_dir_all(&base);
+}
+
+// ---- DJ57: AN `any` RUN PICKS ITS AUTHOR AGAIN AT EVERY ROUND ---------------------------------
+
+/// Claude is no longer held: the paused run that held it is closed.
+fn free_claude(r: &Rig) {
+    update_run(&r.svc.settings.run_dir("GD5"), |x| {
+        x.status = RunStatus::Closed;
+        x.resume_at = None;
+    })
+    .unwrap();
+}
+
+/// Round `n` of `id` ends asking a question, with no work pushed, and the run waits on Jeremy.
+async fn ask(r: &Rig, id: &str, n: u32) {
+    finish_round(r, id, 0, Some(&format!("NEEDS YOU: question {n}?\n")), "");
+    r.svc.pass(now_ms()).await;
+    assert_eq!(r.svc.get(id).unwrap().status, RunStatus::NeedsYou, "{id}");
+}
+
+/// What the runner would start round `rec.round()` with: a new session or a resumed one, and
+/// the text on its stdin.
+fn runner_start(r: &Rig, rec: &RunRecord) -> (bool, String) {
+    let dir = r.svc.settings.run_dir(&rec.run_id);
+    let round = rec.round().unwrap();
+    (
+        runner::new_session(rec, round),
+        runner::round_input(&dir, rec, round).unwrap(),
+    )
+}
+
+#[test]
+fn round_author_prefers_claude_then_the_current_overflow_agent_then_the_first_healthy() {
+    let both = [Author::Codex, Author::Kimi];
+    let all = |_: Author| true;
+    // Claude free: Claude, whoever authored the last round.
+    for cur in [
+        None,
+        Some(Author::Claude),
+        Some(Author::Codex),
+        Some(Author::Kimi),
+    ] {
+        assert_eq!(round_author(false, cur, &both, all), Some(Author::Claude));
+    }
+    // Claude held: the current overflow agent stays while healthy, even when it is not first.
+    assert_eq!(
+        round_author(true, Some(Author::Kimi), &both, all),
+        Some(Author::Kimi)
+    );
+    assert_eq!(
+        round_author(true, Some(Author::Claude), &both, all),
+        Some(Author::Codex)
+    );
+    // An unhealthy current agent gives way to the first healthy one.
+    let no_kimi = |a: Author| a != Author::Kimi;
+    assert_eq!(
+        round_author(true, Some(Author::Kimi), &both, no_kimi),
+        Some(Author::Codex)
+    );
+    // A current agent no longer in overflow_agents is passed over.
+    assert_eq!(
+        round_author(true, Some(Author::Kimi), &[Author::Codex], all),
+        Some(Author::Codex)
+    );
+    // Nobody healthy: wait.
+    assert_eq!(
+        round_author(true, Some(Author::Codex), &both, |_| false),
+        None
+    );
+    assert_eq!(round_author(true, None, &[], all), None);
+    // The reasons.
+    assert_eq!(
+        switch_reason(Author::Codex, Author::Claude, "x").as_deref(),
+        Some("Claude free again")
+    );
+    assert_eq!(
+        switch_reason(
+            Author::Claude,
+            Author::Codex,
+            "Claude is paused for the usage limit"
+        )
+        .as_deref(),
+        Some("Claude is paused for the usage limit")
+    );
+    assert_eq!(
+        switch_reason(
+            Author::Codex,
+            Author::Kimi,
+            "Claude is paused for the usage limit"
+        )
+        .as_deref(),
+        Some("Claude is paused for the usage limit, and Codex is not available")
+    );
+    assert_eq!(switch_reason(Author::Codex, Author::Codex, "x"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_any_run_on_codex_goes_back_to_claude_once_claude_is_free() {
+    let s = Scratch::new();
+    let (r, _) = author_rig(&s);
+    pause_claude(&r).await;
+    r.svc.start(free("a")).await.unwrap();
+    let rec = r.svc.get("s-a").unwrap();
+    assert_eq!(rec.author, Some(Author::Codex));
+    assert_eq!(rec.rounds[0].author, Some(Author::Codex));
+    assert_eq!(
+        rec.rounds[0].author_reason.as_deref(),
+        Some("Claude is paused for the usage limit")
+    );
+    ask(&r, "s-a", 1).await;
+    assert!(
+        r.svc.get("s-a").unwrap().session_id.is_some(),
+        "Codex's thread"
+    );
+    free_claude(&r);
+    r.svc.reply("s-a", "Call it Ada.").unwrap();
+    r.svc.pass(now_ms()).await;
+    let rec = r.svc.get("s-a").unwrap();
+    assert_eq!(rec.status, RunStatus::Running);
+    assert_eq!(rec.rounds.len(), 2);
+    // Round 2 is Claude's, and says why; the run's author is the latest round's.
+    assert_eq!(rec.rounds[1].author, Some(Author::Claude));
+    assert_eq!(
+        rec.rounds[1].author_reason.as_deref(),
+        Some("Claude free again")
+    );
+    assert_eq!(rec.author, None);
+    assert_eq!(rec.author(), Author::Claude);
+    assert_eq!(rec.author_launch, None);
+    assert_eq!(rec.overflow, None, "no longer an overflow");
+    assert_eq!(served_agent(&rec)["overflow"], Value::Null);
+    assert_eq!(served_agent(&rec)["author"], "claude");
+    // A fresh session: Codex's thread is not resumed, and Claude is given the first prompt,
+    // what round 1 reported and the reply.
+    assert_eq!(rec.session_id, None);
+    let (new, text) = runner_start(&r, &rec);
+    assert!(new, "a new session");
+    let dir = r.svc.settings.run_dir("s-a");
+    let prompt = std::fs::read_to_string(dir.join(PROMPT_MD)).unwrap();
+    assert_eq!(
+        text,
+        fresh_round_text(&prompt, Some("NEEDS YOU: question 1?\n"), "Call it Ada.")
+    );
+    let args = runner::claude_args_with(&rec, new, "s", None);
+    assert!(args.contains(&"--session-id".to_string()), "{args:?}");
+    assert!(!args.contains(&"--resume".to_string()), "{args:?}");
+    // Only the first start pushes "Run started on".
+    assert_eq!(started_pushes(&r).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_any_run_on_claude_goes_to_codex_when_claude_is_held_at_its_next_round() {
+    let s = Scratch::new();
+    let (r, _) = author_rig(&s);
+    r.svc.start(free("a")).await.unwrap();
+    assert_eq!(r.svc.get("s-a").unwrap().author, None);
+    ask(&r, "s-a", 1).await;
+    assert!(r.svc.get("s-a").unwrap().session_id.is_some());
+    pause_claude(&r).await;
+    r.svc.reply("s-a", "Go on.").unwrap();
+    r.svc.pass(now_ms()).await;
+    let rec = r.svc.get("s-a").unwrap();
+    assert_eq!(rec.status, RunStatus::Running, "{:?}", rec.waiting_for);
+    assert_eq!(rec.rounds[0].author, Some(Author::Claude));
+    assert_eq!(rec.rounds[0].author_reason, None);
+    assert_eq!(rec.rounds[1].author, Some(Author::Codex));
+    assert_eq!(
+        rec.rounds[1].author_reason.as_deref(),
+        Some("Claude is paused for the usage limit")
+    );
+    assert_eq!(rec.author, Some(Author::Codex));
+    assert_eq!(
+        rec.author_launch.as_ref().and_then(|l| l.model.as_deref()),
+        Some("gpt-test")
+    );
+    assert_eq!(
+        rec.overflow.as_deref(),
+        Some("Claude is paused for the usage limit")
+    );
+    // Claude's session is not resumed: Codex starts a thread of its own on the same text a
+    // Codex run with no thread is given.
+    assert_eq!(rec.session_id, None);
+    assert_eq!(rec.desk_command, None);
+    let (new, text) = runner_start(&r, &rec);
+    assert!(new, "a new session: Codex names its own thread");
+    let prompt = std::fs::read_to_string(r.svc.settings.run_dir("s-a").join(PROMPT_MD)).unwrap();
+    assert_eq!(
+        text,
+        fresh_round_text(&prompt, Some("NEEDS YOU: question 1?\n"), "Go on.")
+    );
+    let launch = rec.author_launch.clone().unwrap();
+    let args = codex_args(&launch, &[], Path::new("/w"), rec.session_id.as_deref());
+    assert!(!args.contains(&"resume".to_string()), "{args:?}");
+    // Claude still held at round 3: it stays on Codex, with no reason (no change).
+    ask(&r, "s-a", 2).await;
+    r.svc.reply("s-a", "And again.").unwrap();
+    r.svc.pass(now_ms()).await;
+    let rec = r.svc.get("s-a").unwrap();
+    assert_eq!(rec.status, RunStatus::Running);
+    assert_eq!(rec.rounds[2].author, Some(Author::Codex));
+    assert_eq!(rec.rounds[2].author_reason, None);
+    assert!(rec.session_id.is_some(), "Codex's own thread is resumed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_any_round_with_claude_held_and_no_overflow_agent_healthy_waits_as_today() {
+    let s = Scratch::new();
+    let (r, reviewer) = author_rig(&s);
+    r.svc.start(free("a")).await.unwrap();
+    ask(&r, "s-a", 1).await;
+    reviewer.down("codex-write");
+    reviewer.down("kimi");
+    pause_claude(&r).await;
+    r.svc.reply("s-a", "Go on.").unwrap();
+    r.svc.pass(now_ms()).await;
+    let rec = r.svc.get("s-a").unwrap();
+    assert_eq!(rec.status, RunStatus::Queued);
+    assert_eq!(rec.waiting_for.as_deref(), Some("limit"));
+    assert_eq!(rec.author, None);
+    assert_eq!(rec.rounds[1].author, None, "not started");
+    // A run on Codex whose Codex went down meanwhile goes to Kimi, and says why.
+    let s2 = Scratch::new();
+    let (r2, reviewer2) = author_rig(&s2);
+    pause_claude(&r2).await;
+    r2.svc.start(free("b")).await.unwrap();
+    assert_eq!(r2.svc.get("s-b").unwrap().author, Some(Author::Codex));
+    ask(&r2, "s-b", 1).await;
+    reviewer2.down("codex-write");
+    r2.svc.reply("s-b", "Go on.").unwrap();
+    r2.svc.pass(now_ms()).await;
+    let rec = r2.svc.get("s-b").unwrap();
+    assert_eq!(rec.status, RunStatus::Running);
+    assert_eq!(rec.author, Some(Author::Kimi));
+    assert_eq!(rec.rounds[1].author, Some(Author::Kimi));
+    assert_eq!(
+        rec.rounds[1].author_reason.as_deref(),
+        Some("Claude is paused for the usage limit, and Codex is not available")
+    );
+    assert_eq!(rec.session_id, None, "Codex's thread is not Kimi's");
+    // And with Kimi down too, the next round waits for Claude.
+    ask(&r2, "s-b", 2).await;
+    reviewer2.down("kimi");
+    r2.svc.reply("s-b", "Again.").unwrap();
+    r2.svc.pass(now_ms()).await;
+    let rec = r2.svc.get("s-b").unwrap();
+    assert_eq!(rec.status, RunStatus::Queued);
+    assert_eq!(rec.waiting_for.as_deref(), Some("limit"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_pinned_to_an_agent_never_changes_author() {
+    let s = Scratch::new();
+    let (r, _) = author_rig(&s);
+    // Claude by name: held at its next round, it waits; it never overflows.
+    r.svc
+        .start_as(free("c"), None, Some(AgentChoice::Claude))
+        .await
+        .unwrap();
+    ask(&r, "s-c", 1).await;
+    // Codex and Kimi by name, started while Claude is free.
+    for (slug, agent) in [("x", AgentChoice::Codex), ("k", AgentChoice::Kimi)] {
+        r.svc.start_as(free(slug), None, Some(agent)).await.unwrap();
+        ask(&r, &format!("s-{slug}"), 1).await;
+    }
+    pause_claude(&r).await;
+    r.svc.reply("s-c", "Go on.").unwrap();
+    r.svc.pass(now_ms()).await;
+    let c = r.svc.get("s-c").unwrap();
+    assert_eq!(c.status, RunStatus::Queued);
+    assert_eq!(c.waiting_for.as_deref(), Some("limit"));
+    assert_eq!(c.author, None);
+    // Claude free again: Codex and Kimi runs stay theirs, their sessions resumed.
+    free_claude(&r);
+    for (slug, a) in [("x", Author::Codex), ("k", Author::Kimi)] {
+        let id = format!("s-{slug}");
+        let session = r.svc.get(&id).unwrap().session_id.clone();
+        r.svc.reply(&id, "Go on.").unwrap();
+        r.svc.pass(now_ms()).await;
+        let rec = r.svc.get(&id).unwrap();
+        assert_eq!(rec.status, RunStatus::Running, "{id}");
+        assert_eq!(rec.author, Some(a), "{id}");
+        assert_eq!(rec.rounds[1].author, Some(a), "{id}");
+        assert_eq!(rec.rounds[1].author_reason, None, "{id}");
+        assert!(session.is_some());
+        assert_eq!(rec.session_id, session, "{id}: its own session resumed");
+        assert!(!runner_start(&r, &rec).0, "{id}");
+    }
+    let c = r.svc.get("s-c").unwrap();
+    assert_eq!(c.status, RunStatus::Running);
+    assert_eq!(c.rounds[1].author, Some(Author::Claude));
+    assert!(c.session_id.is_some(), "Claude's session resumed");
+    assert_eq!(runner_start(&r, &c).1, "Go on.");
+    // And a pinned Codex run while Claude is held stays on Codex too, with nothing to say.
+    assert_eq!(
+        started_pushes(&r).len(),
+        2,
+        "the Codex and Kimi first starts only"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_reviewer_is_never_the_author_of_the_round_whose_head_it_reviews() {
+    // Claude wrote round 1 (no work), Codex round 2 (the work): the default reviewer, Codex,
+    // stands down for the round that made the head.
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let mut st = settings(&s);
+    st.max_per_repo = 3;
+    st.default_reviewers = vec!["codex-write".into()];
+    let r = rig_with(&s, st.clone());
+    let reviewer = Arc::new(AuthorReviewer::default());
+    r.svc.attach_reviewer(reviewer.clone());
+    r.svc.attach_authors(Arc::new(FakeAuthors));
+    r.svc.start(free("a")).await.unwrap();
+    assert_eq!(
+        r.svc.get("s-a").unwrap().reviewer_ids(),
+        vec!["codex-write".to_string()],
+        "a Claude round keeps Codex as its reviewer"
+    );
+    ask(&r, "s-a", 1).await;
+    pause_claude(&r).await;
+    r.svc.reply("s-a", "Go on.").unwrap();
+    r.svc.pass(now_ms()).await;
+    assert_eq!(r.svc.get("s-a").unwrap().author, Some(Author::Codex));
+    super::review::commit(&r, "s-a", "a.txt", "a\n", "A");
+    finish_round(&r, "s-a", 0, Some("Done.\n"), "");
+    super::review::settle(&r).await;
+    let a = r.svc.get("s-a").unwrap();
+    assert!(!a.reviews.is_empty(), "{:?}", a.status);
+    for v in &a.reviews {
+        assert_ne!(v.reviewer, "codex-write", "{v:?}");
+    }
+    assert!(!lock(&reviewer.calls).contains(&"codex-write".to_string()));
+
+    // Codex wrote round 1 (no work) with Kimi as its reviewer, and Kimi round 2 (the work),
+    // Codex being down then. By the time the review is asked for Codex is back: it reviews
+    // Kimi's head, picked when the review is asked for, not Kimi.
+    let s2 = Scratch::new();
+    vault_fixture(&s2);
+    remote_fixture(&s2);
+    let mut st2 = settings(&s2);
+    st2.max_per_repo = 3;
+    st2.default_reviewers = vec!["kimi".into()];
+    let r2 = rig_with(&s2, st2);
+    let reviewer2 = Arc::new(AuthorReviewer::default());
+    r2.svc.attach_reviewer(reviewer2.clone());
+    r2.svc.attach_authors(Arc::new(FakeAuthors));
+    pause_claude(&r2).await;
+    r2.svc.start(free("b")).await.unwrap();
+    assert_eq!(r2.svc.get("s-b").unwrap().author, Some(Author::Codex));
+    assert_eq!(
+        r2.svc.get("s-b").unwrap().reviewer_ids(),
+        vec!["kimi".to_string()]
+    );
+    ask(&r2, "s-b", 1).await;
+    reviewer2.down("codex-write");
+    r2.svc.reply("s-b", "Go on.").unwrap();
+    r2.svc.pass(now_ms()).await;
+    assert_eq!(r2.svc.get("s-b").unwrap().author, Some(Author::Kimi));
+    reviewer2.up("codex-write");
+    super::review::commit(&r2, "s-b", "b.txt", "b\n", "B");
+    finish_round(&r2, "s-b", 0, Some("Done.\n"), "");
+    super::review::settle(&r2).await;
+    let b = r2.svc.get("s-b").unwrap();
+    assert_eq!(b.reviews.len(), 1, "{:?}", b.reviews);
+    assert_eq!(b.reviews[0].reviewer, "codex-write");
+    assert!(!lock(&reviewer2.calls).contains(&"kimi".to_string()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_record_from_before_per_round_authors_gets_its_author_picked_at_its_next_round() {
+    let s = Scratch::new();
+    let (r, _) = author_rig(&s);
+    pause_claude(&r).await;
+    r.svc.start(free("a")).await.unwrap();
+    ask(&r, "s-a", 1).await;
+    // The record as 0.242.0 wrote it: one author for the run, none on its rounds.
+    let dir = r.svc.settings.run_dir("s-a");
+    let mut v: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join(RUN_JSON)).unwrap()).unwrap();
+    for round in v["rounds"].as_array_mut().unwrap() {
+        let o = round.as_object_mut().unwrap();
+        o.remove("author");
+        o.remove("author_reason");
+    }
+    assert_eq!(v["author"], "codex");
+    std::fs::write(dir.join(RUN_JSON), serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let old = r.svc.get("s-a").unwrap();
+    assert_eq!(old.rounds[0].author, None);
+    assert_eq!(old.author, Some(Author::Codex));
+    free_claude(&r);
+    r.svc.reply("s-a", "Go on.").unwrap();
+    r.svc.pass(now_ms()).await;
+    let rec = r.svc.get("s-a").unwrap();
+    assert_eq!(rec.status, RunStatus::Running);
+    assert_eq!(rec.author, None);
+    assert_eq!(rec.rounds[1].author, Some(Author::Claude));
+    assert_eq!(
+        rec.rounds[1].author_reason.as_deref(),
+        Some("Claude free again")
+    );
+    assert_eq!(rec.session_id, None);
 }

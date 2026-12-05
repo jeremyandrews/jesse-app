@@ -1,5 +1,5 @@
 {
-  "base_sha": "e1acd2414b753b6d406c7a7d81bda80c3e830497",
+  "base_sha": "edddf5d91e1a2cdd02aa69b0299b0d09d8fa5be5",
   "branch": "gd5-run-the-thing-on-the-studio",
   "claude": "/bin/echo",
   "cleanup": {
@@ -10,7 +10,7 @@
     "worktree_removed": null,
     "worktree_warned": null
   },
-  "created_at": "2026-11-11T21:38:59.464Z",
+  "created_at": "2026-12-05T14:59:59.044Z",
   "default_branch": "main",
   "derived_data": [],
   "desk_command": null,
@@ -18,12 +18,12 @@
   "disk_pushed": false,
   "env_file": null,
   "error": null,
-  "finished_at": "2026-11-11T21:38:59.655Z",
+  "finished_at": "2026-12-05T15:00:00.395Z",
   "host": "studio",
   "item_id": "GD5",
   "item_text": "Run the thing on the Studio.",
   "label": "com.example.jesse-run.GD5",
-  "last_event_at": "2026-11-11T21:38:59.476Z",
+  "last_event_at": "2026-12-05T14:59:59.056Z",
   "last_line": "Edit: bridge/src/x.rs",
   "limit_pushed": false,
   "model": null,
@@ -31,11 +31,11 @@
   "permission_mode": "bypassPermissions",
   "pgid": null,
   "prompt_path": "Projects/drafts/gd5-prompt.md",
-  "queued_at": "2026-11-11T21:38:59.464Z",
+  "queued_at": "2026-12-05T14:59:59.044Z",
   "repo": "o/n",
   "report_line": "NEEDS YOU: main or release?",
   "report_paths": [
-    "Inbox/2026-11-11-run-GD5.md"
+    "Inbox/2026-12-05-run-GD5.md"
   ],
   "restart_resumed": false,
   "resume_at": null,
@@ -43,17 +43,18 @@
   "reviewers_source": "default",
   "rounds": [
     {
+      "author": "claude",
       "auto": null,
       "cancel_requested_at": null,
       "exit_code": 0,
-      "finished_at": "2026-11-11T21:38:59.655Z",
+      "finished_at": "2026-12-05T15:00:00.395Z",
       "n": 1,
       "notified": true,
       "outcome": "needs_you",
-      "queued_at": "2026-11-11T21:38:59.464Z",
-      "report_path": "Inbox/2026-11-11-run-GD5.md",
+      "queued_at": "2026-12-05T14:59:59.044Z",
+      "report_path": "Inbox/2026-12-05-run-GD5.md",
       "signal": null,
-      "started_at": "2026-11-11T21:38:59.476Z",
+      "started_at": "2026-12-05T14:59:59.056Z",
       "stream_offset": 0,
       "text": null
     }
@@ -61,7 +62,7 @@
   "run_id": "GD5",
   "session_id": "11111111-2222-3333-4444-555555555555",
   "stalled_since": null,
-  "started_at": "2026-11-11T21:38:59.476Z",
+  "started_at": "2026-12-05T14:59:59.056Z",
   "status": "needs_you",
   "strand": "Gd",
   "title": "Run the thing on the Studio",

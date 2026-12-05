@@ -945,8 +945,9 @@ pub struct DevJobToml {
     pub pace_five_hour_pct: Option<f64>,
     /// The same for the seven day window. Default 95.
     pub pace_seven_day_pct: Option<f64>,
-    /// Who authors a queued Studio run with agent `any` while Claude is held (paused for the
-    /// usage limit, or paced): the first healthy of these ([`crate::hostrun::author`]). `codex`
+    /// Who authors a round of a Studio run with agent `any` while Claude is held (paused for the
+    /// usage limit, or paced): its current author while healthy, else the first healthy of these
+    /// ([`crate::hostrun::author`]). `codex`
     /// and `kimi`, in order. Default `["codex", "kimi"]`; `[]` turns overflow off.
     pub overflow_agents: Option<Vec<String>>,
     /// The self merging repositories whose runs get the standing review and merge paragraph
@@ -5362,9 +5363,12 @@ pub fn with_cloud_pools(
                                  "description": "who writes the code. Cluster: claude, codex or \
                                      gemini, default the bridge's [devjob] default_agent. Host \
                                      studio or cloud: claude, codex, kimi or any; absent is the \
-                                     draft's devjob-agent:, else any, which runs on Claude and \
-                                     overflows to Codex or Kimi while Claude is held on that \
-                                     host. Gemini runs on the cluster and the cloud only" });
+                                     draft's devjob-agent:, else any: each round runs on Claude \
+                                     when Claude is free on that host, else on its current \
+                                     overflow agent while healthy, else on the first healthy of \
+                                     Codex or Kimi, else waits for Claude; picked again at every \
+                                     round. claude, codex or kimi keep that agent for every \
+                                     round. Gemini runs on the cluster and the cloud only" });
         if props.get("priority").is_some() {
             props["priority"]["description"] = json!("host studio or cloud: how soon the run wants a slot while queued; queued runs start highest first, oldest first within a level, on either host, and a priority never stops a running run or bypasses a cap. Absent: the draft's devjob-priority:, else normal. Change it while queued with devjob_priority");
         }

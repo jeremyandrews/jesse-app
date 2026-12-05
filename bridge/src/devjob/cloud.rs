@@ -2274,6 +2274,20 @@ pub fn round_prompt(section: &str, round: &str) -> String {
     )
 }
 
+/// [`round_prompt`] for a round whose author is not the previous round's (DJ57): what that
+/// round reported goes between the task and what comes next, as a Studio round on a new
+/// session is given it ([`crate::hostrun::author::fresh_round_text`]).
+pub fn round_prompt_after(section: &str, last_report: &str, round: &str) -> String {
+    format!(
+        "{}\n\n{ROUND_HEADER}\n\nAn earlier run of the task above pushed its branch and opened \
+         its pull request, still a draft; this run continues it, on the same branch and pull \
+         request. What the previous round reported:\n\n{}\n\nWhat comes next:\n\n{}\n",
+        section.trim_end(),
+        last_report.trim(),
+        round.trim()
+    )
+}
+
 /// The run id of link `link` of the chain rooted at `root`: the root itself, then
 /// `<root>-c2`, `<root>-c3`, … as DJ29's continuations are named.
 pub fn link_run_id(root: &str, link: u32) -> String {
@@ -2333,6 +2347,32 @@ pub fn record_job(
     last: Option<&ChainInfo>,
     workflow_repos: &[String],
 ) -> Result<CloudRun, String> {
+    record_job_after(
+        rec,
+        section,
+        merge,
+        default_agent,
+        max_timeout_minutes,
+        last,
+        workflow_repos,
+        None,
+    )
+}
+
+/// [`record_job`], given what the run's previous round reported (`last_report`): a round whose
+/// author is not the previous round's (DJ57) carries it, as a Studio round on a new session does
+/// ([`crate::hostrun::author::fresh_round_text`]).
+#[allow(clippy::too_many_arguments)]
+pub fn record_job_after(
+    rec: &crate::hostrun::RunRecord,
+    section: &str,
+    merge: MergeDecision,
+    default_agent: super::Agent,
+    max_timeout_minutes: u64,
+    last: Option<&ChainInfo>,
+    workflow_repos: &[String],
+    last_report: Option<&str>,
+) -> Result<CloudRun, String> {
     if super::is_local_repo(&rec.repo) {
         return Err(super::LOCAL_ONLY_STUDIO.into());
     }
@@ -2391,7 +2431,10 @@ pub fn record_job(
         (false, _) => None,
     };
     let prompt = match round.and_then(|r| r.text.as_deref()).filter(|_| further) {
-        Some(text) => round_prompt(section, text),
+        Some(text) => match last_report.filter(|r| !r.trim().is_empty()) {
+            Some(report) => round_prompt_after(section, report, text),
+            None => round_prompt(section, text),
+        },
         None => section.to_string(),
     };
     // A held Job itself never merges, whatever the run's decision (`AUTO_MERGE` is cleared);
@@ -2788,7 +2831,10 @@ impl DevJobs {
             .get()
             .map(|s| s.workflow_repos())
             .unwrap_or_default();
-        record_job(
+        // A round whose author changed starts with nothing of the earlier author's: it is given
+        // what the previous round reported (DJ57).
+        let report = crate::hostrun::switched_round_report(rec, notes);
+        record_job_after(
             rec,
             section,
             merge,
@@ -2796,6 +2842,7 @@ impl DevJobs {
             rt.settings.effective_max_timeout_minutes(),
             last,
             &workflow,
+            report.as_deref(),
         )
     }
 

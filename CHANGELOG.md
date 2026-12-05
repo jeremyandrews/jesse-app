@@ -14,6 +14,16 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.243.0] - 2026-12-05
+
+**Behavior change: an `any` run picks its author again at every round, Claude first.** Root cause of the old behaviour: the author was chosen once, at the run's first start (`first_as` in both queues was computed only for a run with no recorded author launch), so a run that overflowed to Codex while Claude was held stayed on Codex for every later round once Claude was free, and a Claude run whose next round found Claude held waited instead of overflowing.
+
+- **Every round.** At the start of every round of an `any` run (a reply, a review's answer, a limit hold's resume), on the Studio and in the cloud, one shared function (`author::round_author`) picks: Claude whenever Claude is not held; else the run's current author while it is a healthy overflow agent; else the first healthy agent of `overflow_agents`; else the round waits for Claude as before. A run named `claude`, `codex` or `kimi` keeps that agent for every round, exactly as before. The switch happens only between rounds; a cloud continuation (a capped Job going on as the next) is the same round. A round the cloud's usage limit refused waits for its reset and is the hold's probe on Claude, as a paused Studio run resumes on Claude.
+- **A fresh session.** The worktree, the branch and its saved work carry the run across; no session crosses agents. A round on a new author starts a new session (Claude, Kimi) or thread (Codex) given the first prompt, the last round's report and the reply, the hold sentence handled as for a Codex run with no thread (`fresh_round_text`); a cloud round on a new author gets the previous round's report in its Job's prompt.
+- **Recorded per round.** Each round records `author` and, when it differs from the previous round's, `author_reason` (`Claude free again`, `Claude is paused for the usage limit`, or that the previous overflow agent is not available). The run's `author`, `author_launch` and `overflow` are the latest round's: `devjob_list`'s `overflow` is set only while the run is on an overflow agent. `devjob_status` shows each round's author. **Run started on Codex** (or Kimi) is pushed at the first start only. The app's wire fixtures gain `rounds[].author`; the app ignores it.
+- **Reviewers.** The start review's reviewers are checked again when it opens, against the author of the round that made the head, in `stand_in_reviewers` order. A review already handed off when the author changes stands; its answer round goes to the new author.
+- **Older records.** A record from before 0.243.0 (one author for the run, none per round) loads unchanged and gets the new behaviour at its next round.
+
 ## [bridge 0.242.0] - 2026-12-05
 
 **Any number of cloud pools on kc1, each with its own Claude account.** With only `[devjob.cloud]` the Job, the placement, the ledger path and the pushes, refusals and log lines are what they were; the tools' JSON gains keys only (`pool` on each cloud run, `cloud.pools` in `devjob_list`, `cloud.pool` and `rounds[].pool` in new records).

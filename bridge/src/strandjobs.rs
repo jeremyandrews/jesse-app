@@ -502,6 +502,7 @@ pub async fn fire(
                     review_focus: None,
                     // And its priority its draft's `devjob-priority:`.
                     priority: None,
+                    merge: None,
                 })
                 .await
             {

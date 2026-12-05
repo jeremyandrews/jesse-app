@@ -268,7 +268,9 @@ pub struct DevJobArgs {
     /// `host: "studio"`, with `reviewer`: what the reviewer should look at most closely.
     pub review_focus: Option<String>,
     /// `host: "cloud"`: merge the pull request once CI on its head is green. Absent: the
-    /// draft's `devjob-merge`, else no.
+    /// draft's `devjob-merge`, else no. `host: "studio"`: whether the run merges its own pull
+    /// request after its review round; absent, the draft's `devjob-merge`, else the
+    /// repository's standing rule.
     pub merge: Option<bool>,
     /// `host: "studio"`: how soon the run wants a slot: `low`, `normal`, `high` or `urgent`.
     /// Absent: the draft's `devjob-priority:`, else `normal`. Anything else is refused.
@@ -290,6 +292,9 @@ pub enum StartPlan {
         review_focus: Option<String>,
         /// How soon the run wants a slot; `None` is the draft's `devjob-priority:`, else `normal`.
         priority: Option<crate::hostrun::Priority>,
+        /// Whether the run merges its own pull request; `None` is the draft's `devjob-merge`,
+        /// else the repository's standing rule ([`crate::hostrun::review::decide_merges`]).
+        merge: Option<bool>,
     },
     /// `host: "cloud"`: a Job on kc1 ([`cloud`]).
     Cloud(CloudStart),
@@ -366,10 +371,8 @@ pub fn plan_start(mut args: DevJobArgs, default_agent: Agent) -> Result<StartPla
         });
     }
     match args.host.as_deref().map(str::trim) {
-        None | Some("cluster") | Some("studio") if args.merge.is_some() => Err(
-            "merge applies only with host \"cloud\": a Studio run merges as its prompt \
-                 says, and the cluster never merges"
-                .into(),
+        None | Some("cluster") if args.merge.is_some() => Err(
+            "merge applies only with host \"studio\" or \"cloud\": the cluster never merges".into(),
         ),
         // The cluster's own queue has no priority: a priority there would be silently ignored,
         // so it is refused. A cloud run waits in the Studio's queue, priority and all.
@@ -463,6 +466,7 @@ pub fn plan_start(mut args: DevJobArgs, default_agent: Agent) -> Result<StartPla
                     reviewer: reviewer.clone(),
                     review_focus: review_focus.clone(),
                     priority,
+                    merge: args.merge,
                 });
             }
             match (args.strand, args.item_id) {
@@ -485,6 +489,7 @@ pub fn plan_start(mut args: DevJobArgs, default_agent: Agent) -> Result<StartPla
                         reviewer: reviewer.clone(),
                         review_focus: review_focus.clone(),
                         priority,
+                        merge: args.merge,
                     })
                 }
                 (None, None) | (Some(_), Some(_)) => {
@@ -505,6 +510,7 @@ pub fn plan_start(mut args: DevJobArgs, default_agent: Agent) -> Result<StartPla
                         reviewer: reviewer.clone(),
                         review_focus: review_focus.clone(),
                         priority,
+                        merge: args.merge,
                     })
                 }
                 _ => Err("strand and item_id go together".into()),
@@ -5083,6 +5089,7 @@ fn studio_brief(r: &crate::hostrun::RunRecord) -> Value {
         "reviews": crate::hostrun::reviews_json(r, None),
         "report_paths": r.rounds.iter().filter_map(|x| x.report_path.clone()).collect::<Vec<_>>(),
         "desk_command": r.desk_command,
+        "merges": r.merges,
     });
     let (agent, author, model) = r.served_author();
     v["agent"] = agent;
@@ -5133,31 +5140,13 @@ impl DevJobs {
     /// `devjob_start` with `host: "studio"`.
     async fn start_studio(
         &self,
-        kind: crate::hostrun::StartKind,
-        again: bool,
-        reviewer: Option<crate::hostrun::review::ReviewerArg>,
-        review_focus: Option<String>,
-        priority: Option<crate::hostrun::Priority>,
+        req: crate::hostrun::StartRequest,
         agent: Option<crate::hostrun::author::AgentChoice>,
     ) -> Value {
         let Some(svc) = self.studio.get() else {
             return error_result("host \"studio\" needs [hostrun] enabled on this bridge");
         };
-        match svc
-            .start_as(
-                crate::hostrun::StartRequest {
-                    kind,
-                    origin: "turn".into(),
-                    again,
-                    reviewer,
-                    review_focus,
-                    priority,
-                },
-                None,
-                agent,
-            )
-            .await
-        {
+        match svc.start_as(req, None, agent).await {
             Ok(s) => text_result(
                 &json!({
                     "run_id": s.run_id,
@@ -5383,7 +5372,7 @@ pub fn with_cloud_pools(
             }
         }
         props["merge"] = json!({ "type": "boolean",
-                                 "description": "host cloud: merge the pull request once every CI run on its head is green; default the draft's devjob-merge, else false" });
+                                 "description": "host cloud: merge the pull request once every CI run on its head is green; default the draft's devjob-merge, else false. host studio: the run merges its own pull request after its review round (false: it never does); default the draft's devjob-merge, else the repository's standing rule" });
         if props.get("strand").is_none() {
             props["strand"] =
                 json!({ "type": "string", "description": "host cloud: the strand note's slug" });
@@ -5472,9 +5461,21 @@ impl crate::gateway::InProcessServer for DevJobs {
                             reviewer,
                             review_focus,
                             priority,
+                            merge,
                         }) => {
                             return Ok(self
-                                .start_studio(kind, again, reviewer, review_focus, priority, agent)
+                                .start_studio(
+                                    crate::hostrun::StartRequest {
+                                        kind,
+                                        origin: "turn".into(),
+                                        again,
+                                        reviewer,
+                                        review_focus,
+                                        priority,
+                                        merge,
+                                    },
+                                    agent,
+                                )
                                 .await)
                         }
                         Ok(StartPlan::Cloud(req)) => {

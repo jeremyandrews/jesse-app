@@ -1,5 +1,5 @@
 {
-  "base_sha": "edddf5d91e1a2cdd02aa69b0299b0d09d8fa5be5",
+  "base_sha": "c147f80a0ab4839e819f6515095ed14bec37ae2c",
   "branch": "gd5-run-the-thing-on-the-studio",
   "claude": "/bin/echo",
   "cleanup": {
@@ -10,7 +10,7 @@
     "worktree_removed": null,
     "worktree_warned": null
   },
-  "created_at": "2026-12-05T14:59:59.044Z",
+  "created_at": "2026-12-05T17:03:22.861Z",
   "default_branch": "main",
   "derived_data": [],
   "desk_command": null,
@@ -18,19 +18,20 @@
   "disk_pushed": false,
   "env_file": null,
   "error": null,
-  "finished_at": "2026-12-05T15:00:00.395Z",
+  "finished_at": "2026-12-05T17:03:24.476Z",
   "host": "studio",
   "item_id": "GD5",
   "item_text": "Run the thing on the Studio.",
   "label": "com.example.jesse-run.GD5",
-  "last_event_at": "2026-12-05T14:59:59.056Z",
+  "last_event_at": "2026-12-05T17:03:22.885Z",
   "limit_pushed": false,
+  "merges": false,
   "model": null,
   "origin": "app",
   "permission_mode": "bypassPermissions",
   "pgid": null,
   "prompt_path": "Projects/drafts/gd5-prompt.md",
-  "queued_at": "2026-12-05T14:59:59.044Z",
+  "queued_at": "2026-12-05T17:03:22.861Z",
   "repo": "o/n",
   "report_paths": [
     "Inbox/2026-12-05-run-GD5.md"
@@ -45,14 +46,14 @@
       "auto": null,
       "cancel_requested_at": null,
       "exit_code": 0,
-      "finished_at": "2026-12-05T15:00:00.395Z",
+      "finished_at": "2026-12-05T17:03:24.476Z",
       "n": 1,
       "notified": true,
       "outcome": "needs_you",
-      "queued_at": "2026-12-05T14:59:59.044Z",
+      "queued_at": "2026-12-05T17:03:22.861Z",
       "report_path": "Inbox/2026-12-05-run-GD5.md",
       "signal": null,
-      "started_at": "2026-12-05T14:59:59.056Z",
+      "started_at": "2026-12-05T17:03:22.885Z",
       "stream_offset": 0,
       "text": null
     }
@@ -60,7 +61,7 @@
   "run_id": "GD5",
   "session_id": "11111111-2222-3333-4444-555555555555",
   "stalled_since": null,
-  "started_at": "2026-12-05T14:59:59.056Z",
+  "started_at": "2026-12-05T17:03:22.885Z",
   "status": "needs_you",
   "strand": "Gd",
   "waiting_for": null

@@ -14,6 +14,16 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.244.0] - 2026-12-05
+
+**A reviewed Studio run's review round says "merge now" or "do not merge".** Root cause: the bridge gave reviewed runs two contradicting merge instructions and asked the agent to choose between them. Round 1 ended with a hold that claimed to override everything ("do not merge it and do not mark it ready, whatever the paragraph above says"), and the review round ended "merge it if and only if the original prompt said to merge". The agent reread its prompt, found the hold as its last word on merging, and left green pull requests unmerged in repositories that merge themselves.
+
+- **One decision, stored.** A run's record gains `merges`, set once when the run is created (`review::decide_merges`) and shown in the Runs JSON and in `devjob_status`. Never for a `local/` repository or one on the merge deny list (`[devjob.cloud] merge_deny`, Scolta and Goose by default). Otherwise the first that applies: the start's `merge` (false wins over everything), the draft's `devjob-merge: true`, the section's own `**Who merges:**` line (the word `you` merges, anyone else does not), membership of `[devjob] workflow_repos`. Which repositories merge by default is unchanged. `devjob_start` with `host: "studio"` now takes `merge`, as a cloud start does; the cluster still refuses it. A record from before 0.244.0 reads as `merges: false`.
+- **Who merges, once.** A workflow repository's run that does not merge gets `**Who merges:** a human, after the review round; you do not merge this pull request.` after the standing paragraph, in place of the line telling it to merge, so its prompt never contradicts its review round.
+- **The hold is temporary.** Round 1's hold now says the pull request stays a draft until the review round, which will say whether to merge; the local repository form says the same. Neither claims to override the prompt.
+- **The review round commands.** A merging run is told the hold is lifted, then to merge `origin/main` in if it moved, get CI green, mark the pull request ready, run `gh pr merge <n> --squash --delete-branch --admin` and confirm CI on `main`. A run that does not merge is told to mark it ready and not merge it. A local repository is told to fast forward main. None asks the agent to reread its prompt about merging. A cloud run's hand off keeps its old finish: its Job merges.
+- **Later rounds.** A round on a fresh session after the review is answered gets the first prompt with the run's finish where the hold was, never the hold, including prompts served before this version. Only the generated section is changed: a task that quotes a hold keeps it.
+
 ## [bridge 0.243.0] - 2026-12-05
 
 **Behavior change: an `any` run picks its author again at every round, Claude first.** Root cause of the old behaviour: the author was chosen once, at the run's first start (`first_as` in both queues was computed only for a run with no recorded author launch), so a run that overflowed to Codex while Claude was held stayed on Codex for every later round once Claude was free, and a Claude run whose next round found Claude held waited instead of overflowing.

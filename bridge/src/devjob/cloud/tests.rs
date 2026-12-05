@@ -522,17 +522,26 @@ fn host_cloud_refuses_what_the_cloud_cannot_do() {
 }
 
 #[test]
-fn merge_belongs_to_the_cloud_and_the_cluster_path_is_unchanged_without_it() {
-    for host in [json!(null), json!("cluster"), json!("studio")] {
+fn merge_belongs_to_the_cloud_and_the_studio_and_the_cluster_path_is_unchanged_without_it() {
+    for host in [json!(null), json!("cluster")] {
         let mut v = json!({ "repo": "o/n", "prompt": "x", "branch_slug": "x", "merge": true });
         if !host.is_null() {
             v["host"] = host.clone();
         }
         let e = plan(v).unwrap_err();
         assert!(
-            e.contains("merge applies only with host \"cloud\""),
+            e.contains("merge applies only with host \"studio\" or \"cloud\""),
             "{host}: {e}"
         );
+    }
+    // A Studio start carries it to the run's merge decision.
+    for m in [true, false] {
+        let v = json!({ "host": "studio", "repo": "o/n", "prompt": "x", "branch_slug": "x",
+                        "merge": m });
+        match plan(v).unwrap() {
+            StartPlan::Studio { merge, .. } => assert_eq!(merge, Some(m)),
+            other => panic!("{other:?}"),
+        }
     }
     // Without merge, no host is the cluster, exactly as before.
     match plan(json!({ "repo": "o/n", "prompt": "x", "branch_slug": "x" })).unwrap() {
@@ -4333,6 +4342,7 @@ impl PoolRig {
             reviewer: None,
             review_focus: None,
             priority: None,
+            merge: None,
         };
         self.studio.create_on(&req, Some(part)).unwrap().run_id
     }

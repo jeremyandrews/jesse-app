@@ -1225,6 +1225,11 @@ pub struct RunRecord {
     /// review's findings off ([`HostRuns::reply_to`]). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_reply: Option<String>,
+    /// Whether the run merges its own pull request, decided once when it is created
+    /// ([`review::decide_merges`]): the review round says "merge now" or "do not merge" by it
+    /// ([`review::handoff_finish`]). A record from before 0.244.0 has no field and reads as no.
+    #[serde(default)]
+    pub merges: bool,
 }
 
 /// One message to a running run ([`RunRecord::messages`]).
@@ -2448,9 +2453,12 @@ pub struct RunPlace<'a> {
     pub pr_title_tag: bool,
     /// A reviewed run: [`review::REVIEWED_RUN_SENTENCE`] (or its local form) follows the rules.
     pub reviewed: bool,
-    /// A repository in `[devjob] workflow_repos`: [`review::WORKFLOW_PARAGRAPH`] and
-    /// [`review::WHO_MERGES_STUDIO`] come last.
+    /// A repository in `[devjob] workflow_repos`: [`review::WORKFLOW_PARAGRAPH`] and who merges
+    /// come last.
     pub workflow: bool,
+    /// The run merges its own pull request ([`RunRecord::merges`]): who merges is
+    /// [`review::WHO_MERGES_STUDIO`], else [`review::WHO_MERGES_HUMAN`].
+    pub merges: bool,
 }
 
 /// The generated section's first paragraph, exactly: where the run is, and that this replaces
@@ -2559,11 +2567,15 @@ pub fn generated_paragraph_local(run_id: &str) -> String {
     )
 }
 
+/// The heading the generated section of a served prompt opens with ([`served_prompt`]).
+pub const GENERATED_HEADING: &str = "### Run ID and report";
+
 /// The prompt a run is served: the section byte for byte, a blank line, then the generated
 /// section (where the run is, then the run's rules, then [`BUILD_DIRS_SENTENCE`], then for a
 /// reviewed run [`review::REVIEWED_RUN_SENTENCE`] or [`review::REVIEWED_RUN_SENTENCE_LOCAL`], then
 /// for a repository in `[devjob] workflow_repos` [`review::WORKFLOW_PARAGRAPH`] and
-/// [`review::WHO_MERGES_STUDIO`], unless the section already carries the paragraph) and nothing
+/// [`review::WHO_MERGES_STUDIO`], or [`review::WHO_MERGES_HUMAN`] for a run that does not merge,
+/// unless the section already carries the paragraph) and nothing
 /// else. Every later round resumes this session, and a round that starts a fresh one is given
 /// this prompt again ([`author::fresh_round_text`]), so each session sees the paragraph once.
 pub fn served_prompt(section: &str, place: &RunPlace) -> String {
@@ -2574,7 +2586,8 @@ pub fn served_prompt(section: &str, place: &RunPlace) -> String {
     if !s.ends_with("\n\n") {
         s.push('\n');
     }
-    s.push_str("### Run ID and report\n\n");
+    s.push_str(GENERATED_HEADING);
+    s.push_str("\n\n");
     s.push_str(&place_paragraph(place));
     s.push_str("\n\n");
     if is_local_repo(place.repo) {
@@ -2593,7 +2606,12 @@ pub fn served_prompt(section: &str, place: &RunPlace) -> String {
         });
     }
     if place.workflow && !is_local_repo(place.repo) {
-        if let Some(w) = review::workflow_text(section, review::WHO_MERGES_STUDIO) {
+        let who = if place.merges {
+            review::WHO_MERGES_STUDIO
+        } else {
+            review::WHO_MERGES_HUMAN
+        };
+        if let Some(w) = review::workflow_text(section, who) {
             s.push_str("\n\n");
             s.push_str(&w);
         }
@@ -4111,6 +4129,9 @@ pub struct StartRequest {
     /// How soon the run wants a slot. Wins over the draft's `devjob-priority:`; with neither,
     /// `normal`.
     pub priority: Option<Priority>,
+    /// Whether the run merges its own pull request: wins over the draft's `devjob-merge` and
+    /// `workflow_repos` ([`review::decide_merges`]). A cloud start's is on its [`CloudPart`].
+    pub merge: Option<bool>,
 }
 
 /// What a start answers.
@@ -4251,6 +4272,9 @@ pub struct HostRuns {
     /// `[devjob] workflow_repos`: the repositories whose runs get the standing review and merge
     /// paragraph ([`review::WORKFLOW_PARAGRAPH`]).
     workflow_repos: Mutex<Vec<String>>,
+    /// The merge deny list (`[devjob.cloud] merge_deny`, with its defaults): a repository on it
+    /// never merges ([`RunRecord::merges`]).
+    merge_deny: Mutex<Vec<String>>,
     /// The cloud's own overflow (DJ45): its agents, which of them a failed credential has put
     /// out of use, and the "Run started on" pushes waiting for their Job.
     cloud_overflow: Mutex<CloudOverflow>,
@@ -4511,6 +4535,12 @@ impl HostRuns {
                     .map(|r| r.to_string())
                     .collect(),
             ),
+            merge_deny: Mutex::new(
+                crate::devjob::cloud::DEFAULT_MERGE_DENY
+                    .iter()
+                    .map(|r| r.to_string())
+                    .collect(),
+            ),
             cloud_overflow: Mutex::new(CloudOverflow::default()),
             cloud_pools: Mutex::new(vec![CloudPoolInfo::default()]),
         }
@@ -4607,6 +4637,12 @@ impl HostRuns {
     /// `[devjob] workflow_repos`, as set.
     pub fn workflow_repos(&self) -> Vec<String> {
         lock(&self.workflow_repos).clone()
+    }
+
+    /// `[devjob.cloud] merge_deny`, defaults included. Until it is set,
+    /// [`crate::devjob::cloud::DEFAULT_MERGE_DENY`].
+    pub fn set_merge_deny(&self, deny: Vec<String>) {
+        *lock(&self.merge_deny) = deny;
     }
 
     /// `[devjob] overflow_agents`.
@@ -5080,6 +5116,17 @@ impl HostRuns {
         if let Some(p) = &env_file {
             read_env_file(p).map_err(|e| Refusal::Invalid(format!("{repo}: {e}")))?;
         }
+        // ONE MERGE DECISION, made here and never again: the review round tells the run by it.
+        let merges = review::decide_merges(
+            &repo,
+            req.merge.or(cloud.as_ref().and_then(|c| c.merge)),
+            draft_host
+                .as_ref()
+                .is_some_and(|(_, src)| crate::devjob::cloud::draft_merge(src)),
+            &prompt_for,
+            review::in_workflow(&repo, &self.workflow_repos()),
+            &lock(&self.merge_deny),
+        );
         let _gate = lock(&self.gate);
         if let Some((strand, item_id)) = &step {
             if let Some(live) = self.live_run_of(strand, item_id) {
@@ -5155,6 +5202,7 @@ impl HostRuns {
             // A start with `again` is Jeremy asking for it now: pacing does not hold it.
             pace_override: req.again,
             agent: agent.filter(|a| *a != author::AgentChoice::Any),
+            merges,
             ..RunRecord::default()
         };
         // `prompt.md` is rendered when the first round starts, once the worktree names the
@@ -5596,6 +5644,7 @@ impl HostRuns {
                         pr_title_tag: self.settings.pr_title_tag(&rec.repo),
                         reviewed: !rec.reviewer_ids().is_empty(),
                         workflow: review::in_workflow(&rec.repo, &self.workflow_repos()),
+                        merges: rec.merges,
                     },
                 );
                 write_atomic(&dir.join(PROMPT_MD), served.as_bytes())
@@ -9423,15 +9472,18 @@ impl HostRuns {
     /// What the hand off says for the review cycle `members` of `rec`: every finding of every
     /// review that ran, one block per reviewer when there are several, and what could not run.
     /// Only a cycle at least one of whose reviews ran is handed off ([`HostRuns::hand_off`]).
+    /// A start review's hand off ends with the run's own merge decision, in plain words
+    /// ([`review::handoff_finish`]); a cloud run's Job does its merging
+    /// ([`review::HANDOFF_FINISH_CLOUD`]).
     fn handoff_text(rec: &RunRecord, members: &[Review]) -> String {
         let finish = members
             .first()
             .is_some_and(|v| v.origin == review::ORIGIN_START)
             .then(|| {
-                if is_local_repo(&rec.repo) {
-                    review::HANDOFF_FINISH_LOCAL
+                if rec.on_cloud() {
+                    review::HANDOFF_FINISH_CLOUD
                 } else {
-                    review::HANDOFF_FINISH
+                    review::handoff_finish(rec.merges, is_local_repo(&rec.repo))
                 }
             });
         let ran: Vec<&Review> = members
@@ -12213,6 +12265,7 @@ pub async fn jesse_runs_start(
             review_focus,
             // The app sets no priority yet: the draft's `devjob-priority:`, else `normal`.
             priority: None,
+            merge: None,
         })
         .await
         .map_err(refusal)?;

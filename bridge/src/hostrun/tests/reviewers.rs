@@ -638,7 +638,7 @@ async fn two_reviewers_review_at_once_and_are_answered_in_one_round_and_one_push
                 },
             ],
             &[],
-            Some(HANDOFF_FINISH)
+            Some(HANDOFF_FINISH_NO_MERGE)
         )
     );
     assert!(text.starts_with(HANDOFF_INTRO_MANY));

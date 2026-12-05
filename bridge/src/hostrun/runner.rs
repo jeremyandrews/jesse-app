@@ -339,7 +339,8 @@ pub fn new_session(rec: &RunRecord) -> bool {
 /// The text round `round` of the run in `dir` is given on stdin: `prompt.md` for round 1, the
 /// round's own text after it, and for a later round with no session to resume (a Codex run
 /// with no thread, or a round whose author changed, DJ57) the first prompt, what the last
-/// round reported and the round's text ([`super::author::fresh_round_text`]).
+/// round reported and the round's text ([`super::author::fresh_round_text`]), the hold swapped
+/// for the run's finish once its review is answered.
 pub fn round_input(dir: &Path, rec: &RunRecord, round: &Round) -> Result<String, String> {
     Ok(match &round.text {
         // No session to resume: a new one, given the first prompt and what the last round
@@ -349,7 +350,12 @@ pub fn round_input(dir: &Path, rec: &RunRecord, round: &Round) -> Result<String,
                 .map_err(|e| format!("could not read prompt.md: {e}"))?;
             let last =
                 std::fs::read_to_string(dir.join(format!("report-r{}.md", round.n - 1))).ok();
-            super::author::fresh_round_text(&prompt, last.as_deref(), t)
+            // A run whose review is answered is told its finish in the hold's place.
+            let answered =
+                (!rec.reviewer_ids().is_empty() && rec.start_review_handed_off()).then(|| {
+                    super::review::handoff_finish(rec.merges, super::is_local_repo(&rec.repo))
+                });
+            super::author::fresh_round_text(&prompt, last.as_deref(), t, answered)
         }
         Some(t) if round.n > 1 => t.clone(),
         _ => std::fs::read_to_string(dir.join(PROMPT_MD))

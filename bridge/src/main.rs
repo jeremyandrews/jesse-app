@@ -543,6 +543,8 @@ async fn main() {
         h.set_overflow_agents(state.cfg.devjob.overflow());
         // Whose runs get the standing review and merge paragraph, on both hosts.
         h.set_workflow_repos(state.cfg.devjob.workflow_repos.clone());
+        // And which never merge, whatever a run asked: the same deny list as the cloud's.
+        h.set_merge_deny(state.cfg.devjob.cloud.merge_deny.clone());
         // And while Claude is held in the cloud, the cloud's own overflow agents (default the
         // Studio's), on the cluster's credentials, passed over for a while after one fails.
         h.set_cloud_overflow(

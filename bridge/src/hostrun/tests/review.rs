@@ -181,14 +181,15 @@ pub(super) fn pushes(r: &Rig) -> Vec<(String, String, String)> {
 fn the_fixed_texts_are_exactly_these() {
     assert_eq!(
         REVIEWED_RUN_SENTENCE,
-        "Get CI green on the head commit of any pull request you open, and leave it open as a \
-         draft: do not merge it and do not mark it ready, whatever the paragraph above says. Then \
-         write your report as usual: a further round will follow before you finish."
+        "Get CI green on the head commit of any pull request you open, and hold it as a draft \
+         until the review round: do not merge it and do not mark it ready yet. That round \
+         follows this one and will say whether to merge. Then write your report as usual."
     );
     assert_eq!(
         REVIEWED_RUN_SENTENCE_LOCAL,
-        "Commit on your branch and do not merge it into main yet, whatever the paragraph above \
-         says, and write your report as usual: a further round will follow before you finish."
+        "Commit on your branch and hold it until the review round: do not merge it into main \
+         yet. That round follows this one and will say what to do. Then write your report as \
+         usual."
     );
     assert_eq!(
         REVIEWER_PROMPT,
@@ -256,15 +257,28 @@ fn the_fixed_texts_are_exactly_these() {
          original prompt asked you to report, and the table."
     );
     assert_eq!(
-        HANDOFF_FINISH,
+        HANDOFF_FINISH_MERGE,
+        "The hold from your first prompt is lifted now: this run merges its own pull request. \
+         Once CI is green on the new head, merge `origin/main` into the branch if it moved and \
+         get CI green again, mark the pull request ready, run `gh pr merge <n> --squash \
+         --delete-branch --admin`, and confirm CI on `main` is green on the merge commit."
+    );
+    assert_eq!(
+        HANDOFF_FINISH_NO_MERGE,
+        "The hold from your first prompt ends here, but this run does not merge: once CI is \
+         green on the new head, mark the pull request ready and do not merge it. A human \
+         reviews and merges it."
+    );
+    assert_eq!(
+        HANDOFF_FINISH_CLOUD,
         "Once your fixes are green, finish what the original prompt asked: mark the pull \
          request ready, and merge it if and only if the original prompt said to merge."
     );
     assert_eq!(
         HANDOFF_FINISH_LOCAL,
-        "Once your fixes pass, finish what the original prompt asked: merge your branch into \
-         main of this repository as the paragraph on local repositories said, then report the \
-         main commit."
+        "The hold from your first prompt is lifted now: once your fixes pass, merge your branch \
+         into main of this repository with a fast forward (rebase onto main first if it moved), \
+         then report the main commit."
     );
     assert_eq!(
         RETRY_TEXT,
@@ -287,6 +301,7 @@ fn a_reviewed_run_is_served_one_more_sentence_and_nothing_else() {
         pr_title_tag: true,
         reviewed,
         workflow: false,
+        merges: false,
     };
     for repo in ["o/n", "local/xr1t"] {
         let plain = served_prompt("Do it.\n", &place(repo, false));
@@ -347,7 +362,7 @@ fn the_reviewer_prompt_is_assembled_exactly() {
 
 #[test]
 fn the_hand_off_reply_is_exactly_this() {
-    let reply = handoff_reply(&findings(), Some(HANDOFF_FINISH));
+    let reply = handoff_reply(&findings(), Some(HANDOFF_FINISH_NO_MERGE));
     assert_eq!(
         reply,
         format!(
@@ -356,7 +371,7 @@ fn the_hand_off_reply_is_exactly_this() {
              [1, 2, 3] returns 6.\n\n### F2 (nit, maintainability) src/calc.rs:9\n\nClaim: The shift is \
              unusual.\n\nEvidence: It writes x << 1 for doubling.\n\nWhat would prove it wrong: \
              It is equal to x * 2 for every u32 below 2^31.\n\n{HANDOFF_RULES}\n\n\
-             {HANDOFF_FINISH}\n"
+             {HANDOFF_FINISH_NO_MERGE}\n"
         )
     );
     // An after the fact review's hand off has no finish paragraph.
@@ -760,7 +775,7 @@ async fn a_reviewed_run_implements_is_reviewed_hands_off_and_finishes_once() {
     assert_eq!(round.auto.as_deref(), Some(AUTO_REVIEW));
     assert_eq!(
         round.text.as_deref(),
-        Some(handoff_reply(&findings(), Some(HANDOFF_FINISH)).as_str())
+        Some(handoff_reply(&findings(), Some(HANDOFF_FINISH_NO_MERGE)).as_str())
     );
     assert_eq!(rec.rounds[0].outcome, Some(RunStatus::Reported));
     assert!(rec.rounds[0].report_path.is_none());
@@ -1492,9 +1507,9 @@ fn blocked_report(s: &Scratch, rec: &RunRecord) -> String {
 fn the_hold_the_hang_catcher_and_the_blocked_line_are_exactly_these() {
     assert_eq!(
         REVIEWED_RUN_SENTENCE,
-        "Get CI green on the head commit of any pull request you open, and leave it open as a \
-         draft: do not merge it and do not mark it ready, whatever the paragraph above says. Then \
-         write your report as usual: a further round will follow before you finish."
+        "Get CI green on the head commit of any pull request you open, and hold it as a draft \
+         until the review round: do not merge it and do not mark it ready yet. That round \
+         follows this one and will say whether to merge. Then write your report as usual."
     );
     assert_eq!(REVIEW_HANG_SECS, 30 * 60);
     assert_eq!(HANG_ERROR, "no review after 30 minutes (hang catcher)");
@@ -1570,7 +1585,7 @@ async fn b426_a_question_with_work_is_reported_at_once_and_one_round_carries_rep
         text,
         format!(
             "{reply}\n\n{}",
-            handoff_reply(&findings(), Some(HANDOFF_FINISH))
+            handoff_reply(&findings(), Some(HANDOFF_FINISH_NO_MERGE))
         )
     );
     assert_eq!(rec.rounds[1].auto.as_deref(), Some(AUTO_REVIEW));
@@ -1609,7 +1624,7 @@ async fn findings_that_land_before_the_reply_wait_for_it_and_go_in_its_round() {
         rec.rounds[1].text.as_deref().unwrap(),
         format!(
             "main\n\n{}",
-            handoff_reply(&findings(), Some(HANDOFF_FINISH))
+            handoff_reply(&findings(), Some(HANDOFF_FINISH_NO_MERGE))
         )
     );
     assert_eq!(rec.reviews[0].status, ReviewStatus::HandedOff);
@@ -1650,7 +1665,10 @@ async fn a_question_with_no_work_starts_no_review_and_the_reply_round_is_held_on
         "reviewed, not reported"
     );
     let handoff = round_text(&r, "GD5", 3);
-    assert_eq!(handoff, handoff_reply(&findings(), Some(HANDOFF_FINISH)));
+    assert_eq!(
+        handoff,
+        handoff_reply(&findings(), Some(HANDOFF_FINISH_NO_MERGE))
+    );
     assert!(!handoff.contains(REVIEWED_RUN_SENTENCE));
 }
 
@@ -1794,7 +1812,7 @@ async fn a_failed_review_is_retried_once_by_a_fallback_and_handed_off_with_its_l
     };
     assert_eq!(
         round_text(&r, "GD5", 2),
-        handoff_reply_cycle_with(&[block], &[], &[sub], Some(HANDOFF_FINISH))
+        handoff_reply_cycle_with(&[block], &[], &[sub], Some(HANDOFF_FINISH_NO_MERGE))
     );
     assert!(round_text(&r, "GD5", 2)
         .contains("kimi (glm failed: the reviewer failed (502): bad gateway)"));
@@ -1895,7 +1913,7 @@ async fn blocked_then_rerun(name: &str, fallbacks: Vec<String>, kimi_down: bool,
         round_text(&r, "GD5", 2),
         format!(
             "Try again.\n\n{}",
-            handoff_reply(&findings(), Some(HANDOFF_FINISH))
+            handoff_reply(&findings(), Some(HANDOFF_FINISH_NO_MERGE))
         ),
         "{name}"
     );
@@ -1981,7 +1999,7 @@ async fn one_reviewer_failing_twice_beside_one_that_ran_hands_off_partly() {
         handoff_reply_cycle(
             &[block],
             &["glm: E1".to_string(), "kimi: E2".to_string()],
-            Some(HANDOFF_FINISH)
+            Some(HANDOFF_FINISH_NO_MERGE)
         )
     );
 }
@@ -2126,6 +2144,7 @@ fn a_workflow_repositorys_studio_prompt_ends_with_the_paragraph_and_the_studio_l
         pr_title_tag: true,
         reviewed,
         workflow,
+        merges: workflow,
     };
     let tail = format!("\n\n{WORKFLOW_PARAGRAPH}\n\n{WHO_MERGES_STUDIO}\n");
     for repo in ["jeremyandrews/trovato", "jeremyandrews/jesse-app"] {
@@ -2385,4 +2404,270 @@ async fn a_round_whose_range_cannot_be_read_counts_as_work() {
     )
     .unwrap();
     assert!(left_work(&dir, &rec), "a failed read is not no work");
+}
+
+// ---- ONE MERGE DECISION (MH1) ---------------------------------------------------------------
+
+/// Whether a run merges is decided once, by the bridge, from what it already knows: the start's
+/// `merge`, the draft's `devjob-merge`, the section's own `**Who merges:**` line and
+/// `workflow_repos`; never a `local/` repository or one on the deny list.
+#[test]
+fn the_merge_decision_follows_its_sources_in_order() {
+    let deny: Vec<String> = crate::devjob::cloud::DEFAULT_MERGE_DENY
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+    let d = |repo: &str, start: Option<bool>, draft: bool, section: &str, workflow: bool| {
+        decide_merges(repo, start, draft, section, workflow, &deny)
+    };
+    // Nothing says merge: no.
+    assert!(!d("o/n", None, false, "Do it.", false));
+    // The start's merge: true merges; false wins over everything else.
+    assert!(d("o/n", Some(true), false, "Do it.", false));
+    assert!(!d("o/n", Some(false), true, WHO_MERGES_STUDIO, true));
+    assert!(
+        !d("o/n", Some(false), false, "Do it.", true),
+        "over a workflow repo"
+    );
+    // The draft's devjob-merge: true.
+    assert!(d("o/n", None, true, "Do it.", false));
+    // A workflow repository alone.
+    assert!(d("o/n", None, false, "Do it.", true));
+    // The section's own line: `you` merges, anyone else does not, even in a workflow repo.
+    assert!(d(
+        "o/n",
+        None,
+        false,
+        &format!("Do it.\n\n{WHO_MERGES_STUDIO}\n"),
+        false
+    ));
+    assert!(!d(
+        "o/n",
+        None,
+        false,
+        "Do it.\n\n**Who merges:** Jeremy.\n",
+        true
+    ));
+    // `you` as a word: a line naming someone else's role is not the run.
+    assert!(!d(
+        "o/n",
+        None,
+        false,
+        "**Who merges:** your maintainer.\n",
+        false
+    ));
+    assert!(!d(
+        "o/n",
+        None,
+        false,
+        "**Who merges:** youth team.\n",
+        true
+    ));
+    assert!(d("o/n", None, false, "**Who merges:** you.\n", false));
+    // A local repository and a repository on the deny list never merge, however asked.
+    for repo in [
+        "local/scratch",
+        "tag1consulting/goose",
+        "tag1consulting/scolta",
+        "tag1consulting/scolta-php",
+    ] {
+        assert!(
+            !d(repo, Some(true), true, WHO_MERGES_STUDIO, true),
+            "{repo}"
+        );
+    }
+    // A pattern added to the configured list counts too.
+    let more = vec!["o/n".to_string()];
+    assert!(!decide_merges("o/n", Some(true), true, "", true, &more));
+}
+
+/// A record written before the field reads as a run that does not merge, and the field is in
+/// the run's JSON and in `devjob_status`'s brief.
+#[test]
+fn an_old_record_does_not_merge_and_the_decision_is_served() {
+    let mut v = serde_json::to_value(RunRecord {
+        run_id: "GD5".into(),
+        merges: true,
+        ..RunRecord::default()
+    })
+    .unwrap();
+    assert_eq!(v["merges"], json!(true));
+    v.as_object_mut().unwrap().remove("merges");
+    let old: RunRecord = serde_json::from_value(v).unwrap();
+    assert!(!old.merges);
+    assert_eq!(run_json(&old)["merges"], json!(false));
+}
+
+/// The decision is made when the run is created and stored on its record: from the start's
+/// `merge`, the draft's `devjob-merge`, and `workflow_repos`.
+#[tokio::test]
+async fn a_run_records_its_merge_decision_at_creation() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig(&s);
+    let merges = |id: &str| r.svc.get(id).unwrap().merges;
+    // Not a workflow repository, nothing asked: no.
+    r.svc.set_workflow_repos(vec![]);
+    let plain = r.svc.create(&free("plain")).unwrap().run_id;
+    assert!(!merges(&plain));
+    // A workflow repository: yes.
+    r.svc.set_workflow_repos(vec!["O/N".into()]);
+    let wf = r.svc.create(&free("wf")).unwrap().run_id;
+    assert!(merges(&wf));
+    // The start's merge: false wins over the workflow repository; true merges outside one.
+    let part = |m: bool| {
+        Some(CloudPart {
+            merge: Some(m),
+            ..CloudPart::default()
+        })
+    };
+    let no = r.svc.create_on(&free("no"), part(false)).unwrap().run_id;
+    assert!(!merges(&no));
+    r.svc.set_workflow_repos(vec![]);
+    let yes = r.svc.create_on(&free("yes"), part(true)).unwrap().run_id;
+    assert!(merges(&yes));
+    // The draft's devjob-merge: true.
+    std::fs::write(
+        s.notes().join("Projects/drafts/mrg.md"),
+        "---\ndevjob-repo: o/n\ndevjob-host: studio\ndevjob-merge: true\n---\n\n# Mrg\n\n## \
+         PROMPT\n\nDo it.\n",
+    )
+    .unwrap();
+    let drafted = r
+        .svc
+        .create(&StartRequest {
+            kind: StartKind::Draft {
+                draft: "Projects/drafts/mrg.md".into(),
+                repo: None,
+                item: None,
+            },
+            ..free("unused")
+        })
+        .unwrap()
+        .run_id;
+    assert!(merges(&drafted));
+    // A repository on the configured deny list: no, however asked.
+    r.svc.set_merge_deny(vec!["o/*".into()]);
+    let denied = r.svc.create_on(&free("denied"), part(true)).unwrap().run_id;
+    assert!(!merges(&denied));
+}
+
+/// A reviewed run in a repository that merges itself: round 1 holds the pull request without
+/// claiming to override the prompt, and the review round lifts the hold and says how to merge,
+/// with nothing left for the agent to interpret.
+#[tokio::test]
+async fn the_review_round_of_a_merging_run_says_merge_now() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let reviewer = FakeReviewer::answering(vec![Ok(TWO_FINDINGS.to_string())]);
+    let r = review_rig(&s, reviewer);
+    r.svc.set_workflow_repos(vec!["o/n".into()]);
+    r.svc
+        .start(reviewed(item("GD5"), "codex-write"))
+        .await
+        .unwrap();
+    let rec = r.svc.get("GD5").unwrap();
+    assert!(rec.merges);
+    let dir = r.svc.settings.run_dir("GD5");
+    let prompt = std::fs::read_to_string(dir.join(PROMPT_MD)).unwrap();
+    assert!(
+        !prompt.contains("whatever the paragraph above says"),
+        "{prompt}"
+    );
+    assert!(prompt.contains(&format!("{REVIEWED_RUN_SENTENCE}\n\n{WORKFLOW_PARAGRAPH}")));
+    commit(&r, "GD5", "src/calc.rs", "fn sum() {}\n", "Add the sum");
+    finish_round(&r, "GD5", 0, Some("Implemented. Draft PR opened.\n"), "");
+    settle(&r).await;
+    let rec = r.svc.get("GD5").unwrap();
+    let text = rec.round().unwrap().text.clone().unwrap();
+    assert_eq!(text, handoff_reply(&findings(), Some(HANDOFF_FINISH_MERGE)));
+    assert!(text.contains("The hold from your first prompt is lifted now"));
+    assert!(text.contains("gh pr merge <n> --squash --delete-branch --admin"));
+    for asks_to_interpret in ["if and only if", "original prompt said"] {
+        assert!(!text.contains(asks_to_interpret), "{asks_to_interpret}");
+    }
+    // A reply after the hand off is not held again.
+    finish_round(&r, "GD5", 0, Some("Fixed. CI red on a flake.\n"), "");
+    settle(&r).await;
+    r.svc.reply("GD5", "Continue where you left off.").unwrap();
+    let rec = r.svc.get("GD5").unwrap();
+    let text = rec.round().unwrap().text.clone().unwrap();
+    assert!(!text.contains(REVIEWED_RUN_SENTENCE), "{text}");
+    // A fresh session for it is given the first prompt with the finish where the hold was.
+    let fresh = runner::round_input(
+        &dir,
+        &RunRecord {
+            session_id: None,
+            ..rec.clone()
+        },
+        rec.round().unwrap(),
+    )
+    .unwrap();
+    assert!(!fresh.contains(REVIEWED_RUN_SENTENCE), "{fresh}");
+    assert_eq!(fresh.matches(HANDOFF_FINISH_MERGE).count(), 1, "{fresh}");
+}
+
+/// A run in a workflow repository started with `merge: false` on the Studio stays a Studio run
+/// that does not merge, and nothing it is served says otherwise: its prompt names a human as the
+/// merger, its review round says do not merge, and a fresh session after that is told the same.
+#[tokio::test]
+async fn a_studio_start_with_merge_false_is_never_told_to_merge() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let reviewer = FakeReviewer::answering(vec![Ok(TWO_FINDINGS.to_string())]);
+    let r = review_rig(&s, reviewer);
+    r.svc.set_workflow_repos(vec!["o/n".into()]);
+    r.svc
+        .start(StartRequest {
+            merge: Some(false),
+            ..reviewed(item("GD5"), "codex-write")
+        })
+        .await
+        .unwrap();
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.host, RunHost::Studio);
+    assert!(rec.cloud.is_none());
+    assert!(!rec.merges);
+    let dir = r.svc.settings.run_dir("GD5");
+    let prompt = std::fs::read_to_string(dir.join(PROMPT_MD)).unwrap();
+    assert!(
+        prompt.ends_with(&format!("\n\n{WORKFLOW_PARAGRAPH}\n\n{WHO_MERGES_HUMAN}\n")),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("gh pr merge"), "{prompt}");
+    commit(&r, "GD5", "src/calc.rs", "fn sum() {}\n", "Add the sum");
+    finish_round(&r, "GD5", 0, Some("Implemented. Draft PR opened.\n"), "");
+    settle(&r).await;
+    let text = r
+        .svc
+        .get("GD5")
+        .unwrap()
+        .round()
+        .unwrap()
+        .text
+        .clone()
+        .unwrap();
+    assert_eq!(
+        text,
+        handoff_reply(&findings(), Some(HANDOFF_FINISH_NO_MERGE))
+    );
+    finish_round(&r, "GD5", 0, Some("Fixed. CI red on a flake.\n"), "");
+    settle(&r).await;
+    r.svc.reply("GD5", "Continue where you left off.").unwrap();
+    let rec = r.svc.get("GD5").unwrap();
+    let fresh = runner::round_input(
+        &dir,
+        &RunRecord {
+            session_id: None,
+            ..rec.clone()
+        },
+        rec.round().unwrap(),
+    )
+    .unwrap();
+    assert!(!fresh.contains("gh pr merge"), "{fresh}");
+    assert!(!fresh.contains(REVIEWED_RUN_SENTENCE), "{fresh}");
+    assert_eq!(fresh.matches(HANDOFF_FINISH_NO_MERGE).count(), 1, "{fresh}");
 }

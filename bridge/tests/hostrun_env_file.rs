@@ -306,6 +306,7 @@ fn main() {
                     reviewer: None,
                     review_focus: None,
                     priority: None,
+                    merge: None,
                 })
                 .await
                 .unwrap();

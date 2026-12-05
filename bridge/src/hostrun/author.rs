@@ -138,9 +138,16 @@ pub fn round_author(
     if !claude_held {
         return Some(Author::Claude);
     }
-    current
-        .filter(|c| *c != Author::Claude && overflow.contains(c) && healthy(*c))
-        .or_else(|| overflow.iter().copied().find(|a| healthy(*a)))
+    let current = current.filter(|c| *c != Author::Claude && overflow.contains(c));
+    if let Some(c) = current.filter(|c| healthy(*c)) {
+        return Some(c);
+    }
+    // Each agent is asked once: a current one that is not healthy is not asked again.
+    overflow
+        .iter()
+        .copied()
+        .filter(|a| Some(*a) != current)
+        .find(|a| healthy(*a))
 }
 
 /// Why round `n`'s author `to` is not the previous round's `from` (DJ57): `Claude free again`

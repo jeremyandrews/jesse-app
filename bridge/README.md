@@ -1309,8 +1309,9 @@ reviewer runs).
   the author is replaced at the first start (recorded as a substitution); a start or draft that
   names the author itself as reviewer is refused, and an `any` run that names Codex as reviewer
   overflows to Kimi. The same holds later: `devjob_review` refuses the author, and a review time
-  fallback never picks it. The start review's reviewers are checked again when it opens, against
-  the author of the round that made the head under review (0.243.0); a review already handed off
+  fallback never picks it. The start review's reviewers are picked again when it opens, against
+  the author of the round that made the head under review, each standing for the reviewer the
+  run asked for (0.243.0); a review already handed off
   when the author changes stands, and its answer round goes to the new author.
 - **Visibility.** `devjob_list` and `devjob_status` carry `agent` (asked), `author` (`null`
   while an `any` run waits) and `author_model` for every run, and `overflow` when it applies;

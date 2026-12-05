@@ -3764,6 +3764,25 @@ fn round_change(
     })
 }
 
+/// Whether a Studio run is paused for the usage limit among `runs`.
+fn studio_paused_in(runs: &[(PathBuf, RunRecord)]) -> bool {
+    runs.iter().any(|(_, r)| r.status == RunStatus::Paused)
+}
+
+/// The reviewer the run asked for that `id` stands for: back through each substitution that
+/// stood a reviewer down for being the run's author ([`review::AUTHOR_STAND_DOWN`]), to the
+/// first that was not. `id` itself when no author stood it in.
+fn asked_reviewer(r: &RunRecord, id: &str) -> String {
+    let mut id = id.to_string();
+    for _ in 0..r.substituted.len() {
+        match r.substituted.iter().rfind(|s| s.to == id) {
+            Some(s) if s.reason.ends_with(review::AUTHOR_STAND_DOWN) => id = s.from.clone(),
+            _ => break,
+        }
+    }
+    id
+}
+
 /// Each stood down reviewer of `subs` ([`HostRuns::stand_down_author`]) replaced on `r`, or
 /// taken off it.
 fn apply_stand_down(
@@ -3793,6 +3812,10 @@ fn forget_cloud_author(x: &mut RunRecord) {
     x.author_launch = None;
     if x.overflow.take().is_some() {
         x.author = None;
+        if let Some(cur) = x.round_mut() {
+            cur.author = None;
+            cur.author_reason = None;
+        }
     }
 }
 
@@ -5858,7 +5881,10 @@ impl HostRuns {
         reason: Option<String>,
         claude_held: bool,
     ) -> Result<RunRecord, String> {
-        let launch = match self.authors.get().map(|k| k.kit(a)) {
+        let kit = (a != author::Author::Claude)
+            .then(|| self.authors.get().map(|k| k.kit(a)))
+            .flatten();
+        let launch = match kit {
             Some(Ok(kit)) => Some(kit.launch),
             Some(Err(e)) => {
                 eprintln!(
@@ -5916,29 +5942,101 @@ impl HostRuns {
 
     /// Whether Claude is held on the Studio now: a run paused for the usage limit, or pacing.
     /// What a reviewer standing in for an author is picked against ([`HostRuns::stand_down_author`]).
-    fn studio_claude_held(&self, runs: &[(PathBuf, RunRecord)], now: u64) -> bool {
-        runs.iter().any(|(_, r)| r.status == RunStatus::Paused)
-            || self.pace_hold_now(PaceAccount::Studio, now).is_some()
+    fn studio_claude_held(&self, now: u64) -> bool {
+        studio_paused_in(&self.runs()) || self.pace_hold_now(PaceAccount::Studio, now).is_some()
     }
 
-    /// The reviewers of the run in `dir` for the review its last round's head is about to get,
-    /// stood down for that round's author (DJ57): a run whose author changed between rounds is
-    /// reviewed against the author that wrote the head, in [`author::Author::stand_in_reviewers`]
-    /// order. Applied to the record with [`apply_stand_down`] where the review cycle opens.
+    /// The reviewers for the review the head of `rec`'s last round is about to get, picked now
+    /// against the author of that round (DJ57), in [`author::Author::stand_in_reviewers`]
+    /// order: each reviewer stands for the one the run asked for ([`asked_reviewer`]), before
+    /// any author stood it down. One asked for that is the head's author is replaced by the
+    /// first stand-in that can review now; one asked for that is not is put back where an
+    /// earlier author had it stood down. `claude_held` is asked only when a stand-in is picked.
+    /// Applied to the record with [`apply_stand_down`] where the review cycle opens.
     #[allow(clippy::type_complexity)]
     fn stand_down_for_head(
         &self,
         rec: &RunRecord,
+        claude_held: impl FnOnce() -> bool,
     ) -> Vec<(Result<review::Substitution, review::Skipped>, String)> {
         let a = rec
             .round()
             .and_then(|r| r.author)
             .unwrap_or_else(|| rec.author());
-        if a == author::Author::Claude {
+        let ids = rec.reviewer_ids();
+        let asked: Vec<String> = ids.iter().map(|id| asked_reviewer(rec, id)).collect();
+        let is_author =
+            |id: &str| a != author::Author::Claude && self.reviewer_author(id) == Some(a);
+        if asked == ids && !asked.iter().any(|id| is_author(id)) {
             return Vec::new();
         }
-        let held = self.studio_claude_held(&self.runs(), now_ms());
-        self.stand_down_author(rec, a, held)
+        let mut held = None;
+        let mut claude_held = Some(claude_held);
+        let mut on = ids.clone();
+        let mut out = Vec::new();
+        for (cur, orig) in ids.iter().zip(&asked) {
+            if is_author(orig) {
+                let h = *held.get_or_insert_with(|| claude_held.take().is_some_and(|f| f()));
+                let stand_in = a.stand_in_reviewers(h).into_iter().find_map(|c| {
+                    if c != cur && on.iter().any(|x| x == c) {
+                        return None;
+                    }
+                    let info = self.check_reviewer(c).ok()?;
+                    (author::author_of_reviewer(&info.id, &info.harness) != Some(a)).then_some(info)
+                });
+                let reason = format!(
+                    "{} authors the run, and {}",
+                    a.label(),
+                    review::AUTHOR_STAND_DOWN
+                );
+                match stand_in {
+                    Some(info) if &info.id == cur => {}
+                    Some(info) => {
+                        on.retain(|x| x != cur);
+                        on.push(info.id.clone());
+                        out.push((
+                            Ok(review::Substitution {
+                                from: cur.clone(),
+                                to: info.id.clone(),
+                                reason,
+                                retry: false,
+                            }),
+                            info.label,
+                        ));
+                    }
+                    // Nobody to stand in: a reviewer that is not the author stays.
+                    None if !is_author(cur) => {}
+                    None => out.push((
+                        Err(review::Skipped {
+                            reviewer: cur.clone(),
+                            reason: format!("{reason}, and no other reviewer could stand in"),
+                        }),
+                        String::new(),
+                    )),
+                }
+            } else if cur != orig && !on.iter().any(|x| x == orig) {
+                // Stood down for an earlier round's author: the reviewer asked for reviews this
+                // head, when it can.
+                let Ok(info) = self.check_reviewer(orig) else {
+                    continue;
+                };
+                on.retain(|x| x != cur);
+                on.push(info.id.clone());
+                out.push((
+                    Ok(review::Substitution {
+                        from: cur.clone(),
+                        to: info.id.clone(),
+                        reason: format!(
+                            "{} wrote the head under review, so the reviewer asked for reviews it",
+                            a.label()
+                        ),
+                        retry: false,
+                    }),
+                    info.label,
+                ));
+            }
+        }
+        out
     }
 
     /// Each of `r`'s reviewers that is the author `a`, and who reviews in its place: the first
@@ -5958,8 +6056,9 @@ impl HostRuns {
                 continue;
             }
             let reason = format!(
-                "{} authors the run, and an author never reviews its own run",
-                a.label()
+                "{} authors the run, and {}",
+                a.label(),
+                review::AUTHOR_STAND_DOWN
             );
             let stand_in = a.stand_in_reviewers(claude_held).into_iter().find_map(|c| {
                 if on.iter().any(|x| x == c) {
@@ -7125,10 +7224,11 @@ impl HostRuns {
                         cur.outcome = None;
                     }
                 }
-                let author = x.author();
+                // A Gemini run's round has no [`author::Author`]: Gemini is the cloud's own.
+                let author = (!x.cloud_gemini()).then(|| x.author());
                 if let Some(cur) = x.round_mut() {
                     cur.pool = Some(pool.to_string());
-                    cur.author = Some(author);
+                    cur.author = author;
                 }
                 let resume_ms = ms_opt(&x.resume_at);
                 let part = x.cloud.get_or_insert_with(CloudPart::default);
@@ -7314,14 +7414,15 @@ impl HostRuns {
     /// the new Job. `None` when no run owns the Job (one an earlier bridge created).
     pub fn cloud_ended(&self, end: &CloudEnd) -> Option<RunRecord> {
         let _gate = lock(&self.gate);
-        let (dir, owner) = self
-            .runs()
-            .into_iter()
-            .find(|(_, r)| r.owns_job(&end.job))?;
+        let runs = self.runs();
+        let (dir, owner) = runs.iter().find(|(_, r)| r.owns_job(&end.job)).cloned()?;
         // A review this end opens is picked against the author of the round that made the head.
         let head_subs =
             if end.continued_as.is_none() && owner.starts_review(end.status, !end.no_work) {
-                self.stand_down_for_head(&owner)
+                self.stand_down_for_head(&owner, || {
+                    studio_paused_in(&runs)
+                        || self.pace_hold_now(PaceAccount::Studio, now_ms()).is_some()
+                })
             } else {
                 Vec::new()
             };
@@ -7378,12 +7479,15 @@ impl HostRuns {
             }
             match &end.continued_as {
                 Some(next) => {
+                    // The same round going on as the next Job: the same author.
                     let n = x.rounds.len() as u32 + 1;
+                    let author = (!x.cloud_gemini()).then(|| x.author());
                     x.rounds.push(Round {
                         n,
                         queued_at: now.clone(),
                         started_at: Some(now.clone()),
                         auto: Some(AUTO_CONTINUATION.to_string()),
+                        author,
                         ..Round::default()
                     });
                     if let Some(c) = x.cloud.as_mut() {
@@ -7547,6 +7651,9 @@ impl HostRuns {
                 if let Some(cur) = x.round_mut() {
                     cur.finished_at = Some(at.clone());
                     cur.outcome = Some(RunStatus::Held);
+                    // Its author is picked again when it is taken again.
+                    cur.author = None;
+                    cur.author_reason = None;
                 }
                 let before = x
                     .cloud
@@ -8317,7 +8424,7 @@ impl HostRuns {
         let (code, signal) = (exit.code, exit.signal);
         let now = rfc(now_ms());
         // The reviewers are picked now, against the author of the round that made the head.
-        let subs = self.stand_down_for_head(&read_run(dir)?);
+        let subs = self.stand_down_for_head(&read_run(dir)?, || self.studio_claude_held(now_ms()));
         let rec = update_run(dir, |r| {
             if r.reviews.iter().any(|v| v.origin == review::ORIGIN_START) {
                 return;
@@ -10064,7 +10171,7 @@ impl HostRuns {
         // The review it opens meanwhile is picked against the author of the round that made
         // the head.
         let head_subs = if review_meanwhile {
-            self.stand_down_for_head(&rec)
+            self.stand_down_for_head(&rec, || self.studio_claude_held(now_ms()))
         } else {
             Vec::new()
         };
@@ -11622,12 +11729,9 @@ pub fn switched_round_report(rec: &RunRecord, notes_root: &Path) -> Option<Strin
     if cur.n < 2 || cur.author_reason.is_none() {
         return None;
     }
-    let rel = rec
-        .rounds
-        .iter()
-        .rev()
-        .skip(1)
-        .find_map(|r| r.report_path.as_deref())?;
+    // The round just before it only, as a Studio round reads `report-r<n-1>.md`: an older
+    // round's report is never passed off as the previous one.
+    let rel = rec.rounds.iter().rev().nth(1)?.report_path.as_deref()?;
     std::fs::read_to_string(notes_root.join(locate_report(notes_root, rel))).ok()
 }
 

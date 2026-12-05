@@ -2359,6 +2359,33 @@ pub fn record_job(
     )
 }
 
+/// The Job a run record executes as ([`record_job`]), its reports read from the notes directory
+/// `notes`: a round whose author changed starts with nothing of the earlier author's, so it is
+/// given what the previous round reported (DJ57, [`crate::hostrun::switched_round_report`]).
+#[allow(clippy::too_many_arguments)]
+pub fn record_job_in(
+    rec: &crate::hostrun::RunRecord,
+    section: &str,
+    notes: &Path,
+    merge: MergeDecision,
+    default_agent: super::Agent,
+    max_timeout_minutes: u64,
+    last: Option<&ChainInfo>,
+    workflow_repos: &[String],
+) -> Result<CloudRun, String> {
+    let report = crate::hostrun::switched_round_report(rec, notes);
+    record_job_after(
+        rec,
+        section,
+        merge,
+        default_agent,
+        max_timeout_minutes,
+        last,
+        workflow_repos,
+        report.as_deref(),
+    )
+}
+
 /// [`record_job`], given what the run's previous round reported (`last_report`): a round whose
 /// author is not the previous round's (DJ57) carries it, as a Studio round on a new session does
 /// ([`crate::hostrun::author::fresh_round_text`]).
@@ -2831,18 +2858,15 @@ impl DevJobs {
             .get()
             .map(|s| s.workflow_repos())
             .unwrap_or_default();
-        // A round whose author changed starts with nothing of the earlier author's: it is given
-        // what the previous round reported (DJ57).
-        let report = crate::hostrun::switched_round_report(rec, notes);
-        record_job_after(
+        record_job_in(
             rec,
             section,
+            notes,
             merge,
             self.default_agent,
             rt.settings.effective_max_timeout_minutes(),
             last,
             &workflow,
-            report.as_deref(),
         )
     }
 

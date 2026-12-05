@@ -986,16 +986,15 @@ async fn free_cloud_claude(r: &Rig, s: &Scratch, held: &str) {
 /// when the round's author changed.
 fn cloud_round_prompt(r: &Rig, s: &Scratch, rec: &RunRecord) -> String {
     let section = r.svc.section_of(&rec.run_id).unwrap();
-    let last = crate::hostrun::switched_round_report(rec, &s.notes());
-    dc::record_job_after(
+    dc::record_job_in(
         rec,
         &section,
+        &s.notes(),
         dc::MergeDecision::No,
         crate::devjob::Agent::Claude,
         120,
         None,
         &[],
-        last.as_deref(),
     )
     .unwrap()
     .spec
@@ -1214,5 +1213,138 @@ async fn a_cloud_record_from_before_per_round_authors_gets_its_author_picked_at_
     assert_eq!(
         rec.rounds[1].author_reason.as_deref(),
         Some("Claude free again")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cloud_head_claude_wrote_is_never_reviewed_by_claude_stood_in_for_an_earlier_author() {
+    // Codex wrote round 1 (no work) while Claude was held in the cloud, and Claude (the
+    // Studio's) stood in for Codex as reviewer. Claude wrote round 2 (the work): Codex, the
+    // reviewer asked for, reviews it, never Claude.
+    let s = Scratch::new();
+    let r = cloud_rig_with(&s, &["codex-write"]);
+    let held = hold_claude(&r, &s).await;
+    let b = queued(&r, "b", None, 1);
+    let rec = take(&r, &s, NOW + MINUTE, "job-b").await.unwrap();
+    assert_eq!(rec.author, Some(Author::Codex));
+    assert_eq!(rec.reviewer_ids(), vec![CLAUDE_REVIEWER.to_string()]);
+    ask_cloud(&r, &s, &b, "job-b", "Which name?\n");
+    free_cloud_claude(&r, &s, &held).await;
+    r.svc.reply(&b, "Ada.").unwrap();
+    let rec = take(&r, &s, NOW + 3 * HOUR + MINUTE, "job-b2")
+        .await
+        .unwrap();
+    assert_eq!(rec.author(), Author::Claude);
+    let rec = r
+        .svc
+        .cloud_ended(&CloudEnd {
+            job: "job-b2".into(),
+            status: RunStatus::Reported,
+            report_path: None,
+            continued_as: None,
+            error: None,
+            leaks: Vec::new(),
+            no_work: false,
+        })
+        .unwrap();
+    assert_eq!(rec.status, RunStatus::Reviewing);
+    let reviewers: Vec<&str> = rec.reviews.iter().map(|v| v.reviewer.as_str()).collect();
+    assert_eq!(reviewers, vec!["codex-write"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gemini_round_names_no_author_and_a_continuation_keeps_its_rounds_author() {
+    let s = Scratch::new();
+    let r = cloud_rig(&s);
+    let g = queued(&r, "g", Some("gemini"), 0);
+    let rec = take(&r, &s, NOW, "job-g").await.unwrap();
+    assert_eq!(rec.run_id, g);
+    assert_eq!(rec.rounds[0].author, None, "Gemini is no Author");
+    let (_, env, _) = job_env(&r, &rec);
+    assert_eq!(env["AGENT"], "gemini");
+    // A capped Codex Job going on as the next is the same round: its author is recorded.
+    hold_claude(&r, &s).await;
+    let b = queued(&r, "b", None, 1);
+    take(&r, &s, NOW + MINUTE, "job-b").await.unwrap();
+    r.svc.cloud_ended(&CloudEnd {
+        job: "job-b".into(),
+        status: RunStatus::Failed,
+        report_path: Some("Inbox/x.md".into()),
+        continued_as: Some("job-b-c2".into()),
+        error: None,
+        leaks: Vec::new(),
+        no_work: false,
+    });
+    let rec = r.svc.get(&b).unwrap();
+    assert_eq!(rec.rounds.len(), 2);
+    assert_eq!(rec.rounds[1].auto.as_deref(), Some(AUTO_CONTINUATION));
+    assert_eq!(rec.rounds[1].author, Some(Author::Codex));
+    assert_eq!(rec.rounds[1].author_reason, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_put_back_for_a_failed_credential_keeps_no_author_of_the_failed_attempt() {
+    let s = Scratch::new();
+    let r = cloud_rig(&s);
+    let held = hold_claude(&r, &s).await;
+    let b = queued(&r, "b", None, 1);
+    take(&r, &s, NOW + MINUTE, "job-b").await.unwrap();
+    let out = r
+        .svc
+        .cloud_credential_failed("job-b", Author::Codex, NOW + MINUTE)
+        .unwrap()
+        .unwrap();
+    assert!(out.requeued);
+    let rec = r.svc.get(&b).unwrap();
+    assert_eq!(rec.rounds[0].author, None);
+    assert_eq!(rec.rounds[0].author_reason, None);
+    free_cloud_claude(&r, &s, &held).await;
+    let rec = take(&r, &s, NOW + 3 * HOUR + MINUTE, "job-b2")
+        .await
+        .unwrap();
+    assert_eq!(rec.run_id, b);
+    assert_eq!(rec.rounds.len(), 1);
+    assert_eq!(rec.rounds[0].author, Some(Author::Claude));
+    assert_eq!(
+        rec.rounds[0].author_reason, None,
+        "Claude was not held then"
+    );
+}
+
+#[test]
+fn a_switched_cloud_round_is_given_the_previous_rounds_report_only() {
+    let s = Scratch::new();
+    std::fs::create_dir_all(s.notes().join("Inbox")).unwrap();
+    std::fs::write(s.notes().join("Inbox/r1.md"), "Round one's report.\n").unwrap();
+    std::fs::write(s.notes().join("Inbox/r2.md"), "Round two's report.\n").unwrap();
+    let round = |n: u32, report: Option<&str>, reason: Option<&str>| Round {
+        n,
+        report_path: report.map(str::to_string),
+        author_reason: reason.map(str::to_string),
+        ..Round::default()
+    };
+    let mut rec = RunRecord {
+        rounds: vec![
+            round(1, Some("Inbox/r1.md"), None),
+            round(2, None, None),
+            round(3, None, Some("Claude free again")),
+        ],
+        ..RunRecord::default()
+    };
+    // Round 2 left no report: round 1's is not passed off as the previous round's.
+    assert_eq!(
+        crate::hostrun::switched_round_report(&rec, &s.notes()),
+        None
+    );
+    rec.rounds[1].report_path = Some("Inbox/r2.md".into());
+    assert_eq!(
+        crate::hostrun::switched_round_report(&rec, &s.notes()).as_deref(),
+        Some("Round two's report.\n")
+    );
+    // A round whose author did not change gets none.
+    rec.rounds[2].author_reason = None;
+    assert_eq!(
+        crate::hostrun::switched_round_report(&rec, &s.notes()),
+        None
     );
 }

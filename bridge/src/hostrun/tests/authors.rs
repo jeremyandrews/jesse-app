@@ -1104,7 +1104,7 @@ fn runner_start(r: &Rig, rec: &RunRecord) -> (bool, String) {
     let dir = r.svc.settings.run_dir(&rec.run_id);
     let round = rec.round().unwrap();
     (
-        runner::new_session(rec, round),
+        runner::new_session(rec),
         runner::round_input(&dir, rec, round).unwrap(),
     )
 }
@@ -1481,4 +1481,81 @@ async fn a_record_from_before_per_round_authors_gets_its_author_picked_at_its_ne
         Some("Claude free again")
     );
     assert_eq!(rec.session_id, None);
+}
+
+#[test]
+fn round_author_asks_each_agent_once() {
+    let asked = Mutex::new(Vec::new());
+    let pick = round_author(
+        true,
+        Some(Author::Codex),
+        &[Author::Codex, Author::Kimi],
+        |a| {
+            lock(&asked).push(a);
+            a == Author::Kimi
+        },
+    );
+    assert_eq!(pick, Some(Author::Kimi));
+    assert_eq!(*lock(&asked), vec![Author::Codex, Author::Kimi]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_review_of_a_codex_head_takes_claude_when_claude_is_free_by_then() {
+    // Codex took the round while Claude was held, so Kimi stood in for the default reviewer,
+    // Codex. Claude is free by the time the head is reviewed: Claude reviews it, first in the
+    // stand in order.
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let mut st = settings(&s);
+    st.max_per_repo = 3;
+    st.default_reviewers = vec!["codex-write".into()];
+    let r = rig_with(&s, st);
+    let reviewer = Arc::new(AuthorReviewer::default());
+    r.svc.attach_reviewer(reviewer.clone());
+    r.svc.attach_authors(Arc::new(FakeAuthors));
+    pause_claude(&r).await;
+    r.svc.start(free("a")).await.unwrap();
+    let a = r.svc.get("s-a").unwrap();
+    assert_eq!(a.author, Some(Author::Codex));
+    assert_eq!(a.reviewer_ids(), vec!["kimi".to_string()]);
+    free_claude(&r);
+    super::review::commit(&r, "s-a", "a.txt", "a\n", "A");
+    finish_round(&r, "s-a", 0, Some("Done.\n"), "");
+    super::review::settle(&r).await;
+    let a = r.svc.get("s-a").unwrap();
+    assert_eq!(a.reviews.len(), 1, "{:?}", a.reviews);
+    assert_eq!(a.reviews[0].reviewer, CLAUDE_REVIEWER);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_head_claude_wrote_is_reviewed_by_the_reviewer_asked_for_not_an_earlier_stand_in() {
+    // Codex wrote round 1 (no work) and Kimi stood in for Codex as reviewer; Claude wrote
+    // round 2 (the work): Codex, the reviewer asked for, reviews Claude's head.
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let mut st = settings(&s);
+    st.max_per_repo = 3;
+    st.default_reviewers = vec!["codex-write".into()];
+    let r = rig_with(&s, st);
+    r.svc.attach_reviewer(Arc::new(AuthorReviewer::default()));
+    r.svc.attach_authors(Arc::new(FakeAuthors));
+    pause_claude(&r).await;
+    r.svc.start(free("a")).await.unwrap();
+    assert_eq!(
+        r.svc.get("s-a").unwrap().reviewer_ids(),
+        vec!["kimi".to_string()]
+    );
+    ask(&r, "s-a", 1).await;
+    free_claude(&r);
+    r.svc.reply("s-a", "Go on.").unwrap();
+    r.svc.pass(now_ms()).await;
+    assert_eq!(r.svc.get("s-a").unwrap().author(), Author::Claude);
+    super::review::commit(&r, "s-a", "a.txt", "a\n", "A");
+    finish_round(&r, "s-a", 0, Some("Done.\n"), "");
+    super::review::settle(&r).await;
+    let a = r.svc.get("s-a").unwrap();
+    assert_eq!(a.reviews.len(), 1, "{:?}", a.reviews);
+    assert_eq!(a.reviews[0].reviewer, "codex-write");
 }

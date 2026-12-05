@@ -329,10 +329,10 @@ fn boot_out_self(rec: &RunRecord) {
         .status();
 }
 
-/// Whether round `round` of `rec` starts a new agent session rather than resuming one: the
+/// Whether `rec`'s next round starts a new agent session rather than resuming one: the
 /// run has none yet, at its first round or because its author changed at this one (DJ57), and
 /// no session or thread of another agent is ever resumed.
-pub fn new_session(rec: &RunRecord, _round: &Round) -> bool {
+pub fn new_session(rec: &RunRecord) -> bool {
     rec.session_id.is_none()
 }
 
@@ -365,7 +365,7 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
         .ok_or_else(|| "run.json has no round".to_string())?;
     let author = rec.author();
     let codex = author == Author::Codex;
-    let first = new_session(&rec, &round);
+    let first = new_session(&rec);
     // Claude Code (Claude or Kimi) is told its session id; Codex names its own thread on its
     // stream, read below.
     let session = match (&rec.session_id, codex) {

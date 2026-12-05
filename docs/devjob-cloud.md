@@ -528,8 +528,9 @@ cluster Secret `jesse-dev-agent-keys`, never the bridge.
   `[devjob] default_agent` names, when it names one other than Claude). The cluster refuses
   `kimi` and `any`.
 - **Overflow.** An `any` cloud run whose round would wait only because Claude
-  is held in the cloud (the usage limit hold, or pacing on the cloud's account), runs that round on the
-  first available agent of `[devjob.cloud] overflow_agents` (default `[devjob] overflow_agents`,
+  is held in the cloud (the usage limit hold, or pacing on the cloud's account), runs that round on its
+  current overflow agent while that agent is available (see below), else on the first
+  available agent of `[devjob.cloud] overflow_agents` (default `[devjob] overflow_agents`,
   itself `["codex", "kimi"]`; `[]` turns it off). Available means a cloud credential for it has
   not failed in the last `[devjob.cloud] credential_retry_minutes` (default 60); the Studio's
   own health checks of its Codex and Kimi never apply to the cloud. With none available the run

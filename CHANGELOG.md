@@ -14,6 +14,15 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.245.0] - 2026-12-05
+
+**The "Run <id> started" strand turn is sent when a run starts, not when it is queued.** Root cause: `HostRuns::start_as` sent the start turn right after the run was created, before the queue decided whether the run could start, so a run waiting behind a busy repository slot, a full cloud pool or a usage limit hold was reported as started, and the turn model wrote that into the strand note.
+
+- **Studio.** The turn goes from the queue pass, right after the runner's launchd job for the run's first round is bootstrapped. A run whose runner never launches says nothing.
+- **Cloud.** The turn goes when the cloud's watcher first sees the pod of the run's Job running on a worker, not when the run is created, queued, taken by a slot or its Job made.
+- **Once per run.** A run's record gains `start_turn` (`due` from creation for a strand item's run, `sent` once the turn went out), so a reply, a review answer, a usage limit resume, a continuation or a restart never sends a second one. A run cancelled while queued never sends one. A record from before 0.245.0 that already started sends nothing more; one still queued sends its turn when it starts. The field is the bridge's own bookkeeping and is left out of the Runs JSON.
+- The turn's words are unchanged (`Run <id> started for <item> in Strands/<note>.`), and `devjob_start` still answers at once with `status` and `waiting_for`.
+
 ## [bridge 0.244.0] - 2026-12-05
 
 **A reviewed Studio run's review round says "merge now" or "do not merge".** Root cause: the bridge gave reviewed runs two contradicting merge instructions and asked the agent to choose between them. Round 1 ended with a hold that claimed to override everything ("do not merge it and do not mark it ready, whatever the paragraph above says"), and the review round ended "merge it if and only if the original prompt said to merge". The agent reread its prompt, found the hold as its last word on merging, and left green pull requests unmerged in repositories that merge themselves.

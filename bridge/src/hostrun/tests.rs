@@ -423,17 +423,28 @@ async fn a_second_start_of_a_live_item_is_refused_without_again() {
         .await
         .unwrap();
     assert_eq!(again.run_id, "GD5b");
-    // The start turn, exactly, once per run.
+    // GD5b waits for the repository behind GD5: no start turn for it yet (DJ58).
+    assert_eq!(again.status, RunStatus::Queued);
     assert_eq!(
         *lock(&r.rec.turns),
+        vec!["Run GD5 started for GD5 in Strands/Gd.".to_string()]
+    );
+    // After GD5 and GD5b are reported, the next is GD5c.
+    finish_round(&r, "GD5", 0, Some("done\n"), "");
+    r.svc.pass(now_ms()).await;
+    // GD5b took the slot and started: the start turn, exactly, once per run.
+    let starts: Vec<String> = lock(&r.rec.turns)
+        .iter()
+        .filter(|t| t.contains(" started for "))
+        .cloned()
+        .collect();
+    assert_eq!(
+        starts,
         vec![
             "Run GD5 started for GD5 in Strands/Gd.".to_string(),
             "Run GD5b started for GD5 in Strands/Gd.".to_string()
         ]
     );
-    // After GD5 and GD5b are reported, the next is GD5c.
-    finish_round(&r, "GD5", 0, Some("done\n"), "");
-    r.svc.pass(now_ms()).await;
     finish_round(&r, "GD5b", 0, Some("done\n"), "");
     r.svc.pass(now_ms()).await;
     assert_eq!(r.svc.get("GD5").unwrap().status, RunStatus::Reported);
@@ -2259,7 +2270,9 @@ async fn an_interrupted_run_gets_one_automatic_round_and_a_second_interruption_w
     r.launcher.gone("GD5");
     let (fx, _) = r.svc.scan(now_ms() + 11_000);
     assert_eq!(fx.len(), 1, "one push");
-    let Effect::Push { body, .. } = &fx[0];
+    let Effect::Push { body, .. } = &fx[0] else {
+        panic!("not a push");
+    };
     assert!(body.contains("Resuming it once"), "{body}");
     let rec = r.svc.get("GD5").unwrap();
     assert_eq!(rec.status, RunStatus::Queued);
@@ -2275,7 +2288,9 @@ async fn an_interrupted_run_gets_one_automatic_round_and_a_second_interruption_w
     r.launcher.gone("GD5");
     let (fx, _) = r.svc.scan(now_ms() + 11_000);
     assert_eq!(fx.len(), 1);
-    let Effect::Push { body, .. } = &fx[0];
+    let Effect::Push { body, .. } = &fx[0] else {
+        panic!("not a push");
+    };
     assert!(body.contains("Reply to resume it"), "{body}");
     r.svc.pass(now_ms() + 12_000).await;
     let rec = r.svc.get("GD5").unwrap();
@@ -2516,6 +2531,7 @@ async fn extra_outlives_a_merge_and_never_goes_while_the_run_is_live() {
         .iter()
         .map(|e| match e {
             Effect::Push { body, .. } => body.clone(),
+            Effect::Turn(t) => panic!("a turn, not a push: {t}"),
         })
         .collect();
     assert_eq!(
@@ -2893,14 +2909,17 @@ async fn again_closes_the_earlier_waiting_runs_of_the_item_and_leaves_live_ones(
     assert_eq!(r.svc.get("GD5d").unwrap().status, RunStatus::Queued);
     assert_eq!(closed_reason(&r, "GD5c"), None);
     assert_eq!(closed_reason(&r, "GD5d"), None);
-    // Closing is silent: the only new turns are the start turns, and no push at all.
+    // Closing is silent: the only new turns are the start turns of the runs that started (GD5d
+    // and GD5e are still queued, so they have not said so yet, DJ58), and no push at all.
     assert_eq!(lock(&r.rec.pushes).len(), pushes);
     let new_turns: Vec<String> = lock(&r.rec.turns)[turns..].to_vec();
-    assert!(
-        new_turns.iter().all(|t| t.starts_with("Run GD5")),
-        "{new_turns:?}"
+    assert_eq!(
+        new_turns,
+        vec![
+            "Run GD5b started for GD5 in Strands/Gd.".to_string(),
+            "Run GD5c started for GD5 in Strands/Gd.".to_string()
+        ]
     );
-    assert_eq!(new_turns.len(), 4);
 }
 
 #[tokio::test]
@@ -4086,6 +4105,7 @@ mod review;
 mod reviewers;
 mod saved_work;
 mod settle_failed;
+mod start_turn;
 
 // ---- the cloud's drain (`devjob-host: any`); the rest is `tests/cloud_queue.rs` -------------
 

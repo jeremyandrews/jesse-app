@@ -446,6 +446,17 @@ async fn main() {
                                 cfg.devjob.cloud.max_concurrent,
                                 cfg.devjob.cloud.daily_cost_cap_eur
                             );
+                            for p in cfg.devjob.cloud_pools.pools.iter().skip(1) {
+                                eprintln!(
+                                    "jesse-bridge: devjob cloud pool {} ON (namespace {}, Secret {}, image {}, at most {} at once, cap {:.2} EUR a day)",
+                                    p.name,
+                                    p.settings.namespace,
+                                    p.settings.secret,
+                                    p.settings.image,
+                                    p.settings.max_concurrent,
+                                    p.settings.daily_cost_cap_eur
+                                );
+                            }
                         }
                         Err(e) => {
                             eprintln!("jesse-bridge: refusing to start — [devjob.cloud]: {e}");

@@ -2010,6 +2010,16 @@ impl CloudRuntime {
         }
     }
 
+    /// A further pool's runtime (DJ55): its own settings, ledger and slots, driving the same
+    /// kc-burst as `main`'s and sharing its last refused `up`, so a failing kc-burst holds back
+    /// every pool's workers alike.
+    pub fn sharing(settings: CloudSettings, burst: Arc<dyn Burst>, main: &CloudRuntime) -> Self {
+        CloudRuntime {
+            last_up_error: main.last_up_error.clone(),
+            ..CloudRuntime::new(settings, burst)
+        }
+    }
+
     /// What `devjob_status` says a queued cloud run waits for.
     pub fn queued_reason(&self) -> String {
         match lock(&self.blocked).clone() {
@@ -2638,6 +2648,16 @@ impl DevJobs {
         origin: &str,
     ) -> Result<Value, String> {
         let rt = self.runtime()?;
+        // `cloud:<pool>`: a pool this bridge has, else refused with the ones it has.
+        if let Some(p) = &req.pool {
+            let names: Vec<String> = self.pool_infos().into_iter().map(|i| i.name).collect();
+            if !names.contains(p) {
+                return Err(format!(
+                    "host \"cloud:{p}\": this bridge has no cloud pool {p:?}; its pools are {}",
+                    names.join(", ")
+                ));
+            }
+        }
         let kind = match req.kind {
             CloudKind::Item {
                 strand,
@@ -2667,11 +2687,20 @@ impl DevJobs {
             agent: req.agent,
             test_command: req.test_command,
             timeout_minutes: req.timeout_minutes,
+            pinned_pool: req.pool.clone(),
             ..crate::hostrun::CloudPart::default()
         };
-        // A new run takes no id a cloud Job already carries.
-        if let Ok(views) = self.views().await {
-            studio.set_cloud_ids(views.into_iter().filter_map(|(_, v)| v.run_id).collect());
+        // A new run takes no id a cloud Job already carries, in any pool.
+        let mut ids = HashSet::new();
+        let mut listed = true;
+        for srv in self.pool_servers() {
+            match srv.views().await {
+                Ok(views) => ids.extend(views.into_iter().filter_map(|(_, v)| v.run_id)),
+                Err(_) => listed = false,
+            }
+        }
+        if listed {
+            studio.set_cloud_ids(ids);
         }
         let started = studio
             .start_on(
@@ -2701,7 +2730,7 @@ impl DevJobs {
             req.timeout_minutes,
             rt.settings.effective_max_timeout_minutes(),
         );
-        Ok(json!({
+        let mut out = json!({
             "run_id": rec.run_id,
             "host": "cloud",
             "status": rec.status,
@@ -2712,7 +2741,11 @@ impl DevJobs {
             "timeout_minutes": granted,
             "timeout_note": super::timeout_reduced_note(req.timeout_minutes, granted, "the cloud"),
             "agent": crate::hostrun::served_agent(&rec),
-        }))
+        });
+        if let Some(p) = &req.pool {
+            out["pool"] = json!(format!("cloud:{p}"));
+        }
+        Ok(out)
     }
 
     /// The Job a run record executes as ([`record_job`]), with this bridge's merge deny list,
@@ -2756,15 +2789,28 @@ impl DevJobs {
             .await
     }
 
-    /// The labelled Job whose name, or whose run id, is `key`.
+    /// The labelled Job whose name, or whose run id, is `key`, in any pool.
     pub async fn find_cloud_job(&self, key: &str) -> Result<Option<JobView>, String> {
-        let views = self.views().await?;
-        let mut hits: Vec<JobView> = views
-            .into_iter()
-            .map(|(_, v)| v)
-            .filter(|v| v.name == key || v.run_id.as_deref() == Some(key))
-            .collect();
-        hits.sort_by_key(|v| std::cmp::Reverse(v.created_ms));
+        Ok(self.find_cloud_job_at(key).await?.map(|(_, v)| v))
+    }
+
+    /// [`DevJobs::find_cloud_job`], with the server of the pool whose namespace has it.
+    pub async fn find_cloud_job_at(
+        &self,
+        key: &str,
+    ) -> Result<Option<(&DevJobs, JobView)>, String> {
+        let mut hits: Vec<(&DevJobs, JobView)> = Vec::new();
+        for srv in self.pool_servers() {
+            let views = srv.views().await?;
+            hits.extend(
+                views
+                    .into_iter()
+                    .map(|(_, v)| v)
+                    .filter(|v| v.name == key || v.run_id.as_deref() == Some(key))
+                    .map(|v| (srv, v)),
+            );
+        }
+        hits.sort_by_key(|(_, v)| std::cmp::Reverse(v.created_ms));
         Ok(hits.into_iter().next())
     }
 
@@ -2788,9 +2834,20 @@ impl DevJobs {
     /// through its deadline, marked cancelled. What [`DevJobs::cancel_cloud`] and a run record's
     /// own cancel ([`crate::hostrun::CloudJobs`]) both do.
     async fn stop_job(&self, key: &str) -> Result<(JobView, crate::hostrun::CloudCancel), String> {
-        let Some(v) = self.find_cloud_job(key).await? else {
+        let Some((srv, v)) = self.find_cloud_job_at(key).await? else {
             return Err(format!("no cloud run is named {key:?}"));
         };
+        if !std::ptr::eq(srv, self) {
+            return srv.stop_found(v).await;
+        }
+        self.stop_found(v).await
+    }
+
+    /// [`DevJobs::stop_job`] of the Job `v`, found in this server's own namespace.
+    async fn stop_found(
+        &self,
+        v: JobView,
+    ) -> Result<(JobView, crate::hostrun::CloudCancel), String> {
         if v.finished.is_some() {
             return Err(format!("{} has already finished", v.name));
         }
@@ -2831,17 +2888,30 @@ impl DevJobs {
     /// allows the cloud, in the one queue's order ([`crate::hostrun::HostRuns::take_for_cloud`]),
     /// and make its Job. The run keeps its record; its Job is named on it. A run whose Job
     /// cannot be made now goes back to the queue; one the cloud can never run is refused.
-    async fn drain_studio(&self, rt: &CloudRuntime, idle_ready: usize, reserve: &Reserve) {
+    ///
+    /// With several pools (DJ55) each run goes to the pool [`drain_order`] puts first that takes
+    /// it: a free slot, not held, under its own cap, the most free slots first, ties in config
+    /// order; a held pool takes only its hold's probe. `servers` is every pool's server with its
+    /// runtime, `main` first, and `reserves` each pool's reserve, in the same order.
+    async fn drain_studio(
+        &self,
+        servers: &[(&DevJobs, &CloudRuntime)],
+        idle_ready: usize,
+        reserves: &[Reserve],
+    ) {
         let Some(studio) = self.studio.get().cloned() else {
             return;
         };
         let Ok(notes) = self.notes() else {
             return;
         };
-        let Ok(all) = self.views().await else {
-            return;
-        };
-        let views: Vec<JobView> = all.into_iter().map(|(_, v)| v).collect();
+        let mut views: Vec<JobView> = Vec::new();
+        for (srv, _) in servers {
+            match srv.views().await {
+                Ok(all) => views.extend(all.into_iter().map(|(_, v)| v)),
+                Err(_) => return,
+            }
+        }
         studio.set_cloud_ids(views.iter().filter_map(|v| v.run_id.clone()).collect());
         // The cloud's usage limit hold: each queued cloud run says whether it waits for it.
         // While it is on, `take_for_cloud` takes only the hold's one probe, at its reset.
@@ -2876,52 +2946,84 @@ impl DevJobs {
             }
         }
         loop {
-            let views: Vec<JobView> = match self.views().await {
-                Ok(v) => v.into_iter().map(|(_, v)| v).collect(),
-                Err(_) => return,
-            };
-            let s = studio.clone();
-            let probes = tokio::task::spawn_blocking(move || s.cloud_hold_probes())
-                .await
-                .ok()
-                .flatten();
-            let views = held_back(views, probes.as_ref());
-            if !cloud_slot_free(&views, rt.settings.max_concurrent) {
-                return;
+            let now = crate::hostrun::now_ms();
+            let mut loads = Vec::new();
+            let mut waiting = 0;
+            for (srv, rt) in servers {
+                let views: Vec<JobView> = match srv.views().await {
+                    Ok(v) => v.into_iter().map(|(_, v)| v).collect(),
+                    Err(_) => return,
+                };
+                let (s, pool) = (studio.clone(), rt.settings.pool.clone());
+                let probes = tokio::task::spawn_blocking(move || s.cloud_hold_probes_in(&pool))
+                    .await
+                    .ok()
+                    .flatten();
+                let views = held_back(views, probes.as_ref());
+                let live = views
+                    .iter()
+                    .filter(|v| v.is_active() || v.is_queued())
+                    .count();
+                waiting += views.iter().filter(|v| v.is_queued()).count();
+                loads.push((
+                    rt.settings.max_concurrent.saturating_sub(live),
+                    probes.is_some(),
+                ));
             }
             // An idle worker not already promised to a queued cloud run, or room for one more.
-            let waiting = views.iter().filter(|v| v.is_queued()).count();
-            if idle_ready.saturating_sub(waiting) == 0 && !rt.can_add_worker(reserve) {
-                return;
+            let idle_left = idle_ready.saturating_sub(waiting) > 0;
+            let loads: Vec<PoolLoad> = loads
+                .into_iter()
+                .zip(servers.iter().zip(reserves))
+                .map(|((free, held), ((_, rt), reserve))| PoolLoad {
+                    free,
+                    held,
+                    under_cap: free > 0 && (idle_left || rt.can_add_worker(reserve)),
+                })
+                .collect();
+            let mut taken = None;
+            for i in drain_order(&loads) {
+                let (s, n, pool) = (
+                    studio.clone(),
+                    notes.clone(),
+                    servers[i].1.settings.pool.clone(),
+                );
+                let got = tokio::task::spawn_blocking(move || s.take_for_cloud_in(&n, now, &pool))
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(rec) = got {
+                    taken = Some((i, rec));
+                    break;
+                }
             }
-            let (s, n) = (studio.clone(), notes.clone());
-            let Some(rec) = tokio::task::spawn_blocking(move || s.take_for_cloud(&n))
-                .await
-                .ok()
-                .flatten()
-            else {
+            let Some((i, rec)) = taken else {
                 return;
             };
+            let (srv, rt) = servers[i];
             let id = rec.run_id.clone();
-            // A further round's chain goes on from the run's last Job, while kc1 keeps it.
+            // A further round's chain goes on from the run's last Job, while kc1 keeps it, in
+            // whichever pool's namespace it ran.
             let last = match rec.cloud.as_ref().and_then(|c| c.jobs.last()) {
                 Some(name) => {
                     let prev = link_run_id(
                         &id,
                         rec.cloud.as_ref().map_or(1, |c| c.jobs.len() as u32) - 1,
                     );
-                    self.jobs()
-                        .get_opt(name)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|j| ChainInfo::of(&j, &prev))
+                    let mut found = None;
+                    for (s, _) in servers {
+                        if let Ok(Some(j)) = s.jobs().get_opt(name).await {
+                            found = Some(ChainInfo::of(&j, &prev));
+                            break;
+                        }
+                    }
+                    found
                 }
                 None => None,
             };
             let run = studio
                 .section_of(&id)
-                .and_then(|section| self.record_run(rt, &notes, &rec, &section, last.as_ref()));
+                .and_then(|section| srv.record_run(rt, &notes, &rec, &section, last.as_ref()));
             let run = match run {
                 Ok(run) => run,
                 Err(e) => {
@@ -2946,7 +3048,7 @@ impl DevJobs {
                     continue;
                 }
             };
-            match self.make_record_job(&run, &id, &rec.origin).await {
+            match srv.make_record_job(&run, &id, &rec.origin).await {
                 Ok(started) => {
                     let s = studio.clone();
                     let job = started.job_name.clone();
@@ -2954,10 +3056,17 @@ impl DevJobs {
                     let i = id.clone();
                     let after =
                         tokio::task::spawn_blocking(move || s.note_job(&i, &job, &branch)).await;
-                    eprintln!(
-                        "jesse-bridge: devjob cloud took run {id} as {}",
-                        started.job_name
-                    );
+                    if servers.len() > 1 {
+                        eprintln!(
+                            "jesse-bridge: devjob cloud took run {id} as {} on pool {}",
+                            started.job_name, rt.settings.pool
+                        );
+                    } else {
+                        eprintln!(
+                            "jesse-bridge: devjob cloud took run {id} as {}",
+                            started.job_name
+                        );
+                    }
                     // A run its slot fixed on Codex or Kimi says so, as a Studio run does.
                     studio.cloud_job_started(&id).await;
                     // Cancelled while its Job was being made: stop the Job it now has.
@@ -2965,7 +3074,7 @@ impl DevJobs {
                         r.round().is_some_and(|x| x.cancel_requested_at.is_some())
                     });
                     if cancelled {
-                        match self.stop_job(&started.job_name).await {
+                        match srv.stop_job(&started.job_name).await {
                             Ok((_, crate::hostrun::CloudCancel::Deleted)) => {
                                 let s = studio.clone();
                                 let end = crate::hostrun::CloudEnd {
@@ -2994,53 +3103,74 @@ impl DevJobs {
         }
     }
 
-    /// The dev job workers, as a pass sees them: the nodes in the pool, whether a dev job pod is
-    /// on each, how long each has been idle, and its expiry from kc-burst.
+    /// The dev job workers, as a pass sees them: the nodes in the pool, whether a dev job pod of
+    /// any cloud pool is on each, how long each has been idle, and its expiry from kc-burst.
     /// Also returns the instant the expiries were worked out at, so an extension later in the
-    /// pass counts only the time since.
-    async fn pool(
-        &self,
-        rt: &CloudRuntime,
-    ) -> Result<(Vec<PoolWorker>, usize, tokio::time::Instant), String> {
+    /// pass counts only the time since, how many released Jobs of each pool wait for a worker,
+    /// and which pool's Job holds each busy worker. Every pool's pods and Jobs are read, so a
+    /// worker another pool's Job holds is never seen idle; any of them that cannot be read
+    /// fails the whole pass, as `main`'s own always did.
+    async fn pool(&self, servers: &[(&DevJobs, &CloudRuntime)]) -> Result<PoolView, String> {
+        let rt = servers[0].1;
         let nodes: Api<Node> = Api::all(self.client.clone());
         let list = nodes
             .list(&ListParams::default().labels(&format!("{POOL_LABEL}={POOL_VALUE}")))
             .await
             .map_err(|e| format!("could not list the dev job workers: {e}"))?;
-        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.settings.namespace);
-        let pods = pods
-            .list(&ListParams::default())
-            .await
-            .map_err(|e| format!("could not list the dev job pods: {e}"))?;
-        let live = |p: &&Pod| pod_live(p);
-        let jobs = self.views().await?;
-        let busy = busy_workers(&pods.items, &jobs);
         let node_names: HashSet<String> = list
             .items
             .iter()
             .filter_map(|n| n.metadata.name.clone())
             .collect();
-        self.end_lost(rt, &jobs, &pods.items, &node_names).await;
-        // Released Jobs whose pod is not on a node yet: each will take an idle worker.
-        let placed_jobs: HashSet<String> = pods
-            .items
-            .iter()
-            .filter(live)
-            .filter(|p| p.spec.as_ref().and_then(|s| s.node_name.as_ref()).is_some())
-            .filter_map(|p| {
-                p.metadata
-                    .labels
-                    .as_ref()
-                    .and_then(|l| l.get(super::POD_JOB_LABEL).cloned())
-            })
-            .collect();
-        // A pinned Job already holds its own worker (busy above), so it takes no other.
-        let unplaced = jobs
-            .iter()
-            .filter(|(j, v)| {
-                v.is_active() && !placed_jobs.contains(&v.name) && pinned_worker(j).is_none()
-            })
-            .count();
+        let live = |p: &&Pod| pod_live(p);
+        let mut busy = HashSet::new();
+        let mut owner: HashMap<String, usize> = HashMap::new();
+        let mut unplaced = Vec::new();
+        let mut read: Vec<PoolRead> = Vec::new();
+        for (i, (srv, srt)) in servers.iter().enumerate() {
+            let pods: Api<Pod> = Api::namespaced(srv.client.clone(), &srv.settings.namespace);
+            let pods = pods.list(&ListParams::default()).await.map_err(|e| {
+                if servers.len() > 1 {
+                    format!(
+                        "could not list the dev job pods of pool {}: {e}",
+                        srt.settings.pool
+                    )
+                } else {
+                    format!("could not list the dev job pods: {e}")
+                }
+            })?;
+            let jobs = srv.views().await?;
+            let mine = busy_workers(&pods.items, &jobs);
+            for w in &mine {
+                owner.entry(w.clone()).or_insert(i);
+            }
+            busy.extend(mine);
+            srv.end_lost(srt, &jobs, &pods.items, &node_names).await;
+            // Released Jobs whose pod is not on a node yet: each will take an idle worker.
+            let placed_jobs: HashSet<String> = pods
+                .items
+                .iter()
+                .filter(live)
+                .filter(|p| p.spec.as_ref().and_then(|s| s.node_name.as_ref()).is_some())
+                .filter_map(|p| {
+                    p.metadata
+                        .labels
+                        .as_ref()
+                        .and_then(|l| l.get(super::POD_JOB_LABEL).cloned())
+                })
+                .collect();
+            // A pinned Job already holds its own worker (busy above), so it takes no other.
+            unplaced.push(
+                jobs.iter()
+                    .filter(|(j, v)| {
+                        v.is_active()
+                            && !placed_jobs.contains(&v.name)
+                            && pinned_worker(j).is_none()
+                    })
+                    .count(),
+            );
+            read.push((jobs, pods.items));
+        }
         // Expiries matter for a busy worker (to extend it) and an age for an idle ready one (to
         // place a Job onto it), so kc-burst (a provider API call) is asked only while there is a
         // worker at all.
@@ -3062,7 +3192,13 @@ impl DevJobs {
         let now_ms = crate::system_time_to_ms(std::time::SystemTime::now());
         let at = tokio::time::Instant::now();
         let now = now_ms / 1000;
-        let left = job_time_left(&jobs, &pods.items, now_ms);
+        let mut left = HashMap::new();
+        for (i, (jobs, pods)) in read.iter().enumerate() {
+            for (w, l) in job_time_left(jobs, pods, now_ms) {
+                owner.entry(w.clone()).or_insert(i);
+                left.entry(w).or_insert(l);
+            }
+        }
         let seen: Vec<(String, bool)> = list
             .items
             .iter()
@@ -3105,7 +3241,12 @@ impl DevJobs {
                 })
             })
             .collect();
-        Ok((workers, unplaced, at))
+        Ok(PoolView {
+            workers,
+            unplaced,
+            at,
+            owner,
+        })
     }
 
     /// End every released Job whose pinned worker has been gone [`LOST_WORKER_GRACE`]
@@ -3152,167 +3293,273 @@ impl DevJobs {
         }
     }
 
+    /// Every pool's server with its runtime, `main` (this one, with `rt`) first.
+    fn pool_runtimes<'a>(&'a self, rt: &'a CloudRuntime) -> Vec<(&'a DevJobs, &'a CloudRuntime)> {
+        std::iter::once((self, rt))
+            .chain(
+                self.peers
+                    .get()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p.rt.as_ref().map(|r| (p.as_ref(), r))),
+            )
+            .collect()
+    }
+
     /// One cloud pass, after the reports: take what the Studio's queue offers, plan the workers,
-    /// and release queued Jobs onto idle ones.
+    /// and release queued Jobs onto idle ones. On pool `main`'s server, for every pool: the
+    /// workers are shared, each pool's slots, hold and cost cap its own.
     pub(super) async fn cloud_pass(&self, rt: &CloudRuntime) {
-        let (workers, _, _) = match self.pool(rt).await {
+        let servers = self.pool_runtimes(rt);
+        let view = match self.pool(&servers).await {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("jesse-bridge: devjob cloud: {e}");
                 return;
             }
         };
-        let idle_ready = workers.iter().filter(|w| w.ready && !w.busy).count();
-        self.drain_studio(
-            rt,
-            idle_ready,
-            &rt.reserve_of(&workers, rt.fresh_worker_secs()),
-        )
-        .await;
-        let _gate = self.gate.lock().await;
-        let (workers, unplaced, seen) = match self.pool(rt).await {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("jesse-bridge: devjob cloud: {e}");
-                return;
-            }
-        };
-        let views: Vec<JobView> = match self.views().await {
-            Ok(v) => v.into_iter().map(|(_, v)| v).collect(),
-            Err(e) => {
-                eprintln!("jesse-bridge: devjob cloud: {e}");
-                return;
-            }
-        };
-        // While the usage limit hold is on, only its probe's Job is released or asks for a worker.
-        let probes = match self.studio.get().cloned() {
-            Some(s) => tokio::task::spawn_blocking(move || s.cloud_hold_probes())
-                .await
-                .ok()
-                .flatten(),
-            None => None,
-        };
-        let views = held_back(views, probes.as_ref());
-        let demand = views
+        let idle_ready = view.workers.iter().filter(|w| w.ready && !w.busy).count();
+        let reserves: Vec<Reserve> = servers
             .iter()
+            .enumerate()
+            .map(|(i, (_, r))| r.reserve_of(&view.owned_by(i), r.fresh_worker_secs()))
+            .collect();
+        self.drain_studio(&servers, idle_ready, &reserves).await;
+        let _gate = self.gate.lock().await;
+        let view = match self.pool(&servers).await {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("jesse-bridge: devjob cloud: {e}");
+                return;
+            }
+        };
+        let mut views_by: Vec<Vec<JobView>> = Vec::new();
+        for (srv, srt) in &servers {
+            let views: Vec<JobView> = match srv.views().await {
+                Ok(v) => v.into_iter().map(|(_, v)| v).collect(),
+                Err(e) => {
+                    eprintln!("jesse-bridge: devjob cloud: {e}");
+                    return;
+                }
+            };
+            // While a pool's usage limit hold is on, only its probe's Job is released or asks
+            // for a worker.
+            let probes = match self.studio.get().cloned() {
+                Some(s) => {
+                    let pool = srt.settings.pool.clone();
+                    tokio::task::spawn_blocking(move || s.cloud_hold_probes_in(&pool))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                None => None,
+            };
+            views_by.push(held_back(views, probes.as_ref()));
+        }
+        let demand: usize = views_by
+            .iter()
+            .flatten()
             .filter(|v| v.is_active() || v.is_queued())
             .count();
-        let idle_ready: Vec<PoolWorker> = workers
+        let idle_ready: Vec<PoolWorker> = view
+            .workers
             .iter()
             .filter(|w| w.ready && !w.busy)
             .cloned()
             .collect();
-        let placement = cloud_resumable(
-            &views,
-            rt.settings.max_concurrent,
-            &idle_ready,
-            unplaced,
-            rt.settings.effective_worker_life_minutes(),
-        );
-        let workers = with_resumed_not_idle(workers, &placement.resume);
+        // Each pool in turn matches its queued Jobs to the idle workers no released Job and no
+        // earlier pool took ([`cloud_resumable`]).
+        let unplaced: usize = view.unplaced.iter().sum();
+        let mut free: Vec<PoolWorker> = idle_ready.into_iter().skip(unplaced).collect();
+        let mut resumes: Vec<Vec<(String, String)>> = Vec::new();
+        let mut short = false;
+        for ((_, srt), views) in servers.iter().zip(&views_by) {
+            let p = cloud_resumable(
+                views,
+                srt.settings.max_concurrent,
+                &free,
+                0,
+                rt.settings.effective_worker_life_minutes(),
+            );
+            short |= !p.spent.is_empty();
+            free.retain(|w| !p.resume.iter().any(|(_, n)| *n == w.name));
+            resumes.push(p.resume);
+        }
+        let spent: Vec<String> = if short {
+            free.iter().map(|w| w.name.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let all_resumed: Vec<(String, String)> = resumes.iter().flatten().cloned().collect();
+        let workers = with_resumed_not_idle(view.workers.clone(), &all_resumed);
+        let starting: usize = servers
+            .iter()
+            .map(|(_, r)| r.starting.load(Ordering::SeqCst))
+            .sum();
+        let slots: usize = servers.iter().map(|(_, r)| r.settings.max_concurrent).sum();
         let plan = plan_pass(
             &workers,
-            &placement.spent,
-            rt.starting.load(Ordering::SeqCst),
+            &spent,
+            starting,
             demand,
-            rt.settings.max_concurrent,
+            slots,
             Duration::from_secs(rt.settings.idle_minutes * 60),
         );
         // The reserve of every run already going, fresh from this pass: a run that ended frees
-        // its own at once.
+        // its own at once. Each pool's own: its Jobs' workers, its own starting workers.
         // An `up` is for a queued Job: its worst case, and a still starting worker's, is a fresh
         // worker's to the longest queued deadline.
-        let up_secs = rt.queued_worker_secs(&views);
-        let mut reserve = rt.reserve_of(&workers, up_secs);
-        // Resumes first: their workers are already paid for, so they take the room before a
-        // fresh worker does.
-        let mut resume_blocked = None;
-        for (name, worker) in placement.resume {
-            let deadline = views
-                .iter()
-                .find(|v| v.name == name)
-                .and_then(|v| v.active_deadline_secs)
-                .unwrap_or(0)
-                .max(0) as u64;
-            let secs = extension_secs(
+        let owned: Vec<Vec<PoolWorker>> = (0..servers.len())
+            .map(|i| {
                 workers
                     .iter()
-                    .find(|w| w.name == worker)
-                    .and_then(|w| w.expires_in),
-                Duration::from_secs(deadline),
-            );
-            match rt.admit(0.0, &reserve, secs) {
-                Ok(true) => {}
-                Ok(false) => {
-                    resume_blocked = Some(rt.cap_reason(&reserve));
-                    continue;
+                    .filter(|w| view.owner.get(&w.name) == Some(&i))
+                    .cloned()
+                    .collect()
+            })
+            .collect();
+        let up_secs: Vec<u64> = servers
+            .iter()
+            .zip(&views_by)
+            .map(|((_, r), v)| r.queued_worker_secs(v))
+            .collect();
+        let mut reserve: Vec<Reserve> = servers
+            .iter()
+            .enumerate()
+            .map(|(i, (_, r))| r.reserve_of(&owned[i], up_secs[i]))
+            .collect();
+        // Resumes first: their workers are already paid for, so they take the room before a
+        // fresh worker does.
+        let mut resume_blocked: Vec<Option<String>> = vec![None; servers.len()];
+        for (i, ((srv, srt), resume)) in servers.iter().zip(resumes).enumerate() {
+            for (name, worker) in resume {
+                let deadline = views_by[i]
+                    .iter()
+                    .find(|v| v.name == name)
+                    .and_then(|v| v.active_deadline_secs)
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                let secs = extension_secs(
+                    workers
+                        .iter()
+                        .find(|w| w.name == worker)
+                        .and_then(|w| w.expires_in),
+                    Duration::from_secs(deadline),
+                );
+                match srt.admit(0.0, &reserve[i], secs) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        resume_blocked[i] = Some(srt.cap_reason(&reserve[i]));
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("jesse-bridge: devjob cloud: {e}");
+                        continue;
+                    }
                 }
-                Err(e) => {
-                    eprintln!("jesse-bridge: devjob cloud: {e}");
-                    continue;
+                let patch = pin_to_worker(&worker);
+                match srv
+                    .jobs()
+                    .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
+                    .await
+                {
+                    Ok(_) => {
+                        reserve[i].admit(secs);
+                        eprintln!(
+                            "jesse-bridge: devjob RESUME {name} (cloud{}, on {worker}, up to {} min of extension reserved)",
+                            if servers.len() > 1 {
+                                format!(" pool {}", srt.settings.pool)
+                            } else {
+                                String::new()
+                            },
+                            secs / 60
+                        )
+                    }
+                    Err(e) => eprintln!("jesse-bridge: devjob {name}: could not resume: {e}"),
                 }
-            }
-            let patch = pin_to_worker(&worker);
-            match self
-                .jobs()
-                .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
-                .await
-            {
-                Ok(_) => {
-                    reserve.admit(secs);
-                    eprintln!(
-                        "jesse-bridge: devjob RESUME {name} (cloud, on {worker}, up to {} min of extension reserved)",
-                        secs / 60
-                    )
-                }
-                Err(e) => eprintln!("jesse-bridge: devjob {name}: could not resume: {e}"),
             }
         }
+        // The queued Jobs still without a worker, by pool: what each `up` is for.
+        let needs: Vec<usize> = views_by
+            .iter()
+            .map(|v| v.iter().filter(|v| v.is_queued()).count())
+            .zip(all_resumed_counts(&servers, &views_by, &all_resumed))
+            .map(|(q, r)| q.saturating_sub(r))
+            .collect();
         let up_blocked = self
-            .carry_out(rt, &plan, (&workers, seen), &mut reserve, up_secs)
+            .carry_out_pools(
+                &servers,
+                &plan,
+                (&workers, view.at),
+                &mut reserve,
+                &up_secs,
+                needs,
+                &view.owner,
+            )
             .await;
-        *lock(&rt.blocked) = resume_blocked.or(up_blocked);
+        for (i, (_, srt)) in servers.iter().enumerate() {
+            *lock(&srt.blocked) = resume_blocked[i].take().or(up_blocked[i].clone());
+        }
     }
 
     /// Start, stop and extend workers as `plan` says. An `up` is admitted only when its own
     /// worst case (its TTL, then `up_secs` of extension) fits beside today's spend and
     /// `reserve`; a busy worker's extension is never refused, and the time it adds (from its
     /// expiry in `workers`, as listed at `seen`) is recorded as spent even past the cap. `up` and `down` take minutes, so each runs as a task of its own and wakes the
-    /// watcher when it is done. Returns why a queued run is still waiting, if it is.
-    async fn carry_out(
+    /// watcher when it is done. Returns why a queued run is still waiting, if it is, by pool.
+    ///
+    /// Each `up` is charged to the first pool, in config order, with a queued Job still
+    /// without a worker (`needs`), else to `main`; a pool whose cap refuses one gets no more
+    /// this pass. An extension is charged to the pool whose Job holds the worker (`owner`).
+    #[allow(clippy::too_many_arguments)]
+    async fn carry_out_pools(
         &self,
-        rt: &CloudRuntime,
+        servers: &[(&DevJobs, &CloudRuntime)],
         plan: &BurstPlan,
         (workers, seen): (&[PoolWorker], tokio::time::Instant),
-        reserve: &mut Reserve,
-        up_secs: u64,
-    ) -> Option<String> {
-        let mut blocked = None;
+        reserve: &mut [Reserve],
+        up_secs: &[u64],
+        mut needs: Vec<usize>,
+        owner: &HashMap<String, usize>,
+    ) -> Vec<Option<String>> {
+        let rt = servers[0].1;
+        let mut blocked: Vec<Option<String>> = vec![None; servers.len()];
+        let mut refused: HashSet<usize> = HashSet::new();
         for _ in 0..plan.up {
             if let Some(e) = rt.up_backoff() {
-                blocked = Some(format!(
-                    "the last kc-burst up failed ({e}); retrying within 5 minutes"
-                ));
+                let why = format!("the last kc-burst up failed ({e}); retrying within 5 minutes");
+                for b in blocked.iter_mut().filter(|b| b.is_none()) {
+                    *b = Some(why.clone());
+                }
                 break;
             }
-            let cost = rt.settings.up_cost();
-            match rt.admit(cost, reserve, up_secs) {
-                Ok(true) => reserve.admit(up_secs),
+            let i = match (0..servers.len()).find(|&i| needs[i] > 0 && !refused.contains(&i)) {
+                Some(i) => i,
+                None if !refused.contains(&0) => 0,
+                None => break,
+            };
+            let srt = servers[i].1;
+            let cost = srt.settings.up_cost();
+            match srt.admit(cost, &reserve[i], up_secs[i]) {
+                Ok(true) => reserve[i].admit(up_secs[i]),
                 Ok(false) => {
-                    blocked = Some(rt.cap_reason(reserve));
-                    break;
+                    blocked[i] = Some(srt.cap_reason(&reserve[i]));
+                    refused.insert(i);
+                    continue;
                 }
                 Err(e) => {
-                    blocked = Some(format!("the cost ledger could not be written: {e}"));
-                    break;
+                    blocked[i] = Some(format!("the cost ledger could not be written: {e}"));
+                    refused.insert(i);
+                    continue;
                 }
             }
-            rt.starting.fetch_add(1, Ordering::SeqCst);
+            needs[i] = needs[i].saturating_sub(1);
+            srt.starting.fetch_add(1, Ordering::SeqCst);
             let burst = rt.burst.clone();
-            let starting = rt.starting.clone();
+            let starting = srt.starting.clone();
             let last = rt.last_up_error.clone();
-            let ledger = rt.ledger.clone();
-            let settings = rt.settings.clone();
+            let ledger = srt.ledger.clone();
+            let settings = srt.settings.clone();
             let me = self.self_wake();
             tokio::spawn(async move {
                 match burst
@@ -3330,8 +3577,14 @@ impl DevJobs {
                 me.notify_one();
             });
         }
-        if blocked.is_none() && rt.starting.load(Ordering::SeqCst) > 0 {
-            blocked = Some("a dev job burst worker is starting (a few minutes)".into());
+        let starting: usize = servers
+            .iter()
+            .map(|(_, r)| r.starting.load(Ordering::SeqCst))
+            .sum();
+        if starting > 0 {
+            for b in blocked.iter_mut().filter(|b| b.is_none()) {
+                *b = Some("a dev job burst worker is starting (a few minutes)".into());
+            }
         }
         for run in &plan.down {
             let burst = rt.burst.clone();
@@ -3350,19 +3603,22 @@ impl DevJobs {
         // Every worker in `extend` holds a Job ([`plan_burst`]), so none is refused for cost: the
         // time its extension adds is recorded as spent, past the cap if need be. Its expiry is as
         // `workers` saw it at `seen`, less the time taken since.
-        let hourly = rt.settings.hourly_cost_eur;
         for run in &plan.extend {
+            let worker = workers.iter().find(|w| w.run == *run);
+            let i = worker
+                .and_then(|w| owner.get(&w.name))
+                .copied()
+                .unwrap_or(0);
+            let srt = servers[i].1;
             let added = extension_added_secs(
-                workers
-                    .iter()
-                    .find(|w| w.run == *run)
+                worker
                     .and_then(|w| w.expires_in)
                     .map(|e| e.saturating_sub(seen.elapsed())),
             );
-            let cost = secs_eur(added, hourly);
+            let cost = secs_eur(added, srt.settings.hourly_cost_eur);
             match rt.burst.extend(run, EXTEND_BY).await {
                 Ok(()) => {
-                    match rt.charge(cost) {
+                    match srt.charge(cost) {
                         Ok(true) => eprintln!(
                             "jesse-bridge: devjob cloud: worker run {run} extended (over the daily cap)"
                         ),
@@ -3376,6 +3632,75 @@ impl DevJobs {
             }
         }
         blocked
+    }
+}
+
+impl DevJobs {
+    /// [`DevJobs::carry_out_pools`] for one pool, `rt`'s: what a pass with no further pool does.
+    #[cfg(test)]
+    async fn carry_out(
+        &self,
+        rt: &CloudRuntime,
+        plan: &BurstPlan,
+        seen: (&[PoolWorker], tokio::time::Instant),
+        reserve: &mut Reserve,
+        up_secs: u64,
+    ) -> Option<String> {
+        let mut r = [reserve.clone()];
+        let out = self
+            .carry_out_pools(
+                &[(self, rt)],
+                plan,
+                seen,
+                &mut r,
+                &[up_secs],
+                vec![0],
+                &HashMap::new(),
+            )
+            .await;
+        *reserve = r[0].clone();
+        out.into_iter().next().flatten()
+    }
+}
+
+/// How many of each pool's Jobs were resumed onto a worker this pass.
+fn all_resumed_counts(
+    servers: &[(&DevJobs, &CloudRuntime)],
+    views_by: &[Vec<JobView>],
+    resumed: &[(String, String)],
+) -> Vec<usize> {
+    (0..servers.len())
+        .map(|i| {
+            views_by[i]
+                .iter()
+                .filter(|v| resumed.iter().any(|(n, _)| *n == v.name))
+                .count()
+        })
+        .collect()
+}
+
+/// One pool's Jobs and pods, as [`DevJobs::pool`] read them.
+type PoolRead = (Vec<(Job, JobView)>, Vec<Pod>);
+
+/// The workers as one pass sees them, for every pool ([`DevJobs::pool`]).
+struct PoolView {
+    workers: Vec<PoolWorker>,
+    /// Per pool, in server order: its released Jobs with no worker yet.
+    unplaced: Vec<usize>,
+    /// When the expiries were worked out.
+    at: tokio::time::Instant,
+    /// Which pool's Job holds each busy worker, by node name, as an index into the servers.
+    owner: HashMap<String, usize>,
+}
+
+impl PoolView {
+    /// The workers pool `i`'s Jobs hold.
+    fn owned_by(&self, i: usize) -> Vec<PoolWorker> {
+        self.workers
+            .iter()
+            .filter(|w| self.owner.get(&w.name) == Some(&i))
+            .cloned()
+            .collect()
     }
 }
 
@@ -3612,7 +3937,17 @@ impl crate::hostrun::CloudJobs for DevJobs {
         Box::pin(async move {
             self.runtime()?;
             let data = BTreeMap::from([(key.to_string(), body.to_string())]);
-            self.put_steer(run_id, &data).await
+            // The mailbox lives beside the run's Job, in its pool's namespace.
+            let pool = self
+                .studio
+                .get()
+                .and_then(|s| s.get(run_id))
+                .and_then(|r| r.cloud_pool().map(str::to_string));
+            let srv = match &pool {
+                Some(p) => self.server_of_pool(p),
+                None => self,
+            };
+            srv.put_steer(run_id, &data).await
         })
     }
 

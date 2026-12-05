@@ -126,8 +126,7 @@ fn three_and_five_pools_parse_and_validate_the_same_way_in_config_order() {
         let p = parse(&n_pools(n));
         assert_eq!(p.pools.len(), n);
         assert_eq!(p.pools[0].name, "main");
-        for i in 1..n {
-            let pool = &p.pools[i];
+        for (i, pool) in p.pools.iter().enumerate().skip(1) {
             assert_eq!(pool.name, format!("p{i}"));
             assert_eq!(pool.settings.namespace, format!("jesse-dev-p{i}"));
             assert_eq!(pool.settings.max_concurrent, i);

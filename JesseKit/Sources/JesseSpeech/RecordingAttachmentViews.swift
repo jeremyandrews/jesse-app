@@ -19,7 +19,7 @@ import SwiftUI
 public struct RecordingLanguageSheet: View {
     /// Where the audio goes. It names the assistant that answers, because a hosted speech
     /// engine, when one is picked below, is a model too and does get a copy.
-    public static let footer =
+    nonisolated public static let footer =
         "Jesse transcribes it, or this device does when Jesse can't be reached. The audio never goes to the assistant that answers you, and is deleted once transcribed."
 
     @Bindable var model: RecordingAttachment

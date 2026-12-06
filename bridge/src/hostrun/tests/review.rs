@@ -2795,7 +2795,7 @@ fn free_prompt(repo: &str, slug: &str, prompt: &str) -> StartRequest {
 
 /// A reviewed Studio run recorded before the bridge stored its decision, whose draft says
 /// `devjob-merge: true`: decided on load, it merges, and its review round says merge now.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_old_record_whose_draft_merges_is_decided_on_load_and_its_review_round_merges() {
     let s = Scratch::new();
     vault_fixture(&s);
@@ -2835,7 +2835,7 @@ async fn an_old_record_whose_draft_merges_is_decided_on_load_and_its_review_roun
 
 /// Each old record gets what its repository and prompt call for, decided once and written back;
 /// a record that already holds a decision, `false` included, is never touched.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_old_record_is_decided_once_from_its_repository_and_prompt() {
     let s = Scratch::new();
     vault_fixture(&s);
@@ -2868,18 +2868,24 @@ async fn an_old_record_is_decided_once_from_its_repository_and_prompt() {
          PROMPT\n\nDo it.\n",
     )
     .unwrap();
-    let from_draft = |merge: Option<bool>| StartRequest {
+    // A start with merge: false over a draft that says merge, stored as an explicit false. Its
+    // draft stays: decided again, it would merge.
+    std::fs::copy(&draft, s.notes().join("Projects/drafts/kept.md")).unwrap();
+    let from_draft = |name: &str, merge: Option<bool>| StartRequest {
         kind: StartKind::Draft {
-            draft: "Projects/drafts/gone.md".into(),
+            draft: format!("Projects/drafts/{name}.md"),
             repo: None,
             item: None,
         },
         merge,
         ..free("unused")
     };
-    let gone = r.svc.create(&from_draft(None)).unwrap().run_id;
-    // A start with merge: false over a draft that says merge, stored as an explicit false.
-    let kept = r.svc.create(&from_draft(Some(false))).unwrap().run_id;
+    let gone = r.svc.create(&from_draft("gone", None)).unwrap().run_id;
+    let kept = r
+        .svc
+        .create(&from_draft("kept", Some(false)))
+        .unwrap()
+        .run_id;
     std::fs::remove_file(&draft).unwrap();
     for id in [&local, &denied, &gone] {
         unstore_merges(&r.svc.settings.run_dir(id));

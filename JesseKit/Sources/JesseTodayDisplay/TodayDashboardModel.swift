@@ -541,7 +541,7 @@ public final class TodayDashboardModel {
     /// queue wired in, or no day on screen to capture it against. Public so a shell can
     /// render it without inventing a second sentence for the same situation.
     public static let readOnlyNotice =
-        "You're offline, so the day is read-only. Nothing was saved; try again once Jesse can be reached."
+        "You're offline, so the day is read-only. Nothing was saved and nothing is waiting to send; try again once Jesse can be reached."
 
     /// The wording a CAPTURED change gets. The other half of the same moment, and the
     /// difference the whole queue exists to make.

@@ -94,7 +94,7 @@ public final class HealthDashboardModel {
     /// no queue wired in, or no diet day on screen to date it against. Matches the day
     /// tab's word for word so the two tabs cannot describe the same situation two ways.
     public static let readOnlyNotice =
-        "You're offline, so logging is paused. Nothing was sent; try again once Jesse can be reached."
+        "You're offline, so logging is paused. Nothing was sent and nothing is waiting to send; try again once Jesse can be reached."
 
     /// The wording a CAPTURED action gets. Identical to the day tab's, for the same
     /// reason the refusal is.

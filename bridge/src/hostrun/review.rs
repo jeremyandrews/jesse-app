@@ -390,10 +390,48 @@ pub fn decide_merges(
     workflow: bool,
     deny: &[String],
 ) -> bool {
-    if repo.starts_with("local/") || crate::devjob::cloud::denied_by(repo, deny).is_some() {
-        return false;
+    decide_merges_by(repo, start, draft, section, workflow, deny).0
+}
+
+/// What decided [`decide_merges`]: a `local/` repository.
+pub const MERGES_BY_LOCAL: &str = "local repository";
+/// What decided [`decide_merges`]: the merge deny list.
+pub const MERGES_BY_DENY: &str = "merge deny list";
+/// What decided [`decide_merges`]: the start's `merge`.
+pub const MERGES_BY_START: &str = "start merge";
+/// What decided [`decide_merges`]: the draft's `devjob-merge: true`.
+pub const MERGES_BY_DRAFT: &str = "draft devjob-merge";
+/// What decided [`decide_merges`]: the section's own `**Who merges:**` line.
+pub const MERGES_BY_SECTION: &str = "section who merges";
+/// What decided [`decide_merges`]: membership of `[devjob] workflow_repos`, or its absence.
+pub const MERGES_BY_WORKFLOW: &str = "workflow_repos";
+
+/// [`decide_merges`], and which of its sources decided ([`MERGES_BY_LOCAL`] and the rest): the
+/// one place its precedence is written.
+pub fn decide_merges_by(
+    repo: &str,
+    start: Option<bool>,
+    draft: bool,
+    section: &str,
+    workflow: bool,
+    deny: &[String],
+) -> (bool, &'static str) {
+    if repo.starts_with("local/") {
+        return (false, MERGES_BY_LOCAL);
     }
-    start.unwrap_or_else(|| draft || section_who_merges(section).unwrap_or(workflow))
+    if crate::devjob::cloud::denied_by(repo, deny).is_some() {
+        return (false, MERGES_BY_DENY);
+    }
+    if let Some(m) = start {
+        return (m, MERGES_BY_START);
+    }
+    if draft {
+        return (true, MERGES_BY_DRAFT);
+    }
+    match section_who_merges(section) {
+        Some(m) => (m, MERGES_BY_SECTION),
+        None => (workflow, MERGES_BY_WORKFLOW),
+    }
 }
 
 // ---- THE RECORD ------------------------------------------------------------------------------

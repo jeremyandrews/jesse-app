@@ -1243,7 +1243,9 @@ pub struct RunRecord {
     pub pending_reply: Option<String>,
     /// Whether the run merges its own pull request, decided once when it is created
     /// ([`review::decide_merges`]): the review round says "merge now" or "do not merge" by it
-    /// ([`review::handoff_finish`]). A record from before 0.244.0 has no field and reads as no.
+    /// ([`review::handoff_finish`]). A Studio record from before 0.244.0 has no field: the bridge
+    /// decides it once when it starts ([`HostRuns::decide_old_merges`]), by the same rules and
+    /// from what the record still holds, and writes it back. Until then it reads as no.
     #[serde(default)]
     pub merges: bool,
 }
@@ -2282,6 +2284,41 @@ fn write_run(dir: &Path, rec: &RunRecord) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(rec).map_err(|e| e.to_string())?;
     write_atomic(&dir.join(RUN_JSON), &bytes)
         .map_err(|e| format!("could not write {}: {e}", dir.join(RUN_JSON).display()))
+}
+
+/// Whether `run.json` stores a merge decision ([`RunRecord::merges`]). A record from before
+/// 0.244.0 has no `merges` key, which a plain read cannot tell from `false`.
+fn stores_merges(dir: &Path) -> Result<bool, String> {
+    #[derive(serde::Deserialize)]
+    struct Stored {
+        merges: Option<bool>,
+    }
+    let text = std::fs::read_to_string(dir.join(RUN_JSON))
+        .map_err(|e| format!("{}: {e}", dir.join(RUN_JSON).display()))?;
+    serde_json::from_str::<Stored>(&text)
+        .map(|s| s.merges.is_some())
+        .map_err(|e| format!("{}: {e}", dir.join(RUN_JSON).display()))
+}
+
+/// Store `merges` on a record that has no decision yet, under the run's `flock`. `Ok(false)`
+/// when it already had one by the time the lock was held: that one stands.
+fn store_merges_once(dir: &Path, merges: bool) -> Result<bool, String> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(RUN_LOCK))
+        .map_err(|e| format!("could not open {}: {e}", dir.join(RUN_LOCK).display()))?;
+    git::flock_exclusive(&lock).map_err(|e| format!("could not lock run.json: {e}"))?;
+    if stores_merges(dir)? {
+        return Ok(false);
+    }
+    let mut rec = read_run(dir)?;
+    rec.merges = merges;
+    write_run(dir, &rec)?;
+    drop(lock);
+    Ok(true)
 }
 
 /// Read, change and write `run.json` under the run's `flock`, which the runner takes too.
@@ -4700,6 +4737,58 @@ impl HostRuns {
     /// [`crate::devjob::cloud::DEFAULT_MERGE_DENY`].
     pub fn set_merge_deny(&self, deny: Vec<String>) {
         *lock(&self.merge_deny) = deny;
+    }
+
+    /// ONE MERGE DECISION for every run recorded before the bridge stored one (0.244.0): a
+    /// Studio (or `any`) record with no `merges` is decided by [`review::decide_merges_by`],
+    /// exactly as a start decides, from what the record still holds: its repository, the start's
+    /// `merge` when the record kept it (a cloud part's), the draft's `devjob-merge` when the
+    /// draft is still in the vault, the section it was served (`section.md`, else the draft's),
+    /// and the current `workflow_repos` and deny list. The decision is written back under the
+    /// record's lock, so it is made once; a record that holds the field, `false` included, is
+    /// never touched. A cloud run's merge stays with its Job. Called once at startup, before
+    /// the watcher and the server, so nothing reads such a record first. Returns each run
+    /// decided, its decision and the source that decided.
+    pub fn decide_old_merges(&self) -> Vec<(String, bool, &'static str)> {
+        let workflow = self.workflow_repos();
+        let deny = lock(&self.merge_deny).clone();
+        let mut decided = Vec::new();
+        for (dir, rec) in self.runs() {
+            if rec.host == RunHost::Cloud || stores_merges(&dir) != Ok(false) {
+                continue;
+            }
+            let draft = rec
+                .prompt_path
+                .as_deref()
+                .and_then(|p| std::fs::read_to_string(self.notes_root.join(p)).ok());
+            let section = std::fs::read_to_string(dir.join(SECTION_MD))
+                .ok()
+                .or_else(|| draft.as_deref().and_then(prompt_section))
+                .unwrap_or_default();
+            let (merges, by) = review::decide_merges_by(
+                &rec.repo,
+                rec.cloud.as_ref().and_then(|c| c.merge),
+                draft
+                    .as_deref()
+                    .is_some_and(crate::devjob::cloud::draft_merge),
+                &section,
+                review::in_workflow(&rec.repo, &workflow),
+                &deny,
+            );
+            match store_merges_once(&dir, merges) {
+                Ok(true) => {
+                    eprintln!(
+                        "jesse-bridge: hostrun MERGES {} repo={} merges={merges} by={by} \
+                         (recorded before the bridge stored a merge decision; decided on load)",
+                        rec.run_id, rec.repo
+                    );
+                    decided.push((rec.run_id, merges, by));
+                }
+                Ok(false) => {}
+                Err(e) => eprintln!("jesse-bridge: hostrun {}: {e}", rec.run_id),
+            }
+        }
+        decided
     }
 
     /// `[devjob] overflow_agents`.

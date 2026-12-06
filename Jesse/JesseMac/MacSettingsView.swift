@@ -84,7 +84,7 @@ struct MacSettingsView: View {
             Form {
                 Section {
                     TextField("Host", text: $host, prompt: Text("studio.tailnet.ts.net or 100.x.y.z"))
-                    TextField("Port", text: $port, prompt: Text("\(JesseConfig.defaultPort)"))
+                    TextField("Port", text: $port, prompt: Text(verbatim: String(JesseConfig.defaultPort)))
                     SecureField("Bearer token", text: $token)
                 } header: {
                     Text("Manual")
@@ -108,7 +108,7 @@ struct MacSettingsView: View {
                     TextField("Host", text: $sentinelHost,
                               prompt: Text("usually the same host as the bridge"))
                     TextField("Port", text: $sentinelPort,
-                              prompt: Text("\(SentinelConfig.defaultPort)"))
+                              prompt: Text(verbatim: String(SentinelConfig.defaultPort)))
                     SecureField("Sentinel token", text: $sentinelToken)
                 } header: {
                     Text("Sentinel")

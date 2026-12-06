@@ -48,6 +48,15 @@ final class WordingScreenshotUITests: XCTestCase {
     /// where the finger does. The pages are stitched into the full page shot afterwards.
     func testUW1OnlineScreens() throws {
         let app = launch()
+        // Open the day once, so the offline phase has it cached.
+        let today = app.tabBars.buttons["Today"]
+        XCTAssertTrue(today.waitForExistence(timeout: 30))
+        today.tap()
+        let item = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS %@", "Water the balcony herbs")).firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: 30), "the scratch day")
+        sleep(2)
+        shot("today-online")
         let chats = app.tabBars.buttons["Chats"]
         XCTAssertTrue(chats.waitForExistence(timeout: 30))
         chats.tap()

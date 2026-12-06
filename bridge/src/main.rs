@@ -572,6 +572,9 @@ async fn main() {
                 cfg: state.cfg.clone(),
             }),
         );
+        // A run recorded before the bridge stored its merge decision gets one now, by the same
+        // rules as a start, before the watcher or the server reads it.
+        h.decide_old_merges();
         h.spawn_watcher();
     }
     // THE HEALTH ARCHIVE, only where `[healthdb]` is ready. The pool is LAZY, so a Postgres

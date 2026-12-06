@@ -2499,8 +2499,9 @@ fn the_merge_decision_follows_its_sources_in_order() {
     assert!(!decide_merges("o/n", Some(true), true, "", true, &more));
 }
 
-/// A record written before the field reads as a run that does not merge, and the field is in
-/// the run's JSON and in `devjob_status`'s brief.
+/// A record written before the field, read on its own, is a run that does not merge until the
+/// bridge decides it on load ([`HostRuns::decide_old_merges`]), and the field is in the run's
+/// JSON and in `devjob_status`'s brief.
 #[test]
 fn an_old_record_does_not_merge_and_the_decision_is_served() {
     let mut v = serde_json::to_value(RunRecord {
@@ -2688,4 +2689,230 @@ async fn a_studio_start_with_merge_false_is_never_told_to_merge() {
     assert!(!fresh.contains("gh pr merge"), "{fresh}");
     assert!(!fresh.contains(REVIEWED_RUN_SENTENCE), "{fresh}");
     assert_eq!(fresh.matches(HANDOFF_FINISH_NO_MERGE).count(), 1, "{fresh}");
+}
+
+// ---- A RECORD FROM BEFORE THE MERGE DECISION -------------------------------------------------
+
+/// A Studio record as a bridge before 0.244.0 wrote it: queued, in `o/wf`, no `merges`.
+const OLD_RECORD: &str = r#"{
+  "run_id": "GD40",
+  "strand": null,
+  "item_id": null,
+  "prompt_path": null,
+  "item_text": null,
+  "repo": "o/wf",
+  "branch": "gd40-old",
+  "default_branch": null,
+  "base_sha": null,
+  "session_id": null,
+  "origin": "turn",
+  "status": "queued",
+  "waiting_for": "repo o/wf",
+  "created_at": "2026-12-05T19:11:06.056Z",
+  "queued_at": "2026-12-05T19:11:06.056Z",
+  "started_at": null,
+  "finished_at": null,
+  "last_event_at": null,
+  "stalled_since": null,
+  "rounds": [
+    {
+      "n": 1,
+      "text": null,
+      "queued_at": "2026-12-05T19:11:06.056Z",
+      "started_at": null,
+      "finished_at": null,
+      "report_path": null,
+      "outcome": null,
+      "stream_offset": 0,
+      "exit_code": null,
+      "signal": null,
+      "cancel_requested_at": null,
+      "notified": false,
+      "auto": null
+    }
+  ],
+  "desk_command": null,
+  "derived_data": [],
+  "disk_bytes": null,
+  "cleanup": {
+    "kept": true,
+    "artifacts_removed": null,
+    "worktree_removed": null,
+    "worktree_warned": null,
+    "stream_gzipped": null,
+    "branch_seen_on_origin": false
+  },
+  "model": null,
+  "claude": "claude",
+  "permission_mode": "bypassPermissions",
+  "label": null,
+  "pgid": null,
+  "disk_pushed": false,
+  "error": null,
+  "resume_at": null,
+  "limit_pushed": false,
+  "restart_resumed": false,
+  "env_file": null,
+  "reviewer": "codex-write",
+  "reviewer_label": "Codex",
+  "reviewers": [
+    "codex-write"
+  ],
+  "reviewer_labels": [
+    "Codex"
+  ],
+  "reviewers_source": "default"
+}"#;
+
+/// Make a run's record what a bridge before 0.244.0 left on disk: everything but `merges`.
+fn unstore_merges(dir: &Path) {
+    let p = dir.join(RUN_JSON);
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    assert!(v.as_object_mut().unwrap().remove("merges").is_some());
+    std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+}
+
+/// What a run's `run.json` holds for `merges`, as written: `None` when the key is absent.
+fn stored_merges(dir: &Path) -> Option<bool> {
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join(RUN_JSON)).unwrap()).unwrap();
+    v.get("merges").map(|m| m.as_bool().unwrap())
+}
+
+fn free_prompt(repo: &str, slug: &str, prompt: &str) -> StartRequest {
+    StartRequest {
+        kind: StartKind::Free {
+            repo: repo.into(),
+            prompt: prompt.into(),
+            slug: slug.into(),
+            model: None,
+            item: None,
+        },
+        ..free(slug)
+    }
+}
+
+/// A reviewed Studio run recorded before the bridge stored its decision, whose draft says
+/// `devjob-merge: true`: decided on load, it merges, and its review round says merge now.
+#[tokio::test]
+async fn an_old_record_whose_draft_merges_is_decided_on_load_and_its_review_round_merges() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let reviewer = FakeReviewer::answering(vec![Ok(TWO_FINDINGS.to_string())]);
+    let r = review_rig(&s, reviewer);
+    r.svc.set_workflow_repos(vec![]);
+    r.svc
+        .start(reviewed(item("GD5"), "codex-write"))
+        .await
+        .unwrap();
+    let dir = r.svc.settings.run_dir("GD5");
+    assert!(!r.svc.get("GD5").unwrap().merges);
+    // The draft says merge; the record has no decision, as before 0.244.0.
+    let path = s.notes().join("Projects/drafts/gd5-prompt.md");
+    let src = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, src.replacen("---\n", "---\ndevjob-merge: true\n", 1)).unwrap();
+    unstore_merges(&dir);
+    let decided = r.svc.decide_old_merges();
+    assert_eq!(decided, vec![("GD5".to_string(), true, MERGES_BY_DRAFT)]);
+    assert_eq!(stored_merges(&dir), Some(true));
+    assert!(r.svc.get("GD5").unwrap().merges);
+    commit(&r, "GD5", "src/calc.rs", "fn sum() {}\n", "Add the sum");
+    finish_round(&r, "GD5", 0, Some("Implemented. Draft PR opened.\n"), "");
+    settle(&r).await;
+    let text = r
+        .svc
+        .get("GD5")
+        .unwrap()
+        .round()
+        .unwrap()
+        .text
+        .clone()
+        .unwrap();
+    assert_eq!(text, handoff_reply(&findings(), Some(HANDOFF_FINISH_MERGE)));
+}
+
+/// Each old record gets what its repository and prompt call for, decided once and written back;
+/// a record that already holds a decision, `false` included, is never touched.
+#[tokio::test]
+async fn an_old_record_is_decided_once_from_its_repository_and_prompt() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig(&s);
+    r.svc.set_workflow_repos(vec![]);
+    let says_merge = "Do it.\n\n**Who merges:** you.\n";
+    // In a workflow repository with no draft key: the literal pre 0.244.0 record.
+    let wf_dir = r.svc.settings.run_dir("GD40");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    std::fs::write(wf_dir.join(RUN_JSON), OLD_RECORD).unwrap();
+    // A local repository and a deny list repository, each with a section that says merge.
+    let local = r
+        .svc
+        .create(&free_prompt("", "loc", says_merge))
+        .unwrap()
+        .run_id;
+    let local_repo = r.svc.get(&local).unwrap().repo;
+    assert!(local_repo.starts_with("local/"), "{local_repo}");
+    let denied = r
+        .svc
+        .create(&free_prompt("tag1consulting/goose", "deny", says_merge))
+        .unwrap()
+        .run_id;
+    // A draft that said merge and is gone now, outside workflow_repos.
+    let draft = s.notes().join("Projects/drafts/gone.md");
+    std::fs::write(
+        &draft,
+        "---\ndevjob-repo: o/n\ndevjob-host: studio\ndevjob-merge: true\n---\n\n# Gone\n\n## \
+         PROMPT\n\nDo it.\n",
+    )
+    .unwrap();
+    let from_draft = |merge: Option<bool>| StartRequest {
+        kind: StartKind::Draft {
+            draft: "Projects/drafts/gone.md".into(),
+            repo: None,
+            item: None,
+        },
+        merge,
+        ..free("unused")
+    };
+    let gone = r.svc.create(&from_draft(None)).unwrap().run_id;
+    // A start with merge: false over a draft that says merge, stored as an explicit false.
+    let kept = r.svc.create(&from_draft(Some(false))).unwrap().run_id;
+    std::fs::remove_file(&draft).unwrap();
+    for id in [&local, &denied, &gone] {
+        unstore_merges(&r.svc.settings.run_dir(id));
+    }
+    let kept_dir = r.svc.settings.run_dir(&kept);
+    assert_eq!(stored_merges(&kept_dir), Some(false));
+    let kept_bytes = std::fs::read(kept_dir.join(RUN_JSON)).unwrap();
+    // Every repository but o/n is a workflow repository now; Goose stays on the deny list.
+    r.svc.set_workflow_repos(vec![
+        "o/wf".into(),
+        local_repo.clone(),
+        "tag1consulting/goose".into(),
+    ]);
+    let mut decided = r.svc.decide_old_merges();
+    decided.sort();
+    let mut want = vec![
+        ("GD40".to_string(), true, MERGES_BY_WORKFLOW),
+        (local.clone(), false, MERGES_BY_LOCAL),
+        (denied.clone(), false, MERGES_BY_DENY),
+        (gone.clone(), false, MERGES_BY_WORKFLOW),
+    ];
+    want.sort();
+    assert_eq!(decided, want);
+    let merges = |id: &str| r.svc.get(id).unwrap().merges;
+    for (id, m, _) in &want {
+        assert_eq!(merges(id), *m, "{id}");
+        assert_eq!(stored_merges(&r.svc.settings.run_dir(id)), Some(*m), "{id}");
+    }
+    // The explicit false is not decided again, though its draft said merge.
+    assert_eq!(std::fs::read(kept_dir.join(RUN_JSON)).unwrap(), kept_bytes);
+    assert!(!merges(&kept));
+    // Decided once: a second load decides nothing, whatever changed since.
+    r.svc.set_workflow_repos(vec![]);
+    assert_eq!(r.svc.decide_old_merges(), vec![]);
+    assert!(merges("GD40"));
 }

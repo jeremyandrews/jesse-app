@@ -102,7 +102,7 @@ public struct VaultNoteWriter: VaultNoteWriting {
         // that declines to show a control is a convention; a writer that refuses the path
         // is the guarantee, and it holds for the editor's Save and the tick alike.
         guard !VaultWriteExemption.isReadOnly(path: path) else {
-            throw VaultFileError.unwritable(path, "Today.md is written by the bridge, not by this app.")
+            throw VaultFileError.unwritable(path, "Today.md is written by Jesse, not by this app.")
         }
         let source = self.source
         let log = self.log
@@ -119,7 +119,7 @@ public struct VaultNoteWriter: VaultNoteWriting {
                 try await outbox.enqueue(record)
             } catch {
                 throw VaultFileError.unwritable(
-                    path, "It couldn't be queued for the Studio, so it wasn't written: \(error.localizedDescription)")
+                    path, "It couldn't be saved to send to Jesse, so it wasn't written: \(error.localizedDescription)")
             }
         }
         let stamp: VaultFileStamp
@@ -199,7 +199,7 @@ public struct VaultBridgeCopyWriter: VaultNoteWriting {
     public func replace(path: String, expected: VaultFileStamp, with new: String,
                         kind: VaultEditKind) async throws -> VaultFileStamp {
         guard !VaultWriteExemption.isReadOnly(path: path) else {
-            throw VaultFileError.unwritable(path, "Today.md is written by the bridge, not by this app.")
+            throw VaultFileError.unwritable(path, "Today.md is written by Jesse, not by this app.")
         }
         guard expected == stamp else { throw VaultFileError.changedSinceRead(path) }
         let record = VaultWriteRecord.replacing(localPath: localPath, base: text,
@@ -208,7 +208,8 @@ public struct VaultBridgeCopyWriter: VaultNoteWriting {
             try await outbox.enqueue(record)
         } catch {
             throw VaultFileError.unwritable(
-                path, "It couldn't be queued for the Studio: \(error.localizedDescription)")
+                path, "It couldn't be saved to send to Jesse: \(error.localizedDescription)")
+
         }
         // Sent now and awaited, so the reader that reloads next reads the Studio's answer.
         await outbox.flush()

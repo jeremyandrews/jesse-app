@@ -21,7 +21,8 @@ import SwiftUI
 struct MacCaptureOfferNotice: View {
     /// Said in one place: the caption, the tooltip and the test all read this.
     static let sentence =
-        "The Studio can't be reached. Capture to Inbox writes this straight into the vault on this Mac."
+        "Jesse can't be reached. Capture to Inbox saves this to your vault on this Mac."
+
 
     var body: some View {
         Label(Self.sentence, systemImage: "tray.and.arrow.down")

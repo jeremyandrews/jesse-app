@@ -2388,7 +2388,7 @@ final class RunCoordinator {
         // never return with the run still marked running unless the user cancelled.
         guard let outcome else {
             failRecoverable(threadID: threadID,
-                            message: "Lost contact with the turn — tap Re-check.",
+                            message: "Lost contact with Jesse. Tap Re-check.",
                             voice: voice)
             return
         }
@@ -2424,7 +2424,7 @@ final class RunCoordinator {
             // The bridge no longer has the reply (held its full TTL, now evicted).
             // The only genuinely terminal "gone" state: drop the job and say so.
             fail(threadID: threadID,
-                 message: "This reply has expired — it was held but not picked up in time, and Jesse no longer has it.",
+                 message: "This reply has expired. Jesse no longer has it.",
                  voice: voice)
         case .cancelled:
             // The user cancelled (the only source of this frame). cancel() already
@@ -2704,7 +2704,7 @@ final class RunCoordinator {
         case .unresolvableThread:
             // The reply has nowhere visible to land — keep the job for Re-check.
             failRecoverable(threadID: threadID,
-                            message: "Got the reply but couldn't attach it to this thread — tap Re-check.",
+                            message: "Got the reply but couldn't add it to this conversation. Tap Re-check.",
                             voice: voice)
         case .empty:
             // Genuinely empty — surface Re-check rather than a blank turn.
@@ -3174,7 +3174,7 @@ extension RunCoordinator {
                 // live view — so the poll alone owns completion here.
                 guard let polled = await pollForOutcome(threadID: threadID, jobId: jobId,
                                                         client: client) else {
-                    return .failure("Lost contact with the turn.")
+                    return .failure("Lost contact with Jesse.")
                 }
                 outcome = polled
             }
@@ -3215,7 +3215,8 @@ extension RunCoordinator {
         case .expired:
             return .failure("This reply has expired.")
         case .cancelled:
-            return .failure("The turn was cancelled.")
+            return .failure("The reply was cancelled.")
+
         }
     }
 }

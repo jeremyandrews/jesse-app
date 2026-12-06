@@ -144,7 +144,7 @@ public final class VaultNoteEditorModel {
     /// editor enforces, rather than a second copy of it that can drift.
     public static func refusal(path: String) -> String? {
         VaultWriteExemption.isReadOnly(path: path)
-            ? "Tick items on the Today tab; this file is rewritten by the bridge."
+            ? "Tick items on the Today tab; Jesse rewrites this file."
             : nil
     }
 

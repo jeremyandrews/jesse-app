@@ -1228,7 +1228,8 @@ public struct VaultBrowserView: View {
         VStack(alignment: .leading, spacing: 8) {
             Label("No vault folder yet", systemImage: "folder.badge.questionmark")
                 .font(.headline)
-            Text("Point Jesse at the Obsidian copy of your vault in Settings, and every note becomes searchable on this device — with or without the bridge.")
+            Text("Pick the Obsidian copy of your vault in Settings to search every note on this device, even when Jesse can't be reached.")
+
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

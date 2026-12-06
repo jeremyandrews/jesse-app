@@ -14,6 +14,16 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [App 1.0 (229)] - 2026-12-06
+
+**Settings, Today, Health and the conversation screens say what a control does and what state your thing is in, instead of explaining the bridge.** Symptom: Settings footers ran to seven sentences about the machinery ("The sentinel is a second process on the laptop, on its own port and its own token..."), a ticked Today item offline wore a `Queued` chip, the quick log footer said "This runs as a Tell turn on a new thread", and offline notices named the Studio, the bridge, turns and queues. Root cause: the copy was written from the implementation, so it described the server's state and named its parts rather than the effect on the owner.
+
+- **Footers say the effect, in one line.** iPhone and Mac Settings footers for the connection helper, operations, vault folder, prompts, data, search, Apple Health, location, the health archive, the workout backfill, the default model, usage and model write access are cut to at most two short sentences, and the iPhone and Mac versions of the same setting read the same. A footer that repeated its control is gone (the bridge version footer, the Mac connection footer, the offline lookup budget line under its toggle).
+- **Status is his.** The Today chip reads `Not sent yet` (its VoiceOver label is unchanged), offline notices read "Saved offline. Sends when Jesse is back.", the in flight banner reads "Saved. It applies once Jesse finishes what it's doing.", and unreachable states read "Can't reach Jesse".
+- **No internal names outside the screens built for them.** Bridge, Studio, turn, thread, tailnet and config are replaced by Jesse, conversation and plain words, except in the connection field labels he types and where he must update the bridge itself. Bridge ops, Away mode, Vault diagnostics and the Studio runs and Work screens keep their technical wording.
+- **Facts checked.** The model footers no longer say a model can write "until you enable writes for it": that control is gone and the level is set on the bridge. The vault folder footer no longer says Jesse writes nothing but one diagnostics line: edits, ticks and Inbox captures now write there. The renamed labels are `Use less data on every network` (was `Frugal on cellular`) and `Search related words` (was `Smart search expansion`, and `Smart search (on-device)` on the Mac). Warnings stay, shorter: the safety floor warning, the unlocked iPhone and charger for a backfill.
+- **Wording only.** No layout, control, behaviour or accessibility identifier changes; strings the bridge sends, provenance labels and the transcript header that travels inside a message are unchanged.
+
 ## [bridge 0.246.0] - 2026-12-06
 
 **A Studio run recorded before the bridge stored its merge decision gets one when the bridge starts.** Root cause: run records written before the bridge stored its merge decision (0.244.0) had no `merges` field, which read as "do not merge", so reviewed runs that should have merged were told at their review round that a human merges, and stopped green and unmerged. Seen on three `jeremyandrews/trovato` runs in a row whose drafts said `devjob-merge: true`.

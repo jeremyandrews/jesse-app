@@ -64,7 +64,7 @@ public enum InboxCaptureError: Error, Equatable, CustomStringConvertible {
             return "Nothing to capture."
         case .tooLong(let characters, let limit):
             return "That is \(characters) characters; a capture holds \(limit). "
-                 + "Shorten it, or send it to Jesse when the Studio is back."
+                 + "Shorten it, or send it to Jesse once Jesse is back."
         }
     }
 }

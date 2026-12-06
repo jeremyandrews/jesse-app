@@ -1035,7 +1035,7 @@ final class MacCoordinator {
                 case .cancelled:
                     return
                 case .expired:
-                    errors[thread.id] = "That reply is no longer available on the bridge."
+                    errors[thread.id] = "That reply is no longer available."
                     return
                 }
             } catch {
@@ -1047,7 +1047,7 @@ final class MacCoordinator {
         // was appended, and nothing on screen said the reply was still owed. The job itself is
         // fine — it is the bridge's, and a hydrate will bring its answer in.
         errors[thread.id] =
-            "Still waiting on the bridge. The reply will appear when this conversation next syncs."
+            "Still waiting for Jesse. The reply appears when this conversation next syncs."
     }
 
     /// The `(text, provenanceJSON)` a Jesse turn persists from a delivered reply: the
@@ -1507,17 +1507,18 @@ final class MacCoordinator {
     static func friendly(_ error: Error) -> String {
         switch error {
         case JesseError.notConfigured:
-            return "Set the bridge address and token in Settings first."
+            return "Set the host and token in Settings first."
         case JesseError.badResponse(404, _):
-            return "That conversation is no longer on the bridge."
+            return "Jesse no longer has that conversation."
         case let JesseError.badResponse(code, _):
-            return "The bridge returned an error (HTTP \(code))."
+            return "Jesse returned an error (HTTP \(code))."
         case JesseError.decoding:
-            return "The bridge sent a response the app couldn’t read."
+            return "Jesse sent a reply this app couldn't read."
         case let je as JesseError:
             // cannotFindHost / cannotConnect / timedOut / transport / connectionLost —
             // each already names the host it tried.
-            return je.errorDescription ?? "Couldn’t reach the bridge."
+            return je.errorDescription ?? "Couldn't reach Jesse."
+
         default:
             return error.localizedDescription
         }

@@ -139,7 +139,7 @@ final class OfflineLookupRoutingTests: XCTestCase {
     func testAnAbstainSaysWhereTheQuestionWent() {
         XCTAssertEqual(OfflineLookupReply.body(.abstained, queued: true),
                        "[on-device · offline]\n\nNot found in the vault on this device. "
-                       + "Queued for the bridge.")
+                       + "Sends to Jesse when it's back.")
     }
 
     /// The Mac has no send outbox, so it must not claim a queue it does not have.
@@ -148,14 +148,14 @@ final class OfflineLookupRoutingTests: XCTestCase {
                        "[on-device · offline]\n\nNot found in the vault on this device.")
     }
 
-    /// THE LINE THIS PROMPT EXISTS FOR. "Queued for the bridge." on its own was
+    /// THE LINE THIS PROMPT EXISTS FOR. "Sends to Jesse when it's back." on its own was
     /// indistinguishable from a failed send, and was read as the feature being broken.
     func testANotALookupSaysWhichRuleRefusedIt() {
         XCTAssertEqual(
             OfflineLookupReply.body(.notALookup(because: "it asks for a draft"),
                                     queued: true),
             "[on-device · offline]\n\nNot tried on the device: it asks for a draft. "
-            + "Queued for the bridge.")
+            + "Sends to Jesse when it's back.")
     }
 
     func testANotALookupOnADeviceWithNoQueueDoesNotClaimOne() {
@@ -180,9 +180,9 @@ final class OfflineLookupRoutingTests: XCTestCase {
             }
             // An ANSWER never mentions the outbox — nothing was queued, it was answered.
             // The two unanswered outcomes mention it exactly when there is one.
-            XCTAssertFalse(bodies[0].contains("Queued for the bridge."))
+            XCTAssertFalse(bodies[0].contains("Sends to Jesse when it's back."))
             for body in bodies.dropFirst() {
-                XCTAssertEqual(body.contains("Queued for the bridge."), queued,
+                XCTAssertEqual(body.contains("Sends to Jesse when it's back."), queued,
                                "a queue is claimed only where there is one")
             }
         }
@@ -198,7 +198,7 @@ final class OfflineLookupRoutingTests: XCTestCase {
         XCTAssertEqual(
             OfflineLookupReply.body(.notALookup(because: refusal.because), queued: true),
             "[on-device · offline]\n\nNot tried on the device: it asks for a draft. "
-            + "Queued for the bridge.")
+            + "Sends to Jesse when it's back.")
     }
 
     /// The badge is the bridge's own local-route shape.

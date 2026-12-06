@@ -139,7 +139,7 @@ public enum OfflineLookupReply {
     /// Shared by the two unanswered kinds so neither can drift into claiming a queue the
     /// other knows is not there.
     static func queue(_ queued: Bool) -> String {
-        queued ? " Queued for the bridge." : ""
+        queued ? " Sends to Jesse when it's back." : ""
     }
 
     /// The link a citation renders as: the app's own `jesse://` scheme, already

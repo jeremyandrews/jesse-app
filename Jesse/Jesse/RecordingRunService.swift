@@ -123,7 +123,7 @@ final class RecordingRunService {
         case .needsApp(let id, let name):
             conversationID = id
             content.title = "Open Jesse to finish “\(name)”"
-            content.body = "The Studio couldn’t transcribe it, and this iPhone can only read it with Jesse open."
+            content.body = "Jesse couldn't transcribe it. This iPhone can, with the app open."
         }
         content.userInfo = [BackgroundDelivery.PayloadKey.conversationId: conversationID.uuidString]
         let request = UNNotificationRequest(identifier: "recording-\(conversationID.uuidString)",
@@ -180,7 +180,8 @@ final class ContinuedTranscriptionTasks {
         }
         let request = BGContinuedProcessingTaskRequest(identifier: identifier,
                                                        title: "Transcribing “\(record.sourceName)”",
-                                                       subtitle: "Sending it to the Studio")
+                                                       subtitle: "Sending it to Jesse")
+
         request.strategy = .queue
         do {
             try BGTaskScheduler.shared.submit(request)

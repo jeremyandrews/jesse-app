@@ -251,7 +251,7 @@ public struct TodayListView: View {
                     message: "Today.md is written by the morning routine. Once it has run, the day shows up here.")
             case .unavailable(let message):
                 TodayEmptyState(symbol: "wifi.exclamationmark",
-                                title: "Can't reach the bridge",
+                                title: "Can't reach Jesse",
                                 message: message)
             case .offline:
                 // Nothing cached and no network: a fresh install on a plane. Say that,
@@ -260,7 +260,7 @@ public struct TodayListView: View {
                 TodayEmptyState(
                     symbol: "wifi.slash",
                     title: "You're offline",
-                    message: "This device hasn't loaded a day file yet, so there's nothing to show. It'll be here the next time the bridge is reachable.")
+                    message: "This device hasn't loaded a day file yet. It appears once Jesse can be reached.")
             case .content(let snapshot):
                 // The filtered day with nothing in it is an ANSWER, not an empty list:
                 // the user asked which rows the badge counts, and none is the useful
@@ -1137,7 +1137,8 @@ struct TodayStatusBanner: View {
                 }
             }
             if isPendingReplay {
-                Label("Your change is saved and will land when the current turn finishes.",
+                Label("Saved. It applies once Jesse finishes what it's doing.",
+
                       systemImage: "clock.arrow.circlepath")
                     .font(.caption)
                     .foregroundStyle(.secondary)

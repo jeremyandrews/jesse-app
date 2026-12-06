@@ -286,7 +286,7 @@ struct ThreadListView: View {
     private var offlineBanner: some View {
         HStack(spacing: 6) {
             Image(systemName: "wifi.slash")
-            Text("Can’t reach your Jesse bridge — check that your Mac is on and connected.")
+            Text("Can't reach Jesse. Messages you send wait until it's back.")
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
@@ -307,9 +307,9 @@ struct ThreadListView: View {
             switch threadListEmptyState(for: config) {
             case .pairBridge:
                 ContentUnavailableView {
-                    Label("Pair with your Jesse bridge", systemImage: "qrcode.viewfinder")
+                    Label("Pair with Jesse", systemImage: "qrcode.viewfinder")
                 } description: {
-                    Text("Jesse runs on your Mac. Scan the pairing code it prints on startup to connect — your first message needs a paired bridge.")
+                    Text("Scan the pairing code Jesse shows on your Mac when it starts.")
                 } actions: {
                     Button {
                         pairViaScanner = true
@@ -334,19 +334,20 @@ struct ThreadListView: View {
                 ContentUnavailableView {
                     Label("No watch conversations yet", systemImage: "applewatch")
                 } description: {
-                    Text("Turns relayed from your Apple Watch will appear here.")
+                    Text("Messages you send from your Apple Watch appear here.")
                 }
             case .auto:
                 ContentUnavailableView {
                     Label("No automatic conversations yet", systemImage: "bolt.heart")
                 } description: {
-                    Text("When a new weigh-in or workout lands in Apple Health, the turn that logs it will appear here.")
+                    Text("When a new weigh-in or workout reaches Apple Health, the conversation that logs it appears here.")
                 }
             case .archived:
                 ContentUnavailableView {
                     Label("No archived conversations", systemImage: "archivebox")
                 } description: {
-                    Text("Swipe a conversation and tap Archive to hide it from your list. Archived conversations stay here until you restore them, and never leave this device.")
+                    Text("Swipe a conversation and tap Archive to hide it from your list. It stays here until you restore it.")
+
                 }
             default:
                 ContentUnavailableView {

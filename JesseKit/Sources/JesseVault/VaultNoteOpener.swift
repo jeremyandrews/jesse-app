@@ -84,7 +84,8 @@ public enum VaultBridgeNoteFetch: Equatable, Sendable {
               let path = object["path"] as? String,
               let markdown = object["markdown"] as? String,
               let sha = object["sha256"] as? String
-        else { return .failed("The bridge's note was not the contract.") }
+        else { return .failed("Jesse's copy of the note couldn't be read.") }
+
         let modified = (object["modified"] as? String).flatMap {
             ISO8601DateFormatter().date(from: $0)
         }
@@ -275,24 +276,24 @@ public actor VaultNoteOpener {
 
     /// The line above a note the device is behind on.
     public static func behindCaption(modified: Date?) -> String {
-        let lead = "The Obsidian copy on this device is behind. Showing the Studio's copy"
+        let lead = "The Obsidian copy on this device is behind. Showing Jesse's copy"
         guard let modified else { return lead + "." }
         return lead + ", saved \(modified.formatted(date: .abbreviated, time: .shortened))."
     }
 
-    public static let offlineCaption = "Offline: the Studio couldn't be reached, so this is the copy on this device."
+    public static let offlineCaption = "Offline: Jesse can't be reached, so this is the copy on this device."
 
-    public static let localOnlyCaption = "This note doesn't exist on the Studio. Showing the copy on this device only."
+    public static let localOnlyCaption = "Jesse doesn't have this note. Showing the copy on this device only."
 
     public static func notOnStudioCaption(_ name: String) -> String {
-        "\(VaultWikiLink.basename(name)) doesn't exist on the Studio, and there's no copy on this device."
+        "Jesse doesn't have \(VaultWikiLink.basename(name)), and there's no copy on this device."
     }
 
     /// The line above the Studio's copy when it is shown with this device's own change that
     /// the Studio has not taken yet.
     public static func behindWithQueuedCaption(modified: Date?) -> String {
         behindCaption(modified: modified)
-            + " Your change is shown on it and hasn't reached the Studio yet."
+            + " Your change is shown on it and isn't sent yet."
     }
 
     public static let truncatedCaption = "Only the first 64 KB are shown, and it can't be edited here."

@@ -105,7 +105,7 @@ public final class StrandOpener {
     /// names both halves, because which one failed is what tells the reader what to do
     /// about it.
     public static func couldNotOpen(_ title: String) -> String {
-        "\(title) isn't in this copy of the vault, and the bridge couldn't be reached for it."
+        "\(title) isn't in this copy of the vault, and Jesse couldn't be reached for it."
     }
 }
 

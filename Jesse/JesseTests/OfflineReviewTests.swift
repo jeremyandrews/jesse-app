@@ -234,7 +234,7 @@ final class OfflineReviewTests: XCTestCase {
         let reply = try XCTUnwrap(thread.turns.last { !$0.isUser })
         XCTAssertTrue(reply.text.contains("Not tried on the device: it asks to track something."),
                       reply.text)
-        XCTAssertTrue(reply.text.contains("Queued for the bridge."))
+        XCTAssertTrue(reply.text.contains("Sends to Jesse when it's back."))
     }
 
     // MARK: - The order the bridge sees

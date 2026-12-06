@@ -366,7 +366,7 @@ final class MacConcurrentRunTests: XCTestCase {
         await settles("the poll gave up", within: 20) { !coord.isRunning(t.id) }
         XCTAssertEqual(client.resultCalls.count, 600, "the whole budget was spent")
         XCTAssertEqual(coord.error(for: t.id),
-                       "Still waiting on the bridge. The reply will appear when this conversation next syncs.",
+                       "Still waiting for Jesse. The reply appears when this conversation next syncs.",
                        "and an expired wait is never silent either")
         XCTAssertEqual(t.orderedTurns.map(\.text), ["a question"])
     }

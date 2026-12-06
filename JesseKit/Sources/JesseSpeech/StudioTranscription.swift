@@ -175,15 +175,15 @@ public enum StudioTransportError: Error, Equatable, Sendable {
         let said = body.trimmingCharacters(in: .whitespacesAndNewlines)
         switch status {
         case 404:
-            return .unavailable("the paired bridge doesn’t transcribe recordings yet")
+            return .unavailable("the bridge needs an update to transcribe recordings")
         case 503:
-            return .unavailable(said.isEmpty ? "the bridge’s transcription is switched off" : said)
+            return .unavailable(said.isEmpty ? "Jesse's transcription is switched off" : said)
         case 401:
-            return .refused("the bridge didn’t accept this device’s token")
+            return .refused("Jesse didn't accept this device's token")
         case 413:
-            return .refused(said.isEmpty ? "the recording is larger than the Studio accepts" : said)
+            return .refused(said.isEmpty ? "the recording is larger than Jesse accepts" : said)
         default:
-            return .refused(said.isEmpty ? "the bridge answered \(status)" : said)
+            return .refused(said.isEmpty ? "Jesse answered \(status)" : said)
         }
     }
 
@@ -222,7 +222,7 @@ public struct SpeechEngineOption: Decodable, Sendable, Equatable, Identifiable, 
     /// The line a picker shows: a hosted engine always says it leaves the Studio, and where to.
     public var menuLabel: String {
         guard hosted else { return label }
-        return "\(label), sent from the Studio to \(host ?? "a hosted service")"
+        return "\(label), sent to \(host ?? "a hosted service")"
     }
 }
 
@@ -254,9 +254,9 @@ public struct SpeechEngineMenu: Decodable, Sendable, Equatable {
         let parts = defaultEngine.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
         let names = parts.map { id in engines.first { $0.id == id }?.label ?? id }
         switch names.count {
-        case 0: return "The Studio’s default"
-        case 1: return "The Studio’s default (\(names[0]))"
-        default: return "The Studio’s default (\(names[0]), then \(names[1]) if that fails)"
+        case 0: return "Jesse's default"
+        case 1: return "Jesse's default (\(names[0]))"
+        default: return "Jesse's default (\(names[0]), then \(names[1]) if that fails)"
         }
     }
 }
@@ -418,7 +418,7 @@ public struct URLSessionStudioTransport: StudioTranscriptionTransport {
     public func upload(fileAt url: URL, contentType: String, language: String, options: StudioUploadOptions,
                        onProgress: @escaping @Sendable (Double) -> Void) async throws -> StudioRunStatus {
         guard let endpoint = await endpoint() else {
-            throw StudioTransportError.unavailable("this device isn’t paired with a Jesse bridge")
+            throw StudioTransportError.unavailable("this device isn't paired with Jesse")
         }
         let request = Self.uploadRequest(endpoint: endpoint, language: language, contentType: contentType,
                                          options: options)
@@ -462,7 +462,7 @@ public struct URLSessionStudioTransport: StudioTranscriptionTransport {
         do {
             return try JSONDecoder().decode(StudioRunStatus.self, from: data)
         } catch {
-            throw StudioTransportError.refused("the bridge’s answer couldn’t be read")
+            throw StudioTransportError.refused("Jesse's answer couldn't be read")
         }
     }
 
@@ -485,12 +485,12 @@ public struct URLSessionStudioTransport: StudioTranscriptionTransport {
             do {
                 return try JSONDecoder().decode(StudioRunStatus.self, from: data)
             } catch {
-                throw StudioTransportError.lostContact("the bridge’s answer couldn’t be read")
+                throw StudioTransportError.lostContact("Jesse's answer couldn't be read")
             }
         case 404:
-            throw StudioTransportError.gone("the Studio no longer has this recording’s run — it restarted, or the result expired")
+            throw StudioTransportError.gone("Jesse no longer has this recording; it restarted, or the result expired")
         case let other:
-            throw StudioTransportError.lostContact("the bridge answered \(other)")
+            throw StudioTransportError.lostContact("Jesse answered \(other)")
         }
     }
 
@@ -597,8 +597,11 @@ public struct StudioFirstTranscriber: AudioFileTranscribing {
         try await Task.sleep(for: duration)
     }
 
-    /// What the progress row and the header call the Studio.
+    /// What the transcript header calls the Studio. It travels inside the message text.
     public static let studioName = "the Studio"
+
+    /// What the progress row calls the Studio.
+    public static let progressName = "Jesse"
 
     public func transcribe(fileAt url: URL, locale: Locale,
                            onProgress: @escaping @Sendable (TranscriptionUpdate) -> Void) async throws -> TranscriptionResult {
@@ -614,7 +617,7 @@ public struct StudioFirstTranscriber: AudioFileTranscribing {
             return try await fallBack(because: "it doesn’t read .\(url.pathExtension) files",
                                       url: url, locale: locale, hooks: hooks, onProgress: onProgress)
         }
-        let name = Self.studioName
+        let name = Self.progressName
         onProgress(TranscriptionUpdate(phase: .uploading, fraction: 0, engine: name))
         let progress: @Sendable (Double) -> Void = { fraction in
             onProgress(TranscriptionUpdate(phase: .uploading, fraction: fraction, engine: name))
@@ -749,7 +752,8 @@ public struct StudioFirstTranscriber: AudioFileTranscribing {
     public static func fallbackNotice(reason: String, place: String) -> String {
         var why = reason.trimmingCharacters(in: .whitespacesAndNewlines)
         while let last = why.last, ".!?".contains(last) { why.removeLast() }
-        return "The Studio wasn’t used (\(why)), so this was transcribed on \(place) — expect more mistakes in names, numbers and dates."
+        return "Jesse couldn't transcribe this (\(why)), so \(place) did. Expect more mistakes in names, numbers and dates."
+
     }
 
     /// The language as the bridge takes it: the bare language code.
@@ -769,7 +773,8 @@ public struct StudioFirstTranscriber: AudioFileTranscribing {
         case "reconciling": phase = .reconciling
         default: return nil
         }
-        let engine = status.engine.map { "\(studioName) · \($0)" } ?? studioName
+        let engine = status.engine.map { "\(progressName) · \($0)" } ?? progressName
+
         return TranscriptionUpdate(phase: phase, fraction: status.fraction, engine: engine)
     }
 

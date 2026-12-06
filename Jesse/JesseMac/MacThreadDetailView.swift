@@ -470,7 +470,8 @@ struct MacThreadDetailView: View {
                             }
                         }
                         .buttonStyle(.bordered)
-                        .help("Writes this straight into the vault's Inbox on this Mac, without the Studio")
+                        .help("Saves this to your vault's Inbox on this Mac")
+
                         .disabled(capturing || running
                                   || typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }

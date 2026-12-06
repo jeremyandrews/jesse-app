@@ -31,7 +31,7 @@ enum MacSendGate {
             case .alreadyRunning:
                 return "A reply is still coming in this conversation."
             case .notPaired:
-                return "This Mac isn't paired with the bridge — pair it in Settings."
+                return "This Mac isn't paired with Jesse. Pair it in Settings."
             }
         }
     }

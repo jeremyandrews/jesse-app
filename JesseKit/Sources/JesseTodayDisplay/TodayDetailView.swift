@@ -142,7 +142,7 @@ public struct TodayDetailView: View {
                   message: "It's no longer in today's day file — the morning rebuild dropped it, or its wording changed.")
         case .unavailable(let message):
             empty(symbol: "wifi.exclamationmark",
-                  title: "Can't reach the bridge",
+                  title: "Can't reach Jesse",
                   message: message)
         case .idle, .loading:
             ProgressView()
@@ -192,7 +192,8 @@ public struct TodayDetailView: View {
     /// and nothing else: no timer, no retry button, because this view does not own the
     /// refresh and a button that cannot promise anything is worse than a sentence that
     /// tells the truth.
-    static let pausedBrief = "Summary paused: the bridge is not reachable."
+    static let pausedBrief = "Summary paused: Jesse can't be reached."
+
 
     @ViewBuilder
     private var briefBody: some View {

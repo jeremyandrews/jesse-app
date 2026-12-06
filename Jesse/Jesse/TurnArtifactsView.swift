@@ -91,7 +91,7 @@ private struct ArtifactItemView: View {
             // TTL, its high-water mark, or a conversation delete removed the file. Saying
             // "no longer available" is the honest end state.
             placeholder(icon: "clock.badge.xmark",
-                        subtitle: "No longer available on the bridge")
+                        subtitle: "No longer available")
         case .failed(let message):
             VStack(alignment: .leading, spacing: 4) {
                 placeholder(icon: "exclamationmark.triangle", subtitle: message)

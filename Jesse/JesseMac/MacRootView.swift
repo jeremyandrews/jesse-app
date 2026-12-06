@@ -557,8 +557,8 @@ struct MacRootView: View {
                 "No conversations yet",
                 systemImage: "bubble.left.and.bubble.right",
                 description: Text(coordinator.configStore.isConfigured
-                    ? "Start one with the compose button, or pull your phone’s threads with Refresh."
-                    : "Connect to your bridge in Settings to begin."))
+                    ? "Start one with the compose button, or pull your phone’s conversations with Refresh."
+                    : "Pair with Jesse in Settings to begin."))
         } else if isSearching && layoutIsEmpty {
             // A search is active but nothing in this scope matches, neither the typed
             // query nor any expansion term. Clearing the field restores the list.
@@ -572,7 +572,7 @@ struct MacRootView: View {
             ContentUnavailableView(
                 "No archived conversations",
                 systemImage: "archivebox",
-                description: Text("Archive a conversation to hide it from your list. It stays here until you restore it, and never leaves this Mac."))
+                description: Text("Archive a conversation to hide it from your list. It stays here until you restore it."))
         }
     }
 
@@ -815,7 +815,8 @@ struct MacEmptyDetail: View {
                 Text("Pick a conversation, or start a new one with ⌘N.")
                     .foregroundStyle(.secondary)
             } else {
-                Text("Connect to your bridge to begin.").foregroundStyle(.secondary)
+                Text("Pair with Jesse to begin.").foregroundStyle(.secondary)
+
                 Button("Open Settings", action: openSettings)
                     .buttonStyle(.borderedProminent)
             }

@@ -53,7 +53,7 @@ public enum VaultAnnotationReview {
     /// The one line under the row, per path. Short, past tense, and different enough that
     /// the two cannot be confused at a glance.
     public static let sentStatus = "Sent"
-    public static let queuedStatus = "Queued for the morning routine"
+    public static let queuedStatus = "Saved for the morning routine"
 }
 
 /// The narrow half of `InboxCaptureService` a review request needs.

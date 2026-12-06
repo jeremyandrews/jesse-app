@@ -26,7 +26,8 @@ struct WorkoutDetailBackfillSection: View {
                     .foregroundStyle(.secondary)
             }
         } footer: {
-            Text("Sends every workout since the date above, with every figure Jesse reads for it (heart rate, power, splits, elevation, swim detail), to the workout detail log on your Studio. Safe to run again: a workout already there is only rewritten when something changed. Keep Jesse open and the phone unlocked until it finishes.")
+            Text("Sends each workout since this date, with its heart rate, power, splits, elevation and swim detail, to Jesse's workout log. Keep this iPhone unlocked and Jesse open until it finishes.")
+
         }
     }
 

@@ -78,7 +78,7 @@ private struct MacArtifactItemView: View {
         case .expired:
             // PERMANENT — no retry, because there is nothing to retry. The bridge's TTL,
             // its high-water mark, or a conversation delete removed the file.
-            chipShell(icon: "clock.badge.xmark", subtitle: "No longer available on the bridge") {
+            chipShell(icon: "clock.badge.xmark", subtitle: "No longer available") {
                 EmptyView()
             }
         case .failed(let message):

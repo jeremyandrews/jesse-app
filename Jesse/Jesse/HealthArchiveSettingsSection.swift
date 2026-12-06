@@ -28,14 +28,15 @@ struct HealthArchiveSettingsSection: View {
             }
             .disabled(archive.isRunning || archive.state == .off)
         } footer: {
-            Text("Copies every Apple Health sample Jesse can read, every workout and every workout route to the archive on your Studio. The first backfill reads your whole history: start it with the phone unlocked and on a charger, and keep Jesse open until it finishes. After that, new data follows on its own.")
+            Text("Copies your Apple Health data, workouts and routes to Jesse's archive. Start the first backfill with this iPhone unlocked and charging, and keep Jesse open until it finishes.")
         }
     }
 
     private var stateText: String {
         switch archive.state {
         case .off: return "Off"
-        case .notConfigured: return "Not configured on the bridge"
+        case .notConfigured: return "Not set up on the bridge"
+
         case .upToDate: return "Up to date"
         case .backfilling(let sent, let done, let total):
             return archive.isRunning

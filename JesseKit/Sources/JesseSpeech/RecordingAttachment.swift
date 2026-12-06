@@ -483,7 +483,7 @@ public final class RecordingAttachment {
                                  durationSeconds: record.durationSeconds)
         self.record = record
         stage = .running(TranscriptionUpdate(phase: record.studioRunID == nil ? .uploading : .queued,
-                                             fraction: 0, engine: StudioFirstTranscriber.studioName))
+                                             fraction: 0, engine: StudioFirstTranscriber.progressName))
         guard FileManager.default.fileExists(atPath: durable.store.audioURL(for: record).path) else {
             fail(.unreadableFile, named: record.sourceName, run: generation)
             return

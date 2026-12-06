@@ -159,7 +159,7 @@ final class StudioFirstTranscriberTests: XCTestCase {
         XCTAssertTrue(phases.contains(.queued))
         XCTAssertTrue(phases.contains(.secondReading))
         let reading = try XCTUnwrap(log.all.first { $0.phase == .transcribing })
-        XCTAssertEqual(reading.engine, "the Studio · Whisper large-v3", "progress names the engine running")
+        XCTAssertEqual(reading.engine, "Jesse · Whisper large-v3", "progress names the engine running")
         XCTAssertEqual(reading.fraction, 0.5, accuracy: 0.001)
     }
 
@@ -391,9 +391,9 @@ final class StudioWireTests: XCTestCase {
         XCTAssertEqual(menu.engines.map(\.id), ["local", "hosted:glm"])
         XCTAssertEqual(menu.engines[0].menuLabel, "On the Studio (accurate tier)")
         XCTAssertEqual(menu.engines[1].menuLabel,
-                       "whisper-v3-turbo via GLM 5.3, sent from the Studio to audio-turbo.example")
+                       "whisper-v3-turbo via GLM 5.3, sent to audio-turbo.example")
         XCTAssertEqual(menu.defaultLabel,
-                       "The Studio’s default (On the Studio (accurate tier), then whisper-v3-turbo via GLM 5.3 if that fails)")
+                       "Jesse's default (On the Studio (accurate tier), then whisper-v3-turbo via GLM 5.3 if that fails)")
 
         let old = try JSONDecoder().decode(SpeechEngineMenu.self,
                                            from: Data(#"{"available":true,"tier":"accurate"}"#.utf8))
@@ -434,7 +434,7 @@ final class StudioWireTests: XCTestCase {
     func testTheFallbackNoticeIsOneSentence() {
         let notice = StudioFirstTranscriber.fallbackNotice(reason: "could not connect to the server.",
                                                            place: "this device")
-        XCTAssertEqual(notice, "The Studio wasn’t used (could not connect to the server), so this was transcribed on this device — expect more mistakes in names, numbers and dates.")
+        XCTAssertEqual(notice, "Jesse couldn't transcribe this (could not connect to the server), so this device did. Expect more mistakes in names, numbers and dates.")
     }
 
     func testTheLanguageGoesAsItsBareCode() {

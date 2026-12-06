@@ -426,7 +426,7 @@ public struct TodayItemRow: View {
                 // this is different"; only the caption says what, and it is the half a
                 // screen reader gets.
                 if queued {
-                    Text("Queued")
+                    Text("Not sent yet")
                         .font(.caption2)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)

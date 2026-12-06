@@ -91,7 +91,7 @@ struct MacHealthView: View {
                         Button { openSettings() } label: {
                             Label("Settings", systemImage: "gearshape")
                         }
-                        .help("Pair with your bridge, or change the connection")
+                        .help("Pair with Jesse, or change the connection")
                     }
                     ToolbarItem {
                         Button { confirmNewDay = true } label: {

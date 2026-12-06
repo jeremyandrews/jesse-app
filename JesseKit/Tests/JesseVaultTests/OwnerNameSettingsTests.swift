@@ -72,7 +72,7 @@ final class OwnerNameSettingsTests: XCTestCase {
 
     func testTheFieldSaysWhatItIsAndWhatItTakes() {
         XCTAssertEqual(OwnerNameSettingsRows.label, "Owner name")
-        XCTAssertEqual(OwnerNameSettingsRows.prompt, "Jeremy, Jeremiah, Andrews")
+        XCTAssertEqual(OwnerNameSettingsRows.prompt, "First name, other names, surname")
         XCTAssertEqual(OwnerNameSettingsRows.caption,
                        "How your notes name you. Separate several forms with commas, the one "
                        + "you go by first. On-device answers use it for questions about "

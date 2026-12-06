@@ -19,11 +19,11 @@ public enum JesseError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .notConfigured:
-            return "Set the laptop host and token in Settings."
+            return "Set the host and token in Settings."
         case .cannotFindHost(let h):
-            return "Couldn't find host “\(h)”. Check the tailnet name in Settings — just the host, no http:// and no port."
+            return "Couldn't find host “\(h)”. Check the host in Settings: the name only, no http:// and no port."
         case .cannotConnect(let h):
-            return "Reached DNS but couldn't connect to “\(h)”. Is the Jesse bridge running and is the port right?"
+            return "Found “\(h)” but couldn't connect. Check that Jesse is running there and the port is right."
         case .timedOut(let h):
             return "“\(h)” didn't respond in time."
         case .insecureBlocked(let h):

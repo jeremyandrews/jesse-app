@@ -11,16 +11,16 @@ import SwiftUI
 public enum VaultWriteNoticeText {
     public static func pending(_ count: Int) -> String {
         count == 1
-            ? "1 change from this device hasn't reached the Studio yet."
-            : "\(count) changes from this device haven't reached the Studio yet."
+            ? "1 change on this device isn't sent yet."
+            : "\(count) changes on this device aren't sent yet."
     }
 
     public static func conflict(_ entry: VaultOutboxEntry) -> String {
-        "Your \(entry.record.kind.noun) of \(VaultWikiLink.basename(entry.record.path)) conflicts with the Studio's copy."
+        "Your \(entry.record.kind.noun) of \(VaultWikiLink.basename(entry.record.path)) conflicts with Jesse's copy."
     }
 
     public static let keepMine = "Keep mine"
-    public static let takeStudios = "Take the Studio's"
+    public static let takeStudios = "Take Jesse's"
 }
 
 extension VaultEditKind {
@@ -88,7 +88,7 @@ public struct VaultWriteConflictRow: View {
             DisclosureGroup("Compare the two versions", isExpanded: $comparing) {
                 VStack(alignment: .leading, spacing: 8) {
                     version("This device", entry.record.deviceVersion)
-                    version("The Studio", entry.studioVersion ?? "")
+                    version("Jesse's copy", entry.studioVersion ?? "")
                 }
             }
             .font(.caption)

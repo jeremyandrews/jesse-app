@@ -102,7 +102,7 @@ public struct FrugalPolicy: Equatable, Sendable {
         case .constrained:
             return "Low Data Mode is on for this network, so Jesse is sending smaller photos, checking for the reply less often, and reusing the health summary it already has."
         case .forced:
-            return "Frugal mode is switched on in Settings, so Jesse is sending smaller photos, checking for the reply less often, and reusing the health summary it already has."
+            return "Use less data is on in Settings, so Jesse is sending smaller photos, checking for the reply less often, and reusing the health summary it already has."
         }
     }
 }

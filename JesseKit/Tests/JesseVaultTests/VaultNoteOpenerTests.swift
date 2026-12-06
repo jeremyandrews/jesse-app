@@ -36,7 +36,7 @@ final class VaultNoteOpenerTests: XCTestCase {
         XCTAssertEqual(note.markdown, current)
         XCTAssertEqual(note.sha256, VaultFileStamp(text: current).digest)
         XCTAssertTrue(VaultNoteOpener.behindCaption(modified: note.modified)
-            .hasPrefix("The Obsidian copy on this device is behind. Showing the Studio's copy, saved "))
+            .hasPrefix("The Obsidian copy on this device is behind. Showing Jesse's copy, saved "))
     }
 
     func testAMissingLocalCopyOpensTheStudiosCopy() async {

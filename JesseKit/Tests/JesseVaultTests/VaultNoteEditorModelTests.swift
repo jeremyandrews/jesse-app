@@ -67,7 +67,7 @@ final class VaultNoteEditorModelTests: XCTestCase {
         await model.load()
 
         XCTAssertEqual(model.phase, .refused(
-            "Tick items on the Today tab; this file is rewritten by the bridge."))
+            "Tick items on the Today tab; Jesse rewrites this file."))
         XCTAssertEqual(writer.reads, 0, "an exempt note is not even opened")
     }
 

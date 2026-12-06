@@ -690,8 +690,8 @@ struct HealthEmptyState: View {
     private var title: String {
         switch error {
         case .notConfigured: return "Not paired yet"
-        case .unreachable: return "Can't reach the bridge"
-        case .authFailed: return "Authentication failed"
+        case .unreachable: return "Can't reach Jesse"
+        case .authFailed: return "Pairing refused"
         case .endpointMissing: return "Bridge update needed"
         case .unavailable: return "Today's data is unavailable"
         case .decodeFailed, .server: return "Something went wrong"
@@ -710,19 +710,19 @@ struct HealthEmptyState: View {
     private var message: String {
         switch error {
         case .notConfigured:
-            return "Pair with your laptop bridge in Settings to see your diet dashboard."
+            return "Pair with Jesse in Settings to see your diet dashboard."
         case .unreachable(let host):
             return host
         case .authFailed:
-            return "Your token was rejected. Re-pair in Settings."
+            return "Jesse refused this device's pairing. Pair again in Settings."
         case .endpointMissing:
-            return "This bridge doesn't have the diet endpoint yet. Update the bridge on your laptop (0.5.0 or newer) and try again."
+            return "Update the bridge to 0.5.0 or newer to see the diet dashboard."
         case .unavailable:
-            return "The bridge is up but today's diet file couldn't be read. It usually regenerates on your next log."
+            return "Today's diet file couldn't be read. It is usually rebuilt on your next log."
         case .decodeFailed:
             return "The reply couldn't be read. Try again in a moment."
         case .server(let code):
-            return "The bridge returned an error (\(code)). Try again in a moment."
+            return "Jesse returned an error (\(code)). Try again in a moment."
         }
     }
     private var showsRetry: Bool {
@@ -766,7 +766,7 @@ public struct QuickLogSheet: View {
                             TextField("Finish the sentence…", text: $detail, axis: .vertical)
                                 .lineLimit(2...5)
                         } footer: {
-                            Text("This runs as a Tell turn on a new thread. Jesse logs it and the dashboard refreshes when it's done.")
+                            Text("Starts a new conversation. The dashboard updates once Jesse has logged it.")
                         }
                     }
                 } else {

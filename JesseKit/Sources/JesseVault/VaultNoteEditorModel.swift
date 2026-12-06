@@ -143,9 +143,7 @@ public final class VaultNoteEditorModel {
     /// Static and pure so the reader can disable its Edit button with the SAME rule the
     /// editor enforces, rather than a second copy of it that can drift.
     public static func refusal(path: String) -> String? {
-        VaultWriteExemption.isReadOnly(path: path)
-            ? "Tick items on the Today tab; this file is rewritten by the bridge."
-            : nil
+        VaultWriteExemption.caption(path: path)
     }
 
     public static let tooLongCaption = "Too long to edit here."

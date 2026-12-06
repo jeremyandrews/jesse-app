@@ -17,6 +17,11 @@ import SwiftUI
 /// several minutes and a page of nonsense. The device's own languages are at the top of
 /// the list (see `TranscriptionLocalePolicy.menu`), and it opens on the last one used.
 public struct RecordingLanguageSheet: View {
+    /// Where the audio goes. It names the assistant that answers, because a hosted speech
+    /// engine, when one is picked below, is a model too and does get a copy.
+    nonisolated public static let footer =
+        "Jesse transcribes it, or this device does when Jesse can't be reached. The audio never goes to the assistant that answers you, and is deleted once transcribed."
+
     @Bindable var model: RecordingAttachment
     @Environment(\.dismiss) private var dismiss
 
@@ -47,7 +52,7 @@ public struct RecordingLanguageSheet: View {
                 } header: {
                     Text("Language spoken in “\(model.sourceName)”")
                 } footer: {
-                    Text("Transcribed on the Studio by your Jesse bridge, or on this device when the Studio can’t be reached. The recording goes to the bridge, never to the cloud assistant, and it is deleted in both places as soon as the text exists.")
+                    Text(Self.footer)
                 }
                 if let menu = model.engineMenu, menu.offersAChoice {
                     RecordingEngineSection(menu: menu, selection: $model.selectedEngine)
@@ -96,9 +101,9 @@ public struct RecordingProgressBar: View {
         case .preparing:
             return "Preparing “\(sourceName)”…"
         case .uploading:
-            return "Sending “\(sourceName)” to the Studio… \(percent)%"
+            return "Sending “\(sourceName)” to Jesse… \(percent)%"
         case .queued:
-            return "Waiting for the Studio to finish another recording…"
+            return "Waiting for Jesse to finish another recording…"
         case .downloadingModel:
             return "Downloading the speech model… \(percent)%"
         case .conditioning:
@@ -187,7 +192,7 @@ public struct RecordingEngineSection: View {
         } header: {
             Text("Transcribe with")
         } footer: {
-            Text("A hosted engine receives the recording from the Studio to transcribe it, and nothing else does. The transcript says which engine read it.")
+            Text("A hosted engine gets a copy of the recording to transcribe it.")
         }
     }
 

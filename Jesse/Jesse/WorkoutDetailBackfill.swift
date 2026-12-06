@@ -93,7 +93,7 @@ final class WorkoutDetailBackfill {
     func run(since: Date) async {
         guard !isRunning else { return }
         let cfg = configProvider()
-        guard cfg.isConfigured else { phase = .failed("No bridge is configured."); return }
+        guard cfg.isConfigured else { phase = .failed("Jesse isn't paired yet."); return }
         guard protectedDataAvailable() else {
             phase = .failed("Unlock the phone first: Apple Health cannot be read while it is locked.")
             return

@@ -181,7 +181,7 @@ public final class InboxCaptureService {
             try await outbox.enqueue(record)
             return nil
         } catch {
-            return .failed("It couldn't be queued for the Studio, so it wasn't written: \(error.localizedDescription)")
+            return .failed("It couldn't be saved to send to Jesse, so it wasn't written: \(error.localizedDescription)")
         }
     }
 

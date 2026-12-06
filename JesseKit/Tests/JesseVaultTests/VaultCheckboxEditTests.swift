@@ -265,7 +265,7 @@ final class VaultWriteExemptionTests: XCTestCase {
 
     func testTheCaptionIsOnTheExemptNoteAndNowhereElse() {
         XCTAssertEqual(VaultWriteExemption.caption(path: "Today.md"),
-                       "Tick items on the Today tab; this file is rewritten by the bridge.")
+                       "Tick items on the Today tab; Jesse rewrites this file.")
         XCTAssertNil(VaultWriteExemption.caption(path: "Dashboard/Tag1.md"))
     }
 }

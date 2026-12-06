@@ -11,6 +11,12 @@ import UniformTypeIdentifiers
 // sanitized on save.
 
 struct MacSettingsView: View {
+    /// Under the Bridge ops fields. Most bridges have no Bridge ops service and their pairing
+    /// links carry no values for these fields, so filling them in is conditional, and blank is
+    /// a supported answer rather than a mistake.
+    static let bridgeOpsFieldsFooter =
+        "Lets Bridge ops check on Jesse and restart it. If your pairing link includes these, applying it fills them in; otherwise leave them blank."
+
     @Environment(\.dismiss) private var dismiss
     let configStore: MacConfigStore
 
@@ -64,7 +70,7 @@ struct MacSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("Bridge Connection").font(.title2.weight(.semibold))
+                Text("Connection").font(.title2.weight(.semibold))
                 Spacer()
                 // The toolbar affordance the settings window has instead of a navigation
                 // stack: one button through to the operations screens.
@@ -84,13 +90,10 @@ struct MacSettingsView: View {
             Form {
                 Section {
                     TextField("Host", text: $host, prompt: Text("studio.tailnet.ts.net or 100.x.y.z"))
-                    TextField("Port", text: $port, prompt: Text("\(JesseConfig.defaultPort)"))
+                    TextField("Port", text: $port, prompt: Text(verbatim: String(JesseConfig.defaultPort)))
                     SecureField("Bearer token", text: $token)
                 } header: {
                     Text("Manual")
-                } footer: {
-                    Text("The bridge runs on the Studio over your tailnet. Paste the host and the shared bearer token.")
-                        .font(.caption).foregroundStyle(.secondary)
                 }
 
                 Section {
@@ -110,17 +113,17 @@ struct MacSettingsView: View {
                     TextField("Host", text: $sentinelHost,
                               prompt: Text("usually the same host as the bridge"))
                     TextField("Port", text: $sentinelPort,
-                              prompt: Text("\(SentinelConfig.defaultPort)"))
+                              prompt: Text(verbatim: String(SentinelConfig.defaultPort)))
                     SecureField("Sentinel token", text: $sentinelToken)
                 } header: {
-                    Text("Sentinel")
+                    Text("Bridge ops")
                 } footer: {
-                    Text("A second process on the Studio, on its own port and its own token, that watches the bridge and can restart it. A pairing link from a bridge that has one fills these in. Leave blank if you don't run one.")
+                    Text(Self.bridgeOpsFieldsFooter)
                         .font(.caption).foregroundStyle(.secondary)
                 }
 
                 Section {
-                    Toggle("Smart search (on-device)", isOn: $searchExpansionEnabled)
+                    Toggle("Search related words", isOn: $searchExpansionEnabled)
                 } header: {
                     Text("Search")
                 } footer: {
@@ -131,7 +134,7 @@ struct MacSettingsView: View {
                             availability: FoundationModelExpander.systemAvailability()) {
                             Text(status).foregroundStyle(.orange)
                         }
-                        Text("Widens sidebar search with related terms suggested by the on-device model. Everything stays on this Mac; turn it off to match only what you type.")
+                        Text("Also finds conversations that use other words for what you typed. Apple Intelligence does this on this Mac; nothing leaves it.")
                             .foregroundStyle(.secondary)
                     }
                     .font(.caption)
@@ -211,10 +214,6 @@ struct MacSettingsView: View {
                 .onChange(of: offlineLookupEnabled) { _, value in
                     offlineLookupSettings.isEnabled = value
                 }
-            // A ROW, not a `footer:` — a long footer ellipsises to one line on macOS, and
-            // what it would eat here is the number the budget is derived from.
-            Text(offlineLookupSettings.description)
-                .font(.caption).foregroundStyle(.secondary)
             // Settings › Vault folder › Owner name: the field and its caption row, shared
             // with the iPhone. It writes the key itself when editing ends, as the toggle
             // above does, not through Save.
@@ -225,7 +224,7 @@ struct MacSettingsView: View {
         } header: {
             Text("Vault folder")
         } footer: {
-            Text("Points Jesse at the Obsidian copy of your vault on this Mac, so notes can be read when the bridge can't be reached. Jesse keeps the folder across restarts, reads your notes, and writes nothing except the one line the diagnostics screen's Append button adds under Inbox/.")
+            Text("Lets this Mac open your notes when Jesse can't be reached.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -295,7 +294,7 @@ struct MacSettingsView: View {
         } header: {
             Text("Default model for new conversations")
         } footer: {
-            Text("Sets which model NEW conversations on this Mac start on. Each conversation keeps its own choice — change it from the picker inside a conversation — and this is per device, so your Mac and phone can differ. The background helpers (titles, diet, vault lookups) are unaffected. A non-default model reads your vault but can't write it until you enable writes for it. Only models the bridge has configured are listed; one that is unreachable is shown disabled.")
+            Text("The model new conversations on this Mac start with. To change one conversation's model, use the picker inside it.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         // Poll on appear and every `modelPollInterval` while Settings is open; SwiftUI cancels
@@ -339,7 +338,7 @@ struct MacSettingsView: View {
             } header: {
                 Text("Usage")
             } footer: {
-                Text("What each account behind these models has left. Claude and ChatGPT show their plan windows; Fireworks shows this month's spend, because it has no balance to read. The bridge asks each provider at most every couple of minutes.")
+                Text("What each model account has left. Fireworks shows this month's spend instead.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -379,7 +378,7 @@ struct MacSettingsView: View {
             } header: {
                 Text("What each model may do")
             } footer: {
-                Text("Set by the bridge's config (each model's `level`), not from this app. A model below “write” can answer questions but cannot change your vault.")
+                Text("Set on the bridge, not in this app. A model that can't write the vault can still answer questions.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

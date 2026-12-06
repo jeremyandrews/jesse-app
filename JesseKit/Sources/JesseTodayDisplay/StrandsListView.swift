@@ -100,13 +100,13 @@ public struct StrandsListView: View {
                                 message: Self.emptyMessage)
             case .unavailable(let message):
                 TodayEmptyState(symbol: "wifi.exclamationmark",
-                                title: "Can't reach the bridge",
+                                title: "Can't reach Jesse",
                                 message: message)
             case .offline:
                 TodayEmptyState(
                     symbol: "wifi.slash",
                     title: "You're offline",
-                    message: "This device hasn't loaded the strands yet, so there's nothing to show. They'll be here the next time the bridge is reachable.")
+                    message: "This device hasn't loaded the strands yet. They appear once Jesse can be reached.")
             case .content(let groups):
                 list(groups)
             }
@@ -695,7 +695,7 @@ struct StrandRemoteNoteView: View {
     }
 
     static let provenance =
-        "Read from the bridge, because this device has no copy of the vault holding this note. Point Jesse at the Obsidian folder in Settings to tick its boxes here."
+        "Read from Jesse, because this device has no copy of this note's vault. To tick its boxes here, pick the Obsidian folder in Settings."
 }
 
 // MARK: - The sort control

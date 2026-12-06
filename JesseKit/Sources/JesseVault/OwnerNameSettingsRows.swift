@@ -19,7 +19,7 @@ import SwiftUI
 /// Save button. The write is `commit(_:to:)`, so a test can drive it without a window.
 public struct OwnerNameSettingsRows: View {
     nonisolated public static let label = "Owner name"
-    nonisolated public static let prompt = "Jeremy, Jeremiah, Andrews"
+    nonisolated public static let prompt = "First name, other names, surname"
     nonisolated public static let caption = "How your notes name you. Separate several forms with commas, "
         + "the one you go by first. On-device answers use it for questions about \"me\" and "
         + "\"my\"."

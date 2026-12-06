@@ -874,7 +874,7 @@ public struct JesseBridgeClient: BridgeClientProtocol {
             // the same reachability report — this is a real round trip like any other.
             noteReachability(reachedBridge: false, error: error)
             let je = JesseError.from(error, host: config.normalizedHost)
-            throw DietFetchError.unreachable(je.errorDescription ?? "Couldn't reach the bridge.")
+            throw DietFetchError.unreachable(je.errorDescription ?? "Couldn't reach Jesse.")
         }
         let snapshot = try Self.decodeDiet(data: data, resp: resp)
         // Only a decoded 2xx reaches here, so the cache never holds a body the display

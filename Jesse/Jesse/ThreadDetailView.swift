@@ -689,7 +689,7 @@ struct ThreadDetailView: View {
             // tray glyph — there is no room for a label in that row on a phone — so the
             // sentence that names it lives here, and only while the offer stands.
             if captureOffer.isOffered {
-                Label("The Studio can't be reached. Capture to Inbox writes this straight into the vault on this device; Send queues it for Jesse.",
+                Label("Jesse can't be reached. The tray button saves this to your Inbox on this device; Send waits until Jesse is back.",
                       systemImage: "tray.and.arrow.down")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -796,7 +796,7 @@ struct ThreadDetailView: View {
             }
         }
         .accessibilityLabel("Capture to Inbox")
-        .accessibilityHint("Writes this straight into the vault's Inbox on this device, without the Studio.")
+        .accessibilityHint("Saves this to your vault's Inbox on this device.")
         .accessibilityIdentifier(Self.captureButtonIdentifier)
         .disabled(capturing || running
                   || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

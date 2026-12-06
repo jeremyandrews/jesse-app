@@ -458,7 +458,7 @@ public final class IntentReplayer {
     static let busyNotice =
         "The day file was being rewritten while this was sent, so it wasn't applied."
     static let conflictNotice =
-        "The bridge refused this change."
+        "Jesse didn't accept this change."
     static let noItemNotice =
         "This was saved without an item to apply it to."
     static let emptyLogNotice =

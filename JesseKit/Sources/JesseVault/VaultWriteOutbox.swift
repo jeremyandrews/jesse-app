@@ -204,7 +204,7 @@ public enum VaultWriteSendOutcome: Equatable, Sendable {
             return .failed("HTTP \(status): \(String(decoding: body.prefix(200), as: UTF8.self))")
         }
         guard let list = try? JSONSerialization.jsonObject(with: body) as? [[String: Any]] else {
-            return .failed("The bridge's answer was not a list.")
+            return .failed("Jesse's answer couldn't be read.")
         }
         var answers: [UUID: VaultWriteAnswer] = [:]
         for item in list {

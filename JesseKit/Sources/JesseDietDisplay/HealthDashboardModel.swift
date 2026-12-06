@@ -94,18 +94,18 @@ public final class HealthDashboardModel {
     /// no queue wired in, or no diet day on screen to date it against. Matches the day
     /// tab's word for word so the two tabs cannot describe the same situation two ways.
     public static let readOnlyNotice =
-        "You're offline, so logging is paused. Nothing was sent and nothing is waiting to send — try again once the bridge is reachable."
+        "You're offline, so logging is paused. Nothing was sent and nothing is waiting to send; try again once Jesse can be reached."
 
     /// The wording a CAPTURED action gets. Identical to the day tab's, for the same
     /// reason the refusal is.
     public static let queuedNotice =
-        "Saved offline, will apply when the bridge is back."
+        "Saved offline. Sends when Jesse is back."
 
     /// The message shown under an empty Health tab that has never been able to load.
     /// Carried as `DietFetchError.unreachable`'s payload so it reaches the SAME empty
     /// state a failed fetch would, rather than a second one that has to be kept in step.
     public static let offlineEmptyNote =
-        "This device hasn't loaded your dashboard yet, so there's nothing to show. It'll be here the next time the bridge is reachable."
+        "This device hasn't loaded your dashboard yet. It appears once Jesse can be reached."
 
     /// The one line a screen puts under the offline banner.
     ///

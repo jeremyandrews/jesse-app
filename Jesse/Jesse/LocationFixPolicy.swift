@@ -558,3 +558,34 @@ nonisolated final class LocationAttemptLog: @unchecked Sendable {
         }
     }
 }
+
+/// The status rows under the Location switch, each present only when its value is news.
+///
+/// The normal state of all three is already on screen: the switch says whether location is
+/// attached, the Allow button answers "not asked yet", and a permission that is on with full
+/// accuracy and a last attempt that worked need no row. What is left is what someone would
+/// act on: a permission that is off or unusual, accuracy reduced to a wide circle, and an
+/// attempt that failed for a reason other than the switch being off.
+nonisolated enum LocationStatusRows {
+    struct Row: Equatable, Identifiable {
+        let label: String
+        let value: String
+        var id: String { label }
+    }
+
+    static func rows(permission: String, permissionIsNormal: Bool, authorized: Bool,
+                     fullAccuracy: Bool, last: LocationAttemptRecord?,
+                     now: Date = Date()) -> [Row] {
+        var rows: [Row] = []
+        if !permissionIsNormal {
+            rows.append(Row(label: "Permission", value: permission))
+        }
+        if authorized && !fullAccuracy {
+            rows.append(Row(label: "Full accuracy", value: "Reduced"))
+        }
+        if let last, let reason = last.reason, reason != .featureOff {
+            rows.append(Row(label: "Last attempt", value: LocationAttemptLog.summary(last, now: now)))
+        }
+        return rows
+    }
+}

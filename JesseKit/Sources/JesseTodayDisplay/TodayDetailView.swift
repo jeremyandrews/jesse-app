@@ -194,7 +194,6 @@ public struct TodayDetailView: View {
     /// tells the truth.
     static let pausedBrief = "Summary paused: Jesse can't be reached."
 
-
     @ViewBuilder
     private var briefBody: some View {
         switch model.brief?.status {

@@ -322,7 +322,6 @@ public enum ArtifactResolver {
             return "Couldn't read \(filename)."
         case .server(let code):
             return "Jesse returned \(code) for \(filename)."
-
         }
     }
 

@@ -23,7 +23,6 @@ struct MacCaptureOfferNotice: View {
     static let sentence =
         "Jesse can't be reached. Capture to Inbox saves this to your vault on this Mac."
 
-
     var body: some View {
         Label(Self.sentence, systemImage: "tray.and.arrow.down")
             .font(.caption)

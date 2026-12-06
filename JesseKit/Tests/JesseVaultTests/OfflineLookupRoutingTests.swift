@@ -248,12 +248,10 @@ final class OfflineLookupRoutingTests: XCTestCase {
         XCTAssertNil(settings.measuredPromptCharacters)
         XCTAssertEqual(settings.budget.chunkCount, 4)
         XCTAssertEqual(settings.budget.totalCharacters, 12_000)
-        XCTAssertTrue(settings.description.contains("not measured"))
 
         settings.measuredPromptCharacters = 33_500
         XCTAssertEqual(settings.measuredPromptCharacters, 33_500)
         XCTAssertEqual(settings.budget.totalCharacters, 20_100)
-        XCTAssertTrue(settings.description.contains("33500"))
 
         settings.measuredPromptCharacters = nil
         XCTAssertNil(settings.measuredPromptCharacters)

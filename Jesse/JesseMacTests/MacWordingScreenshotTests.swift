@@ -2,6 +2,7 @@ import XCTest
 import AppKit
 import SwiftUI
 import JesseNetworking
+import JesseVault
 @testable import Jesse_Mac
 
 /// Before and after screenshots of the Mac screens whose wording UW1 changed, rendered off
@@ -16,6 +17,11 @@ import JesseNetworking
 @MainActor
 final class MacWordingScreenshotTests: XCTestCase {
 
+    private enum SetupError: Error, CustomStringConvertible {
+        case malformed(String)
+        var description: String { switch self { case .malformed(let why): return why } }
+    }
+
     private var windows: [NSWindow] = []
     private var config: JesseConfig!
 
@@ -24,8 +30,19 @@ final class MacWordingScreenshotTests: XCTestCase {
         guard let raw = ProcessInfo.processInfo.environment["UW1_BRIDGE"] else {
             throw XCTSkip("screenshots are taken only with UW1_BRIDGE set")
         }
-        let parts = raw.split(separator: ",").map(String.init)
-        config = JesseConfig(host: parts[0], port: Int(parts[1]) ?? 0, token: parts[2])
+        let parts = raw.split(separator: ",", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        guard parts.count == 3, !parts[0].isEmpty, !parts[2].isEmpty,
+              let port = Int(parts[1]), (1...65_535).contains(port) else {
+            throw SetupError.malformed("UW1_BRIDGE must be host,port,token with a port from 1 to 65535")
+        }
+        config = JesseConfig(host: parts[0], port: port, token: parts[2])
+        // Settings also shows the owner name and the vault folder, which it reads from this
+        // process's own preferences rather than from the store built below. On a host where
+        // either is set, the picture would carry a real value, so refuse instead.
+        if OfflineLookupSettings().ownerName != nil || VaultFolder().hasBookmark {
+            throw SetupError.malformed("this host has an owner name or a vault folder set, which Settings would show; run on a host without them")
+        }
     }
 
     override func tearDown() async throws {
@@ -54,7 +71,10 @@ final class MacWordingScreenshotTests: XCTestCase {
         try png.write(to: try shotsDir.appendingPathComponent(name))
     }
 
-    private func host<V: View>(_ view: V, width: CGFloat, height: CGFloat) async throws -> NSView {
+    /// `settle` is how many 50 ms layout passes to allow before drawing: Settings loads its
+    /// model list from the bridge, a fixed caption needs only a couple.
+    private func host<V: View>(_ view: V, width: CGFloat, height: CGFloat,
+                               settle: Int = 80) async throws -> NSView {
         let host = NSHostingView(rootView: view
             .frame(width: width, height: height, alignment: .topLeading)
             .background(Color(nsColor: .windowBackgroundColor)))
@@ -63,7 +83,7 @@ final class MacWordingScreenshotTests: XCTestCase {
                                     styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = host
         windows.append(window)
-        for _ in 0..<80 {
+        for _ in 0..<settle {
             try await Task.sleep(for: .milliseconds(50))
             host.layoutSubtreeIfNeeded()
         }
@@ -116,7 +136,8 @@ final class MacWordingScreenshotTests: XCTestCase {
 
     /// The notice above the composer when the bridge cannot be reached.
     func testUW1MacCaptureNotice() async throws {
-        let view = try await host(MacCaptureOfferNotice().padding(12), width: 620, height: 64)
+        let view = try await host(MacCaptureOfferNotice().padding(12), width: 620, height: 64,
+                                  settle: 2)
         try write(view, "mac-capture-notice.png")
     }
 }

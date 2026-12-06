@@ -24,7 +24,6 @@ public enum JesseError: LocalizedError, Sendable {
             return "Couldn't find host “\(h)”. Check the host in Settings: the name only, no http:// and no port."
         case .cannotConnect(let h):
             return "Found “\(h)” but couldn't connect. Check that Jesse is running there and the port is right."
-
         case .timedOut(let h):
             return "“\(h)” didn't respond in time."
         case .insecureBlocked(let h):

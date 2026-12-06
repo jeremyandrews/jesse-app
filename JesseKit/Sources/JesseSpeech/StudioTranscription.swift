@@ -753,7 +753,6 @@ public struct StudioFirstTranscriber: AudioFileTranscribing {
         var why = reason.trimmingCharacters(in: .whitespacesAndNewlines)
         while let last = why.last, ".!?".contains(last) { why.removeLast() }
         return "Jesse couldn't transcribe this (\(why)), so \(place) did. Expect more mistakes in names, numbers and dates."
-
     }
 
     /// The language as the bridge takes it: the bare language code.
@@ -774,7 +773,6 @@ public struct StudioFirstTranscriber: AudioFileTranscribing {
         default: return nil
         }
         let engine = status.engine.map { "\(progressName) · \($0)" } ?? progressName
-
         return TranscriptionUpdate(phase: phase, fraction: status.fraction, engine: engine)
     }
 

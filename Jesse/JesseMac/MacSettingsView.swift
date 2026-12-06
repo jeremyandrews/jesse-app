@@ -11,6 +11,12 @@ import UniformTypeIdentifiers
 // sanitized on save.
 
 struct MacSettingsView: View {
+    /// Under the Bridge ops fields. Most bridges have no Bridge ops service and their pairing
+    /// links carry no values for these fields, so filling them in is conditional, and blank is
+    /// a supported answer rather than a mistake.
+    static let bridgeOpsFieldsFooter =
+        "Lets Bridge ops check on Jesse and restart it. If your pairing link includes these, applying it fills them in; otherwise leave them blank."
+
     @Environment(\.dismiss) private var dismiss
     let configStore: MacConfigStore
 
@@ -90,7 +96,6 @@ struct MacSettingsView: View {
                     Text("Manual")
                 }
 
-
                 Section {
                     HStack {
                         TextField("jesse://pair?url=…&token=…", text: $pasteLink)
@@ -111,9 +116,9 @@ struct MacSettingsView: View {
                               prompt: Text(verbatim: String(SentinelConfig.defaultPort)))
                     SecureField("Sentinel token", text: $sentinelToken)
                 } header: {
-                    Text("Sentinel")
+                    Text("Bridge ops")
                 } footer: {
-                    Text("Bridge ops needs these to check on Jesse and restart it. The pairing link fills them in.")
+                    Text(Self.bridgeOpsFieldsFooter)
                         .font(.caption).foregroundStyle(.secondary)
                 }
 
@@ -374,7 +379,6 @@ struct MacSettingsView: View {
                 Text("What each model may do")
             } footer: {
                 Text("Set on the bridge, not in this app. A model that can't write the vault can still answer questions.")
-
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

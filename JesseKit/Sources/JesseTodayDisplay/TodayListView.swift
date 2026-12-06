@@ -1138,7 +1138,6 @@ struct TodayStatusBanner: View {
             }
             if isPendingReplay {
                 Label("Saved. It applies once Jesse finishes what it's doing.",
-
                       systemImage: "clock.arrow.circlepath")
                     .font(.caption)
                     .foregroundStyle(.secondary)

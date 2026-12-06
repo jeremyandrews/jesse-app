@@ -406,6 +406,12 @@ func fieldsAfterScan(_ payload: PairingPayload, existing: PairingFields) -> Pair
 }
 
 struct SettingsView: View {
+    /// Under the Bridge ops fields. Most bridges have no Bridge ops service and their pairing
+    /// codes carry no values for these fields, so filling them in is conditional, and blank is
+    /// a supported answer rather than a mistake.
+    static let bridgeOpsFieldsFooter =
+        "Lets Bridge ops check on Jesse and restart it. If your pairing code includes these, scanning fills them in; otherwise leave them blank."
+
     @Binding var config: JesseConfig
     // When true, open straight to the Scan-to-pair sheet — the first-run pairing
     // CTA sets this so a fresh user lands on the scanner, not the full form. The
@@ -510,9 +516,7 @@ struct SettingsView: View {
     // The live location diagnostic, refreshed on appear and after a connect. All three
     // are read-only views of system state plus the in-memory last attempt; none of them
     // is persisted, and none carries a coordinate or a place name.
-    @State private var locationStatusText = LocationPermissionStatus.statusText()
-    @State private var locationFullAccuracy = false
-    @State private var locationLastAttempt = "None yet this run"
+    @State private var locationRows: [LocationStatusRows.Row] = []
 
     // "Write meals to Apple Health" — default OFF until write access is granted, then
     // flipped on. Same key `RunCoordinator`'s meal writer reads (`WriteMealsToHealthSettings`).
@@ -575,9 +579,9 @@ struct SettingsView: View {
                         .keyboardType(.numberPad)
                     SecureField("sentinel token", text: $sentinelToken)
                 } header: {
-                    Text("Sentinel")
+                    Text("Bridge ops")
                 } footer: {
-                    Text("Bridge ops needs these to check on Jesse and restart it. Scanning the pairing code fills them in.")
+                    Text(Self.bridgeOpsFieldsFooter)
                 }
 
                 Section {
@@ -791,9 +795,12 @@ struct SettingsView: View {
                     // nothing to disk, to SwiftData or to UserDefaults, and it holds an
                     // outcome, an accuracy and an elapsed time — never a coordinate and
                     // never a place name.
-                    LabeledContent("Permission", value: locationStatusText)
-                    LabeledContent("Full accuracy", value: locationFullAccuracy ? "Granted" : "Reduced")
-                    LabeledContent("Last attempt", value: locationLastAttempt)
+                    // Each row appears only when its value is news: the normal state of all
+                    // three is already said by the switch, the Allow button and the sentence
+                    // above. `LocationStatusRows` decides.
+                    ForEach(locationRows) { row in
+                        LabeledContent(row.label, value: row.value)
+                    }
                 } header: {
                     Text("Location")
                 } footer: {
@@ -1268,7 +1275,6 @@ struct SettingsView: View {
             Text(mode == .ask ? "Ask safety floor" : "Tell safety floor")
         } footer: {
             Text("Jesse puts this at the start of every message. An empty editor uses the recommended text; it can't be removed.")
-
         }
     }
 
@@ -1358,10 +1364,12 @@ struct SettingsView: View {
     /// Settings is not itself an ask.
     private func refreshLocationDiagnostic() {
         locationDenied = LocationPermissionStatus.isDenied()
-        locationStatusText = LocationPermissionStatus.statusText()
-        locationFullAccuracy = LocationPermissionStatus.isFullAccuracyGranted()
-        locationLastAttempt = LocationAttemptLog.shared.last
-            .map { LocationAttemptLog.summary($0) } ?? "None yet this run"
+        locationRows = LocationStatusRows.rows(
+            permission: LocationPermissionStatus.statusText(),
+            permissionIsNormal: LocationPermissionStatus.isNormal(),
+            authorized: LocationPermissionStatus.state() == .authorized,
+            fullAccuracy: LocationPermissionStatus.isFullAccuracyGranted(),
+            last: LocationAttemptLog.shared.last)
     }
 
     private var scannerSheet: some View {

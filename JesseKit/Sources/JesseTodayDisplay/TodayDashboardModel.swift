@@ -548,7 +548,6 @@ public final class TodayDashboardModel {
     public static let queuedNotice =
         "Saved offline. Sends when Jesse is back."
 
-
     /// Refuse a mutation while the screen is read-only, and say so.
     ///
     /// This is now the LAST resort rather than the rule. It used to be the whole

@@ -816,7 +816,6 @@ struct MacEmptyDetail: View {
                     .foregroundStyle(.secondary)
             } else {
                 Text("Pair with Jesse to begin.").foregroundStyle(.secondary)
-
                 Button("Open Settings", action: openSettings)
                     .buttonStyle(.borderedProminent)
             }

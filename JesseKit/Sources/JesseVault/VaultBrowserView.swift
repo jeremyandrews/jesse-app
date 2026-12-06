@@ -1229,7 +1229,6 @@ public struct VaultBrowserView: View {
             Label("No vault folder yet", systemImage: "folder.badge.questionmark")
                 .font(.headline)
             Text("Pick the Obsidian copy of your vault in Settings to search every note on this device, even when Jesse can't be reached.")
-
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

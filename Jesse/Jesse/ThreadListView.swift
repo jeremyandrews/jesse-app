@@ -280,13 +280,17 @@ struct ThreadListView: View {
                            onThreadsChanged: { searchModel.threadsChanged(threads) })
     }
 
+    /// The bar's sentence. It promises nothing about delivery: a lookup this iPhone can
+    /// answer from the vault is answered at once, and only the rest wait for Jesse.
+    static let offlineBannerText = "Can't reach Jesse. Check that your Mac is on and connected."
+
     /// "Can't reach the bridge" bar atop the list — the phone's echo of the watch's
     /// `.queued` state, warning offline before the user composes. Warning-orange to
     /// match the recoverable-error styling in the transcript.
     private var offlineBanner: some View {
         HStack(spacing: 6) {
             Image(systemName: "wifi.slash")
-            Text("Can't reach Jesse. Messages you send wait until it's back.")
+            Text(Self.offlineBannerText)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
@@ -347,7 +351,6 @@ struct ThreadListView: View {
                     Label("No archived conversations", systemImage: "archivebox")
                 } description: {
                     Text("Swipe a conversation and tap Archive to hide it from your list. It stays here until you restore it.")
-
                 }
             default:
                 ContentUnavailableView {

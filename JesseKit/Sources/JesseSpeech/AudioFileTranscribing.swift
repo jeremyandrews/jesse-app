@@ -189,7 +189,6 @@ public enum TranscriptionFailure: Error, Equatable, Sendable {
             return "Jesse wouldn't take “\(sourceName)”: \(Self.terminated(reason))"
         case .studioFailed(let reason):
             return "Jesse couldn't transcribe “\(sourceName)”: \(Self.terminated(reason))"
-
         case .cancelled:
             return "Transcribing “\(sourceName)” was cancelled."
         }

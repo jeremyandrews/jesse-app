@@ -471,7 +471,6 @@ struct MacThreadDetailView: View {
                         }
                         .buttonStyle(.bordered)
                         .help("Saves this to your vault's Inbox on this Mac")
-
                         .disabled(capturing || running
                                   || typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }

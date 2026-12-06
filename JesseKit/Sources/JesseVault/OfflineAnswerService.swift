@@ -112,11 +112,6 @@ public struct OfflineLookupSettings: @unchecked Sendable {
             }
         }
     }
-
-    /// The Settings row's second line.
-    public var description: String {
-        VaultRetrievalBudget.describe(measuredPromptCharacters)
-    }
 }
 
 /// One offline question, as the diagnostics list shows it.

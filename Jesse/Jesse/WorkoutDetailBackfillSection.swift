@@ -27,7 +27,6 @@ struct WorkoutDetailBackfillSection: View {
             }
         } footer: {
             Text("Sends each workout since this date, with its heart rate, power, splits, elevation and swim detail, to Jesse's workout log. Keep this iPhone unlocked and Jesse open until it finishes.")
-
         }
     }
 

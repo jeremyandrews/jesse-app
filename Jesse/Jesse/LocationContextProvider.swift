@@ -416,6 +416,16 @@ nonisolated enum LocationPermissionStatus {
         return CLLocationManager().accuracyAuthorization == .fullAccuracy
     }
 
+    /// The two states the Location section already explains without a status row:
+    /// allowed while in use, and not asked yet (the Allow button is the answer to that).
+    static func isNormal() -> Bool {
+        guard CLLocationManager.locationServicesEnabled() else { return false }
+        switch CLLocationManager().authorizationStatus {
+        case .authorizedWhenInUse, .notDetermined: return true
+        default: return false
+        }
+    }
+
     /// The authorization status as one short owner-facing phrase.
     static func statusText() -> String {
         guard CLLocationManager.locationServicesEnabled() else {

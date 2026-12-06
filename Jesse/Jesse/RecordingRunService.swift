@@ -181,7 +181,6 @@ final class ContinuedTranscriptionTasks {
         let request = BGContinuedProcessingTaskRequest(identifier: identifier,
                                                        title: "Transcribing “\(record.sourceName)”",
                                                        subtitle: "Sending it to Jesse")
-
         request.strategy = .queue
         do {
             try BGTaskScheduler.shared.submit(request)

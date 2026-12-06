@@ -4,6 +4,11 @@ import SwiftUI
 /// and the button that runs the first backfill in the foreground. There is no toggle: the
 /// archive is on whenever Apple Health is connected and the bridge answers.
 struct HealthArchiveSettingsSection: View {
+    /// The run reads Health only while the phone is unlocked and stops when it locks, so the
+    /// instruction covers the whole first backfill, not just its start.
+    static let footer =
+        "Copies your Apple Health data, workouts and routes to Jesse's archive. Keep this iPhone unlocked and charging, with Jesse open, until the first backfill finishes."
+
     @State private var archive = HealthArchiveSync.shared
 
     var body: some View {
@@ -28,7 +33,7 @@ struct HealthArchiveSettingsSection: View {
             }
             .disabled(archive.isRunning || archive.state == .off)
         } footer: {
-            Text("Copies your Apple Health data, workouts and routes to Jesse's archive. Start the first backfill with this iPhone unlocked and charging, and keep Jesse open until it finishes.")
+            Text(Self.footer)
         }
     }
 
@@ -36,7 +41,6 @@ struct HealthArchiveSettingsSection: View {
         switch archive.state {
         case .off: return "Off"
         case .notConfigured: return "Not set up on the bridge"
-
         case .upToDate: return "Up to date"
         case .backfilling(let sent, let done, let total):
             return archive.isRunning

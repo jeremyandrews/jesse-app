@@ -209,7 +209,6 @@ public struct VaultBridgeCopyWriter: VaultNoteWriting {
         } catch {
             throw VaultFileError.unwritable(
                 path, "It couldn't be saved to send to Jesse: \(error.localizedDescription)")
-
         }
         // Sent now and awaited, so the reader that reloads next reads the Studio's answer.
         await outbox.flush()

@@ -1518,7 +1518,6 @@ final class MacCoordinator {
             // cannotFindHost / cannotConnect / timedOut / transport / connectionLost —
             // each already names the host it tried.
             return je.errorDescription ?? "Couldn't reach Jesse."
-
         default:
             return error.localizedDescription
         }

@@ -427,7 +427,6 @@ public struct TodayItemRow: View {
                 // screen reader gets.
                 if queued {
                     Text("Not sent yet")
-
                         .font(.caption2)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)

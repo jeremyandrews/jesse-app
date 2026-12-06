@@ -107,7 +107,6 @@ public final class HealthDashboardModel {
     public static let offlineEmptyNote =
         "This device hasn't loaded your dashboard yet. It appears once Jesse can be reached."
 
-
     /// The one line a screen puts under the offline banner.
     ///
     /// Present in exactly two situations, and `nil` otherwise — the same rule the day tab

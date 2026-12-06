@@ -85,7 +85,6 @@ public enum VaultBridgeNoteFetch: Equatable, Sendable {
               let markdown = object["markdown"] as? String,
               let sha = object["sha256"] as? String
         else { return .failed("Jesse's copy of the note couldn't be read.") }
-
         let modified = (object["modified"] as? String).flatMap {
             ISO8601DateFormatter().date(from: $0)
         }

@@ -797,7 +797,6 @@ struct ThreadDetailView: View {
         }
         .accessibilityLabel("Capture to Inbox")
         .accessibilityHint("Saves this to your vault's Inbox on this device.")
-
         .accessibilityIdentifier(Self.captureButtonIdentifier)
         .disabled(capturing || running
                   || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

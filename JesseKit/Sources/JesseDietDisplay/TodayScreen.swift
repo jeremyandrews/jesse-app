@@ -767,7 +767,6 @@ public struct QuickLogSheet: View {
                                 .lineLimit(2...5)
                         } footer: {
                             Text("Starts a new conversation. The dashboard updates once Jesse has logged it.")
-
                         }
                     }
                 } else {

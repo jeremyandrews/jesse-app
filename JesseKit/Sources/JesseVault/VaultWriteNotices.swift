@@ -89,7 +89,6 @@ public struct VaultWriteConflictRow: View {
                 VStack(alignment: .leading, spacing: 8) {
                     version("This device", entry.record.deviceVersion)
                     version("Jesse's copy", entry.studioVersion ?? "")
-
                 }
             }
             .font(.caption)

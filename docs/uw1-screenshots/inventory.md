@@ -1,15 +1,18 @@
 # UW1 wording inventory
 
-Every user-visible string in the iPhone, Mac and Watch apps and the JesseKit sources they show, as it read on `main` at 3d27ade (`file:line` is on that commit), with the text after this pass. Generated from the source, not typed by hand.
+Every user-visible string in the iPhone, Mac and Watch apps and the JesseKit sources they show, as it read on `main` at 3d27ade (`file:line` is on that commit), with the text after this pass. Generated from the source, not typed by hand: each row is a whole string literal, with any literal nested inside an interpolation kept as written (`\(bridgeVersion ?? "unknown")`), and with no shortening.
 
 The third column is the new text, or `kept` with a one-word reason:
 
 - `passes`: meets all six tests as written.
-- `field`: a connection field label or hint he types into (exception a).
+- `field`: a connection field label or hint he types into (exception a), including one-word labels such as `port`.
 - `exempt`: names the bridge where he has to update or check the bridge itself (exception b), or is a label the task kept (Bridge ops, Away mode, Vault diagnostics).
 - `shared`: checked against a fixture shared with the bridge, or sent inside a message.
 - `accessibility`: a VoiceOver label, left alone with its identifier.
-- `diagnostic`: a row in a status readout (the location permission rows).
+- `diagnostic`: shown only on a diagnostics screen he opens on purpose (the offline lookup gate's verdicts, on Vault diagnostics).
+- `not shown`: an input the app matches or sends, never drawn on a screen (the location and health relevance keyword lists, the on-device classifier's guide, a web view's viewport setting).
+
+A row whose new text is `(removed)` no longer appears; the three location status rows now appear only when their value is not the normal one.
 
 Out of scope and not listed: JesseOps (Ops, Schedule, Away mode), Vault diagnostics, Studio runs, Work, and strings the bridge sends. A few rows are log or developer text that the scan could not tell from screen text; they are marked `kept`.
 
@@ -20,8 +23,8 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/Jesse/TurnArtifactsView.swift:94 | No longer available on the bridge | No longer available |
 | Jesse/Jesse/TurnArtifactsView.swift:98 | Try again | kept: passes |
 | Jesse/Jesse/TurnArtifactsView.swift:196 | \(artifact.filename), \(artifact.displaySize) | kept: accessibility |
-| Jesse/Jesse/TurnArtifactsView.swift:362 | width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=8 | kept: passes |
-| Jesse/Jesse/TurnArtifactsView.swift:363 | width=device-width, initial-scale=1, user-scalable=no | kept: passes |
+| Jesse/Jesse/TurnArtifactsView.swift:362 | width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=8 | kept: not shown |
+| Jesse/Jesse/TurnArtifactsView.swift:363 | width=device-width, initial-scale=1, user-scalable=no | kept: not shown |
 | Jesse/Jesse/TurnArtifactsView.swift:367 | Content-Security-Policy / default-src 'none'; style-src 'unsafe-inline' | kept: passes |
 | Jesse/Jesse/TurnArtifactsView.swift:547 | Done | kept: passes |
 | Jesse/Jesse/TurnArtifactsView.swift:559 | Save to Photos | kept: accessibility |
@@ -37,23 +40,23 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/Jesse/Log.swift:43 | \(message, privacy: .public) | kept: passes |
 | Jesse/Jesse/JesseClient.swift:744 | \(short) (\(build)) | kept: passes |
 | Jesse/Jesse/JesseClient.swift:875 | Held until the phone is unlocked: Apple Health can't be read while it is locked. | kept: passes |
-| Jesse/Jesse/LocationRelevanceClassifier.swift:51 | near me / near here / around here / round here / near by | kept: passes |
-| Jesse/Jesse/LocationRelevanceClassifier.swift:56 | how far is / how far to / how far from / how far away / how far's | kept: passes |
-| Jesse/Jesse/LocationRelevanceClassifier.swift:57 | how long to get to / how long does it take to get to | kept: passes |
-| Jesse/Jesse/LocationRelevanceClassifier.swift:58 | walking distance / driving distance / walk to / drive to / cycle to | kept: passes |
-| Jesse/Jesse/LocationRelevanceClassifier.swift:59 | get to / open now / open right now / still open | kept: passes |
-| Jesse/Jesse/LocationRelevanceClassifier.swift:60 | where am i / where i am / this area / around the corner | kept: passes |
-| Jesse/Jesse/LocationRelevanceClassifier.swift:61 | closest to me / nearest to me / on my way / from here / to here | kept: passes |
-| Jesse/Jesse/LocationRelevanceClassifier.swift:63 | vicino a me / qui vicino / qua vicino / piu vicino / più vicino | kept: passes |
-| Jesse/Jesse/LocationRelevanceClassifier.swift:64 | quanto dista / quanto e lontano / quanto è lontano / quanto ci vuole | kept: passes |
-| Jesse/Jesse/LocationRelevanceClassifier.swift:65 | a piedi / in macchina / aperto adesso / aperto ora / e aperto | kept: passes |
-| Jesse/Jesse/LocationRelevanceClassifier.swift:66 | è aperto / dove sono / dove mi trovo / da qui / in zona / qui intorno | kept: passes |
+| Jesse/Jesse/LocationRelevanceClassifier.swift:51 | near me / near here / around here / round here / near by | kept: not shown |
+| Jesse/Jesse/LocationRelevanceClassifier.swift:56 | how far is / how far to / how far from / how far away / how far's | kept: not shown |
+| Jesse/Jesse/LocationRelevanceClassifier.swift:57 | how long to get to / how long does it take to get to | kept: not shown |
+| Jesse/Jesse/LocationRelevanceClassifier.swift:58 | walking distance / driving distance / walk to / drive to / cycle to | kept: not shown |
+| Jesse/Jesse/LocationRelevanceClassifier.swift:59 | get to / open now / open right now / still open | kept: not shown |
+| Jesse/Jesse/LocationRelevanceClassifier.swift:60 | where am i / where i am / this area / around the corner | kept: not shown |
+| Jesse/Jesse/LocationRelevanceClassifier.swift:61 | closest to me / nearest to me / on my way / from here / to here | kept: not shown |
+| Jesse/Jesse/LocationRelevanceClassifier.swift:63 | vicino a me / qui vicino / qua vicino / piu vicino / più vicino | kept: not shown |
+| Jesse/Jesse/LocationRelevanceClassifier.swift:64 | quanto dista / quanto e lontano / quanto è lontano / quanto ci vuole | kept: not shown |
+| Jesse/Jesse/LocationRelevanceClassifier.swift:65 | a piedi / in macchina / aperto adesso / aperto ora / e aperto | kept: not shown |
+| Jesse/Jesse/LocationRelevanceClassifier.swift:66 | è aperto / dove sono / dove mi trovo / da qui / in zona / qui intorno | kept: not shown |
 | Jesse/Jesse/PhoneWatchConnectivity.swift:50 | Couldn't understand the audio. | kept: passes |
 | Jesse/Jesse/PhoneWatchConnectivity.swift:55 | No audio was received. | kept: passes |
-| Jesse/Jesse/SelectableDocumentText.swift:254 | t\u{2}\(alignments.map(String.init(describing:)).joined(separator:  | kept: passes |
+| Jesse/Jesse/SelectableDocumentText.swift:254 | t\u{2}\(alignments.map(String.init(describing:)).joined(separator: ","))\u{2}\(cells) | kept: passes |
 | Jesse/Jesse/Meal.swift:140 | JESSE_MEAL_LOG v1 | kept: passes |
 | Jesse/Jesse/Meal.swift:141 | JESSE_MEAL_LOG v2 | kept: passes |
-| Jesse/Jesse/FoundationHealthClassifier.swift:18 | true if the message relates to the user's health, fitness, sleep, diet, or exercise; false otherwise | kept: passes |
+| Jesse/Jesse/FoundationHealthClassifier.swift:18 | true if the message relates to the user's health, fitness, sleep, diet, or exercise; false otherwise | kept: not shown |
 | Jesse/Jesse/TodayTabView.swift:187 | Item | kept: passes |
 | Jesse/Jesse/TurnWriter.swift:57 | (re-fetch returned nil) — retaining job_id for Re-check, not dropping the reply | kept: passes |
 | Jesse/Jesse/TurnWriter.swift:67 | retrying the save only, not re-appending | kept: passes |
@@ -63,7 +66,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/Jesse/TurnLiveActivity.swift:19 | Working on it… | kept: passes |
 | Jesse/Jesse/CameraPicker.swift:45 | photo-\(formatter.string(from: date)).jpg | kept: passes |
 | Jesse/Jesse/CameraPicker.swift:49 | Camera access is off — enable it in Settings to take photos. | kept: passes |
-| Jesse/Jesse/RequestableMetric.swift:100 | \(label(metric)) (last \(days) day\(days == 1 ?  | kept: passes |
+| Jesse/Jesse/RequestableMetric.swift:100 | \(label(metric)) (last \(days) day\(days == 1 ? "" : "s")): | kept: passes |
 | Jesse/Jesse/RequestableMetric.swift:101 | \(label(metric)): no data in the requested window | kept: passes |
 | Jesse/Jesse/RequestableMetric.swift:103 |  \(day($0.date, timeZone)): \(format(metric, $0.value)) | kept: passes |
 | Jesse/Jesse/RequestableMetric.swift:110 | Resting heart rate | kept: passes |
@@ -105,7 +108,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/Jesse/HealthArchiveSync.swift:305 | \(ns.domain) \(ns.code) | kept: passes |
 | Jesse/Jesse/WorkoutDetailBackfillSection.swift:11 | From | kept: passes |
 | Jesse/Jesse/WorkoutDetailBackfillSection.swift:19 | Backfill workout details | kept: passes |
-| Jesse/Jesse/WorkoutDetailBackfillSection.swift:29 | Sends every workout since the date above, with every figure Jesse reads for it (heart rate, power, splits, elevation, swim detail), to the workout detail log on your Studio. Safe to run again: a workout already there is only rewritten when something changed. Keep Jesse open and the phone unlocked un… | Sends each workout since this date, with its heart rate, power, splits, elevation and swim detail, to Jesse's workout log. Keep this iPhone unlocked and Jesse open until it finishes. |
+| Jesse/Jesse/WorkoutDetailBackfillSection.swift:29 | Sends every workout since the date above, with every figure Jesse reads for it (heart rate, power, splits, elevation, swim detail), to the workout detail log on your Studio. Safe to run again: a workout already there is only rewritten when something changed. Keep Jesse open and the phone unlocked until it finishes. | Sends each workout since this date, with its heart rate, power, splits, elevation and swim detail, to Jesse's workout log. Keep this iPhone unlocked and Jesse open until it finishes. |
 | Jesse/Jesse/WorkoutDetailBackfillSection.swift:40 | Reading workouts… | kept: passes |
 | Jesse/Jesse/WorkoutDetailBackfillSection.swift:41 | Read \(read) of \(total). Sent \(c.sent), written \(c.written), unchanged \(c.unchanged). | kept: passes |
 | Jesse/Jesse/WorkoutDetailBackfillSection.swift:43 | Done. Sent \(c.sent), written \(c.written), unchanged \(c.unchanged). | kept: passes |
@@ -156,7 +159,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/Jesse/ThreadDetailView.swift:1987 | Received by Jesse. Your message is saved and will be answered even if you leave the app. | kept: passes |
 | Jesse/Jesse/SessionDeletion.swift:37 | remote conversation delete failed for \(item.conversationId): \(error.localizedDescription) | kept: passes |
 | Jesse/Jesse/RenderProbeReadout.swift:37 | Render probe | kept: accessibility |
-| Jesse/Jesse/HealthRelevanceClassifier.swift:47 | rest day / rest days / day off / heart rate | kept: passes |
+| Jesse/Jesse/HealthRelevanceClassifier.swift:47 | rest day / rest days / day off / heart rate | kept: not shown |
 | Jesse/Jesse/RunCoordinator.swift:802 | Couldn't save your message — try sending it again. | kept: passes |
 | Jesse/Jesse/RunCoordinator.swift:894 | Captured to \(write.relativePath), but this conversation couldn't be saved. | kept: passes |
 | Jesse/Jesse/RunCoordinator.swift:943 | Couldn't save your message — try sending it again. | kept: passes |
@@ -191,7 +194,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/Jesse/LocationContextProvider.swift:179 | location: fix ok (requested=\(precision.rawValue) achieved=\(achieved.rawValue)  | kept: passes |
 | Jesse/Jesse/LocationContextProvider.swift:180 | accuracy_m=\(Int(fix.horizontalAccuracy.rounded()))  | kept: passes |
 | Jesse/Jesse/LocationContextProvider.swift:181 | elapsed_ms=\(Self.ms(elapsed)) cached=\(servedFromCache)) | kept: passes |
-| Jesse/Jesse/LocationContextProvider.swift:282 | requested=\(precision.rawValue) outcome=\(attempt.reason?.rawValue ??  | kept: passes |
+| Jesse/Jesse/LocationContextProvider.swift:282 | requested=\(precision.rawValue) outcome=\(attempt.reason?.rawValue ?? "none")  | kept: passes |
 | Jesse/Jesse/LocationContextProvider.swift:285 | requested=\(precision.rawValue) outcome=fix  | kept: passes |
 | Jesse/Jesse/LocationContextProvider.swift:286 | accuracy_m=\(Int(fix.horizontalAccuracy.rounded()))  | kept: passes |
 | Jesse/Jesse/LocationContextProvider.swift:287 | met_target=\(attempt.metTarget)  | kept: passes |
@@ -239,7 +242,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/Jesse/ThreadListView.swift:236 | New conversation | kept: accessibility |
 | Jesse/Jesse/ThreadListView.swift:240 | Settings | kept: accessibility |
 | Jesse/Jesse/ThreadListView.swift:249 | Cancel | kept: passes |
-| Jesse/Jesse/ThreadListView.swift:289 | Can’t reach your Jesse bridge — check that your Mac is on and connected. | Can't reach Jesse. Messages you send wait until it's back. |
+| Jesse/Jesse/ThreadListView.swift:289 | Can’t reach your Jesse bridge — check that your Mac is on and connected. | Can't reach Jesse. Check that your Mac is on and connected. |
 | Jesse/Jesse/ThreadListView.swift:310 | Pair with your Jesse bridge | Pair with Jesse |
 | Jesse/Jesse/ThreadListView.swift:312 | Jesse runs on your Mac. Scan the pairing code it prints on startup to connect — your first message needs a paired bridge. | Scan the pairing code Jesse shows on your Mac when it starts. |
 | Jesse/Jesse/ThreadListView.swift:318 | Scan to pair | kept: passes |
@@ -269,17 +272,19 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/Jesse/ContentView.swift:213 | Speak your request — I'll stop when you pause. | kept: passes |
 | Jesse/Jesse/ContentView.swift:218 | Cancel | kept: passes |
 | Jesse/Jesse/ContentView.swift:220 | Stop | kept: passes |
-| Jesse/Jesse/ContentView.swift:286 | tap did not resolve a thread (job=\(tap.jobId ?? / ) conversation=\(tap.conversationId ?? / )) — showing the thread list | kept: passes |
-| Jesse/Jesse/ContentView.swift:515 | None yet this run | kept: passes |
+| Jesse/Jesse/ContentView.swift:286 | tap did not resolve a thread (job=\(tap.jobId ?? "-") conversation=\(tap.conversationId ?? "-")) — showing the thread list | kept: passes |
+| Jesse/Jesse/ContentView.swift:515 | None yet this run | (removed) |
 | Jesse/Jesse/ContentView.swift:541 | Laptop (tailnet) | Connection |
 | Jesse/Jesse/ContentView.swift:542 | host — name or 100.x IP | kept: field |
+| Jesse/Jesse/ContentView.swift:545 | port | kept: field |
 | Jesse/Jesse/ContentView.swift:548 | Auth | kept: passes |
 | Jesse/Jesse/ContentView.swift:549 | bearer token | kept: field |
 | Jesse/Jesse/ContentView.swift:556 | Scan to pair | kept: passes |
 | Jesse/Jesse/ContentView.swift:571 | host — name or 100.x IP | kept: field |
+| Jesse/Jesse/ContentView.swift:574 | port | kept: field |
 | Jesse/Jesse/ContentView.swift:576 | sentinel token | kept: field |
-| Jesse/Jesse/ContentView.swift:578 | Sentinel | kept: passes |
-| Jesse/Jesse/ContentView.swift:580 | The sentinel is a second process on the laptop, on its own port and its own token, that watches the bridge and can restart it. A pairing QR from a bridge that has one fills these in for you. Leave them blank if you don't run one — everything else works the same. | Bridge ops needs these to check on Jesse and restart it. Scanning the pairing code fills them in. |
+| Jesse/Jesse/ContentView.swift:578 | Sentinel | Bridge ops |
+| Jesse/Jesse/ContentView.swift:580 | The sentinel is a second process on the laptop, on its own port and its own token, that watches the bridge and can restart it. A pairing QR from a bridge that has one fills these in for you. Leave them blank if you don't run one — everything else works the same. | Lets Bridge ops check on Jesse and restart it. If your pairing code includes these, scanning fills them in; otherwise leave them blank. |
 | Jesse/Jesse/ContentView.swift:587 | Bridge ops | kept: exempt |
 | Jesse/Jesse/ContentView.swift:592 | Away mode | kept: passes |
 | Jesse/Jesse/ContentView.swift:595 | Operations | kept: passes |
@@ -290,7 +295,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/Jesse/ContentView.swift:618 | Answer lookups on the device when offline | kept: passes |
 | Jesse/Jesse/ContentView.swift:634 | Vault diagnostics | kept: passes |
 | Jesse/Jesse/ContentView.swift:642 | Vault folder | kept: passes |
-| Jesse/Jesse/ContentView.swift:644 | Points Jesse at the Obsidian copy of your vault on this iPhone, so notes can be read when the bridge can't be reached. Pick On My iPhone › Obsidian › your vault. Jesse keeps the folder across restarts, reads your notes, and writes nothing except the one line the diagnostics screen's Append button ad… | Lets this iPhone open your notes when Jesse can't be reached. Pick On My iPhone › Obsidian › your vault. |
+| Jesse/Jesse/ContentView.swift:644 | Points Jesse at the Obsidian copy of your vault on this iPhone, so notes can be read when the bridge can't be reached. Pick On My iPhone › Obsidian › your vault. Jesse keeps the folder across restarts, reads your notes, and writes nothing except the one line the diagnostics screen's Append button adds under Inbox/. | Lets this iPhone open your notes when Jesse can't be reached. Pick On My iPhone › Obsidian › your vault. |
 | Jesse/Jesse/ContentView.swift:655 | Load defaults from bridge | Load defaults |
 | Jesse/Jesse/ContentView.swift:659 | Contacting the bridge… | Loading defaults… |
 | Jesse/Jesse/ContentView.swift:667 | Prompt customization | kept: passes |
@@ -303,7 +308,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/Jesse/ContentView.swift:693 | Customizes how a “Tell” wraps your message — the framing that follows the safety floor below. Leave empty to use the bridge default. | Added to each Tell message, after the safety floor below. Leave empty to use the default. |
 | Jesse/Jesse/ContentView.swift:701 | Frugal on cellular | Use less data on every network |
 | Jesse/Jesse/ContentView.swift:703 | Data | kept: passes |
-| Jesse/Jesse/ContentView.swift:705 | Jesse already does this by itself on cellular and in Low Data Mode: photos are sent smaller, it checks for the reply less often, and it reuses the health summary it already has instead of fetching a new one. Turn this on to do the same on every network. Nothing is ever refused — sending, replies and… | Sends smaller photos, checks for replies less often and reuses the last health summary. Jesse already does this on cellular and in Low Data Mode. |
+| Jesse/Jesse/ContentView.swift:705 | Jesse already does this by itself on cellular and in Low Data Mode: photos are sent smaller, it checks for the reply less often, and it reuses the health summary it already has instead of fetching a new one. Turn this on to do the same on every network. Nothing is ever refused — sending, replies and the day file all work exactly the same, they just cost less. | Sends smaller photos, checks for replies less often and reuses the last health summary. Jesse already does this on cellular and in Low Data Mode. |
 | Jesse/Jesse/ContentView.swift:709 | Smart search expansion | Search related words |
 | Jesse/Jesse/ContentView.swift:711 | Search | kept: passes |
 | Jesse/Jesse/ContentView.swift:720 | When on, search also finds conversations that match synonyms or rephrasings of your words, using Apple Intelligence entirely on-device. Off uses exact word matching only. Requires a device with Apple Intelligence; otherwise search works the same as off. | Also finds conversations that use other words for what you typed. Apple Intelligence does this on this iPhone; nothing leaves it. |
@@ -313,19 +318,19 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/Jesse/ContentView.swift:742 | Requesting access… | kept: passes |
 | Jesse/Jesse/ContentView.swift:745 | Health write access is off. Turn on Nutrition for Jesse in the Health app › Sharing to log meals here. | kept: passes |
 | Jesse/Jesse/ContentView.swift:750 | Apple Health | kept: passes |
-| Jesse/Jesse/ContentView.swift:752 | Jesse attaches a compact summary of your recent Apple Health — last night’s sleep, resting heart rate and other daily vitals, plus your recent workouts — so you can ask it to log one (“Log my swim”) or reflect on how you’re doing. With “Write meals” on, meals you log (“log lunch: …”) are also saved … | Sends your recent sleep, vitals and workouts to Jesse with messages about your health, and logs each new weigh-in and workout. |
+| Jesse/Jesse/ContentView.swift:752 | Jesse attaches a compact summary of your recent Apple Health — last night’s sleep, resting heart rate and other daily vitals, plus your recent workouts — so you can ask it to log one (“Log my swim”) or reflect on how you’re doing. With “Write meals” on, meals you log (“log lunch: …”) are also saved to Health as nutrition entries. Nothing is read or written until you connect, and you can turn either off anytime. | Sends your recent sleep, vitals and workouts to Jesse with messages about your health, and logs each new weigh-in and workout. |
 | Jesse/Jesse/ContentView.swift:771 | Attach location context | kept: passes |
 | Jesse/Jesse/ContentView.swift:776 | Allow location while using Jesse | kept: passes |
 | Jesse/Jesse/ContentView.swift:780 | Requesting access… | kept: passes |
 | Jesse/Jesse/ContentView.swift:783 | Location access is off. Turn on “While Using the App” for Jesse in Settings › Privacy & Security › Location Services to use this. | kept: passes |
-| Jesse/Jesse/ContentView.swift:797 | Permission | kept: diagnostic |
-| Jesse/Jesse/ContentView.swift:798 | Full accuracy / Granted / Reduced | kept: diagnostic |
-| Jesse/Jesse/ContentView.swift:799 | Last attempt | kept: diagnostic |
+| Jesse/Jesse/ContentView.swift:797 | Permission | (row shown only when its value is not the normal one) |
+| Jesse/Jesse/ContentView.swift:798 | Full accuracy / Granted / Reduced | (row shown only when its value is not the normal one) |
+| Jesse/Jesse/ContentView.swift:799 | Last attempt | (row shown only when its value is not the normal one) |
 | Jesse/Jesse/ContentView.swift:801 | Location | kept: passes |
-| Jesse/Jesse/ContentView.swift:803 | With this on, Jesse attaches where you are — the neighbourhood, town and postcode, never your street address — on turns that ask about here, nearby, or how far something is. Both this switch and the system permission have to be on, nothing is read on any other turn, and your location is never saved:… | Sends your neighbourhood, town and postcode, never your street address, to Jesse with messages that ask about here, nearby or distance. |
+| Jesse/Jesse/ContentView.swift:803 | With this on, Jesse attaches where you are — the neighbourhood, town and postcode, never your street address — on turns that ask about here, nearby, or how far something is. Both this switch and the system permission have to be on, nothing is read on any other turn, and your location is never saved: it goes out with that one message and is gone. Off by default. | Sends your neighbourhood, town and postcode, never your street address, to Jesse with messages that ask about here, nearby or distance. |
 | Jesse/Jesse/ContentView.swift:808 | App | kept: passes |
 | Jesse/Jesse/ContentView.swift:809 | Bridge | kept: exempt |
-| Jesse/Jesse/ContentView.swift:815 | Your bridge is out of date — this app expects bridge \(BridgeCompatibility.minimumBridgeVersion) or newer, but it’s \(bridgeVersion ?? / ). Some newer features may not work until you update the bridge. | Update the bridge to \(BridgeCompatibility.minimumBridgeVersion) or newer; it is \(bridgeVersion ?? / ). Some features won't work until then. |
+| Jesse/Jesse/ContentView.swift:815 | Your bridge is out of date — this app expects bridge \(BridgeCompatibility.minimumBridgeVersion) or newer, but it’s \(bridgeVersion ?? "unknown"). Some newer features may not work until you update the bridge. | Update the bridge to \(BridgeCompatibility.minimumBridgeVersion) or newer; it is \(bridgeVersion ?? "unknown"). Some features won't work until then. |
 | Jesse/Jesse/ContentView.swift:823 | Version | kept: passes |
 | Jesse/Jesse/ContentView.swift:825 | The bridge version updates when you load defaults or reopen Settings while connected. | (removed) |
 | Jesse/Jesse/ContentView.swift:828 | Settings | kept: passes |
@@ -337,7 +342,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/Jesse/ContentView.swift:1062 | Loading models… | kept: passes |
 | Jesse/Jesse/ContentView.swift:1067 | Load models from bridge | Load models |
 | Jesse/Jesse/ContentView.swift:1076 | Default model for new conversations | kept: passes |
-| Jesse/Jesse/ContentView.swift:1078 | Sets which model NEW conversations on this device start on (and the sub-agents it runs). Each conversation keeps its own choice — change it from the picker inside a conversation — and this is per device, so your phone and Mac can differ. The cheap background helpers — titles, diet logging, vault loo… | The model new conversations on this iPhone start with. To change one conversation's model, use the picker inside it. |
+| Jesse/Jesse/ContentView.swift:1078 | Sets which model NEW conversations on this device start on (and the sub-agents it runs). Each conversation keeps its own choice — change it from the picker inside a conversation — and this is per device, so your phone and Mac can differ. The cheap background helpers — titles, diet logging, vault lookups — are unaffected. A non-default model can read your vault but not write it until you enable writes for it. Only models the bridge has configured are listed; one that is unreachable is shown disabled. | The model new conversations on this iPhone start with. To change one conversation's model, use the picker inside it. |
 | Jesse/Jesse/ContentView.swift:1131 | Refresh | kept: passes |
 | Jesse/Jesse/ContentView.swift:1135 | Usage | kept: passes |
 | Jesse/Jesse/ContentView.swift:1137 | What each account behind these models has left. Claude and ChatGPT show their plan windows; Fireworks shows this month's spend, because it has no balance to read. The bridge asks each provider at most every couple of minutes. | What each model account has left. Fireworks shows this month's spend instead. |
@@ -352,7 +357,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/Jesse/ContentView.swift:1269 | Unlock to edit (not recommended) | kept: passes |
 | Jesse/Jesse/ContentView.swift:1273 | Ask safety floor / Tell safety floor | kept: passes |
 | Jesse/Jesse/ContentView.swift:1275 | Always prepended to every turn — Jesse leads with this. Unlock only to customize its wording; an empty editor uses the recommended default (it can’t be removed). | Jesse puts this at the start of every message. An empty editor uses the recommended text; it can't be removed. |
-| Jesse/Jesse/ContentView.swift:1368 | None yet this run | kept: passes |
+| Jesse/Jesse/ContentView.swift:1368 | None yet this run | (removed) |
 | Jesse/Jesse/ContentView.swift:1387 | That QR isn't a Jesse pairing code. | kept: passes |
 | Jesse/Jesse/ContentView.swift:1396 | Scan to pair | kept: passes |
 | Jesse/Jesse/ContentView.swift:1400 | Cancel | kept: passes |
@@ -367,7 +372,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/Jesse/HealthArchiveSettingsSection.swift:13 | Last sync | kept: passes |
 | Jesse/Jesse/HealthArchiveSettingsSection.swift:18 | Last error | kept: passes |
 | Jesse/Jesse/HealthArchiveSettingsSection.swift:26 | Start backfill | kept: passes |
-| Jesse/Jesse/HealthArchiveSettingsSection.swift:31 | Copies every Apple Health sample Jesse can read, every workout and every workout route to the archive on your Studio. The first backfill reads your whole history: start it with the phone unlocked and on a charger, and keep Jesse open until it finishes. After that, new data follows on its own. | Copies your Apple Health data, workouts and routes to Jesse's archive. Start the first backfill with this iPhone unlocked and charging, and keep Jesse open until it finishes. |
+| Jesse/Jesse/HealthArchiveSettingsSection.swift:31 | Copies every Apple Health sample Jesse can read, every workout and every workout route to the archive on your Studio. The first backfill reads your whole history: start it with the phone unlocked and on a charger, and keep Jesse open until it finishes. After that, new data follows on its own. | Copies your Apple Health data, workouts and routes to Jesse's archive. Keep this iPhone unlocked and charging, with Jesse open, until the first backfill finishes. |
 | Jesse/Jesse/HealthArchiveSettingsSection.swift:37 | Off | kept: passes |
 | Jesse/Jesse/HealthArchiveSettingsSection.swift:38 | Not configured on the bridge | Not set up on the bridge |
 | Jesse/Jesse/HealthArchiveSettingsSection.swift:39 | Up to date | kept: passes |
@@ -434,6 +439,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/JesseMac/MacSettingsView.swift:88 | Bearer token | kept: field |
 | Jesse/JesseMac/MacSettingsView.swift:90 | Manual | kept: passes |
 | Jesse/JesseMac/MacSettingsView.swift:92 | The bridge runs on the Studio over your tailnet. Paste the host and the shared bearer token. | (removed) |
+| Jesse/JesseMac/MacSettingsView.swift:98 | jesse://pair?url=…&token=… | kept: field |
 | Jesse/JesseMac/MacSettingsView.swift:99 | Apply | kept: passes |
 | Jesse/JesseMac/MacSettingsView.swift:103 | Pairing link | kept: passes |
 | Jesse/JesseMac/MacSettingsView.swift:105 | Paste a jesse://pair link to fill the fields above. | kept: passes |
@@ -441,8 +447,8 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/JesseMac/MacSettingsView.swift:111 | usually the same host as the bridge | kept: exempt |
 | Jesse/JesseMac/MacSettingsView.swift:112 | Port | kept: field |
 | Jesse/JesseMac/MacSettingsView.swift:114 | Sentinel token | kept: field |
-| Jesse/JesseMac/MacSettingsView.swift:116 | Sentinel | kept: passes |
-| Jesse/JesseMac/MacSettingsView.swift:118 | A second process on the Studio, on its own port and its own token, that watches the bridge and can restart it. A pairing link from a bridge that has one fills these in. Leave blank if you don't run one. | Bridge ops needs these to check on Jesse and restart it. The pairing link fills them in. |
+| Jesse/JesseMac/MacSettingsView.swift:116 | Sentinel | Bridge ops |
+| Jesse/JesseMac/MacSettingsView.swift:118 | A second process on the Studio, on its own port and its own token, that watches the bridge and can restart it. A pairing link from a bridge that has one fills these in. Leave blank if you don't run one. | Lets Bridge ops check on Jesse and restart it. If your pairing link includes these, applying it fills them in; otherwise leave them blank. |
 | Jesse/JesseMac/MacSettingsView.swift:123 | Smart search (on-device) | Search related words |
 | Jesse/JesseMac/MacSettingsView.swift:125 | Search | kept: passes |
 | Jesse/JesseMac/MacSettingsView.swift:134 | Widens sidebar search with related terms suggested by the on-device model. Everything stays on this Mac; turn it off to match only what you type. | Also finds conversations that use other words for what you typed. Apple Intelligence does this on this Mac; nothing leaves it. |
@@ -461,7 +467,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | Jesse/JesseMac/MacSettingsView.swift:247 | That folder couldn't be saved: \(error.localizedDescription) | kept: passes |
 | Jesse/JesseMac/MacSettingsView.swift:290 | Loading models… | kept: passes |
 | Jesse/JesseMac/MacSettingsView.swift:296 | Default model for new conversations | kept: passes |
-| Jesse/JesseMac/MacSettingsView.swift:298 | Sets which model NEW conversations on this Mac start on. Each conversation keeps its own choice — change it from the picker inside a conversation — and this is per device, so your Mac and phone can differ. The background helpers (titles, diet, vault lookups) are unaffected. A non-default model reads… | The model new conversations on this Mac start with. To change one conversation's model, use the picker inside it. |
+| Jesse/JesseMac/MacSettingsView.swift:298 | Sets which model NEW conversations on this Mac start on. Each conversation keeps its own choice — change it from the picker inside a conversation — and this is per device, so your Mac and phone can differ. The background helpers (titles, diet, vault lookups) are unaffected. A non-default model reads your vault but can't write it until you enable writes for it. Only models the bridge has configured are listed; one that is unreachable is shown disabled. | The model new conversations on this Mac start with. To change one conversation's model, use the picker inside it. |
 | Jesse/JesseMac/MacSettingsView.swift:336 | Refresh | kept: passes |
 | Jesse/JesseMac/MacSettingsView.swift:340 | Usage | kept: passes |
 | Jesse/JesseMac/MacSettingsView.swift:342 | What each account behind these models has left. Claude and ChatGPT show their plan windows; Fireworks shows this month's spend, because it has no balance to read. The bridge asks each provider at most every couple of minutes. | What each model account has left. Fireworks shows this month's spend instead. |
@@ -604,9 +610,9 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseConversations/ThreadTitle.swift:111 | New conversation | kept: passes |
 | JesseKit/Sources/JesseConversations/ThreadFolders.swift:174 | \(count) \(noun) · \(range) | kept: passes |
 | JesseKit/Sources/JesseConversations/ThreadFolders.swift:197 | MMM d | kept: passes |
-| JesseKit/Sources/JesseConversations/ThreadFolders.swift:203 | \(string(lo, / ))–\(string(hi,  | kept: passes |
-| JesseKit/Sources/JesseConversations/ThreadFolders.swift:207 | \(string(lo, / ))–\(string(hi,  | kept: passes |
-| JesseKit/Sources/JesseConversations/ThreadFolders.swift:210 | \(string(lo, / ))–\(string(hi,  | kept: passes |
+| JesseKit/Sources/JesseConversations/ThreadFolders.swift:203 | \(string(lo, "MMM d"))–\(string(hi, "d")) | kept: passes |
+| JesseKit/Sources/JesseConversations/ThreadFolders.swift:207 | \(string(lo, "MMM d"))–\(string(hi, "MMM d")) | kept: passes |
+| JesseKit/Sources/JesseConversations/ThreadFolders.swift:210 | \(string(lo, "MMM d yyyy"))–\(string(hi, "MMM d yyyy")) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:123 | Window | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:127 | Nutrient window | kept: accessibility |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:142 | Nothing has been measured yet, so there is nothing to roll up. | kept: passes |
@@ -627,9 +633,9 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:479 | Sources | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:495 | Patterns | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:503 | Food journal | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:504 | \(today.meals.count) \(today.meals.count == 1 ? / ) · \(DietSemantics.fmt(DietSemantics.dayTotals(today.meals).cal)) cal | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:504 | \(today.meals.count) \(today.meals.count == 1 ? "meal" : "meals") · \(DietSemantics.fmt(DietSemantics.dayTotals(today.meals).cal)) cal | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:511 | Exercise | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:512 | \(today.exercise.count) \(today.exercise.count == 1 ? / ) · \(DietSemantics.fmt(DietSemantics.burnedCalories(today.exercise))) cal | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:512 | \(today.exercise.count) \(today.exercise.count == 1 ? "session" : "sessions") · \(DietSemantics.fmt(DietSemantics.burnedCalories(today.exercise))) cal | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:519 | Weight | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:520 | Weight & trend | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:524 | the full history | kept: passes |
@@ -638,11 +644,11 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:545 | Coach | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:546 | Coach's notes | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:561 | last \(sourcesRange) days | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:562 | \(count) \(count == 1 ? / ) · last \(sourcesRange) days | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:562 | \(count) \(count == 1 ? "nutrient" : "nutrients") · last \(sourcesRange) days | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:567 | \(DietSemantics.fmt(card.lbs)) lb / today / · last \($0) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:623 | \(DietSemantics.fmt(card.lbs)) lb | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:626 | \(DietSemantics.fmt(kg)) kg | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:631 | \(up ? / )\(String(format: / , delta)) | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:631 | \(up ? "+" : "")\(String(format: "%.1f", delta)) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:640 | \(DietSemantics.fmt(bf))% bf | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:642 | \(DietSemantics.fmt(lean)) lb lean | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/TodayScreen.swift:646 | last weigh-in \(last) | kept: passes |
@@ -681,7 +687,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseDietDisplay/HealthComponents.swift:439 | Calorie sources: protein \(pct(split.proteinFraction)), carbs \(pct(split.netCarbsFraction)), fiber \(pct(split.fiberFraction)), fat \(pct(split.fatFraction)) | kept: accessibility |
 | JesseKit/Sources/JesseDietDisplay/HealthComponents.swift:452 | \(Int((f * 100).rounded()))% | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/HealthComponents.swift:640 | \(prefix)\(v) / \(DietSemantics.fmt(t, decimals: gauge.decimals))\(gauge.unit) | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/HealthComponents.swift:651 | \(gauge.partial ? / )\(Int((f * 100).rounded()))% | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/HealthComponents.swift:651 | \(gauge.partial ? "≥" : "")\(Int((f * 100).rounded()))% | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/HealthComponents.swift:721 | carb-load day / ordinary day | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/HealthComponents.swift:773 | carb-load day / ordinary day | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/HealthComponents.swift:840 | View \(trend.nutrient.fullName) trend | kept: passes |
@@ -725,7 +731,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseDietDisplay/NutrientTrendView.swift:302 |  plotted, never judged. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrendView.swift:312 | No known \(nutrient.fullName) days in this range yet. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrendView.swift:388 | \(NutrientTrends.fmt(target, nutrient)) \(nutrient.unit) \(kindWord) | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientTrendView.swift:436 | \(p.isPartial ? / )\(NutrientTrends.fmt(p.value, nutrient)) \(nutrient.unit) | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientTrendView.swift:436 | \(p.isPartial ? "≥" : "")\(NutrientTrends.fmt(p.value, nutrient)) \(nutrient.unit) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrendView.swift:443 | \(NutrientTrends.deltaWords(d.delta(p.value), nutrient.unit)) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrendView.swift:444 |  \(NutrientTrends.basisNoun(nutrient)) (\(NutrientTrends.fmt(d.value, nutrient))) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrendView.swift:447 | no target recorded that day | kept: passes |
@@ -733,10 +739,10 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseDietDisplay/NutrientStreaksView.swift:33 | No nutrient has enough measured days to show a streak yet. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientStreaksView.swift:52 | Streaks | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientStreaksView.swift:59 | Consistency | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientStreaksView.swift:86 | best \(streak.longest) \(streak.longest == 1 ? / ) · \(streak.lastMissLine) | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientStreaksView.swift:86 | best \(streak.longest) \(streak.longest == 1 ? "day" : "days") · \(streak.lastMissLine) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientStreaksView.swift:96 | \(streak.nutrient.fullName): current streak \(currentText),  | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientStreaksView.swift:97 | best \(streak.longest) days. \(streak.lastMissLine). \(streak.coverageNote) | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientStreaksView.swift:101 | no run / \(streak.current) \(streak.current == 1 ?  | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientStreaksView.swift:101 | no run / \(streak.current) \(streak.current == 1 ? "day" : "days") | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/Explainers.swift:13 | \(v) / \(DietSemantics.fmt(t, decimals: g.decimals))\(g.unit) — \(g.remaining) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/Explainers.swift:15 | \(v)\(g.unit) — \(g.remaining) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/Explainers.swift:25 | Today is a carb-load day. The point is to top off glycogen before a long run or race, so the rules flip from an ordinary day. | kept: passes |
@@ -774,7 +780,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseDietDisplay/Explainers.swift:150 | Omega-3 is a floor — hit it or beat it. This counts the marine EPA and DHA in oily fish, shellfish, and roe, not the plant ALA in flax or walnuts. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/Explainers.swift:152 | Magnesium is a floor — hit it or beat it. Nuts, seeds, beans, whole grains, and leafy greens carry most of it, and it supports muscle, nerve, and sleep function. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/Explainers.swift:154 | Cholesterol here is shown for context only — there's no target and no red or green. What you eat moves your blood numbers far less than saturated fat, trans fat, and fiber do, and all three of those are already tracked with real goals. | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/Explainers.swift:156 | Trans fat is a ceiling, and it counts two different fats at once: the industrial trans fat from partially hydrogenated oil, which has no safe amount, and the ruminant trans fat that occurs naturally in dairy and beef. Any day with yogurt, cheese, or butter carries a little of the natural kind, so a … | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/Explainers.swift:156 | Trans fat is a ceiling, and it counts two different fats at once: the industrial trans fat from partially hydrogenated oil, which has no safe amount, and the ruminant trans fat that occurs naturally in dairy and beef. Any day with yogurt, cheese, or butter carries a little of the natural kind, so a small number here is expected rather than a failure — the industrial share is what's worth avoiding. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/Explainers.swift:158 | Added sugar is a ceiling — stay at or under target. It counts only what was added, not the sugar that came with fruit or milk, which is exactly why it can carry a goal where total sugars can't. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/Explainers.swift:160 | Selenium is a range, not a floor: reach the low edge, stay under the high one. It's one of the few nutrients where more is genuinely worse — two Brazil nuts can cover a whole day, and a handful can overshoot it. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/Explainers.swift:162 | Vitamin D is a floor — hit it or beat it. This counts food only: oily fish, egg yolk, and fortified milk. Sun and supplements don't appear here, so a low number means low intake from food, not necessarily a low level in you. | kept: passes |
@@ -900,15 +906,15 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:977 | out of range | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1148 | total fat | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1149 | \(name) \(fmt(b.value, b.nutrient)) \(b.nutrient.unit) | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1151 | \(amount) (\(String(format: / , m))x the \(fmt(t, b.nutrient)) \(b.nutrient.unit) target) | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1151 | \(amount) (\(String(format: "%.1f", m))x the \(fmt(t, b.nutrient)) \(b.nutrient.unit) target) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1154 | \(amount) (over the \(fmt(cap, b.nutrient)) \(b.nutrient.unit) cap) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1158 | TODAY RAN HOT (one day, not a pattern — the medians below smooth it away):  | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1205 | level with | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1206 | \(fmt(abs(r))) \(unit) \(r > 0 ?  | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1206 | \(fmt(abs(r))) \(unit) \(r > 0 ? "over" : "under") | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1220 | No day in this range recorded its own target, so nothing here is judged. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1228 | that day's own carb base / that day's own target | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1250 | the last \($0) logged days / all \(t.daysInWindow) logged days | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1253 | \(name): no known days in \(t.windowDays == nil ? / ) yet. | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1253 | \(name): no known days in \(t.windowDays == nil ? "the series" : "this range") yet. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1256 | \(name): known on \(t.daysKnown) of \(window). | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1257 | Median \(fmt(median, t.nutrient)) \(t.unit) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1264 |  \(rawMedian) (range \(fmt(lo, t.nutrient))–\(fmt(hi, t.nutrient)) \(t.unit)). | kept: passes |
@@ -950,13 +956,13 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1429 |  over \(t.countOverTarget)/\(t.daysJudged) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1431 |  no targets recorded | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1437 | , targets known \(t.daysJudged)/\(t.daysKnown) | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1441 | \(prefix): \(segments.joined(separator:  | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1441 | \(prefix): \(segments.joined(separator: "; ")). | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1459 | \(nutrient.fullName) (band \(fmt(band.floor, nutrient)) to  | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1460 | \(fmt(band.ceiling, nutrient)) \(nutrient.unit)) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1464 | \(w) insufficient data | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1468 | \(w) median \(fmt(median, t.nutrient)) known \(t.daysKnown)/\(t.daysInWindow) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1469 |  under \(under)/\(t.daysKnown) over \(over)/\(t.daysKnown) | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1471 | \(prefix): \(segments.joined(separator:  | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1471 | \(prefix): \(segments.joined(separator: "; ")). | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1504 | the user | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1528 | NUTRIENT WINDOWS (known days only — a gap is never a low day).  | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1529 | Use these to tell a persistent pattern from a single day: call out what is  | kept: passes |
@@ -971,8 +977,8 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1538 | says nothing about a deficit on its own — frame calories as NET: intake minus  | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1539 | that day's logged exercise. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1557 | \(n.fullName): standing \(verb) — \(n.whyItMatters) | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1559 |  Top sources (logged): \(sources.joined(separator:  | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1560 |  \(primary[n]!.kind == .floor ? / ): \(n.goodSourcesText). | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1559 |  Top sources (logged): \(sources.joined(separator: ", ")). | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1560 |  \(primary[n]!.kind == .floor ? "Raise it with" : "Cut it from"): \(n.goodSourcesText). | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientTrends.swift:1578 | (Rollup truncated to fit — lower-priority nutrients omitted, informational first.) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:58 | No logged food in the last \(windowDays) days carries a measured  | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:59 | nutrient value yet, so there is nothing to rank. | kept: passes |
@@ -980,7 +986,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:81 | Sources | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:121 | Range | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:125 | Source range | kept: accessibility |
-| JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:141 | \(ranking.contributorCount) \(ranking.contributorCount == 1 ?  | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:141 | \(ranking.contributorCount) \(ranking.contributorCount == 1 ? "food" : "foods") | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:152 | \(ranking.nutrient.fullName):  | kept: accessibility |
 | JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:153 | no measured sources | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:193 | Nothing logged in the last \(windowDays) days carries a measured  | kept: passes |
@@ -991,12 +997,12 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:237 | the last \(windowDays == 7 ? 7 : 30) days | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:242 | \(nutrient.fullName) sources | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:251 | Measured total | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:255 | \(r.isPartial ? / )\(NutrientTrends.fmt(r.knownTotal, nutrient)) \(nutrient.unit) | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:255 | \(r.isPartial ? "≥" : "")\(NutrientTrends.fmt(r.knownTotal, nutrient)) \(nutrient.unit) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:273 | \(NutrientTrends.fmt(entry.value, nutrient)) \(nutrient.unit) | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:283 | on \(entry.days) \(entry.days == 1 ?  | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:283 | on \(entry.days) \(entry.days == 1 ? "day" : "days") | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:287 | \(entry.name): \(NutrientTrends.fmt(entry.value, nutrient)) \(nutrient.unit),  | kept: accessibility |
 | JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:288 | \(NutrientSources.pct(entry.share)) of the measured total,  | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:289 | on \(entry.days) \(entry.days == 1 ?  | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientSourcesView.swift:289 | on \(entry.days) \(entry.days == 1 ? "day" : "days") | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientWindows.swift:33 | Day | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientWindows.swift:96 | no known days in the last \(daysInWindow) logged days | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientWindows.swift:97 | no logged days in this window | kept: passes |
@@ -1037,22 +1043,22 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:755 | above \(fmt(line, decimals: n.displayDecimals))\(unit) for the day —  | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:756 | worth a glance, not a limit | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:788 | \(fmt(late, decimals: n.displayDecimals))\(n.unit) after \(clock) | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:790 |  · \(untimed) item\(untimed == 1 ? / ) with no time not counted | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:790 |  · \(untimed) item\(untimed == 1 ? "" : "s") with no time not counted | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:842 | \(total.days)-day total | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:857 | \(n.displayName) (\(days)-day) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:864 | \(total.days)-day total, \($0) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:865 | \(total.days)-day total | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:867 | \(span) — not today's number. \(total.unknownItemCount)  | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:868 | \(total.unknownItemCount == 1 ? / ) not estimated,  | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:868 | \(total.unknownItemCount == 1 ? "food is" : "foods are") not estimated,  | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:869 | so this is a floor. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:870 | \(span) — not today's number. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:877 | These are running totals over the last several days, not today's numbers — some  | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:878 | limits are defined over a week rather than a day. A food that wasn't measured is  | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:879 | a gap, never a zero, so a total with gaps is a floor. | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:906 | color: \(caption) median of \(days) logged \(days == 1 ? / ) · number: today | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:908 | only \(days) logged \(days == 1 ? / ) — not enough for a \(caption) read, so this is today's | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:906 | color: \(caption) median of \(days) logged \(days == 1 ? "day" : "days") · number: today | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:908 | only \(days) logged \(days == 1 ? "day" : "days") — not enough for a \(caption) read, so this is today's | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:914 | today ran hot — well past the day's line | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:920 | \(unknownItemCount) item\(unknownItemCount == 1 ? / ) not estimated | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:920 | \(unknownItemCount) item\(unknownItemCount == 1 ? "" : "s") not estimated | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1023 | \(n) \(unit) past \(t.title) / \(n) \(unit) to \(t.title) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1171 | Sodium | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1172 | Saturated Fat | kept: passes |
@@ -1080,17 +1086,17 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1447 | This is every sugar in your food — the natural sugar in fruit, milk, and yogurt plus any added, all summed. Labels can't split the two, so there's no target here and no red or green. It's healthy from fruit and dairy; use the food list below to see whether it's those or added sugar worth trimming. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1449 | This is the rest of your fat once the saturated slice is set aside — the olive oil, nuts, avocado, and fish fats that are good for your heart. It's shown for composition only: no target, no red or green. A high number here just means most of your fat is the healthy kind. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1451 | Calcium is a floor to reach, not a limit — it builds bone and keeps muscles and nerves firing. Dairy, fortified plant milks, tofu, and leafy greens carry most of it. Labels often leave it out, so a low or \"not tracked yet\" reading usually means it couldn't be measured, not that you ate none. | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1453 | Omega-3 here is the marine EPA and DHA in oily fish, shellfish, and roe — the heart- and brain-supporting fats, counted as a floor to reach. It does NOT include the plant ALA in flax, walnuts, or chia. Most foods leave it off the label, so a low or \"not tracked yet\" reading usually means it couldn… | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1455 | Magnesium is a floor to reach, not a limit — it supports muscle and nerve function, blood sugar, and sleep. Nuts, seeds, beans, whole grains, and leafy greens are loaded with it. Labels often leave it out, so a low or \"not tracked yet\" reading usually means it couldn't be measured, not that you at… | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1457 | Food contains no HDL and no LDL — those are the carriers your blood makes, not something on a plate, so no meal is \"good\" or \"bad\" cholesterol. Dietary cholesterol moves blood cholesterol far less than we once thought, which is why there's no target here and no red or green. The levers that do m… | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1459 | Trans fat comes in two kinds. The industrial kind, from partially hydrogenated oil in fried food and some baked goods, has no safe amount — it raises LDL and lowers HDL at once, the only fat that does both. The ruminant kind occurs naturally in milk fat and beef, at a few percent of that fat, and do… | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1461 | This is the added share ONLY — the sugar put in, not the sugar that came with the fruit or the milk. That's what makes it judgeable where total sugars isn't: 40g is a real ceiling, and there's no natural-sugar confusion hiding inside it. It's label-derived and near-exact, so what you see is close to… | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1463 | Selenium is a range, not a floor: 55µg is the amount to reach, and 300µg is a real upper limit — one of the few nutrients where more is genuinely worse, not just wasted. Two Brazil nuts can clear the whole day. Read the number loosely: selenium in food tracks the selenium in the soil it grew in, and… | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1465 | Vitamin D is a floor to reach — it's what lets you absorb the calcium you eat, and it matters more under high-impact running. Oily fish, egg yolk, and fortified milk carry most of the dietary share; sun does the rest, and none of that sun shows up here. The food number is a solid database lookup, so… | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1467 | Purines break down into uric acid, which is what gout is about. There's no target and no red or green here: the response is individual, and for most people the diet share is a fraction of what the body makes on its own. Above roughly 500mg in a day the number is worth a glance, nothing more. Treat i… | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1469 | Mercury is judged over a rolling 7-day window, never on one day, because that's the timescale your body clears it on — one tuna steak isn't a problem, one every day is. The reference is 105µg a week. Treat the number as a rough species average: mercury varies enormously between individual fish of th… | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1453 | Omega-3 here is the marine EPA and DHA in oily fish, shellfish, and roe — the heart- and brain-supporting fats, counted as a floor to reach. It does NOT include the plant ALA in flax, walnuts, or chia. Most foods leave it off the label, so a low or \"not tracked yet\" reading usually means it couldn't be measured. | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1455 | Magnesium is a floor to reach, not a limit — it supports muscle and nerve function, blood sugar, and sleep. Nuts, seeds, beans, whole grains, and leafy greens are loaded with it. Labels often leave it out, so a low or \"not tracked yet\" reading usually means it couldn't be measured, not that you ate none. | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1457 | Food contains no HDL and no LDL — those are the carriers your blood makes, not something on a plate, so no meal is \"good\" or \"bad\" cholesterol. Dietary cholesterol moves blood cholesterol far less than we once thought, which is why there's no target here and no red or green. The levers that do move your LDL are the three already tracked: saturated fat, trans fat, and fiber. This number comes from a solid database lookup, so it's a good estimate, and it's here for context only. | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1459 | Trans fat comes in two kinds. The industrial kind, from partially hydrogenated oil in fried food and some baked goods, has no safe amount — it raises LDL and lowers HDL at once, the only fat that does both. The ruminant kind occurs naturally in milk fat and beef, at a few percent of that fat, and doesn't carry the same risk at the doses a normal diet delivers. The number here is both together: label-derived and near-exact where a label declares it, estimated where it's the natural dairy share. So a small reading on a yogurt or cheese day is expected rather than a failure — no industrial trans fat is the goal worth acting on, and the ceiling covers your total. | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1461 | This is the added share ONLY — the sugar put in, not the sugar that came with the fruit or the milk. That's what makes it judgeable where total sugars isn't: 40g is a real ceiling, and there's no natural-sugar confusion hiding inside it. It's label-derived and near-exact, so what you see is close to what you ate. | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1463 | Selenium is a range, not a floor: 55µg is the amount to reach, and 300µg is a real upper limit — one of the few nutrients where more is genuinely worse, not just wasted. Two Brazil nuts can clear the whole day. Read the number loosely: selenium in food tracks the selenium in the soil it grew in, and that varies by an order of magnitude between regions, so a database figure is the right ballpark and not a measurement of what you actually ate. | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1465 | Vitamin D is a floor to reach — it's what lets you absorb the calcium you eat, and it matters more under high-impact running. Oily fish, egg yolk, and fortified milk carry most of the dietary share; sun does the rest, and none of that sun shows up here. The food number is a solid database lookup, so a low reading means low intake FROM FOOD, which is not the same as a low blood level. | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1467 | Purines break down into uric acid, which is what gout is about. There's no target and no red or green here: the response is individual, and for most people the diet share is a fraction of what the body makes on its own. Above roughly 500mg in a day the number is worth a glance, nothing more. Treat it as a rough species average — organ meat, anchovies, sardines, and some shellfish are high, but the spread WITHIN any one food is wide, so read the order of magnitude, never the exact figure. | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1469 | Mercury is judged over a rolling 7-day window, never on one day, because that's the timescale your body clears it on — one tuna steak isn't a problem, one every day is. The reference is 105µg a week. Treat the number as a rough species average: mercury varies enormously between individual fish of the same species, by size and by where it was caught, so this is the order of magnitude and never a precise figure. Big predators (swordfish, king mackerel, bigeye tuna) carry the most; salmon, sardines, and shrimp carry very little. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1471 | Caffeine's limit for healthy adults is 400 mg a day, about five espressos. For sleep, timing matters more than the total: caffeine's half-life is roughly five hours, so this row also shows how much came after 14:00. Values are typical amounts per drink, not measurements. | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1473 | Iodine is a range: 150 µg is the daily need and 600 µg is the adult upper limit, because too much disturbs the thyroid as surely as too little. Sea fish, dairy, eggs and iodized salt supply it; salmon, trout and most plants carry very little. Dairy iodine changes with the season, so read the number … | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1473 | Iodine is a range: 150 µg is the daily need and 600 µg is the adult upper limit, because too much disturbs the thyroid as surely as too little. Sea fish, dairy, eggs and iodized salt supply it; salmon, trout and most plants carry very little. Dairy iodine changes with the season, so read the number as approximate. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1475 | Iron is shown without a target. Men have no regular way to lose iron, so stores tend to climb with age and red meat, while distance running loses a little through sweat and foot strike. Intake doesn't tell you your status; a ferritin blood test does. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1477 | This counts preformed vitamin A (retinol) from animal foods only, against the 3,000 µg adult upper limit. The vitamin A in carrots and greens is beta carotene, which the body converts only as needed, so it isn't counted. In practice only liver or cod liver oil gets near the limit. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/DietSemantics.swift:1479 | Oxalate is shown for information only. It matters for people who form kidney stones, more so when dehydrated. Spinach, chard, rhubarb and almonds carry the most. Values are estimates from published tables. | kept: passes |
@@ -1110,17 +1116,17 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseDietDisplay/HealthHistory.swift:113 | Updated \($0) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:80 | not measured on any of the \(daysLogged) logged days yet | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:81 | nothing logged yet | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:83 | over \(daysJudged) measured \(daysJudged == 1 ? / ) of \(daysLogged) logged | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:83 | over \(daysJudged) measured \(daysJudged == 1 ? "day" : "days") of \(daysLogged) logged | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:84 |  — thin coverage, read it as a hint | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:91 | no measured days yet | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:92 | no miss in the \(daysJudged) measured \(daysJudged == 1 ?  | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:92 | no miss in the \(daysJudged) measured \(daysJudged == 1 ? "day" : "days") | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:97 | missed on the most recent logged day (\(lastMissDate)) | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:100 | \(days) \(days == 1 ? / ) since the last miss (\(lastMissDate) | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:101 | , \(known) measured \(known == 1 ? / ) since) | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:100 | \(days) \(days == 1 ? "day" : "days") since the last miss (\(lastMissDate) | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:101 | , \(known) measured \(known == 1 ? "day" : "days") since) | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:112 | A day a nutrient wasn't measured doesn't break a streak, but it doesn't extend one  | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:113 | either. Every count below is over the days that were actually measured. | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:237 | no active streak — \(streaks.count) \(streaks.count == 1 ? / ) tracked | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:239 | \(best.nutrient.fullName) \(best.current) \(best.current == 1 ?  | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:237 | no active streak — \(streaks.count) \(streaks.count == 1 ? "nutrient" : "nutrients") tracked | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientStreaks.swift:239 | \(best.nutrient.fullName) \(best.current) \(best.current == 1 ? "day" : "days") | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/Patterns.swift:29 | Findings | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/Patterns.swift:30 | Ruled out | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/Patterns.swift:31 | Watching | kept: passes |
@@ -1177,7 +1183,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseDietDisplay/HealthDetailViews.swift:533 | No exercise logged | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/HealthDetailViews.swift:543 | Exercise | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/HealthDetailViews.swift:579 | Duration | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/HealthDetailViews.swift:581 | Distance / \(DietSemantics.fmt(dist))\(ex.unit.map {  | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/HealthDetailViews.swift:581 | Distance / \(DietSemantics.fmt(dist))\(ex.unit.map { " \($0)" } ?? "") | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/HealthDetailViews.swift:583 | Pace | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/HealthDetailViews.swift:584 | Avg HR | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/HealthDetailViews.swift:585 | Calories | kept: passes |
@@ -1211,11 +1217,11 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseDietDisplay/NutrientSources.swift:235 | mostly \(names) — \(pct(share)) of the measured total | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientSources.swift:236 | , from a single day | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientSources.swift:243 | Known on \(r.daysKnown) of \(r.daysInRange) logged  | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientSources.swift:244 | \(r.daysInRange == 1 ? / ) in this range. | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientSources.swift:246 |  \(r.unmeasuredItems) logged \(r.unmeasuredItems == 1 ?  | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientSources.swift:244 | \(r.daysInRange == 1 ? "day" : "days") in this range. | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientSources.swift:246 |  \(r.unmeasuredItems) logged \(r.unmeasuredItems == 1 ? "food" : "foods")  | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientSources.swift:247 | in the range carry no measured value, so the total is at least this much. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientSources.swift:250 |  \(r.hiddenContributors) smaller  | kept: passes |
-| JesseKit/Sources/JesseDietDisplay/NutrientSources.swift:251 | \(r.hiddenContributors == 1 ? / ) not listed. | kept: passes |
+| JesseKit/Sources/JesseDietDisplay/NutrientSources.swift:251 | \(r.hiddenContributors == 1 ? "contributor is" : "contributors are") not listed. | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/NutrientSources.swift:258 | \(Int((min(max(fraction, 0), 1) * 100).rounded()))% | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/WeightTrendView.swift:16 | All | kept: passes |
 | JesseKit/Sources/JesseDietDisplay/WeightTrendView.swift:103 | the last \($0) days / the full history | kept: passes |
@@ -1249,7 +1255,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseSpeech/StudioTranscription.swift:182 | the bridge didn’t accept this device’s token | Jesse didn't accept this device's token |
 | JesseKit/Sources/JesseSpeech/StudioTranscription.swift:184 | the recording is larger than the Studio accepts | the recording is larger than Jesse accepts |
 | JesseKit/Sources/JesseSpeech/StudioTranscription.swift:186 | the bridge answered \(status) | Jesse answered \(status) |
-| JesseKit/Sources/JesseSpeech/StudioTranscription.swift:225 | \(label), sent from the Studio to \(host ??  | \(label), sent to \(host ??  |
+| JesseKit/Sources/JesseSpeech/StudioTranscription.swift:225 | \(label), sent from the Studio to \(host ?? "a hosted service") | \(label), sent to \(host ?? "a hosted service") |
 | JesseKit/Sources/JesseSpeech/StudioTranscription.swift:257 | The Studio’s default | Jesse's default |
 | JesseKit/Sources/JesseSpeech/StudioTranscription.swift:258 | The Studio’s default (\(names[0])) | Jesse's default (\(names[0])) |
 | JesseKit/Sources/JesseSpeech/StudioTranscription.swift:259 | The Studio’s default (\(names[0]), then \(names[1]) if that fails) | Jesse's default (\(names[0]), then \(names[1]) if that fails) |
@@ -1271,7 +1277,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseSpeech/StudioTranscription.swift:813 | \(studioName) (\(primary.label)) | kept: passes |
 | JesseKit/Sources/JesseSpeech/StudioTranscription.swift:818 | the run ended without saying why | kept: passes |
 | JesseKit/Sources/JesseSpeech/RecordingAttachmentViews.swift:48 | Language spoken in “\(model.sourceName)” | kept: passes |
-| JesseKit/Sources/JesseSpeech/RecordingAttachmentViews.swift:50 | Transcribed on the Studio by your Jesse bridge, or on this device when the Studio can’t be reached. The recording goes to the bridge, never to the cloud assistant, and it is deleted in both places as soon as the text exists. | Jesse transcribes it, or this device does when Jesse can't be reached. The audio never goes to the AI model and is deleted once transcribed. |
+| JesseKit/Sources/JesseSpeech/RecordingAttachmentViews.swift:50 | Transcribed on the Studio by your Jesse bridge, or on this device when the Studio can’t be reached. The recording goes to the bridge, never to the cloud assistant, and it is deleted in both places as soon as the text exists. | Jesse transcribes it, or this device does when Jesse can't be reached. The audio never goes to the assistant that answers you, and is deleted once transcribed. |
 | JesseKit/Sources/JesseSpeech/RecordingAttachmentViews.swift:56 | Transcribe Recording | kept: passes |
 | JesseKit/Sources/JesseSpeech/RecordingAttachmentViews.swift:62 | Cancel | kept: passes |
 | JesseKit/Sources/JesseSpeech/RecordingAttachmentViews.swift:65 | Transcribe | kept: passes |
@@ -1342,7 +1348,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:405 |  and  | kept: passes |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:406 |  and  | kept: passes |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:409 | \(names) \(verb) not in the vault any more, so every note is showing. | kept: passes |
-| JesseKit/Sources/JesseVault/VaultBrowserView.swift:410 | \(names) \(verb) not in the vault any more, so the filter dropped \(gone.count == 1 ?  | kept: passes |
+| JesseKit/Sources/JesseVault/VaultBrowserView.swift:410 | \(names) \(verb) not in the vault any more, so the filter dropped \(gone.count == 1 ? "it" : "them"). | kept: passes |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:592 | Vault | kept: passes |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:596 | Search every note | kept: passes |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:780 | in \($0) / across strands | kept: passes |
@@ -1363,7 +1369,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:958 | All strands | kept: passes |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:973 | All strands, \(count) notes | kept: accessibility |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:1001 | \(note.title), archived | kept: accessibility |
-| JesseKit/Sources/JesseVault/VaultBrowserView.swift:1036 | \(line.date.map { / )\(line.text), \(line.title) | kept: accessibility |
+| JesseKit/Sources/JesseVault/VaultBrowserView.swift:1036 | \(line.date.map { "\($0), " } ?? "")\(line.text), \(line.title) | kept: accessibility |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:1050 | 1 note / \(count) notes | kept: passes |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:1064 | Recently changed in \(folder) | kept: passes |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:1065 | Recently updated / Recently changed | kept: passes |
@@ -1374,15 +1380,15 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:1095 | \(selection.count) folders | kept: passes |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:1101 | All folders | kept: passes |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:1102 | \(first.name) +\(selection.count - 1) | kept: passes |
-| JesseKit/Sources/JesseVault/VaultBrowserView.swift:1108 | \(showing ? / ) archived \(strands ?  | kept: passes |
+| JesseKit/Sources/JesseVault/VaultBrowserView.swift:1108 | \(showing ? "Hide" : "Show") archived \(strands ? "strands" : "notes") | kept: passes |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:1113 | Scope | kept: passes |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:1120 | Search scope | kept: accessibility |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:1145 | Pick folders | kept: passes |
-| JesseKit/Sources/JesseVault/VaultBrowserView.swift:1146 | Folders: \(model.folders.paths.joined(separator: / )). Change | kept: passes |
+| JesseKit/Sources/JesseVault/VaultBrowserView.swift:1146 | Folders: \(model.folders.paths.joined(separator: ", ")). Change | kept: passes |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:1158 | Clear | kept: passes |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:1162 | Show every folder | kept: accessibility |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:1180 | (and subfolders) | kept: passes |
-| JesseKit/Sources/JesseVault/VaultBrowserView.swift:1191 | Folder: \(entry.path)\(entry.includesSubfolders ? / ). Change | kept: accessibility |
+| JesseKit/Sources/JesseVault/VaultBrowserView.swift:1191 | Folder: \(entry.path)\(entry.includesSubfolders ? ", and subfolders" : ""). Change | kept: accessibility |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:1193 | This folder only / Include subfolders | kept: passes |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:1206 | Remove \(entry.path) | kept: passes |
 | JesseKit/Sources/JesseVault/VaultBrowserView.swift:1207 | Remove \(entry.path) | kept: accessibility |
@@ -1468,7 +1474,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseVault/VaultStrandRecord.swift:38 | Status | kept: passes |
 | JesseKit/Sources/JesseVault/VaultStrandRecord.swift:39 | Drafts | kept: passes |
 | JesseKit/Sources/JesseVault/VaultStrandRecord.swift:40 | Later | kept: passes |
-| JesseKit/Sources/JesseVault/VaultNoteEditorModel.swift:147 | Tick items on the Today tab; this file is rewritten by the bridge. | Tick items on the Today tab; Jesse rewrites this file. |
+| JesseKit/Sources/JesseVault/VaultNoteEditorModel.swift:147 | Tick items on the Today tab; this file is rewritten by the bridge. | (removed) |
 | JesseKit/Sources/JesseVault/VaultNoteEditorModel.swift:151 | Too long to edit here. | kept: passes |
 | JesseKit/Sources/JesseVault/VaultNoteEditorModel.swift:195 | This note was never read, so there is nothing to write over. | kept: passes |
 | JesseKit/Sources/JesseVault/OwnerNameSettingsRows.swift:21 | Owner name | kept: passes |
@@ -1512,50 +1518,50 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseVault/VaultFolderPicker.swift:198 | Open \(folder.name) | kept: accessibility |
 | JesseKit/Sources/JesseVault/VaultFolderPicker.swift:206 | This folder only / Include subfolders | kept: passes |
 | JesseKit/Sources/JesseVault/VaultFolderPicker.swift:214 | Deselect | kept: passes |
-| JesseKit/Sources/JesseVault/VaultFolderPicker.swift:230 | , \(plural(folder.noteCount, / )) with subfolders | kept: passes |
+| JesseKit/Sources/JesseVault/VaultFolderPicker.swift:230 | , \(plural(folder.noteCount, "note")) with subfolders | kept: passes |
 | JesseKit/Sources/JesseVault/VaultFolderPicker.swift:236 | No folder selected / \(count) selected | kept: passes |
 | JesseKit/Sources/JesseVault/VaultFolderPicker.swift:240 | 1 \(noun) / \(count) \(noun)s | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:105 | it asks for a draft | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:106 | it asks for something to be written | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:107 | it asks for a summary | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:108 | it asks for a summary | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:109 | it asks for a plan | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:110 | it asks for a comparison | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:111 | it asks for an email | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:112 | it asks for a message | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:113 | it asks for a rewrite | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:114 | it asks for a translation | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:115 | it asks to log something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:116 | it asks to schedule something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:117 | it asks for a reminder | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:122 | it asks to track something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:123 | it asks to add something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:124 | it asks to record something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:125 | it asks for a note | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:126 | it asks to save something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:127 | it asks to remember something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:128 | it asks to set something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:129 | it asks to book something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:130 | it asks to buy something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:131 | it asks to cancel something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:132 | it asks to delete something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:133 | it asks to remove something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:134 | it asks to send something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:135 | it asks to move something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:136 | it asks to update something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:137 | it asks to create something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:275 | it is empty | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:276 | no words | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:277 | it has no words to look up | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:278 | too long | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:279 | it is longer than a lookup | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:281 | not a question | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:282 | it is not a question | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:285 | addressed request | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:286 | it asks the assistant to do something | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:289 | live state | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:290 | it asks how things are right now, which notes cannot know | kept: passes |
-| JesseKit/Sources/JesseVault/LookupGate.swift:293 | request verb: \(verb.verb) | kept: passes |
+| JesseKit/Sources/JesseVault/LookupGate.swift:105 | it asks for a draft | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:106 | it asks for something to be written | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:107 | it asks for a summary | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:108 | it asks for a summary | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:109 | it asks for a plan | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:110 | it asks for a comparison | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:111 | it asks for an email | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:112 | it asks for a message | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:113 | it asks for a rewrite | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:114 | it asks for a translation | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:115 | it asks to log something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:116 | it asks to schedule something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:117 | it asks for a reminder | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:122 | it asks to track something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:123 | it asks to add something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:124 | it asks to record something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:125 | it asks for a note | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:126 | it asks to save something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:127 | it asks to remember something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:128 | it asks to set something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:129 | it asks to book something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:130 | it asks to buy something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:131 | it asks to cancel something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:132 | it asks to delete something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:133 | it asks to remove something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:134 | it asks to send something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:135 | it asks to move something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:136 | it asks to update something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:137 | it asks to create something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:275 | it is empty | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:276 | no words | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:277 | it has no words to look up | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:278 | too long | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:279 | it is longer than a lookup | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:281 | not a question | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:282 | it is not a question | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:285 | addressed request | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:286 | it asks the assistant to do something | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:289 | live state | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:290 | it asks how things are right now, which notes cannot know | kept: diagnostic |
+| JesseKit/Sources/JesseVault/LookupGate.swift:293 | request verb: \(verb.verb) | kept: diagnostic |
 | JesseKit/Sources/JesseVault/InboxCaptureService.swift:56 | No vault folder is held on this device — pick it in Settings. | kept: passes |
 | JesseKit/Sources/JesseVault/InboxCaptureService.swift:58 | Couldn't write to the vault: \(why) | kept: passes |
 | JesseKit/Sources/JesseVault/InboxCaptureService.swift:184 | It couldn't be queued for the Studio, so it wasn't written: \(error.localizedDescription) | It couldn't be saved to send to Jesse, so it wasn't written: \(error.localizedDescription) |
@@ -1605,7 +1611,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseVault/StrandMenu.swift:110 | Search this strand | kept: passes |
 | JesseKit/Sources/JesseVault/StrandMenu.swift:111 | Decisions | kept: passes |
 | JesseKit/Sources/JesseVault/StrandMenu.swift:112 | Copy link | kept: passes |
-| JesseKit/Sources/JesseVault/ExpansionConcepts.swift:155 | \($0.word): \($0.alternatives.joined(separator:  | kept: passes |
+| JesseKit/Sources/JesseVault/ExpansionConcepts.swift:155 | \($0.word): \($0.alternatives.joined(separator: ", ")) | kept: passes |
 | JesseKit/Sources/JesseVault/LookupPlan.swift:239 | NEAR(\(phrase(form)) \(phrase(word))*, \(Self.subjectWindow)) | kept: passes |
 | JesseKit/Sources/JesseVault/LookupPlan.swift:242 | {heading title} : ( / OR  | kept: passes |
 | JesseKit/Sources/JesseVault/LookupPlan.swift:284 | this morning | kept: passes |
@@ -1637,7 +1643,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseVault/OfflineAnswerCarry.swift:54 | Answered offline on this device | kept: passes |
 | JesseKit/Sources/JesseVault/OfflineAnswerCarry.swift:109 | Q: \(pair.question.trimmingCharacters(in: .whitespacesAndNewlines))\n | kept: passes |
 | JesseKit/Sources/JesseVault/OfflineAnswerCarry.swift:110 | A: \(pair.answer.trimmingCharacters(in: .whitespacesAndNewlines)) | kept: passes |
-| JesseKit/Sources/JesseVault/OfflineAnswerCarry.swift:112 | \nfrom: \(pair.paths.joined(separator:  | kept: passes |
+| JesseKit/Sources/JesseVault/OfflineAnswerCarry.swift:112 | \nfrom: \(pair.paths.joined(separator: ", ")) | kept: passes |
 | JesseKit/Sources/JesseVault/VaultWikiRoute.swift:108 | [\(escaped(label(for: String(inner))))](\(VaultWikiRoute(target: target).url.absoluteString)) | kept: passes |
 | JesseKit/Sources/JesseVault/VaultRenderBenchmark.swift:42 | Note: \(path) | kept: passes |
 | JesseKit/Sources/JesseVault/VaultRenderBenchmark.swift:43 | Size: \(bytes) bytes, \(lines) lines, \(blocks) blocks | kept: passes |
@@ -1658,7 +1664,7 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseVault/VaultNoteReaderView.swift:989 | This note is long; only the first \(VaultNoteDocument.byteLimit / 1024) KB is shown. | kept: passes |
 | JesseKit/Sources/JesseVault/VaultNoteReaderView.swift:1110 | Done / Not done | kept: accessibility |
 | JesseKit/Sources/JesseVault/VaultNoteReaderView.swift:1125 | Done / Not done | kept: accessibility |
-| JesseKit/Sources/JesseVault/VaultNoteReaderView.swift:1126 | Double tap to \(checked ? / ) this item | kept: accessibility |
+| JesseKit/Sources/JesseVault/VaultNoteReaderView.swift:1126 | Double tap to \(checked ? "untick" : "tick") this item | kept: accessibility |
 | JesseKit/Sources/JesseVault/VaultNoteReaderView.swift:1264 | Show all \(rows.count) rows | kept: passes |
 | JesseKit/Sources/JesseVault/VaultNoteReaderView.swift:1351 | Done | kept: passes |
 | JesseKit/Sources/JesseVault/VaultFolder.swift:58 | Not set | kept: passes |
@@ -1921,8 +1927,8 @@ One row is edited by hand: the Owner name placeholder used to be a real person's
 | JesseKit/Sources/JesseNetworking/Attachment.swift:167 | That file type isn’t supported (\(AttachmentLimits.supportedKinds) only). | kept: passes |
 | JesseKit/Sources/JesseNetworking/Attachment.swift:204 | \(fallbackName) \(existing.count + 1).\(ext) | kept: passes |
 | JesseKit/Sources/JesseNetworking/OfflineStamp.swift:25 | last updated just now | kept: passes |
-| JesseKit/Sources/JesseNetworking/OfflineStamp.swift:28 | last updated \(minutes) minute\(minutes == 1 ? / ) ago | kept: passes |
-| JesseKit/Sources/JesseNetworking/OfflineStamp.swift:32 | last updated \(hours) hour\(hours == 1 ? / ) ago | kept: passes |
+| JesseKit/Sources/JesseNetworking/OfflineStamp.swift:28 | last updated \(minutes) minute\(minutes == 1 ? "" : "s") ago | kept: passes |
+| JesseKit/Sources/JesseNetworking/OfflineStamp.swift:32 | last updated \(hours) hour\(hours == 1 ? "" : "s") ago | kept: passes |
 | JesseKit/Sources/JesseNetworking/OfflineStamp.swift:35 | last updated yesterday | kept: passes |
 | JesseKit/Sources/JesseNetworking/OfflineStamp.swift:36 | last updated \(days) days ago | kept: passes |
 | JesseKit/Sources/JesseNetworking/OfflineStamp.swift:37 | last updated more than a week ago | kept: passes |

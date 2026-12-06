@@ -696,7 +696,6 @@ struct StrandRemoteNoteView: View {
 
     static let provenance =
         "Read from Jesse, because this device has no copy of this note's vault. To tick its boxes here, pick the Obsidian folder in Settings."
-
 }
 
 // MARK: - The sort control

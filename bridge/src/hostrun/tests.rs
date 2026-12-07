@@ -4110,6 +4110,7 @@ mod archive;
 mod authors;
 mod awaiting_merge;
 mod cloud_authors;
+mod cloud_image;
 mod cloud_limit;
 mod cloud_pools;
 mod cloud_queue;

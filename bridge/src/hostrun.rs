@@ -1376,6 +1376,13 @@ pub struct CloudPart {
     /// ([`HostRuns::cloud_pool_held`]). Cleared when that pool's hold lifts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_holds: Vec<PoolHold>,
+    /// The Jobs that struck a newly promoted dev-agent image (DJ61), oldest first: the run went
+    /// back to the queue, unreported. Kept out of `jobs` as `limit_refused` is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_struck: Vec<String>,
+    /// The dev-agent image the run's newest Job runs (DJ61): `<repository>@sha256:<digest>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 /// One pool's state for `devjob_list` ([`HostRuns::cloud_pool_states`]).
@@ -1548,6 +1555,9 @@ pub fn cloud_paused_body(held: usize, until_ms: u64, now: u64) -> String {
         local_clock(until_ms, now)
     )
 }
+
+/// Why a queued cloud run waits while no dev-agent image has passed its first smoke (DJ61).
+pub const WAITING_IMAGE_SMOKE: &str = "image smoke";
 
 /// What [`HostRuns::cloud_held`] did.
 #[derive(Debug, Clone, PartialEq)]
@@ -1800,6 +1810,7 @@ impl RunRecord {
                 || c.jobs.iter().any(|j| j == job)
                 || c.limit_refused.iter().any(|j| j == job)
                 || c.credential_refused.iter().any(|j| j == job)
+                || c.image_struck.iter().any(|j| j == job)
         })
     }
 
@@ -8089,6 +8100,99 @@ impl HostRuns {
             until_ms: until,
             pool,
         }))
+    }
+
+    /// The Job `job` struck a newly promoted dev-agent image (DJ61): its run goes back to the
+    /// queue as a held run does, unreported and not charged a round (its round ends `held` and
+    /// is tried again), with its branch, its checkpoint and its place in the queue as they
+    /// were; the struck Job is set aside from `jobs`, so the next is the Job a fresh launch of
+    /// the round would make, on whatever image the channel then chooses. `Ok(None)` when no
+    /// running run has `job` as its Job; `Err` when the record could not be written.
+    pub fn cloud_image_struck(
+        &self,
+        job: &str,
+        why: &str,
+        now: u64,
+    ) -> Result<Option<RunRecord>, String> {
+        let _gate = lock(&self.gate);
+        let runs = self.runs();
+        let Some((dir, rec)) = runs.iter().find(|(_, r)| r.owns_job(job)).cloned() else {
+            return Ok(None);
+        };
+        if rec
+            .cloud
+            .as_ref()
+            .is_some_and(|c| c.image_struck.iter().any(|j| j == job))
+        {
+            return Ok(Some(rec));
+        }
+        if rec.status != RunStatus::Running
+            || rec.cloud.as_ref().and_then(|c| c.job_name.as_deref()) != Some(job)
+        {
+            return Ok(None);
+        }
+        let at = rfc(now);
+        let record = update_run(&dir, |x| {
+            x.status = RunStatus::Queued;
+            x.waiting_for = Some(WAITING_CLOUD.to_string());
+            x.started_at = None;
+            x.stalled_since = None;
+            x.error = Some(format!(
+                "its Job {job} struck the dev-agent image: {why}; queued again"
+            ));
+            if let Some(cur) = x.round_mut() {
+                cur.finished_at = Some(at.clone());
+                cur.outcome = Some(RunStatus::Held);
+            }
+            if let Some(c) = x.cloud.as_mut() {
+                c.job_name = None;
+                c.jobs.retain(|j| j != job);
+                c.image_struck.push(job.to_string());
+            }
+        })
+        .map_err(|e| format!("{}: could not be queued again: {e}", rec.run_id))?;
+        eprintln!(
+            "jesse-bridge: hostrun {}: its Job {job} struck the dev-agent image ({why}); QUEUED \
+             again",
+            rec.run_id
+        );
+        self.wake();
+        Ok(Some(record))
+    }
+
+    /// While no pool has a dev-agent image yet (the first smoke, DJ61), each queued run only
+    /// the cloud may start says it waits for that smoke ([`WAITING_IMAGE_SMOKE`]); once one
+    /// passes (`on` false), it waits for a cloud slot again.
+    pub fn cloud_image_wait(&self, on: bool) {
+        let _gate = lock(&self.gate);
+        for (dir, r) in self
+            .runs()
+            .iter()
+            .filter(|(_, r)| r.status == RunStatus::Queued && r.host == RunHost::Cloud)
+        {
+            let want = match (on, r.waiting_for.as_deref()) {
+                (true, Some(WAITING_CLOUD)) => WAITING_IMAGE_SMOKE,
+                (false, Some(WAITING_IMAGE_SMOKE)) => WAITING_CLOUD,
+                _ => continue,
+            };
+            let _ = update_run(dir, |x| {
+                if x.status == RunStatus::Queued {
+                    x.waiting_for = Some(want.to_string());
+                }
+            });
+        }
+    }
+
+    /// The dev-agent image the run's newest Job runs (DJ61).
+    pub fn note_job_image(&self, run_id: &str, image: &str) {
+        let _gate = lock(&self.gate);
+        if let Err(e) = update_run(&self.settings.run_dir(run_id), |x| {
+            if let Some(c) = x.cloud.as_mut() {
+                c.image = Some(image.to_string());
+            }
+        }) {
+            eprintln!("jesse-bridge: hostrun {run_id}: {e}");
+        }
     }
 
     /// [`HostRuns::cloud_held`], then the one "Cloud paused" push when the hold began with this

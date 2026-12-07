@@ -983,7 +983,10 @@ hosts.
 [devjob.cloud]
 enabled = true                                   # default false; needs [devjob] enabled
 kubeconfig = "~/.kube/kc1-devjob.yaml"           # the default: the jesse:devjob ServiceAccount
-image = "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:<amd64 digest>"   # required, no default
+# image_pin = "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:<amd64 digest>"  # 0.247.0: optional; the
+#                                                # image channel picks the newest smoke tested build
+#                                                # (docs/devjob-cloud.md, "The image channel");
+#                                                # `image` is ignored with one warning
 # max_concurrent = 2
 # daily_cost_cap_eur = 5.0                      # gates starts; a started run is always extended
 # idle_minutes = 10

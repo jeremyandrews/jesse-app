@@ -439,10 +439,28 @@ async fn main() {
                     match jesse_bridge::devjob::DevJobs::connect_cloud(&cfg.devjob).await {
                         Ok(c) => {
                             d.attach_cloud(std::sync::Arc::new(c));
+                            // DJ61: a config that still names `image` boots, says once
+                            // that it is ignored, and runs what the image channel chooses.
+                            for w in cfg.devjob.cloud_pools.warnings() {
+                                eprintln!("jesse-bridge: WARNING devjob cloud: {w}");
+                            }
+                            let image_of = |s: &jesse_bridge::devjob::cloud::CloudSettings| match &s
+                                .image_pin
+                            {
+                                Some(p) => format!("pinned {p}"),
+                                None if s.image_auto => format!(
+                                    "the newest smoke tested {} build, polled every {} min",
+                                    s.image_repository, s.image_poll_minutes
+                                ),
+                                None => format!(
+                                    "the image channel's current {} build, not polled",
+                                    s.image_repository
+                                ),
+                            };
                             eprintln!(
                                 "jesse-bridge: devjob cloud ON (namespace {}, image {}, at most {} at once, cap {:.2} EUR a day)",
                                 cfg.devjob.cloud.namespace,
-                                cfg.devjob.cloud.image,
+                                image_of(&cfg.devjob.cloud),
                                 cfg.devjob.cloud.max_concurrent,
                                 cfg.devjob.cloud.daily_cost_cap_eur
                             );
@@ -452,7 +470,7 @@ async fn main() {
                                     p.name,
                                     p.settings.namespace,
                                     p.settings.secret,
-                                    p.settings.image,
+                                    image_of(&p.settings),
                                     p.settings.max_concurrent,
                                     p.settings.daily_cost_cap_eur
                                 );

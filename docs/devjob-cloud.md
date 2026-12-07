@@ -387,7 +387,8 @@ A cloud run is reviewed as a Studio run is, by the same code (`docs/design/one-r
   is held and goes with the findings in one round. A further round while the run is held (a
   reply, a continuation) runs as `REVIEW=continue-hold`: it continues the branch like `answer`
   but `AUTO_MERGE` is empty, so it never merges. **It needs the dev-agent image that accepts
-  `continue-hold`, pinned in `[devjob.cloud] image`, before this bridge is deployed.** When the
+  `continue-hold` before this bridge is deployed** (since 0.247.0 the image channel chooses
+  it; see "The image channel"). When the
   run would merge at green, the held paragraph says the pull request is left open as a draft for
   a further round of this run, which merges it once every CI run on its head is green.
 - **When the review cannot run** the Studio's rule holds: one retry by a fallback, then the run
@@ -797,6 +798,68 @@ The table never comes first: a pool whose namespace does not exist yet stops eve
 (the bridge cannot tell an empty namespace from a missing one), until the namespace exists or
 the table goes. A third pool is `jesse-dev-c`, the same way.
 
+## The image channel (0.247.0)
+
+Cloud Jobs run the newest dev-agent image that has passed a smoke check. Nobody edits the config
+or restarts the bridge for a new image. The code is `bridge/src/devjob/cloud/channel.rs`.
+
+**Where images come from.** `jeremyandrews/k3s` builds `ghcr.io/jeremyandrews/jesse-dev-agent`
+on every push to `main` (`.github/workflows/dev-agent-image.yaml`), tagged `amd64-<k3s sha>`.
+Every `image_poll_minutes` (default 10) the bridge asks GitHub (through `gh`) for the newest
+successful run of that workflow on `main`, and the registry for its tag's digest.
+
+**Smoke, then promote.** A build newer than `current` and not `bad` becomes the `candidate`: the
+bridge makes one smoke Job on the first pool without a pin, the same template as a real run (its
+pool's Secret, resources and services) with `RUN_MODE=smoke` and a 20 minute deadline. It takes a
+slot and a worker like any Job, never merges and counts against no repository. The image prints a
+`JESSE-SMOKE-REPORT` block (`status: pass|fail`, `failed_check`, `detail`); an image with no smoke
+mode prints none, which is a fail. A pass makes it `current` (the old one becomes `last_good`) and
+pushes "Cloud runs now on dev-agent <short sha>". A fail marks it `bad` with the report's
+`failed_check` and `detail`, pushes once, and starts a repair (below). Runs keep using `current`
+throughout. A Job keeps its image for its whole life, its continuations included; a new Job of
+an existing run takes `current`.
+
+**The first smoke.** With no state yet the bridge smoke tests the newest successful build before
+any run uses it, and queued cloud runs say `waiting_for: image smoke` meanwhile (this wait only).
+A fail tries the next older successful build, up to 5, then pushes one "Cloud image needs you" and
+keeps the runs waiting.
+
+**Rollback.** After a promotion the bridge watches the first 6 real Jobs, or the first 24 hours,
+on the new image. A Job strikes when it ends with `failure_kind` `runner` or `image`, with no
+report, or with a pod that never started (an image it could not pull, ended after 5 minutes, or a
+crash before the runner's first phase). `credential`, `git`, `github`, `agent` and `task` never
+strike. A struck Job is set aside unreported (outcome `image`) and its run goes back to the queue,
+as a usage limit hold puts it back: the same round, not charged, its branch and checkpoint as they
+were. Two strikes, or one whose `phase_reached` is before the agent phase, roll back: `current`
+becomes `last_good`, the image goes to `bad` with the struck Jobs' report fields and last 100 log
+lines, one push, and a repair. A rollback never goes to a `bad` image; with no good image left,
+runs wait and one "needs you" push goes.
+
+**Repair.** On a smoke fail or a rollback the bridge starts one Studio run on `image_source_repo`
+through the usual start: priority high, merged on green, the default review, no strand item, and a
+self contained prompt (the bad tag and its k3s commit, the evidence, the instruction to find the
+root cause under `images/dev-agent/` with a regression test in its own test scripts, and the
+delivery rules). Its merge builds a new image, which reaches runs only through a smoke. At most 2
+repairs start in 24 hours across all images; past that, one "needs you" push names the `bad`
+images.
+
+**A pin.** `image_pin` (a digest reference) in `[devjob.cloud]` or a pool table freezes that pool
+on exactly that image; the channel never changes it. `image_auto = false` stops the polling and the
+smoke: pools without a pin stay on the channel's `current`. `image` is ignored since 0.247.0: it
+still parses, and the bridge logs one warning at startup and shows it in `devjob_list`
+(`cloud.warnings`).
+
+**State.** `~/.jesse-bridge/devjob-image-channel.json`, written whole and atomically after every
+change: `current`, `last_good`, `candidate`, `bad` (with reason and time), the watch, the repairs
+and the last 20 transitions. A restart picks up where it was; a smoke Job still running is
+judged when it ends, and one that never ends is given up after 3 hours (nothing is marked bad).
+
+**What you see.** `devjob_list` has an `image` object on each line of `cloud.pools`: `in_use`,
+`why` (`pin`, `current`, `last_good_after_rollback`, or `waiting for image smoke`), `current`,
+`last_good`, `candidate` and `smoke`, the watch and its strikes, `bad` and `repairs` with their run
+ids. `devjob_status` of a cloud Job carries the same as `image_channel`; a cloud run's status has
+`image` (its newest Job's), and its Inbox report's front matter has `image:`.
+
 ## Failure modes
 
 | What | What happens |
@@ -817,7 +880,12 @@ the table goes. A third pool is `jesse-dev-c`, the same way.
 [devjob.cloud]
 enabled = true
 kubeconfig = "~/.kube/kc1-devjob.yaml"
-image = "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:<amd64 digest>"
+# image_pin = "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:<amd64 digest>"  # freeze; see "The image channel"
+# image_repository = "ghcr.io/jeremyandrews/jesse-dev-agent"
+# image_source_repo = "jeremyandrews/k3s"
+# image_workflow = "dev-agent-image.yaml"
+# image_poll_minutes = 10
+# image_auto = true
 # namespace = "jesse-dev"
 # max_concurrent = 2
 # kc_burst = "/usr/local/bin/kc-burst"

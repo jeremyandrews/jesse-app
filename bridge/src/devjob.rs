@@ -1626,7 +1626,7 @@ pub fn object_names(slug: &str, suffix: &str) -> (String, String) {
 }
 
 /// A five-character lowercase suffix from the clock and the random source.
-fn name_suffix() -> String {
+pub(crate) fn name_suffix() -> String {
     let hex = random_hex();
     let n = u64::from_str_radix(&hex[..12.min(hex.len())], 16).unwrap_or(0)
         ^ system_time_to_ms(SystemTime::now());
@@ -3055,7 +3055,14 @@ impl DevJobs {
         let burst: Arc<dyn cloud::Burst> = Arc::new(cloud::KcBurstCli {
             path: home.cloud.kc_burst.clone(),
         });
-        DevJobs::connect_cloud_with(&home, burst).await
+        // The image channel (DJ61), when any pool follows it rather than a pin.
+        let channel = home.cloud_pools.any_unpinned().then(|| {
+            Arc::new(cloud::channel::ImageChannel::load(
+                cloud::channel::ChannelConfig::of(&home.cloud),
+                Arc::new(cloud::channel::GhRegistrySource),
+            ))
+        });
+        DevJobs::connect_cloud_channel(&home, burst, channel).await
     }
 
     /// [`DevJobs::connect_cloud`] with the workers' driver named (a recorder in tests).
@@ -3063,7 +3070,20 @@ impl DevJobs {
         home: &DevJobSettings,
         burst: Arc<dyn cloud::Burst>,
     ) -> Result<DevJobs, String> {
-        let rt = cloud::CloudRuntime::new(home.cloud.clone(), burst.clone());
+        DevJobs::connect_cloud_channel(home, burst, None).await
+    }
+
+    /// [`DevJobs::connect_cloud_with`], with the image channel every pool's runtime shares.
+    pub async fn connect_cloud_channel(
+        home: &DevJobSettings,
+        burst: Arc<dyn cloud::Burst>,
+        channel: Option<Arc<cloud::channel::ImageChannel>>,
+    ) -> Result<DevJobs, String> {
+        let mut rt = cloud::CloudRuntime::new(home.cloud.clone(), burst.clone());
+        rt.warnings = home.cloud_pools.warnings();
+        if let Some(c) = channel {
+            rt = rt.with_channel(c);
+        }
         let main = DevJobs::connect_with(home.cloud.cluster_settings(home), Some(rt)).await?;
         let mut peers = Vec::new();
         for p in home.cloud_pools.pools.iter().skip(1) {
@@ -3253,14 +3273,16 @@ impl DevJobs {
     }
 
     /// The prompt ConfigMap and the Job, for the home cluster (`cloud` `None`: [`build_job`],
-    /// suspended when the queue says so) or the cloud ([`build_cloud_job`], always suspended).
+    /// suspended when the queue says so) or the cloud ([`build_cloud_job`], always suspended,
+    /// on the image named beside its extras).
     async fn create_run(
         &self,
         spec: &DevJobSpec,
         origin: &str,
         strand: Option<&StrandRef>,
-        cloud: Option<&CloudJobExtras>,
+        cloud_job: Option<(&CloudJobExtras, &str)>,
     ) -> Result<Started, String> {
+        let cloud = cloud_job.map(|(x, _)| x);
         let _gate = self.gate.lock().await;
         let views: Vec<JobView> = self.views().await?.into_iter().map(|(_, v)| v).collect();
         let queued = cloud.is_some() || must_queue(&views, self.settings.max_concurrent);
@@ -3285,7 +3307,7 @@ impl DevJobs {
                 ns,
                 &job_name,
                 &cm_name,
-                &self.settings.image,
+                cloud_job.map_or("", |(_, image)| image),
                 spec,
                 x,
                 origin,
@@ -3839,6 +3861,11 @@ impl DevJobs {
         };
         for (_, v) in views.iter().filter(|(_, v)| v.is_active()) {
             if let Some(p) = self.pod_of(&v.name).await {
+                // A cloud pod that cannot pull or start its image is ended, not left to its
+                // deadline (DJ61).
+                if self.rt.is_some() {
+                    self.image_pull_check(v, &p).await;
+                }
                 let running = p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running");
                 if let (true, Some(name)) = (running, p.metadata.name.as_deref()) {
                     // Its pod runs on a worker: a run's first round has started, and its start
@@ -3893,6 +3920,11 @@ impl DevJobs {
                 .iter()
                 .filter(|(_, v)| v.finished.is_some() && !v.reported)
             {
+                // A smoke Job is the image channel's, never a report (DJ61).
+                if self.rt.is_some() && cloud::channel::is_smoke_job(job) {
+                    self.finish_smoke(job, v).await;
+                    continue;
+                }
                 if let Err(e) = self.finalize(job, v, strand_of(job).as_ref(), sink).await {
                     eprintln!(
                         "jesse-bridge: devjob {}: report not written yet: {e}",
@@ -4118,6 +4150,19 @@ impl DevJobs {
                         }
                     }
                 }
+                // A Job on a newly promoted dev-agent image (DJ61): a strike against the image
+                // sends its run back to the queue, unreported; two, or one before the agent
+                // phase, roll the image back.
+                if cloud_run.is_some() && !v.cancelled && !lost {
+                    let text = match (&log, &full) {
+                        (Ok(t), _) => t.as_str(),
+                        (Err(_), Some((_, t))) => t.as_str(),
+                        _ => "",
+                    };
+                    if self.image_strike(job, v, &report, text, &pods).await? {
+                        return Ok(());
+                    }
+                }
                 // A capped cloud run only: reads the checkpoint and decides whether to continue,
                 // before the report below is rendered, so its lead line can say what happened.
                 let (lead_line, continued_as) = match cloud_run {
@@ -4165,6 +4210,11 @@ impl DevJobs {
                 // from the record the mailbox settling above already read.
                 let text = match (cloud_run, &steer_rec) {
                     (Some(_), Some(rec)) => crate::hostrun::with_author_front_matter(text, rec),
+                    _ => text,
+                };
+                // And the dev-agent image its Job ran (DJ61).
+                let text = match (cloud_run, cloud::channel::job_image(job)) {
+                    (Some(_), Some(image)) => cloud::channel::with_image_front_matter(text, &image),
                     _ => text,
                 };
                 let text = match &attribution {
@@ -4653,6 +4703,8 @@ impl DevJobs {
             }),
             // A capped held Job's continuation is still held; a capped answer still answers.
             review: cloud::review_mode(job),
+            // A Job keeps its image for its life, its continuations included (DJ61).
+            image: cloud::channel::job_image(job),
         };
         self.create_cloud_run(&run, &v.origin).await.map(|_| ())
     }
@@ -5104,6 +5156,10 @@ fn studio_status(svc: &crate::hostrun::HostRuns, r: &crate::hostrun::RunRecord) 
     if let Some(p) = cloud_pool_label(r) {
         v["pool"] = json!(p);
     }
+    // The dev-agent image its newest Job ran (DJ61).
+    if let Some(i) = r.cloud.as_ref().and_then(|c| c.image.as_deref()) {
+        v["image"] = json!(i);
+    }
     v
 }
 
@@ -5238,6 +5294,9 @@ impl DevJobs {
             drop_owned(&mut listed, &owned);
         }
         listed["pools"] = json!(c.pool_lines().await);
+        if let Some(rt) = c.cloud_runtime().filter(|rt| !rt.warnings.is_empty()) {
+            listed["warnings"] = json!(rt.warnings);
+        }
         v["cloud"] = listed;
     }
 
@@ -5282,6 +5341,8 @@ impl DevJobs {
                 // Runs pinned to this pool and still waiting in the queue: no Job yet.
                 line["pinned_waiting"] = json!(state.pinned_waiting);
             }
+            // The image its new Jobs take, why, and the channel's state (DJ61).
+            line["image"] = rt.image_json(&srv.settings.image);
             out.push(line);
         }
         out

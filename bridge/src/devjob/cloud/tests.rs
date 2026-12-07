@@ -256,7 +256,7 @@ fn the_job_resources_are_refused_when_inconsistent() {
 #[test]
 fn the_cloud_refuses_to_boot_on_each_problem_by_name() {
     let t: DevJobToml = toml::from_str(
-        "[cloud]\nenabled = true\nkubeconfig = \"/nonexistent/kc.yaml\"\nimage = \"ghcr.io/x:latest\"\n\
+        "[cloud]\nenabled = true\nkubeconfig = \"/nonexistent/kc.yaml\"\nimage_pin = \"ghcr.io/x:latest\"\n\
          kc_burst = \"/nonexistent/kc-burst\"\nmax_concurrent = 0\nburst_ttl_minutes = 900\n\
          daily_cost_cap_eur = 0.0\nmerge_deny = [\"not a pattern\"]\nmax_timeout_minutes = 0\n\
          worker_life_minutes = 800\n",
@@ -390,15 +390,15 @@ fn the_cloud_server_runs_with_kc1s_cluster_settings() {
     let home = DevJobSettings::default();
     let c = CloudSettings {
         enabled: true,
-        image: format!(
+        image_pin: Some(format!(
             "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:{}",
             "a".repeat(64)
-        ),
+        )),
         ..CloudSettings::default()
     };
     let s = c.cluster_settings(&home);
     assert_eq!(s.namespace, "jesse-dev");
-    assert_eq!(s.image, c.image);
+    assert_eq!(Some(s.image), c.image_pin);
     assert_eq!(s.max_concurrent, 2);
     assert_eq!(s.kubeconfig, c.kubeconfig);
     assert!(!s.cloud.enabled, "the cloud server has no cloud of its own");
@@ -4234,7 +4234,7 @@ fn pool_server_on(
     s.namespace = namespace.into();
     s.secret = secret.into();
     s.max_concurrent = slots;
-    s.image = format!("ghcr.io/x/agent@sha256:{}", "c".repeat(64));
+    s.image_pin = Some(format!("ghcr.io/x/agent@sha256:{}", "c".repeat(64)));
     let rt = match main {
         Some(m) => CloudRuntime::sharing(s.clone(), burst, m),
         None => CloudRuntime::new(s.clone(), burst),
@@ -4242,7 +4242,7 @@ fn pool_server_on(
     DevJobs {
         settings: DevJobSettings {
             namespace: namespace.into(),
-            image: s.image.clone(),
+            image: s.image_pin.clone().unwrap_or_default(),
             max_concurrent: slots,
             ..DevJobSettings::default()
         },

@@ -359,6 +359,20 @@ Answer the question I asked, not the one you wish I had asked.
 #   bridge/src/hostrun/review.rs (DEFAULT_WORKFLOW_REPOS); [] turns it off. local/ repositories
 #   never get it.
 #
+# [devjob.cloud] image channel (bridge 0.247.0, DJ61): cloud Jobs run the newest dev-agent build
+# that passed a smoke check, with no config edit and no restart; see "The image channel" in
+# docs/devjob-cloud.md. `image` in [devjob.cloud] or a pool table still parses but is ignored,
+# with one warning at startup. Every key is optional:
+# image_pin = "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:<amd64 digest>"  # freeze this
+#                               # table's pool on one image; a pool table may set its own
+# image_repository = "ghcr.io/jeremyandrews/jesse-dev-agent"
+# image_source_repo = "jeremyandrews/k3s"   # whose workflow builds the image, and where a repair
+#                                            # run goes
+# image_workflow = "dev-agent-image.yaml"
+# image_poll_minutes = 10
+# image_auto = true             # false: never poll or smoke; pools without a pin stay on the
+#                               # channel's current image
+#
 # [devjob]
 # enabled = true
 # workflow_repos = ["jeremyandrews/trovato", "jeremyandrews/jesse-app"]

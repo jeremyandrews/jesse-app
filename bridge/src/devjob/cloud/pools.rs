@@ -33,11 +33,16 @@ pub const SHARED_WORKER_KEYS: [&str; 7] = [
 /// The keys every pool shares with the base because they apply to every cloud run, whichever
 /// pool takes it: what a start is told before a pool takes it, and the overflow agents and
 /// their credential retry.
-pub const BRIDGE_WIDE_KEYS: [&str; 4] = [
+pub const BRIDGE_WIDE_KEYS: [&str; 9] = [
     "merge_deny",
     "max_timeout_minutes",
     "overflow_agents",
     "credential_retry_minutes",
+    "image_repository",
+    "image_source_repo",
+    "image_workflow",
+    "image_poll_minutes",
+    "image_auto",
 ];
 
 /// `[devjob.cloud.pools]`, in config order: a map visitor keeps the order the deserializer
@@ -114,6 +119,12 @@ fn overlay(base: &CloudToml, p: CloudToml) -> CloudToml {
         kubeconfig: p.kubeconfig.or(b.kubeconfig),
         namespace: p.namespace.or(b.namespace),
         image: p.image.or(b.image),
+        image_pin: p.image_pin.or(b.image_pin),
+        image_repository: p.image_repository.or(b.image_repository),
+        image_source_repo: p.image_source_repo.or(b.image_source_repo),
+        image_workflow: p.image_workflow.or(b.image_workflow),
+        image_poll_minutes: p.image_poll_minutes.or(b.image_poll_minutes),
+        image_auto: p.image_auto.or(b.image_auto),
         max_concurrent: p.max_concurrent.or(b.max_concurrent),
         kc_burst: p.kc_burst.or(b.kc_burst),
         burst_size: p.burst_size.or(b.burst_size),
@@ -203,6 +214,22 @@ impl CloudPools {
         self.pools.iter().map(|p| p.settings.max_concurrent).sum()
     }
 
+    /// The warnings the config earns without being refused: one
+    /// [`channel::IMAGE_IGNORED_WARNING`] when any table still names `image`, however many do.
+    /// Logged once at startup and shown in `devjob_list`.
+    pub fn warnings(&self) -> Vec<String> {
+        let ignored = self.pools.iter().any(|p| p.settings.image_ignored);
+        if !self.main().enabled || !ignored {
+            return Vec::new();
+        }
+        vec![channel::IMAGE_IGNORED_WARNING.to_string()]
+    }
+
+    /// Whether any pool follows the image channel (has no `image_pin`).
+    pub fn any_unpinned(&self) -> bool {
+        self.pools.iter().any(|p| p.settings.image_pin.is_none())
+    }
+
     /// What is wrong with the pools as a set, from the config alone: names, a namespace or a
     /// Secret two pools share, a ledger two pools share, a worker key a pool changes, and
     /// [`Self::errors`]. Nothing here reads a file.
@@ -255,6 +282,21 @@ impl CloudPools {
                     "credential_retry_minutes",
                     s.credential_retry_minutes == main.credential_retry_minutes,
                 ),
+                // One image channel serves every pool: a pool may pin, not follow another.
+                (
+                    "image_repository",
+                    s.image_repository == main.image_repository,
+                ),
+                (
+                    "image_source_repo",
+                    s.image_source_repo == main.image_source_repo,
+                ),
+                ("image_workflow", s.image_workflow == main.image_workflow),
+                (
+                    "image_poll_minutes",
+                    s.image_poll_minutes == main.image_poll_minutes,
+                ),
+                ("image_auto", s.image_auto == main.image_auto),
             ];
             for (key, ok) in bridge_wide {
                 if !ok {

@@ -334,7 +334,23 @@ pub struct CloudToml {
     pub enabled: bool,
     pub kubeconfig: Option<PathBuf>,
     pub namespace: Option<String>,
+    /// Ignored since DJ61 ([`channel::IMAGE_IGNORED_WARNING`]): it still parses, so a config
+    /// that names it keeps booting, but the image channel chooses the image.
     pub image: Option<String>,
+    /// Freeze this pool on one image (`<repository>@sha256:<64 hex>`): the channel never
+    /// changes it.
+    pub image_pin: Option<String>,
+    /// Where the channel's images are pulled from.
+    pub image_repository: Option<String>,
+    /// The repository whose workflow builds the images, and where a repair run goes.
+    pub image_source_repo: Option<String>,
+    /// The workflow file whose successful runs on `main` are the builds.
+    pub image_workflow: Option<String>,
+    /// How often the channel looks for a newer build.
+    pub image_poll_minutes: Option<u64>,
+    /// `false`: the channel never polls or smoke tests; pools without a pin stay on its
+    /// `current`.
+    pub image_auto: Option<bool>,
     pub max_concurrent: Option<usize>,
     pub kc_burst: Option<PathBuf>,
     pub burst_size: Option<String>,
@@ -403,8 +419,17 @@ pub struct CloudSettings {
     pub enabled: bool,
     pub kubeconfig: PathBuf,
     pub namespace: String,
-    /// Empty when unset: there is no default, an amd64 digest must be named.
-    pub image: String,
+    /// `image_pin`: this pool runs exactly this image. `None`: the image channel chooses.
+    pub image_pin: Option<String>,
+    /// The table still names `image`, which is ignored ([`channel::IMAGE_IGNORED_WARNING`]).
+    pub image_ignored: bool,
+    pub image_repository: String,
+    pub image_source_repo: String,
+    pub image_workflow: String,
+    pub image_poll_minutes: u64,
+    pub image_auto: bool,
+    /// The channel's state file ([`channel::DEFAULT_CHANNEL_STATE`] under the home).
+    pub image_state: PathBuf,
     pub max_concurrent: usize,
     pub kc_burst: PathBuf,
     pub burst_size: String,
@@ -491,7 +516,28 @@ impl CloudSettings {
                 .namespace
                 .map(|n| n.trim().to_string())
                 .unwrap_or_else(|| DEFAULT_NAMESPACE.to_string()),
-            image: t.image.map(|i| i.trim().to_string()).unwrap_or_default(),
+            image_pin: t
+                .image_pin
+                .map(|i| i.trim().to_string())
+                .filter(|i| !i.is_empty()),
+            image_ignored: t.image.is_some(),
+            image_repository: t
+                .image_repository
+                .map(|r| r.trim().to_string())
+                .unwrap_or_else(|| channel::DEFAULT_IMAGE_REPOSITORY.to_string()),
+            image_source_repo: t
+                .image_source_repo
+                .map(|r| r.trim().to_string())
+                .unwrap_or_else(|| channel::DEFAULT_IMAGE_SOURCE_REPO.to_string()),
+            image_workflow: t
+                .image_workflow
+                .map(|r| r.trim().to_string())
+                .unwrap_or_else(|| channel::DEFAULT_IMAGE_WORKFLOW.to_string()),
+            image_poll_minutes: t
+                .image_poll_minutes
+                .unwrap_or(channel::DEFAULT_IMAGE_POLL_MINUTES),
+            image_auto: t.image_auto.unwrap_or(true),
+            image_state: Path::new(home).join(channel::DEFAULT_CHANNEL_STATE),
             max_concurrent: t.max_concurrent.unwrap_or(DEFAULT_MAX_CONCURRENT),
             kc_burst: t
                 .kc_burst
@@ -560,12 +606,41 @@ impl CloudSettings {
                 self.kubeconfig.display()
             ));
         }
-        if !super::is_digest_reference(&self.image) {
+        if let Some(pin) = &self.image_pin {
+            if !super::is_digest_reference(pin) {
+                out.push(format!(
+                    "[devjob.cloud] image_pin {pin:?} is not pinned by digest \
+                     (<repository>@sha256:<64 hex>); name the amd64 build's digest"
+                ));
+            }
+        }
+        if channel::split_repository(&self.image_repository).is_none()
+            || self.image_repository.contains(['@', ':', ' '])
+        {
             out.push(format!(
-                "[devjob.cloud] image {:?} is not pinned by digest (<repository>@sha256:<64 hex>); \
-                 name the amd64 build's digest",
-                self.image
+                "[devjob.cloud] image_repository {:?} is not <registry>/<path>",
+                self.image_repository
             ));
+        }
+        if !super::valid_repo(&self.image_source_repo) {
+            out.push(format!(
+                "[devjob.cloud] image_source_repo {:?} is not owner/name",
+                self.image_source_repo
+            ));
+        }
+        if self.image_workflow.is_empty()
+            || !self
+                .image_workflow
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        {
+            out.push(format!(
+                "[devjob.cloud] image_workflow {:?} is not a workflow file name",
+                self.image_workflow
+            ));
+        }
+        if self.image_poll_minutes == 0 {
+            out.push("[devjob.cloud] image_poll_minutes must be at least 1".into());
         }
         if self.namespace.is_empty() || !super::valid_slug(&self.namespace) {
             out.push(format!(
@@ -822,7 +897,9 @@ impl CloudSettings {
             enabled: self.enabled,
             kubeconfig: self.kubeconfig.clone(),
             namespace: self.namespace.clone(),
-            image: self.image.clone(),
+            // The image channel chooses each Job's image ([`CloudRuntime::image_for`]); a pin
+            // is this pool's fixed choice.
+            image: self.image_pin.clone().unwrap_or_default(),
             max_concurrent: self.max_concurrent,
             default_agent: home.default_agent.clone(),
             service: DevJobSlot::default(),
@@ -1982,6 +2059,10 @@ impl Burst for KcBurstCli {
 
 // ---- THE RUNTIME ---------------------------------------------------------------------------
 
+/// Why a pool's queued runs wait while it has no dev-agent image yet (DJ61).
+pub const IMAGE_SMOKE_REASON: &str =
+    "waiting for image smoke: no dev-agent image has passed its smoke check yet";
+
 /// The cloud server's own state: settings, the kc-burst driver, and what a pass remembers. None
 /// of it is run state (that is the cluster's); a restart loses only idle times and a backoff.
 pub struct CloudRuntime {
@@ -2001,6 +2082,14 @@ pub struct CloudRuntime {
     /// Extension spend the ledger file could not be written with yet: counted as spent today,
     /// and written with the next charge that can be.
     unrecorded: Mutex<f64>,
+    /// The image channel (DJ61), shared by every pool's runtime. `None` in a test rig that
+    /// names its image itself, and wherever the cloud is built without one.
+    pub channel: Option<Arc<channel::ImageChannel>>,
+    /// When each Job's pod was first seen unable to pull or start its image.
+    pull_since: Mutex<HashMap<String, tokio::time::Instant>>,
+    /// What the config earns without being refused ([`CloudPools::warnings`]), for
+    /// `devjob_list`. Pool `main`'s runtime only.
+    pub warnings: Vec<String>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -2024,6 +2113,70 @@ impl CloudRuntime {
             ledger: Arc::new(Mutex::new(())),
             lost_since: Mutex::new(HashMap::new()),
             unrecorded: Mutex::new(0.0),
+            channel: None,
+            pull_since: Mutex::new(HashMap::new()),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// `devjob_list`'s and `devjob_status`'s `image` for this pool: what its new Jobs take
+    /// and why, and the channel's candidate, smoke, `bad` list and repairs.
+    pub fn image_json(&self, fallback: &str) -> Value {
+        let pin = self.settings.image_pin.as_deref();
+        match &self.channel {
+            Some(c) => c.pool_json(pin),
+            None => json!({
+                "in_use": self.image_for(fallback).map(|c| c.reference),
+                "why": "pin",
+            }),
+        }
+    }
+
+    /// The image a new Job runs: `kept`, a continuation's previous Job's, so a Job keeps its
+    /// image for its life; else this pool's choice now ([`Self::image_for`]). `Err` while
+    /// there is none.
+    pub fn resolve_image(&self, kept: Option<&str>, fallback: &str) -> Result<String, String> {
+        // A continuation keeps its Job's image, unless that image has since been rolled back:
+        // then it moves to the pool's choice now, as a new run would.
+        let kept = kept.filter(|i| {
+            let bad = self.channel.as_ref().is_some_and(|ch| {
+                ch.state_ref(|s| channel::digest_of(i).is_some_and(|d| s.is_bad_digest(d)))
+            });
+            !bad
+        });
+        match kept {
+            Some(i) => Ok(i.to_string()),
+            None => self
+                .image_for(fallback)
+                .map(|c| c.reference)
+                .ok_or_else(|| {
+                    "no dev-agent image has passed its smoke check yet (waiting for image smoke)"
+                        .to_string()
+                }),
+        }
+    }
+
+    /// This runtime with the image channel `channel`.
+    pub fn with_channel(mut self, channel: Arc<channel::ImageChannel>) -> CloudRuntime {
+        self.channel = Some(channel);
+        self
+    }
+
+    /// The image this pool's new Jobs take, and why: its `image_pin`, else the channel's
+    /// choice, else `fallback` (the server's own image, set only by a test rig or a pin).
+    /// `None`: there is no image yet, and runs wait for the first smoke.
+    pub fn image_for(&self, fallback: &str) -> Option<channel::ImageChoice> {
+        let pin = self.settings.image_pin.as_deref();
+        match (&self.channel, pin) {
+            (_, Some(p)) => Some(channel::ImageChoice {
+                reference: p.to_string(),
+                why: channel::ImageWhy::Pin,
+            }),
+            (Some(c), None) => c.choice(None),
+            (None, None) => (!fallback.is_empty()).then(|| channel::ImageChoice {
+                reference: fallback.to_string(),
+                why: channel::ImageWhy::Pin,
+            }),
         }
     }
 
@@ -2033,6 +2186,7 @@ impl CloudRuntime {
     pub fn sharing(settings: CloudSettings, burst: Arc<dyn Burst>, main: &CloudRuntime) -> Self {
         CloudRuntime {
             last_up_error: main.last_up_error.clone(),
+            channel: main.channel.clone(),
             ..CloudRuntime::new(settings, burst)
         }
     }
@@ -2212,6 +2366,11 @@ pub struct CloudRun {
     pub chain: Option<ChainExtras>,
     /// A reviewed run's Job: [`ReviewMode`]. `None` for a run nothing reviews.
     pub review: Option<ReviewMode>,
+    /// The image the Job must run (DJ61): a continuation's, its previous Job's, so a run keeps
+    /// its image across its Jobs, unless that image was rolled back since
+    /// ([`CloudRuntime::resolve_image`]). `None`: the pool's choice now
+    /// ([`CloudRuntime::image_for`]).
+    pub image: Option<String>,
 }
 
 /// What a reviewed run's Job does about its pull request: the entrypoint's `REVIEW`.
@@ -2503,6 +2662,7 @@ pub fn record_job_after(
         timeout_note: None,
         chain,
         review,
+        image: None,
     })
 }
 
@@ -2881,8 +3041,14 @@ impl DevJobs {
             run.chain.clone(),
             run.review,
         );
-        self.create_run(&run.spec, origin, run.strand.as_ref(), Some(&extras))
-            .await
+        let image = rt.resolve_image(run.image.as_deref(), &self.settings.image)?;
+        self.create_run(
+            &run.spec,
+            origin,
+            run.strand.as_ref(),
+            Some((&extras, image.as_str())),
+        )
+        .await
     }
 
     /// The labelled Job whose name, or whose run id, is `key`, in any pool.
@@ -2905,6 +3071,9 @@ impl DevJobs {
         out["run_id"] = json!(v.run_id);
         if let Some(p) = srv.pool_name() {
             out["pool"] = json!(format!("cloud:{p}"));
+        }
+        if let Some(rt) = srv.rt.as_ref() {
+            out["image_channel"] = rt.image_json(&srv.settings.image);
         }
         Ok(Some(out))
     }
@@ -3057,6 +3226,16 @@ impl DevJobs {
                 }
             }
         }
+        // A pool with no dev-agent image yet (DJ61: the first smoke has not passed) takes no
+        // run, and while no pool has one, every queued cloud run says it waits for that smoke.
+        let has_image: Vec<bool> = servers
+            .iter()
+            .map(|(srv, rt)| rt.image_for(&srv.settings.image).is_some())
+            .collect();
+        if servers.iter().any(|(_, rt)| rt.channel.is_some()) {
+            let (s, none) = (studio.clone(), !has_image.iter().any(|h| *h));
+            let _ = tokio::task::spawn_blocking(move || s.cloud_image_wait(none)).await;
+        }
         loop {
             let now = crate::hostrun::now_ms();
             let mut loads = Vec::new();
@@ -3091,10 +3270,12 @@ impl DevJobs {
             let loads: Vec<PoolLoad> = loads
                 .into_iter()
                 .zip(servers.iter().zip(reserves))
-                .map(|((free, held), ((_, rt), reserve))| PoolLoad {
+                .zip(&has_image)
+                .map(|(((free, held), ((_, rt), reserve)), &image)| PoolLoad {
                     free,
                     held,
-                    under_cap: free > 0
+                    under_cap: image
+                        && free > 0
                         && ((idle_left && (!several || rt.can_resume(reserve)))
                             || rt.can_add_worker(reserve)),
                 })
@@ -3174,6 +3355,13 @@ impl DevJobs {
                     let i = id.clone();
                     let after =
                         tokio::task::spawn_blocking(move || s.note_job(&i, &job, &branch)).await;
+                    // The image its Job runs (DJ61), for devjob_status.
+                    if let Some(image) = started.image.clone() {
+                        let (s, i, j) = (studio.clone(), id.clone(), started.job_name.clone());
+                        let _ =
+                            tokio::task::spawn_blocking(move || s.note_job_image(&i, &j, &image))
+                                .await;
+                    }
                     if servers.len() > 1 {
                         eprintln!(
                             "jesse-bridge: devjob cloud took run {id} as {} on pool {}",
@@ -3429,6 +3617,7 @@ impl DevJobs {
     /// workers are shared, each pool's slots, hold and cost cap its own.
     pub(super) async fn cloud_pass(&self, rt: &CloudRuntime) {
         let servers = self.pool_runtimes(rt);
+        self.image_pass(&servers).await;
         let view = match self.pool(&servers).await {
             Ok(p) => p,
             Err(e) => {
@@ -3648,8 +3837,12 @@ impl DevJobs {
                 &view.owner,
             )
             .await;
-        for (i, (_, srt)) in servers.iter().enumerate() {
-            *lock(&srt.blocked) = resume_blocked[i].take().or(up_blocked[i].clone());
+        for (i, (srv, srt)) in servers.iter().enumerate() {
+            *lock(&srt.blocked) = if srt.image_for(&srv.settings.image).is_none() {
+                Some(IMAGE_SMOKE_REASON.to_string())
+            } else {
+                resume_blocked[i].take().or(up_blocked[i].clone())
+            };
         }
     }
 
@@ -4126,6 +4319,7 @@ impl crate::hostrun::CloudJobs for DevJobs {
     }
 }
 
+pub mod channel;
 pub mod pools;
 pub use pools::*;
 

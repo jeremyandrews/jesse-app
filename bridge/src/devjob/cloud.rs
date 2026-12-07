@@ -2136,6 +2136,14 @@ impl CloudRuntime {
     /// image for its life; else this pool's choice now ([`Self::image_for`]). `Err` while
     /// there is none.
     pub fn resolve_image(&self, kept: Option<&str>, fallback: &str) -> Result<String, String> {
+        // A continuation keeps its Job's image, unless that image has since been rolled back:
+        // then it moves to the pool's choice now, as a new run would.
+        let kept = kept.filter(|i| {
+            let bad = self.channel.as_ref().is_some_and(|ch| {
+                ch.state_ref(|s| channel::digest_of(i).is_some_and(|d| s.is_bad_digest(d)))
+            });
+            !bad
+        });
         match kept {
             Some(i) => Ok(i.to_string()),
             None => self
@@ -2358,8 +2366,10 @@ pub struct CloudRun {
     pub chain: Option<ChainExtras>,
     /// A reviewed run's Job: [`ReviewMode`]. `None` for a run nothing reviews.
     pub review: Option<ReviewMode>,
-    /// The image the Job must run (DJ61): a continuation's, its previous Job's, so a Job keeps
-    /// its image for its whole life. `None`: the pool's choice now ([`CloudRuntime::image_for`]).
+    /// The image the Job must run (DJ61): a continuation's, its previous Job's, so a run keeps
+    /// its image across its Jobs, unless that image was rolled back since
+    /// ([`CloudRuntime::resolve_image`]). `None`: the pool's choice now
+    /// ([`CloudRuntime::image_for`]).
     pub image: Option<String>,
 }
 
@@ -3346,14 +3356,11 @@ impl DevJobs {
                     let after =
                         tokio::task::spawn_blocking(move || s.note_job(&i, &job, &branch)).await;
                     // The image its Job runs (DJ61), for devjob_status.
-                    if let Some(image) = run
-                        .image
-                        .clone()
-                        .or_else(|| rt.image_for(&srv.settings.image).map(|c| c.reference))
-                    {
-                        let (s, i) = (studio.clone(), id.clone());
+                    if let Some(image) = started.image.clone() {
+                        let (s, i, j) = (studio.clone(), id.clone(), started.job_name.clone());
                         let _ =
-                            tokio::task::spawn_blocking(move || s.note_job_image(&i, &image)).await;
+                            tokio::task::spawn_blocking(move || s.note_job_image(&i, &j, &image))
+                                .await;
                     }
                     if servers.len() > 1 {
                         eprintln!(

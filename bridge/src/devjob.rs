@@ -2955,6 +2955,8 @@ pub struct Started {
     pub queued: bool,
     pub branch_slug: String,
     pub timeout_minutes: u64,
+    /// A cloud Job's dev-agent image (DJ61); `None` for a home Job.
+    pub image: Option<String>,
 }
 
 /// One run, as `devjob_status` reports it.
@@ -3367,6 +3369,7 @@ impl DevJobs {
             queued,
             branch_slug: spec.branch_slug.clone(),
             timeout_minutes: spec.timeout_minutes,
+            image: cloud_job.map(|(_, i)| i.to_string()),
         })
     }
 
@@ -5159,6 +5162,9 @@ fn studio_status(svc: &crate::hostrun::HostRuns, r: &crate::hostrun::RunRecord) 
     // The dev-agent image its newest Job ran (DJ61).
     if let Some(i) = r.cloud.as_ref().and_then(|c| c.image.as_deref()) {
         v["image"] = json!(i);
+    }
+    if let Some(c) = r.cloud.as_ref().filter(|c| !c.job_images.is_empty()) {
+        v["job_images"] = json!(c.job_images);
     }
     v
 }

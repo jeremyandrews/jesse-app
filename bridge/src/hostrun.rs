@@ -1383,6 +1383,9 @@ pub struct CloudPart {
     /// The dev-agent image the run's newest Job runs (DJ61): `<repository>@sha256:<digest>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// The dev-agent image each of the run's Jobs ran, by Job name (DJ61).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub job_images: BTreeMap<String, String>,
 }
 
 /// One pool's state for `devjob_list` ([`HostRuns::cloud_pool_states`]).
@@ -4353,6 +4356,9 @@ pub struct HostRuns {
     /// The run ids the cloud's Jobs carry, as its watcher last listed them
     /// ([`HostRuns::set_cloud_ids`]): a new run's id is none of them. Not run state.
     cloud_ids: Mutex<HashSet<String>>,
+    /// Whether the last [`HostRuns::cloud_image_wait`] had queued cloud runs wait for the first
+    /// image smoke. Not run state: a restart scans once again.
+    image_wait: Mutex<Option<bool>>,
     /// Who runs `docker` and `lsof` for the disk housekeeping ([`HostRuns::attach_commands`]);
     /// the real commands until a test attaches its own.
     commands: OnceLock<Arc<dyn disk::Commands>>,
@@ -4626,6 +4632,7 @@ impl HostRuns {
             merge_checks: Mutex::new(HashMap::new()),
             cloud_jobs: OnceLock::new(),
             cloud_ids: Mutex::new(HashSet::new()),
+            image_wait: Mutex::new(None),
             commands: OnceLock::new(),
             usage: Mutex::new(HashMap::new()),
             pace_settings: Mutex::new(PaceSettings::default()),
@@ -8164,6 +8171,12 @@ impl HostRuns {
     /// the cloud may start says it waits for that smoke ([`WAITING_IMAGE_SMOKE`]); once one
     /// passes (`on` false), it waits for a cloud slot again.
     pub fn cloud_image_wait(&self, on: bool) {
+        // With an image in hand, nothing changes from one pass to the next: the runs were
+        // moved back once, when it came, and new ones queue as waiting for the cloud.
+        if !on && lock(&self.image_wait).replace(on) == Some(false) {
+            return;
+        }
+        *lock(&self.image_wait) = Some(on);
         let _gate = lock(&self.gate);
         for (dir, r) in self
             .runs()
@@ -8183,12 +8196,13 @@ impl HostRuns {
         }
     }
 
-    /// The dev-agent image the run's newest Job runs (DJ61).
-    pub fn note_job_image(&self, run_id: &str, image: &str) {
+    /// The dev-agent image the run's Job `job` runs, its newest (DJ61).
+    pub fn note_job_image(&self, run_id: &str, job: &str, image: &str) {
         let _gate = lock(&self.gate);
         if let Err(e) = update_run(&self.settings.run_dir(run_id), |x| {
             if let Some(c) = x.cloud.as_mut() {
                 c.image = Some(image.to_string());
+                c.job_images.insert(job.to_string(), image.to_string());
             }
         }) {
             eprintln!("jesse-bridge: hostrun {run_id}: {e}");

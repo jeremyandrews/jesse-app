@@ -110,6 +110,25 @@ async fn queued_cloud_runs_say_they_wait_for_the_first_image_smoke_and_stop_once
         r.svc.get(&a).unwrap().waiting_for.as_deref(),
         Some(WAITING_CLOUD)
     );
+    // With an image in hand, later passes leave the runs alone: a record set to waiting
+    // for the smoke by hand stays so, since nothing scans again until the smoke wait is on.
+    crate::hostrun::update_run(&r.svc.settings.run_dir(&a), |x| {
+        x.waiting_for = Some(WAITING_IMAGE_SMOKE.into())
+    })
+    .unwrap();
+    r.svc.cloud_image_wait(false);
+    assert_eq!(
+        r.svc.get(&a).unwrap().waiting_for.as_deref(),
+        Some(WAITING_IMAGE_SMOKE),
+        "a pass with an image does not scan the runs again"
+    );
+    r.svc.cloud_image_wait(true);
+    r.svc.cloud_image_wait(false);
+    assert_eq!(
+        r.svc.get(&a).unwrap().waiting_for.as_deref(),
+        Some(WAITING_CLOUD),
+        "the move back happens once per transition"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -119,7 +138,11 @@ async fn a_cloud_run_records_the_image_its_job_runs() {
     let r = rig_wide(&s);
     let a = running_cloud(&r, &s, "a", "job-a");
     let image = format!("ghcr.io/x/agent@sha256:{}", "a".repeat(64));
-    r.svc.note_job_image(&a, &image);
-    let rec = r.svc.get(&a).unwrap();
-    assert_eq!(rec.cloud.unwrap().image, Some(image));
+    let later = format!("ghcr.io/x/agent@sha256:{}", "b".repeat(64));
+    r.svc.note_job_image(&a, "job-a", &image);
+    r.svc.note_job_image(&a, "job-a-2", &later);
+    let c = r.svc.get(&a).unwrap().cloud.unwrap();
+    assert_eq!(c.image, Some(later.clone()), "the newest Job's");
+    assert_eq!(c.job_images.get("job-a"), Some(&image));
+    assert_eq!(c.job_images.get("job-a-2"), Some(&later));
 }

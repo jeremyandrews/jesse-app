@@ -813,21 +813,29 @@ bridge makes one smoke Job on the first pool without a pin, the same template as
 pool's Secret, resources and services) with `RUN_MODE=smoke` and a 20 minute deadline. It takes a
 slot and a worker like any Job, never merges and counts against no repository. The image prints a
 `JESSE-SMOKE-REPORT` block (`status: pass|fail`, `failed_check`, `detail`); an image with no smoke
-mode prints none, which is a fail. A pass makes it `current` (the old one becomes `last_good`) and
+mode prints none, which is a fail, as is a block cut off before `JESSE-SMOKE-REPORT-END` or a
+pass from a Job that then failed. A smoke whose log cannot be read gives no verdict: it is given
+up, and the image is tried again at the next poll. A pass makes it `current` (the old one becomes `last_good`) and
 pushes "Cloud runs now on dev-agent <short sha>". A fail marks it `bad` with the report's
 `failed_check` and `detail`, pushes once, and starts a repair (below). Runs keep using `current`
-throughout. A Job keeps its image for its whole life, its continuations included; a new Job of
-an existing run takes `current`.
+throughout. A Job keeps its image for its whole life, and its continuations keep it too, unless it
+was rolled back meanwhile: then they take `current`, as a new Job of an existing run does. An image
+whose digest is `bad` is never chosen again, under any tag. `devjob_status` of a run lists each of
+its Jobs' images (`job_images`).
 
 **The first smoke.** With no state yet the bridge smoke tests the newest successful build before
 any run uses it, and queued cloud runs say `waiting_for: image smoke` meanwhile (this wait only).
 A fail tries the next older successful build, up to 5, then pushes one "Cloud image needs you" and
-keeps the runs waiting.
+keeps the runs waiting. After that only a build newer than every `bad` one (a repair's) is smoke
+tested, so the channel recovers by itself once a repair merges.
 
 **Rollback.** After a promotion the bridge watches the first 6 real Jobs, or the first 24 hours,
 on the new image. A Job strikes when it ends with `failure_kind` `runner` or `image`, with no
-report, or with a pod that never started (an image it could not pull, ended after 5 minutes, or a
-crash before the runner's first phase). `credential`, `git`, `github`, `agent` and `task` never
+report, or with a pod that never started (an image its `agent` container could not pull, ended
+after 5 minutes; a sidecar's pull failure is not the image's, or a crash before the runner's first
+phase). "Before the agent phase" compares the first word of `phase_reached` whole against the
+agent's and later phases (`agent`, `test`, `push`, `pr`, `review`, `ci`, `merge` and so on), so a
+`prepare` phase is not `pr`. `credential`, `git`, `github`, `agent` and `task` never
 strike. A struck Job is set aside unreported (outcome `image`) and its run goes back to the queue,
 as a usage limit hold puts it back: the same round, not charged, its branch and checkpoint as they
 were. Two strikes, or one whose `phase_reached` is before the agent phase, roll back: `current`
@@ -839,7 +847,9 @@ runs wait and one "needs you" push goes.
 through the usual start: priority high, merged on green, the default review, no strand item, and a
 self contained prompt (the bad tag and its k3s commit, the evidence, the instruction to find the
 root cause under `images/dev-agent/` with a regression test in its own test scripts, and the
-delivery rules). Its merge builds a new image, which reaches runs only through a smoke. At most 2
+delivery rules). The evidence is masked for credentials, each line is cut at 400 characters and the
+whole at 32 KiB, and it sits in a fence its content cannot close, introduced as data to diagnose
+rather than instructions. A repair that cannot start frees its slot and pushes once. Its merge builds a new image, which reaches runs only through a smoke. At most 2
 repairs start in 24 hours across all images; past that, one "needs you" push names the `bad`
 images.
 

@@ -105,9 +105,12 @@ struct ReminderRow: View {
                         .accessibilityIdentifier("reminder.cancel.\(item.id)")
                     }
                 }
+                // Words as well as symbols, and each button its own natural size: a List row
+                // otherwise draws a bordered Label as a bare, stretched symbol.
+                .labelStyle(.titleAndIcon)
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .fixedSize()
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.vertical, 2)

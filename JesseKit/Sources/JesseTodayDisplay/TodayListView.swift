@@ -264,12 +264,20 @@ public struct TodayListView: View {
     @ViewBuilder
     private func withReminders<Content: View>(@ViewBuilder _ empty: () -> Content) -> some View {
         if let reminders, !reminders.needsAttention.isEmpty {
-            VStack(spacing: 0) {
-                List { RemindersAttentionSection(model: reminders) }
-                    .listStyle(.plain)
-                    .frame(maxHeight: 360)
-                empty()
+            // One list, so every unanswered reminder scrolls into view above the empty state
+            // rather than being clipped to a fixed band.
+            List {
+                RemindersAttentionSection(model: reminders)
+                Section {
+                    empty()
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                }
             }
+            .listStyle(.plain)
+            .refreshable { await reminders.load() }
         } else {
             empty()
         }

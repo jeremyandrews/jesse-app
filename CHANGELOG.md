@@ -14,6 +14,24 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [App 1.0 (230)] - 2026-12-08
+
+**Snooze and Done on a reminder notification reach the bridge from a locked iPhone, and every reminder that fired and is not done stays on the Today tab until it is answered.** Symptom: pressing Snooze on a reminder did nothing (it never fired again), and once the banner was gone nothing in either app showed the reminder again. Root cause: the iPhone kept its pairing (host and token) in the Keychain as `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (`KeychainConfigStore.writeAccount`, `JesseKit/Sources/JesseNetworking/BridgeConfig.swift`). A notification button that does not require authentication runs while the phone is still locked, where that class cannot be read, so the press found no host and no token, was put on the offline queue as undeliverable and only went out once the app was next opened, long after the snooze time. Done took the same path and had the same fault. The bridge's snooze and done routes were never at fault: a traced press from a running and a cold launched app on an unlocked simulator reached the bridge, and the reminder fired again.
+
+- **The pairing is readable on a locked phone.** It is written as `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`: still never backed up and never moved to another device, now readable after the first unlock since boot. Items written before this build are moved to the new class each time the app comes to the foreground. Regression test: `KeychainLockedPhoneTests.testAPairingSavedWhileUnlockedIsReadableOnALockedPhone`, which fails on the previous build.
+- **Needs attention on the Today tab**, iPhone and Mac: every fired, unanswered reminder, newest first, with when it fired, Done and Snooze (10 minutes, 1 hour, tomorrow 09:00 in the reminder's own zone). It is not drawn when nothing is waiting. The iPhone's Today tab badge counts these reminders too; the Mac's tab bar has no badges, so it has none.
+- **All reminders**, from the section's header and from the bell in the Today toolbar (there even when nothing needs attention): Needs attention, Upcoming (next fire time and how it repeats) and Recent (done, cancelled or missed in the last 30 days), with Done, Snooze and Cancel where they apply.
+- **Tapping a reminder notification** opens the app on that reminder in All reminders. The list refreshes when the app comes to the foreground, on a pull, when a reminder arrives while the app is open, and after every press.
+- **Offline.** On the iPhone a Done or Snooze pressed while Jesse cannot be reached waits on the existing offline queue and is sent when it is back; on the Mac it is tried again once and then reported, as for a notification button. Cancel is never queued: it says it did not go through and the row stays.
+
+## [bridge 0.248.0] - 2026-12-08
+
+**The app can list, snooze and cancel reminders.** Additive: no route, field or MCP tool parameter is removed, and the reminders MCP server is unchanged.
+
+- **`GET /jesse/reminders`** gains, per reminder, `needs_attention` (fired and not yet done or snoozed), `group` (`attention`, `upcoming` or `recent`), `last_fired_local` and `closed_at`.
+- **`POST /jesse/reminders/{id}/snooze`** also takes `{"until": "<RFC 3339>"}` (which wins over `minutes`), within 7 days. A fired reminder that is snoozed fires again at that time; Done on a fired reminder closes it, as before.
+- **`POST /jesse/reminders/{id}/cancel`**: the app's Cancel. Same auth and answers as done and snooze.
+
 ## [bridge 0.247.0] - 2026-12-07
 
 **Cloud dev jobs follow the newest dev-agent image that passed a smoke check, roll a bad one back, and start its repair.** Symptom: every new dev-agent image needed an edit of `[devjob.cloud] image` in `jesse.local.toml` and a bridge restart, which only Jeremy at the Studio could do, and a bad image kept breaking runs until he did. Root cause: the image was a config value read once at boot.

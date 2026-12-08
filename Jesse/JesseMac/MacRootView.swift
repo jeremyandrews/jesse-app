@@ -127,6 +127,11 @@ struct MacShellView: View {
         // The menu bar reads this window's commands while the window is key.
         .focusedSceneValue(\.macWindowCommands, commands)
         .onChange(of: tab, initial: true) { _, now in commands.tab = now }
+        // All reminders hangs on the Today tab: a tapped reminder notification (RM4) puts
+        // that tab up first.
+        .onChange(of: MacNotificationDelegate.reminders.presentsList) { _, presented in
+            if presented { tab = .today }
+        }
         // Command F: the Vault tab searches its notes; every other tab searches
         // conversations, which means putting the Chats tab on screen first.
         .onChange(of: commands.searchRequest) { _, request in
@@ -144,6 +149,8 @@ struct MacShellView: View {
         // Debounced to once per 30 seconds inside the indexer, and never on a timer.
         .onChange(of: scenePhase, initial: true) { _, phase in
             guard phase == .active else { return }
+            // The reminders, which may have fired or been answered elsewhere meanwhile.
+            Task { await MacNotificationDelegate.reminders.load() }
             vaultModel.refresh()
             vaultModel.indexer.reindexIfDue()
             // AND the captures, the same pass the phone runs on activation: re-read only the

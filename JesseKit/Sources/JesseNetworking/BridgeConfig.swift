@@ -147,28 +147,61 @@ public protocol BridgeConfigStoring {
 }
 
 /// The default `BridgeConfigStoring`: host, port, and token all live in the Keychain
-/// (bound to this device, only while unlocked) so none is backup-eligible or
-/// device-migratable and the token is never in plaintext UserDefaults. The three
-/// `SecItem*` primitives are injectable seams so a test can force an `OSStatus` or an
+/// (bound to this device, readable once it has been unlocked after a restart) so none is
+/// backup-eligible or device-migratable and the token is never in plaintext UserDefaults.
+/// The `SecItem*` primitives are injectable seams so a test can force an `OSStatus` or an
 /// in-memory backend without a real Keychain (a test bundle often lacks Keychain
 /// entitlements). Parameterized by `service` so the iOS and Mac apps keep separate
 /// namespaces while sharing this one implementation.
+///
+/// **Why after first unlock, and not only while unlocked (RM4).** The pairing is read by
+/// work that runs while the phone is LOCKED: a reminder's Done or Snooze pressed on the lock
+/// screen (those actions are deliberately not `.authenticationRequired`, and the system runs
+/// them without unlocking), a push that wakes the app to deliver a reply, the background
+/// refresh. With `WhenUnlocked` every one of those read an EMPTY pairing, threw
+/// `notConfigured`, and the reminder press never reached the bridge. `ThisDeviceOnly` is
+/// kept, so the token still never leaves the device in a backup or a transfer.
 public struct KeychainConfigStore: BridgeConfigStoring {
     public let service: String
     let add: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
     let copy: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
     let delete: (CFDictionary) -> OSStatus
+    let update: (CFDictionary, CFDictionary) -> OSStatus
+
+    /// The accessibility every item is written with, and the one older items are moved to.
+    public static var accessibility: CFString { kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly }
 
     private static let log = Logger(subsystem: "com.tag1.jesse", category: "keychain")
 
     public init(service: String,
                 add: @escaping (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemAdd,
                 copy: @escaping (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemCopyMatching,
-                delete: @escaping (CFDictionary) -> OSStatus = SecItemDelete) {
+                delete: @escaping (CFDictionary) -> OSStatus = SecItemDelete,
+                update: @escaping (CFDictionary, CFDictionary) -> OSStatus = SecItemUpdate) {
         self.service = service
         self.add = add
         self.copy = copy
         self.delete = delete
+        self.update = update
+    }
+
+    /// Move every item this service holds to `accessibility`. A pairing saved by a build
+    /// before RM4 was written readable only while unlocked, and stays so until it is
+    /// re-saved; this is that re-save, without touching the values. Call it while the
+    /// device is unlocked (the app coming to the foreground): a locked device cannot
+    /// update an item it cannot read. Idempotent; returns whether the Keychain took it
+    /// (`errSecItemNotFound`, an unpaired app, counts as done).
+    @discardableResult
+    public func upgradeAccessibility() -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+        ]
+        let attrs: [String: Any] = [kSecAttrAccessible as String: Self.accessibility]
+        let status = update(query as CFDictionary, attrs as CFDictionary)
+        if status == errSecSuccess || status == errSecItemNotFound { return true }
+        Self.log.error("SecItemUpdate accessibility failed for \(service, privacy: .public): OSStatus \(status)")
+        return false
     }
 
     public func load() -> JesseConfig {
@@ -219,11 +252,13 @@ public struct KeychainConfigStore: BridgeConfigStoring {
         _ = delete(base as CFDictionary)
         var addAttrs = base
         addAttrs[kSecValueData as String] = value.data(using: .utf8)
-        // Bind the item to THIS device, and only while unlocked: it's then neither
-        // backup-eligible (an iCloud/iTunes backup can't carry the bearer token off
-        // the device) nor migratable to another device on transfer. Without an
-        // explicit accessibility, the Keychain default is backup-eligible.
-        addAttrs[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        // Bind the item to THIS device: it's then neither backup-eligible (an
+        // iCloud/iTunes backup can't carry the bearer token off the device) nor
+        // migratable to another device on transfer. Without an explicit accessibility,
+        // the Keychain default is backup-eligible. AFTER FIRST UNLOCK, not only while
+        // unlocked: see the type's note — a reminder button pressed on the lock screen
+        // must be able to read the pairing.
+        addAttrs[kSecAttrAccessible as String] = Self.accessibility
         let status = add(addAttrs as CFDictionary, nil)
         if status != errSecSuccess {
             // Surface, don't swallow: a locked Keychain (or missing entitlement)

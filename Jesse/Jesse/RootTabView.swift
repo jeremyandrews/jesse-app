@@ -166,6 +166,15 @@ struct RootTabView: View {
     @MainActor static let pendingStore = PendingIntentStore(
         context: ModelContext(AppModelContainer.shared.container))
 
+    /// **The Reminders list** (RM4), one per process, for the reason `pendingStore` is: the
+    /// notification delegate refreshes it when a reminder push lands and points it at a
+    /// tapped reminder, with no view hierarchy to read one from. Its Done and Snooze go
+    /// through the same handler a notification's buttons do, so a press the bridge cannot
+    /// take waits on the SAME offline capture queue and is sent by the same replayer.
+    @MainActor static let remindersModel = RemindersModel(
+        client: { JesseBridgeClient(config: ConfigStore.load()) },
+        undelivered: .queue({ RootTabView.pendingStore }))
+
     /// This phone's per-device view preferences. Held here, beside the models, because
     /// the one preference this view writes belongs to a model this view owns: the strand
     /// board's lens. The Today tab keeps its own for the badge filter, over the same
@@ -290,6 +299,14 @@ struct RootTabView: View {
         // waiting for a background wake.
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else { return }
+            // The pairing, moved (once, idempotently) to the Keychain class a LOCKED phone
+            // can read, so a reminder's Done or Snooze pressed on the lock screen reaches the
+            // bridge instead of reading an empty pairing. Here because the phone is unlocked
+            // whenever the app is active. See `KeychainConfigStore.upgradeAccessibility`.
+            ConfigStore.upgradeKeychainAccessibility()
+            // The reminders: one may have fired, or been answered from the Mac, while the
+            // app was away.
+            Task { await Self.remindersModel.load() }
             Task { await HealthAutoTrigger.shared.settle() }
             // Feed the Studio's daily vitals ledger (sleep, resting HR, HRV and the rest) for
             // the Patterns engine: the backfill once per bridge, then the last few days.
@@ -335,6 +352,11 @@ struct RootTabView: View {
         // cold launch. Loaded at construction (see `makeStrandsModel`).
         .onChange(of: strandsModel.sortKey) { _, key in
             viewPreferences.strandsLens = key
+        }
+        // A tapped reminder notification (or the attention section) raises All reminders,
+        // which hangs on the Today tab: put that tab up first.
+        .onChange(of: Self.remindersModel.presentsList) { _, presented in
+            if presented { selection = .today }
         }
         .onChange(of: todayModel.serverSnapshot) { _, _ in
             watchLink?.pushCurrent()
@@ -511,6 +533,7 @@ struct RootTabView: View {
             TodayTabView(isActive: selection == .today, model: todayModel,
                          strands: strandsModel,
                          runs: runsModel,
+                         reminders: Self.remindersModel,
                          retaps: todayRetaps,
                          onReplay: replayNow,
                          onOpenVaultNote: openVaultNote)
@@ -526,7 +549,9 @@ struct RootTabView: View {
     /// The number on each tab. `0` renders as no badge at all.
     private func badge(for tab: Tab) -> Int {
         switch tab {
-        case .today: return todayModel.tabBadgeCount
+        // Open Do Now work, plus every reminder that fired and nobody has answered (RM4):
+        // both are "the day wants you", and the Today tab is where both are answered.
+        case .today: return todayModel.tabBadgeCount + Self.remindersModel.attentionCount
         case .chats: return unreadCount
         case .health: return 0
         case .vault: return 0

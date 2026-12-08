@@ -162,7 +162,8 @@ struct MacTodayView: View {
                           onOpenLocalDayFile: Self.hasVaultFolder ? { openedDayFile = true } : nil,
                           strands: strands,
                           strandOpener: strandOpener,
-                          runs: runs)
+                          runs: runs,
+                          reminders: MacNotificationDelegate.reminders)
                 // DECLARATION ORDER IS LEFT-TO-RIGHT, ordered by clicks per day: Settings
                 // is opened least often, Refresh far more, so Refresh sits to its right.
                 // These two are the shell's half of this screen's toolbar and always
@@ -269,6 +270,7 @@ struct MacTodayView: View {
             model.repinBadgeFilter()
             probe()
             Task { await model.load() }
+            Task { await MacNotificationDelegate.reminders.load() }
         }
         .task { probe() }
         .onChange(of: reachability.state) { _, _ in applyReachability() }

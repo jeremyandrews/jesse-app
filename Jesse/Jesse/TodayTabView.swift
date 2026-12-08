@@ -35,6 +35,9 @@ struct TodayTabView: View {
     /// no `Run on Studio`.
     var runs: StudioRunsModel?
 
+    /// The Reminders list (RM4): Needs attention at the top of the day, and All reminders.
+    var reminders: RemindersModel?
+
     /// How many times the tab bar has asked this tab to return to the day: a tap on the
     /// Today tab bar item with this tab already up and the Strands segment showing (the
     /// decision is `TodayTabRetap`'s, made by `RootTabView`). Only its CHANGES mean
@@ -59,6 +62,7 @@ struct TodayTabView: View {
 
     init(isActive: Bool, model: TodayDashboardModel, strands: StrandsModel? = nil,
          runs: StudioRunsModel? = nil,
+         reminders: RemindersModel? = nil,
          retaps: Int = 0,
          onReplay: @escaping () -> Void = {},
          onOpenVaultNote: @escaping (String) -> Void = { _ in }) {
@@ -66,6 +70,7 @@ struct TodayTabView: View {
         _model = Bindable(model)
         self.strands = strands
         self.runs = runs
+        self.reminders = reminders
         self.retaps = retaps
         self.onReplay = onReplay
         self.onOpenVaultNote = onOpenVaultNote
@@ -161,7 +166,8 @@ struct TodayTabView: View {
                           onOpenLocalDayFile: Self.hasVaultFolder ? { openedDayFile = true } : nil,
                           strands: strands,
                           strandOpener: strandOpener,
-                          runs: runs)
+                          runs: runs,
+                          reminders: reminders)
                 // The day file's own title is a sentence ("Today: Monday, August 10,
                 // 2026"), which a large title truncates to "Today: Monday, Augus…" on
                 // a phone. Inline fits it and buys back the vertical space the list
@@ -278,6 +284,7 @@ struct TodayTabView: View {
             // list lets go of the rows it was holding from the last one.
             model.repinBadgeFilter()
             Task { await model.load() }
+            if let reminders { Task { await reminders.load() } }
         }
         // Foregrounding covers the overnight case: parked on this tab with the app
         // suspended, `.task` has already fired and `isActive` never changed, so
@@ -420,5 +427,6 @@ extension TodayTabView: Equatable {
     static func == (lhs: TodayTabView, rhs: TodayTabView) -> Bool {
         lhs.isActive == rhs.isActive && lhs.retaps == rhs.retaps && lhs.model === rhs.model
             && lhs.strands === rhs.strands && lhs.runs === rhs.runs
+            && lhs.reminders === rhs.reminders
     }
 }

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import JesseNetworking
+import JesseTodayDisplay
 import UserNotifications
 
 // TIMED REMINDERS on the Mac: the bridge pushes `JESSE_REMINDER` to every registered device,
@@ -91,6 +92,13 @@ final class MacNotificationDelegate: NSObject, UNUserNotificationCenterDelegate 
         client: { JesseBridgeClient(config: MacPushRegistrar.config()) },
         undelivered: .retryOnce())
 
+    /// **The Reminders list** on the Mac (RM4), one per process so this delegate can refresh
+    /// it and point it at a tapped reminder. Its buttons follow the Mac's rule for a press the
+    /// bridge cannot take (RM2): one retry, then the list says it did not go through.
+    static let reminders = RemindersModel(
+        client: { JesseBridgeClient(config: MacPushRegistrar.config()) },
+        undelivered: .retryOnce())
+
     private let handle: @MainActor (ReminderAction) async -> Void
     private let activate: @MainActor () -> Void
 
@@ -128,6 +136,11 @@ final class MacNotificationDelegate: NSObject, UNUserNotificationCenterDelegate 
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
         let content = notification.request.content
+        // A reminder landing while the app runs: refresh the Reminders list (RM4).
+        if ReminderNotificationRefresh.isReminder(categoryIdentifier: content.categoryIdentifier,
+                                                  userInfo: content.userInfo) {
+            Task { @MainActor in await MacNotificationDelegate.reminders.load() }
+        }
         completionHandler(MacNotificationRoute.presentation(
             categoryIdentifier: content.categoryIdentifier, userInfo: content.userInfo))
     }
@@ -142,8 +155,20 @@ final class MacNotificationDelegate: NSObject, UNUserNotificationCenterDelegate 
                                          categoryIdentifier: content.categoryIdentifier,
                                          userInfo: content.userInfo)
         let done = MacUncheckedCompletion(completionHandler)
+        // A reminder's body opens the app ON that reminder, in All reminders (RM4).
+        let tappedReminder = route == .openOnly
+            ? ReminderNotification.reminderId(in: content.userInfo) : nil
         Task { @MainActor in
-            self.perform(route) { done.call() }
+            self.perform(route) {
+                done.call()
+                // After the press has landed (or been let go), so the list shows its result.
+                if case .reminder = route {
+                    Task { await MacNotificationDelegate.reminders.load() }
+                }
+            }
+            if let tappedReminder {
+                ReminderNotificationRefresh.open(tappedReminder, in: MacNotificationDelegate.reminders)
+            }
         }
     }
 }

@@ -3129,8 +3129,9 @@ pub fn app(state: AppState) -> Router {
         .route("/jesse/schedule/reload", post(jesse_schedule_reload))
         .route("/jesse/schedule/:id/fire", post(jesse_schedule_fire))
         .route("/jesse/schedule/:id/enable", post(jesse_schedule_enable))
-        // TIMED REMINDERS, beside the schedule and on its auth: the list, and the two verbs the
-        // app's `JESSE_REMINDER` notification actions call. See `remindersvc`.
+        // TIMED REMINDERS, beside the schedule and on its auth: the list, the two verbs the
+        // app's `JESSE_REMINDER` notification actions call, and the app list's Cancel. See
+        // `remindersvc`.
         .route("/jesse/reminders", get(crate::remindersvc::jesse_reminders))
         .route(
             "/jesse/reminders/:id/done",
@@ -3139,6 +3140,10 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/jesse/reminders/:id/snooze",
             post(crate::remindersvc::jesse_reminder_snooze),
+        )
+        .route(
+            "/jesse/reminders/:id/cancel",
+            post(crate::remindersvc::jesse_reminder_cancel),
         )
         // RECORDED AUDIO, transcribed on this machine. The upload route is THE ONE DOOR audio
         // enters by, and it carries its own limit — the audio cap, enforced as the body

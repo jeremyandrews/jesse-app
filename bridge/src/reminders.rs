@@ -74,6 +74,9 @@ pub const MAX_TEXT_CHARS: usize = 300;
 pub const MAX_SNOOZE_MINUTES: i64 = 24 * 60;
 pub const DEFAULT_SNOOZE_MINUTES: i64 = 10;
 
+/// How far ahead a snooze to an instant ([`snooze_until`]) may reach.
+pub const MAX_SNOOZE_UNTIL_DAYS: i64 = 7;
+
 /// The schema version written into the file.
 pub const STORE_VERSION: u32 = 1;
 
@@ -375,6 +378,32 @@ impl Reminder {
         match (self.next_fire, self.snooze_until) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
+        }
+    }
+
+    /// Whether it fired and is waiting for the owner: it has fired, the latest fire was not
+    /// acknowledged with `Done`, no snooze is pending, and it was neither cancelled nor
+    /// missed. A fired one-off (listed as `fired`) and a series whose latest fire nobody
+    /// answered both qualify; a snoozed one does not until the snooze fires.
+    pub fn needs_attention(&self) -> bool {
+        self.fired_count > 0
+            && !self.acked
+            && self.snooze_until.is_none()
+            && matches!(self.state, ReminderState::Active | ReminderState::Done)
+    }
+
+    /// Which part of the app's list it belongs in: `attention` (see [`needs_attention`]),
+    /// `upcoming` (active with a pending fire), else `recent` (done, cancelled or missed;
+    /// the store keeps those [`KEEP_CLOSED_DAYS`]).
+    ///
+    /// [`needs_attention`]: Reminder::needs_attention
+    pub fn group(&self) -> &'static str {
+        if self.needs_attention() {
+            "attention"
+        } else if self.state == ReminderState::Active && self.fire_at().is_some() {
+            "upcoming"
+        } else {
+            "recent"
         }
     }
 
@@ -813,6 +842,24 @@ pub fn snooze(
             "`minutes` must be 1-{MAX_SNOOZE_MINUTES}, got {minutes}"
         )));
     }
+    snooze_until(file, id, now + ChronoDuration::minutes(minutes), now)
+}
+
+/// `Snooze` to an instant: the app's "tomorrow 09:00", which is not a whole number of minutes
+/// from the press and can be more than [`MAX_SNOOZE_MINUTES`] away. It must fall after `now`
+/// and within [`MAX_SNOOZE_UNTIL_DAYS`]. Otherwise exactly [`snooze`].
+pub fn snooze_until(
+    file: &mut ReminderFile,
+    id: &str,
+    until: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<Reminder, ActionError> {
+    if until <= now || until > now + ChronoDuration::days(MAX_SNOOZE_UNTIL_DAYS) {
+        return Err(ActionError::Invalid(format!(
+            "`until` must be after now and within {MAX_SNOOZE_UNTIL_DAYS} days, got {}",
+            until.format("%Y-%m-%dT%H:%M:%SZ")
+        )));
+    }
     let r = file
         .get_mut(id)
         .ok_or_else(|| ActionError::NotFound(id.to_string()))?;
@@ -835,7 +882,7 @@ pub fn snooze(
     r.state = ReminderState::Active;
     r.closed_at = None;
     r.acked = false;
-    r.snooze_until = Some(now + ChronoDuration::minutes(minutes));
+    r.snooze_until = Some(until);
     Ok(r.clone())
 }
 
@@ -1020,6 +1067,12 @@ pub fn reminder_view(r: &Reminder, profile_zone: &SchedulerZone) -> Value {
         "fired_count": r.fired_count,
         "last_fired_at": r.last_fired_at.map(utc),
         "created_at": utc(r.created_at),
+        // Additive, for the app's Reminders list: what the owner still has to answer, and
+        // which group a row is drawn in.
+        "needs_attention": r.needs_attention(),
+        "group": r.group(),
+        "last_fired_local": r.last_fired_at.map(local),
+        "closed_at": r.closed_at.map(utc),
     })
 }
 

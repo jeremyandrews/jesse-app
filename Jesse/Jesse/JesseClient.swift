@@ -660,12 +660,21 @@ enum ConfigStore {
     nonisolated(unsafe) static var addItem: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemAdd
     nonisolated(unsafe) static var copyItem: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemCopyMatching
     nonisolated(unsafe) static var deleteItem: (CFDictionary) -> OSStatus = SecItemDelete
+    nonisolated(unsafe) static var updateItem: (CFDictionary, CFDictionary) -> OSStatus = SecItemUpdate
 
     /// A fresh store bound to the CURRENT seam values, so a test that reassigns a seam
     /// after import still routes through its stub.
     private static var store: KeychainConfigStore {
-        KeychainConfigStore(service: service, add: addItem, copy: copyItem, delete: deleteItem)
+        KeychainConfigStore(service: service, add: addItem, copy: copyItem, delete: deleteItem,
+                            update: updateItem)
     }
+
+    /// Move a pairing saved by an older build to the accessibility a LOCKED phone can read
+    /// (`KeychainConfigStore.upgradeAccessibility`), so a reminder's Done or Snooze pressed
+    /// on the lock screen reaches the bridge. Called each time the app comes to the
+    /// foreground, which is when the device is certainly unlocked; idempotent and cheap.
+    @discardableResult
+    static func upgradeKeychainAccessibility() -> Bool { store.upgradeAccessibility() }
 
     static func load() -> JesseConfig { uiTestOverride ?? store.load() }
 

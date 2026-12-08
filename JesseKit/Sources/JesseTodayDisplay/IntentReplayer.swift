@@ -384,7 +384,11 @@ public final class IntentReplayer {
         let client = reminders()
         let result: ReminderActionResult
         do {
-            if intent.kind == .reminderSnooze {
+            if intent.kind == .reminderSnooze, let until = intent.payload.snoozeUntil,
+               until > now() {
+                // "Tomorrow 09:00" pressed offline still means tomorrow 09:00.
+                result = try await client.reminderSnooze(id: id, until: until)
+            } else if intent.kind == .reminderSnooze {
                 result = try await client.reminderSnooze(
                     id: id, minutes: intent.payload.minutes ?? Self.defaultSnoozeMinutes)
             } else {

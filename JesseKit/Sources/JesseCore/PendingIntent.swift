@@ -160,11 +160,14 @@ public nonisolated struct PendingIntentPayload: Codable, Equatable, Sendable {
     public var reminderId: String?
     /// A `reminderSnooze`'s length in minutes. Absent means the bridge's own default.
     public var minutes: Int?
+    /// A `reminderSnooze` to an instant (the Reminders list's "Tomorrow 09:00"). When set
+    /// and still ahead, the replay snoozes to it rather than by `minutes`.
+    public var snoozeUntil: Date?
 
     public init(evidence: String? = nil, moveOp: String? = nil,
                 moveSection: String? = nil, text: String? = nil,
                 origin: String? = nil, reminderId: String? = nil,
-                minutes: Int? = nil) {
+                minutes: Int? = nil, snoozeUntil: Date? = nil) {
         self.evidence = evidence
         self.moveOp = moveOp
         self.moveSection = moveSection
@@ -172,6 +175,7 @@ public nonisolated struct PendingIntentPayload: Codable, Equatable, Sendable {
         self.origin = origin
         self.reminderId = reminderId
         self.minutes = minutes
+        self.snoozeUntil = snoozeUntil
     }
 
     /// Serialized for storage. An encode failure yields `"{}"` rather than throwing: a

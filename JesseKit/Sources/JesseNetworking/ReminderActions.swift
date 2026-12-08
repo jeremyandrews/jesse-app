@@ -50,11 +50,41 @@ public enum ReminderActionResult: Equatable, Sendable {
 public protocol ReminderActing: Sendable {
     func reminderDone(id: String) async throws -> ReminderActionResult
     func reminderSnooze(id: String, minutes: Int) async throws -> ReminderActionResult
+    /// Snooze to an instant (the Reminders list's "Tomorrow 09:00").
+    func reminderSnooze(id: String, until: Date) async throws -> ReminderActionResult
+}
+
+public extension ReminderActing {
+    /// For a conformer that only knows minutes: the same instant, rounded up to a minute.
+    func reminderSnooze(id: String, until: Date) async throws -> ReminderActionResult {
+        try await reminderSnooze(id: id, minutes: ReminderSnoozeBody.minutes(until: until, now: Date()))
+    }
 }
 
 extension JesseBridgeClient: ReminderActing {}
 
-/// `POST /jesse/reminders/{id}/snooze`'s body.
+/// `POST /jesse/reminders/{id}/snooze`'s body. `until` is sent only for a snooze to an
+/// instant, so a ten-minute press is byte for byte what it always was.
 struct ReminderSnoozeBody: Encodable, Sendable {
     let minutes: Int
+    let until: String?
+
+    init(minutes: Int) {
+        self.minutes = minutes
+        self.until = nil
+    }
+
+    /// A snooze to `until`, with `minutes` as the same instant rounded up, for a bridge that
+    /// predates `until`.
+    init(until: Date, now: Date) {
+        self.minutes = Self.minutes(until: until, now: now)
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        self.until = f.string(from: until)
+    }
+
+    /// Whole minutes from `now` to `until`, rounded up, at least one.
+    static func minutes(until: Date, now: Date) -> Int {
+        max(1, Int((until.timeIntervalSince(now) / 60).rounded(.up)))
+    }
 }

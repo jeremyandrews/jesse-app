@@ -323,9 +323,19 @@ public struct TodayListView: View {
             // launch it costs nothing visible (the conditional GET it primes the ETag for
             // answers `304`); on an unreachable one it is the whole feature.
             model.primeFromCache()
+            if let reminders { Task { await reminders.load() } }
             await model.load()
         }
-        .refreshable { await model.refresh() }
+        .refreshable {
+            // A pull refreshes the reminders beside the day: both are what this screen shows.
+            if let reminders {
+                async let answered: Void = reminders.load()
+                await model.refresh()
+                await answered
+            } else {
+                await model.refresh()
+            }
+        }
         .sheet(item: $evidenceFor) { target in
             evidenceSheet(for: target.id)
         }

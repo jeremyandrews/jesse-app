@@ -3,6 +3,7 @@ import SwiftUI
 import UIKit
 import UserNotifications
 import JesseNetworking
+import JesseTodayDisplay
 import JesseSpeech
 
 // Push notifications: capture the APNs device token, register it with the bridge,
@@ -442,6 +443,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         }
     }
 
+    /// What a reminder button does: press it on the bridge through `ReminderActionHandler`.
+    /// A seam so a test can deliver a real notification response to this delegate and see
+    /// the press arrive, without the network.
+    @MainActor static var pressReminder: (ReminderAction) async -> Void = { action in
+        _ = await ReminderActionHandler.shared.handle(action)
+    }
+
     /// The self-imposed ceiling on a push wake-up. iOS allows roughly 30 seconds; finishing
     /// inside 25 leaves room for the completion handler to actually be delivered rather
     /// than the process being killed a moment before it is.
@@ -484,6 +492,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         // A transcript that is landing in the composer the owner is looking at needs no
         // banner on top of it.
+        let content = notification.request.content
+        // A reminder landing while the app is open: refresh the Reminders list, so Needs
+        // attention has it before the banner is even gone (RM4).
+        if ReminderNotificationRefresh.isReminder(categoryIdentifier: content.categoryIdentifier,
+                                                  userInfo: content.userInfo) {
+            Task { @MainActor in await RootTabView.remindersModel.load() }
+        }
         let push = RecordingPush(userInfo: notification.request.content.userInfo)
         let onScreen = push?.conversationID.map { id in
             MainActor.assumeIsolated { RecordingRunService.shared.runs.isOnScreen(id) }
@@ -512,10 +527,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         case .reminder(let action):
             let done = UncheckedCompletion(completionHandler)
             Task { @MainActor in
-                await ReminderActionHandler.shared.handle(action)
+                await AppDelegate.pressReminder(action)
                 done.call()
+                // The list, if anyone is looking at it, shows what the press did.
+                await RootTabView.remindersModel.load()
             }
         case .openOnly:
+            // A reminder's body: open the app ON that reminder, in All reminders (RM4).
+            if let id = ReminderNotification.reminderId(in: response.notification.request.content.userInfo) {
+                Task { @MainActor in
+                    ReminderNotificationRefresh.open(id, in: RootTabView.remindersModel)
+                }
+            }
             completionHandler()
         case .thread(let tap):
             PushRouter.shared.pendingTap = tap

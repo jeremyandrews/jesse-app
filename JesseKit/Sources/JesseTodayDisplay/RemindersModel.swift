@@ -194,3 +194,20 @@ public final class RemindersModel {
         }
     }
 }
+
+/// What the two apps' notification delegates do with a reminder push for the list (RM4).
+public nonisolated enum ReminderNotificationRefresh {
+    /// Whether a delivered notification is a timed reminder: its category, or its id.
+    public static func isReminder(categoryIdentifier: String, userInfo: [AnyHashable: Any]) -> Bool {
+        categoryIdentifier == ReminderNotification.categoryIdentifier
+            || ReminderNotification.reminderId(in: userInfo) != nil
+    }
+
+    /// A reminder's body was tapped: raise All reminders on that reminder, and refresh it.
+    @MainActor
+    public static func open(_ id: String, in model: RemindersModel) {
+        model.focusedReminderId = id
+        model.presentsList = true
+        Task { await model.load() }
+    }
+}

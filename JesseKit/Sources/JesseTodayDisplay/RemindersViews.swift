@@ -173,15 +173,21 @@ struct ReminderActionButtons: View {
                     }
                 }
                 if item.canSnooze && !compact {
-                    HStack(spacing: 10) {
-                        Label("Snooze", systemImage: "zzz")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                        ForEach(ReminderSnoozeChoice.allCases) { choice in
-                            Button(choice.title) {
-                                Task { await model.snooze(item, choice) }
-                            }
-                            .accessibilityIdentifier("reminder.snooze.\(choice.rawValue).\(item.id)")
+                    // One line where it fits (the Mac); on a phone the label goes above its
+                    // choices, and only a very narrow width stacks them. Never a word broken
+                    // across lines: every piece keeps its natural width.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            snoozeLabel
+                            snoozeChoices
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            snoozeLabel
+                            HStack(spacing: 10) { snoozeChoices }
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            snoozeLabel
+                            snoozeChoices
                         }
                     }
                 }
@@ -192,6 +198,25 @@ struct ReminderActionButtons: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var snoozeLabel: some View {
+        Label("Snooze", systemImage: "zzz")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize()
+    }
+
+    @ViewBuilder
+    private var snoozeChoices: some View {
+        ForEach(ReminderSnoozeChoice.allCases) { choice in
+            Button {
+                Task { await model.snooze(item, choice) }
+            } label: {
+                Text(choice.title).fixedSize()
+            }
+            .accessibilityIdentifier("reminder.snooze.\(choice.rawValue).\(item.id)")
         }
     }
 }

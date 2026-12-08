@@ -4106,6 +4106,15 @@ dependency = "jesse-reminders-mcp (this repository, in deploy-bins.toml); JESSE_
 workflows = "remind me again in twenty minutes"
 reason = "Schedules one extra fire of a stored reminder a number of minutes from now."
 
+[grant."mcp__reminders__add_reminder_note"]
+kind = "mcp"
+server = "reminders"
+harnesses = ["claude-code", "codex"]
+placement = "core"
+dependency = "jesse-reminders-mcp (this repository, in deploy-bins.toml); JESSE_STATE_DIR (else HOME/.jesse-bridge): reminders.json, written under its advisory lock, and profile.json, read for the zone; no credential, no host"
+workflows = "a discussion about a reminder in the app, recording what was decided"
+reason = "Adds one note, written as Jesse, to a stored reminder; never changes when or whether it fires."
+
 [grant."mcp__devjob__devjob_start"]
 kind = "mcp"
 server = "devjob"

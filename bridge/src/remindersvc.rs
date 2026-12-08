@@ -12,7 +12,10 @@
 //! The routes are what the app's notification actions and its Reminders list call, with the
 //! bearer auth and rate limiter every `/jesse/schedule` route takes: `GET /jesse/reminders`,
 //! `POST /jesse/reminders/{id}/done`, `POST /jesse/reminders/{id}/snooze` (`{"minutes": N}`,
-//! default 10, or `{"until": "<RFC 3339>"}`) and `POST /jesse/reminders/{id}/cancel`.
+//! default 10, or `{"until": "<RFC 3339>"}`), `POST /jesse/reminders/{id}/cancel`, and the
+//! notes on a reminder: `POST /jesse/reminders/{id}/notes` (`{"text": "…"}`, written as the
+//! owner) and `DELETE /jesse/reminders/{id}/notes/{note_id}`. A note never changes the
+//! reminder's state, schedule or attention flag.
 
 use crate::reminders::{self, ReminderStore, TickOutcome};
 use crate::*;
@@ -242,7 +245,9 @@ async fn act(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
         .map_err(|e| match e {
-            reminders::ActionError::NotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
+            reminders::ActionError::NotFound(_) | reminders::ActionError::NoteNotFound { .. } => {
+                (StatusCode::NOT_FOUND, e.to_string())
+            }
             reminders::ActionError::Invalid(_) => (StatusCode::BAD_REQUEST, e.to_string()),
         })?;
     Ok(Json(
@@ -336,6 +341,59 @@ pub async fn jesse_reminder_cancel(
 ) -> Result<Json<Value>, ApiError> {
     let store = admit(&st, &headers)?;
     act(&st, store, move |f, now| reminders::cancel(f, &id, now)).await
+}
+
+/// `POST /jesse/reminders/{id}/notes`'s body.
+#[derive(Deserialize, Default)]
+pub struct NoteBody {
+    #[serde(default)]
+    pub text: String,
+}
+
+/// `POST /jesse/reminders/{id}/notes` — the app's note on a reminder, written as the owner.
+/// Answers the reminder (notes and all) and the new note.
+pub async fn jesse_reminder_note_add(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    headers: HeaderMap,
+    body: Option<Json<NoteBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let store = admit(&st, &headers)?;
+    let text = body.map(|Json(b)| b.text).unwrap_or_default();
+    let now = Utc::now();
+    let (r, note) = tokio::task::spawn_blocking(move || {
+        store.update(|file| reminders::add_note(file, &id, &text, reminders::NoteAuthor::User, now))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(|e| match e {
+        reminders::ActionError::Invalid(_) => (StatusCode::BAD_REQUEST, e.to_string()),
+        _ => (StatusCode::NOT_FOUND, e.to_string()),
+    })?;
+    Ok(Json(json!({
+        "reminder": reminders::reminder_view(&r, &profile_zone(&st, now)),
+        "note": {
+            "id": note.id,
+            "text": note.text,
+            "author": note.author.label(),
+            "at": note.at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        },
+    })))
+}
+
+/// `DELETE /jesse/reminders/{id}/notes/{note_id}` — remove one note. An unknown reminder or
+/// note is a `404`, which the app reads as already gone.
+pub async fn jesse_reminder_note_delete(
+    State(st): State<AppState>,
+    UrlPath((id, note_id)): UrlPath<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let store = admit(&st, &headers)?;
+    act(&st, store, move |f, _now| {
+        reminders::delete_note(f, &id, &note_id)
+    })
+    .await
 }
 
 #[cfg(test)]

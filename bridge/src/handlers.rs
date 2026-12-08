@@ -3145,6 +3145,15 @@ pub fn app(state: AppState) -> Router {
             "/jesse/reminders/:id/cancel",
             post(crate::remindersvc::jesse_reminder_cancel),
         )
+        // Notes on a reminder (0.249.0): add one, remove one. Neither changes the reminder.
+        .route(
+            "/jesse/reminders/:id/notes",
+            post(crate::remindersvc::jesse_reminder_note_add),
+        )
+        .route(
+            "/jesse/reminders/:id/notes/:note_id",
+            axum::routing::delete(crate::remindersvc::jesse_reminder_note_delete),
+        )
         // RECORDED AUDIO, transcribed on this machine. The upload route is THE ONE DOOR audio
         // enters by, and it carries its own limit — the audio cap, enforced as the body
         // streams — in place of the one below, which is sized for base64 photos. See

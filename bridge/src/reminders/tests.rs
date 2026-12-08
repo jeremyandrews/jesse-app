@@ -551,7 +551,7 @@ fn concurrent_writers_lose_nothing() {
 }
 
 #[test]
-fn the_tools_are_exactly_four() {
+fn the_tools_are_exactly_five() {
     let names: Vec<&str> = ReminderTool::ALL.iter().map(|t| t.tool_name()).collect();
     assert_eq!(
         names,
@@ -559,7 +559,8 @@ fn the_tools_are_exactly_four() {
             "create_reminder",
             "list_reminders",
             "cancel_reminder",
-            "snooze_reminder"
+            "snooze_reminder",
+            "add_reminder_note"
         ]
     );
     for t in ReminderTool::ALL {
@@ -568,3 +569,207 @@ fn the_tools_are_exactly_four() {
 }
 
 use std::os::unix::fs::PermissionsExt;
+
+// ---- Retention of an answered and an unanswered reminder ------------------------------
+
+/// A one-off fired at 09:00 on 10 November and stored `done`, unacknowledged.
+fn fired_one_off() -> ReminderFile {
+    let mut file = ReminderFile::default();
+    file.reminders.push(make("2026-11-10T09:30", None, now()));
+    let fire = utc(2026, 11, 10, 8, 30);
+    let out = tick(&mut file, fire, &rome());
+    assert_eq!(out.fires.len(), 1);
+    let r = &file.reminders[0];
+    assert_eq!(r.display_state(), "fired");
+    assert!(r.needs_attention());
+    assert_eq!(r.closed_at, Some(fire));
+    file
+}
+
+#[test]
+fn an_unanswered_fired_reminder_is_never_pruned() {
+    let mut file = fired_one_off();
+    let much_later = utc(2026, 11, 10, 8, 30) + ChronoDuration::days(KEEP_CLOSED_DAYS + 20);
+    assert_eq!(prune(&mut file, much_later), 0);
+    assert!(file.reminders[0].needs_attention());
+    // And it can still be snoozed.
+    let r = snooze(&mut file, "rtest01", 10, much_later).unwrap();
+    assert_eq!(r.state, ReminderState::Active);
+}
+
+#[test]
+fn done_on_a_fired_reminder_starts_its_retention_clock_at_the_answer() {
+    let mut file = fired_one_off();
+    let answered = utc(2026, 11, 10, 8, 30) + ChronoDuration::days(KEEP_CLOSED_DAYS - 1);
+    let r = mark_done(&mut file, "rtest01", answered).unwrap();
+    assert!(r.acked);
+    assert_eq!(
+        r.closed_at,
+        Some(answered),
+        "Recent shows it from the answer"
+    );
+    // Two days after the answer it is still kept; the clock started at the answer.
+    assert_eq!(prune(&mut file, answered + ChronoDuration::days(2)), 0);
+    assert_eq!(
+        prune(
+            &mut file,
+            answered + ChronoDuration::days(KEEP_CLOSED_DAYS + 1)
+        ),
+        1
+    );
+}
+
+// ---- Notes --------------------------------------------------------------------------------
+
+fn snapshot(r: &Reminder) -> (ReminderState, Option<DateTime<Utc>>, bool, &'static str) {
+    (r.state, r.fire_at(), r.needs_attention(), r.group())
+}
+
+/// A note on a fired, an upcoming and a repeating reminder: added, listed, deleted, and the
+/// reminder's state, next fire and attention flag never move.
+#[test]
+fn notes_never_change_state_next_fire_or_attention() {
+    let mut file = fired_one_off();
+    let mut upcoming = make("2026-11-12T07:30", None, now());
+    upcoming.id = "rup0001".into();
+    let mut daily = make("07:30", rec(json!({"kind": "daily"})), now());
+    daily.id = "rday001".into();
+    file.reminders.push(upcoming);
+    file.reminders.push(daily);
+    let at = now() + ChronoDuration::hours(3);
+    for id in ["rtest01", "rup0001", "rday001"] {
+        let before = snapshot(file.get(id).unwrap());
+        let (r, first) = add_note(
+            &mut file,
+            id,
+            "  call them back\nafter lunch ",
+            NoteAuthor::User,
+            at,
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot(&r),
+            before,
+            "{id}: adding a note moved the reminder"
+        );
+        assert_eq!(first.text, "call them back\nafter lunch");
+        assert_eq!(first.author, NoteAuthor::User);
+        let (r, second) = add_note(&mut file, id, "agreed: Friday", NoteAuthor::Agent, at).unwrap();
+        assert_eq!(
+            r.notes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            [first.id.as_str(), second.id.as_str()]
+        );
+        let v = reminder_view(&r, &rome());
+        assert_eq!(v["note_count"], 2);
+        assert_eq!(v["notes"][1]["author"], "agent");
+        assert_eq!(v["notes"][0]["at"], "2026-11-10T11:00:00Z");
+        let r = delete_note(&mut file, id, &first.id).unwrap();
+        assert_eq!(
+            snapshot(&r),
+            before,
+            "{id}: deleting a note moved the reminder"
+        );
+        assert_eq!(r.notes.len(), 1);
+        assert_eq!(
+            delete_note(&mut file, id, &first.id),
+            Err(ActionError::NoteNotFound {
+                id: id.into(),
+                note_id: first.id.clone()
+            })
+        );
+    }
+    assert!(matches!(
+        add_note(&mut file, "rnope00", "x", NoteAuthor::User, at),
+        Err(ActionError::NotFound(_))
+    ));
+    assert!(matches!(
+        add_note(&mut file, "rtest01", "   ", NoteAuthor::User, at),
+        Err(ActionError::Invalid(_))
+    ));
+    let long = "x".repeat(MAX_NOTE_CHARS + 1);
+    assert!(matches!(
+        add_note(&mut file, "rtest01", &long, NoteAuthor::User, at),
+        Err(ActionError::Invalid(_))
+    ));
+}
+
+/// A store written before notes existed loads with none, and writes back without the key.
+#[test]
+fn a_store_without_notes_loads_and_round_trips_unchanged() {
+    let old = r#"{"version":1,"reminders":[{"id":"rold001","text":"bins","created_at":"2026-11-01T20:00:00Z","next_fire":"2026-11-11T06:30:00Z","next_date":"2026-11-11","local_time":"07:30","zone_mode":"profile","resolved_zone":"Europe/Rome","start_date":"2026-11-11","recurrence":null,"state":"active","fired_count":0,"last_fired_at":null,"missed_count":0,"last_occurrence":null,"snooze_until":null,"acked":false,"closed_at":null}]}"#;
+    let file: ReminderFile = serde_json::from_str(old).unwrap();
+    assert!(file.reminders[0].notes.is_empty());
+    let written = serde_json::to_value(&file).unwrap();
+    assert!(written["reminders"][0].get("notes").is_none());
+    assert_eq!(written, serde_json::from_str::<Value>(old).unwrap());
+    assert_eq!(reminder_view(&file.reminders[0], &rome())["note_count"], 0);
+}
+
+/// A closed reminder with notes is pruned on the same day as one without.
+#[test]
+fn notes_do_not_keep_a_closed_reminder() {
+    let mut file = ReminderFile::default();
+    file.reminders.push(make("2026-11-12T07:30", None, now()));
+    add_note(&mut file, "rtest01", "kept?", NoteAuthor::User, now()).unwrap();
+    cancel(&mut file, "rtest01", now()).unwrap();
+    assert_eq!(
+        prune(
+            &mut file,
+            now() + ChronoDuration::days(KEEP_CLOSED_DAYS + 1)
+        ),
+        1
+    );
+}
+
+/// `add_reminder_note` writes an `agent` note and leaves the reminder as it was.
+#[test]
+fn the_add_note_tool_writes_an_agent_note() {
+    let dir = std::env::temp_dir().join(format!("jesse-reminders-note-{}", crate::random_hex()));
+    let store = ReminderStore::in_state_dir(&dir);
+    store
+        .update(|f| f.reminders.push(make("2026-11-12T07:30", None, now())))
+        .unwrap();
+    let before = snapshot(&store.load().unwrap().reminders[0]);
+    let v = run_reminder_tool(
+        &store,
+        ReminderTool::AddNote,
+        &json!({"id": "rtest01", "text": "We settled on Friday."}),
+        now(),
+        &rome(),
+    )
+    .unwrap();
+    assert_eq!(v["note_count"], 1);
+    assert_eq!(v["notes"][0]["author"], "agent");
+    assert_eq!(v["notes"][0]["id"], v["added_note_id"]);
+    let file = store.load().unwrap();
+    assert_eq!(file.reminders[0].notes[0].author, NoteAuthor::Agent);
+    assert_eq!(snapshot(&file.reminders[0]), before);
+    assert!(run_reminder_tool(
+        &store,
+        ReminderTool::AddNote,
+        &json!({"id": "rtest01"}),
+        now(),
+        &rome()
+    )
+    .is_err());
+    let listed = run_reminder_tool(&store, ReminderTool::List, &json!({}), now(), &rome()).unwrap();
+    assert_eq!(
+        listed["reminders"][0]["notes"][0]["text"],
+        "We settled on Friday."
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `add_reminder_note` is a write tool, beside the other three that change the store.
+#[test]
+fn the_add_note_tool_is_a_write_tool() {
+    let r = crate::mcpservers::row("reminders").expect("the reminders server");
+    assert_eq!(
+        r.class_of("add_reminder_note"),
+        crate::mcpservers::ToolClass::Write
+    );
+    assert_eq!(
+        r.class_of("list_reminders"),
+        crate::mcpservers::ToolClass::Read
+    );
+}

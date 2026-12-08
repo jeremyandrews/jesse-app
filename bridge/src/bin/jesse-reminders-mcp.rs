@@ -5,7 +5,8 @@
 //! resolved from the child's `PATH`, identical on every deployment, where an HTTP entry would
 //! have to name a host and port.
 //!
-//! Four tools: `create_reminder`, `list_reminders`, `cancel_reminder` and `snooze_reminder`. Each
+//! Five tools: `create_reminder`, `list_reminders`, `cancel_reminder`, `snooze_reminder` and
+//! `add_reminder_note` (a note written as Jesse, which never changes the reminder). Each
 //! reads and writes ONE file, `<state_dir>/reminders.json` (the state dir found as the bridge
 //! finds it: `JESSE_STATE_DIR`, else `$HOME/.jesse-bridge`), under the store's advisory lock,
 //! and reads the profile zone from `<state_dir>/profile.json` exactly as the bridge does. It

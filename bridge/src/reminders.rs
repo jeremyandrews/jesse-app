@@ -643,11 +643,18 @@ pub fn reresolve(file: &mut ReminderFile, profile_zone: &SchedulerZone) -> usize
 }
 
 /// Drop every reminder closed more than [`KEEP_CLOSED_DAYS`] ago. Returns how many went.
+///
+/// A fired one-off nobody has answered is stored closed (`Done`, its fire time as
+/// `closed_at`) but is still waiting for the owner: it stays until Done or Snooze, however
+/// long that takes, or it would vanish from the app's Needs attention unanswered.
 pub fn prune(file: &mut ReminderFile, now: DateTime<Utc>) -> usize {
     let cutoff = now - ChronoDuration::days(KEEP_CLOSED_DAYS);
     let before = file.reminders.len();
-    file.reminders
-        .retain(|r| r.state == ReminderState::Active || r.closed_at.is_none_or(|c| c > cutoff));
+    file.reminders.retain(|r| {
+        r.state == ReminderState::Active
+            || r.needs_attention()
+            || r.closed_at.is_none_or(|c| c > cutoff)
+    });
     before - file.reminders.len()
 }
 
@@ -821,6 +828,12 @@ pub fn mark_done(
     let r = file
         .get_mut(id)
         .ok_or_else(|| ActionError::NotFound(id.to_string()))?;
+    // A fired one-off is already stored `Done`, closed at its fire time. Answering it is
+    // when it actually finished: Recent shows and sorts by that, and the
+    // [`KEEP_CLOSED_DAYS`] it is kept run from it.
+    if r.state == ReminderState::Done && !r.acked && r.fired_count > 0 {
+        r.closed_at = Some(now);
+    }
     r.acked = true;
     r.snooze_until = None;
     if r.state == ReminderState::Active && (r.recurrence.is_none() || r.next_fire.is_none()) {

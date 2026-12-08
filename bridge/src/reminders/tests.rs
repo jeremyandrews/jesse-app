@@ -441,6 +441,44 @@ fn the_tick_prunes_reminders_closed_over_30_days_ago() {
     assert!(f.reminders.is_empty());
 }
 
+/// A one-off that fired and was never answered is still waiting, however old: the prune
+/// keeps it, so it stays in the app's Needs attention and can still be snoozed.
+#[test]
+fn an_unanswered_fired_one_off_is_never_pruned() {
+    let mut f = file_with(make("2026-11-10T10:00", None, now()));
+    assert_eq!(
+        tick(&mut f, utc(2026, 11, 10, 9, 0), &rome()).fires.len(),
+        1
+    );
+    assert!(f.reminders[0].needs_attention());
+    let later = utc(2026, 11, 10, 9, 0) + ChronoDuration::days(31);
+    assert_eq!(tick(&mut f, later, &rome()).pruned, 0);
+    assert_eq!(f.reminders.len(), 1);
+    assert_eq!(f.reminders[0].group(), "attention");
+    let snoozed = snooze(&mut f, "rtest01", 10, later).unwrap();
+    assert_eq!(snoozed.fire_at(), Some(later + ChronoDuration::minutes(10)));
+}
+
+/// Done on a fired one-off records when it was answered, not when it fired, and the 30 days
+/// it is kept run from the answer.
+#[test]
+fn done_on_a_fired_one_off_closes_it_at_the_answer() {
+    let mut f = file_with(make("2026-11-10T10:00", None, now()));
+    tick(&mut f, utc(2026, 11, 10, 9, 0), &rome());
+    let answered = utc(2026, 11, 10, 9, 0) + ChronoDuration::days(29);
+    let r = mark_done(&mut f, "rtest01", answered).unwrap();
+    assert_eq!(r.closed_at, Some(answered));
+    assert_eq!(r.group(), "recent");
+    assert_eq!(
+        tick(&mut f, answered + ChronoDuration::days(29), &rome()).pruned,
+        0
+    );
+    assert_eq!(
+        tick(&mut f, answered + ChronoDuration::days(31), &rome()).pruned,
+        1
+    );
+}
+
 // ---- actions -------------------------------------------------------------------------
 
 #[test]

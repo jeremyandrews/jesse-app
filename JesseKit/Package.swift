@@ -242,7 +242,9 @@ let package = Package(
             // the bridge cannot be reached. The arrow points one way — nothing in JesseVault
             // knows a day file exists — and this is the target that legitimately knows both
             // halves, which is why the offline resolver lives here rather than in an app.
-            dependencies: ["JesseCore", "JesseNetworking", "JesseVault"],
+            // JesseAsk for Discuss on a reminder (RM5): a reminder's snapshot is an
+            // `AskContext`, staged through the same opener every other ask uses.
+            dependencies: ["JesseCore", "JesseNetworking", "JesseVault", "JesseAsk"],
             swiftSettings: [
                 .swiftLanguageMode(.v6),
             ]
@@ -254,7 +256,7 @@ let package = Package(
             // automatic health turns' offline guarantees span both, and a fake of either
             // half would assert the fake.
             dependencies: ["JesseTodayDisplay", "JesseNetworking", "JesseDietDisplay",
-                           "JesseVault"],
+                           "JesseVault", "JesseAsk", "JesseCore"],
             swiftSettings: [
                 .swiftLanguageMode(.v6),
             ]

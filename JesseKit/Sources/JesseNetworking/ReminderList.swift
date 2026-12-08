@@ -2,8 +2,8 @@ import Foundation
 
 // The app's Reminders list: what `GET /jesse/reminders` serves, and the calls a row's buttons
 // make. The bridge owns every reminder (agents create them through the reminders MCP server);
-// the app only lists them and answers one: Done, Snooze, Cancel. Nothing here creates or edits
-// a reminder's text or time.
+// the app only lists them, answers one (Done, Snooze, Cancel) and keeps notes on one. Nothing
+// here creates or edits a reminder's text or time.
 
 /// One reminder as `GET /jesse/reminders` serves it. Every field the app does not need is
 /// left out, and every one it does is optional on the wire except `id`, `text` and `state`,
@@ -30,6 +30,10 @@ public nonisolated struct ReminderListItem: Decodable, Equatable, Sendable, Iden
     public let needsAttention: Bool?
     /// `attention`, `upcoming` or `recent`, from bridge 0.248.0 on.
     private let wireGroup: String?
+    /// The notes, oldest first, from bridge 0.249.0 on; empty from an older one.
+    public let notes: [ReminderNote]
+    /// How many notes it has: the bridge's `note_count`, else the notes it sent.
+    public let noteCount: Int
 
     enum CodingKeys: String, CodingKey {
         case id, text, state, zone, recurrence
@@ -41,13 +45,16 @@ public nonisolated struct ReminderListItem: Decodable, Equatable, Sendable, Iden
         case firedCount = "fired_count"
         case needsAttention = "needs_attention"
         case wireGroup = "group"
+        case notes
+        case noteCount = "note_count"
     }
 
     public init(id: String, text: String, state: String, localTime: String? = nil,
                 zone: String? = nil, recurrence: ReminderRecurrence? = nil,
                 nextFireUTC: Date? = nil, snoozedUntilUTC: Date? = nil,
                 lastFiredAt: Date? = nil, closedAt: Date? = nil, firedCount: Int = 0,
-                needsAttention: Bool? = nil, group: ReminderGroup? = nil) {
+                needsAttention: Bool? = nil, group: ReminderGroup? = nil,
+                notes: [ReminderNote] = []) {
         self.id = id
         self.text = text
         self.state = state
@@ -61,6 +68,8 @@ public nonisolated struct ReminderListItem: Decodable, Equatable, Sendable, Iden
         self.firedCount = firedCount
         self.needsAttention = needsAttention
         self.wireGroup = group?.rawValue
+        self.notes = notes
+        self.noteCount = notes.count
     }
 
     public init(from decoder: any Decoder) throws {
@@ -78,6 +87,8 @@ public nonisolated struct ReminderListItem: Decodable, Equatable, Sendable, Iden
         firedCount = (try? c.decodeIfPresent(Int.self, forKey: .firedCount)) ?? 0
         needsAttention = try? c.decodeIfPresent(Bool.self, forKey: .needsAttention)
         wireGroup = try? c.decodeIfPresent(String.self, forKey: .wireGroup)
+        notes = ((try? c.decodeIfPresent([ReminderNote].self, forKey: .notes)) ?? nil) ?? []
+        noteCount = ((try? c.decodeIfPresent(Int.self, forKey: .noteCount)) ?? nil) ?? notes.count
     }
 
     private static func date(_ c: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> Date? {
@@ -87,9 +98,7 @@ public nonisolated struct ReminderListItem: Decodable, Equatable, Sendable, Iden
 
     /// The bridge writes `2026-12-08T09:00:00Z`.
     static func parseUTC(_ raw: String) -> Date? {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f.date(from: raw)
+        ReminderWireTime.parse(raw)
     }
 
     /// Which part of the list it is drawn in. The bridge's `group` when it sends one; for an
@@ -165,38 +174,67 @@ public nonisolated struct ReminderRecurrence: Decodable, Equatable, Sendable {
     }
 }
 
+/// One note on a reminder, as `GET /jesse/reminders` serves it.
+public nonisolated struct ReminderNote: Decodable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let text: String
+    /// `user` (the owner, from the app) or `agent` (Jesse, through `add_reminder_note`).
+    public let author: String
+    public let at: Date?
+    /// The key the app sent the note with, when it came from the app: how a note written
+    /// here is recognised once the bridge has it.
+    public let clientKey: String?
+
+    public init(id: String, text: String, author: String, at: Date?, clientKey: String? = nil) {
+        self.id = id
+        self.text = text
+        self.author = author
+        self.at = at
+        self.clientKey = clientKey
+    }
+
+    enum CodingKeys: String, CodingKey { case id, text, author, at, clientKey = "client_key" }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        text = try c.decode(String.self, forKey: .text)
+        author = (try? c.decodeIfPresent(String.self, forKey: .author)) ?? "user"
+        at = ((try? c.decodeIfPresent(String.self, forKey: .at)) ?? nil).flatMap(ReminderWireTime.parse)
+        clientKey = (try? c.decodeIfPresent(String.self, forKey: .clientKey)) ?? nil
+    }
+
+    /// Whether the owner wrote it, and so may delete it from the app.
+    public var isByUser: Bool { author == "user" }
+}
+
+/// The bridge's UTC stamps, `2026-12-08T09:00:00Z`, parsed with one shared formatter.
+nonisolated enum ReminderWireTime {
+    nonisolated(unsafe) private static let formatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    private static let lock = NSLock()
+
+    static func parse(_ raw: String) -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return formatter.date(from: raw)
+    }
+}
+
 /// `GET /jesse/reminders`'s body.
 struct ReminderListBody: Decodable {
     let reminders: [ReminderListItem]
 }
 
-/// The calls the Reminders list makes, beyond the two buttons a notification has. A seam so
-/// the list's model can be driven by a fake; `JesseBridgeClient` is the one real conformer.
+/// The list call the Reminders screen makes beside the actions every reminder caller has. A
+/// seam so the list's model can be driven by a fake; `JesseBridgeClient` is the one real
+/// conformer, and the call itself lives beside the other reminder calls in
+/// `JesseBridgeClient.swift`.
 public protocol ReminderManaging: ReminderActing {
     func listReminders() async throws -> [ReminderListItem]
-    func reminderCancel(id: String) async throws -> ReminderActionResult
 }
 
-extension JesseBridgeClient: ReminderManaging {
-    /// `GET /jesse/reminders`: every reminder the bridge keeps (closed ones for 30 days).
-    public func listReminders() async throws -> [ReminderListItem] {
-        guard var req = authorizedReminderRequest("/jesse/reminders", method: "GET") else {
-            throw JesseError.notConfigured
-        }
-        req.timeoutInterval = ReminderActionResult.requestTimeout
-        let (data, resp) = try await performReminderRequest(req)
-        guard let http = resp as? HTTPURLResponse else { throw JesseError.decoding }
-        guard (200..<300).contains(http.statusCode) else {
-            throw JesseError.badResponse(http.statusCode, String(data: data, encoding: .utf8) ?? "")
-        }
-        guard let body = try? JSONDecoder().decode(ReminderListBody.self, from: data) else {
-            throw JesseError.decoding
-        }
-        return body.reminders
-    }
-
-    /// `POST /jesse/reminders/{id}/cancel`: the list's Cancel. The reminder will not fire again.
-    public func reminderCancel(id: String) async throws -> ReminderActionResult {
-        try await reminderPost("/jesse/reminders/\(Self.pathEscaped(id))/cancel", body: nil)
-    }
-}
+extension JesseBridgeClient: ReminderManaging {}

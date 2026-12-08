@@ -14,6 +14,41 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [App 1.0 (231)] - 2026-12-08
+
+**A reminder has notes and a Discuss conversation with Jesse, on the iPhone and the Mac, and stays as it is until Done, Snooze or Cancel is pressed.**
+
+- **One reminder's own screen.** Tapping a reminder in Needs attention or All reminders, or tapping its notification, opens it: the text, its state, when it fired and fires next, how it repeats, its notes (oldest first, each with who wrote it and when), a field to add a note, and the Done, Snooze and Cancel that apply. Snooze's choices (10 minutes, 1 hour, tomorrow 09:00) are buttons there rather than a menu. Your own notes delete with a swipe or the context menu; Jesse's notes stay. A note never changes the reminder.
+- **Rows show how many notes** a reminder has, as a small count beside its text.
+- **Discuss**, from a reminder's screen and from each row's context menu, opens a conversation with the reminder attached: its id, text, state, fire times, how it repeats and its notes. It is staged, not sent. Discuss on the same reminder later, even days later, reopens the same conversation with a fresh copy of the reminder attached, unless you archived it. Health and Ops questions still start a new conversation each day. Jesse is told the reminder's id, that it may write a note on the reminder, and that it must not mark it done, snooze it or cancel it unless you ask.
+- **Offline.** On the iPhone, a note added or deleted while Jesse cannot be reached waits on the offline queue and is sent when it is back, and so does Cancel. On the Mac each is tried again once and then reported, and an unsent note goes back into the field, ahead of anything typed there since. Discuss works offline as every other question does.
+- **A note is saved once however often it is sent.** Each note carries a key made when it is written, and a retry or an offline replay sends the same key, so a press whose answer was lost cannot leave the note twice. A note waiting to be sent is shown until the bridge has a note with its key, not one with the same words, so writing the same words twice gives two notes.
+- **A deleted note is hidden on its own reminder only.** Note ids are unique within a reminder, so deleting a note no longer hides a note with the same id on another reminder.
+- **A reminder's screen says when it could not load.** Opened from a notification while Jesse cannot be reached it says so, with Try again, instead of Loading for ever; and while a fresh list is still on its way it says Loading rather than that the reminder is gone.
+- **Discuss keeps a reminder's words to the attached copy.** The reminder's text is no longer in the instructions Jesse is given, only in the quoted reminder, and a line break or a run of dashes in its text or a note cannot end the quote early. When a reminder has more notes than fit, the newest are kept and the snapshot says how many older ones were left out; before, the newest were the ones cut.
+- **An offline reminder press of a kind this build does not know is kept**, rather than sent as Done.
+- **The Today tab shows Needs attention whatever state the day is in**, including while the day is loading, offline, has no day file yet or cannot be read, not only when the day's list is drawn.
+- **All reminders says when it could not load** ("Couldn't load reminders. Pull to try again.") instead of saying it is still loading.
+- **A refresh that overlaps another ends with the newer list**, and opening the app from a reminder notification waits for a list that has the reminder rather than showing the previous one.
+- **A press that fails puts back only its own row.** Before, a failed Done or Snooze restored the whole list as it was when the press began, undoing anything that had changed since.
+- **A reminder answered here stays hidden until it fires again**, and its next firing shows at once. Before, a recurring reminder that fired again before the list caught up could stay hidden.
+- **A Snooze to tomorrow 09:00 that waited offline past that time** is sent as the shortest snooze when it is replayed, instead of being refused. A snooze to an exact time also sends its length in minutes for a bridge that predates exact times; those minutes never exceed a day, so such a bridge snoozes for a day rather than refusing the press.
+- **The Keychain upgrade runs once.** Moving the pairing to the class a locked phone can read now happens on the first foreground after it is needed and is remembered, instead of on every foreground.
+- **Tidier inside.** The reminder groups and timestamps are worked out once per change rather than on every draw, and the bridge client has one request path for every reminder call.
+
+## [bridge 0.249.0] - 2026-12-08
+
+**Reminders have notes.** Additive: no route, field or MCP tool parameter is removed or renamed.
+
+- **A note** has an `id`, its `text` (at most 2,000 characters, control characters replaced), an `author` (`user` or `agent`) and its time `at` (UTC). A reminder holds at most 100. A note never changes the reminder's state, next fire or whether it needs attention, and does not keep a closed reminder from being pruned. A store written before this version loads and is written back unchanged.
+- **`POST /jesse/reminders/{id}/notes`** with `{"text": "..."}` adds a note by the owner and answers with the reminder and the note; **`DELETE /jesse/reminders/{id}/notes/{note_id}`** removes one. Same bearer token and rate limiter as the other reminder routes; an unknown reminder or note is `404`, empty or too long text `400`.
+- **An optional `client_key`** (up to 64 letters, digits and dashes) makes adding a note idempotent: a second add with the same key on the same reminder answers with the note already kept and adds nothing. The key is kept on the note and listed with it. A malformed key is `400`.
+- **The notes and snooze routes take a body of at most 16 KiB.** A larger one is refused with `413` before the token is checked, rather than read up to the attachment limit.
+- **`GET /jesse/reminders`** gives each reminder its `notes` and a `note_count`.
+- **MCP.** `list_reminders` shows each reminder's notes. The new write tool **`add_reminder_note`** (`id`, `text`) adds a note by `agent`. It is granted everywhere the other reminder tools are: Claude Code's allowed tools, Codex's `enabled_tools` and the direct harness. The containment records are re-recorded for it.
+- **A fired reminder that was never answered is never pruned**, however long ago it fired. Before, one fired more than 30 days ago and still waiting dropped out of the store.
+- **Done on a fired reminder starts its 30 day retention when it is answered**, not when it fired, so a reminder answered late is kept for the full 30 days after.
+
 ## [App 1.0 (230)] - 2026-12-08
 
 **Snooze and Done on a reminder notification reach the bridge from a locked iPhone, and every reminder that fired and is not done stays on the Today tab until it is answered.** Symptom: pressing Snooze on a reminder did nothing (it never fired again), and once the banner was gone nothing in either app showed the reminder again. Root cause: the iPhone kept its pairing (host and token) in the Keychain as `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (`KeychainConfigStore.writeAccount`, `JesseKit/Sources/JesseNetworking/BridgeConfig.swift`). A notification button that does not require authentication runs while the phone is still locked, where that class cannot be read, so the press found no host and no token, was put on the offline queue as undeliverable and only went out once the app was next opened, long after the snooze time. Done took the same path and had the same fault. The bridge's snooze and done routes were never at fault: a traced press from a running and a cold launched app on an unlocked simulator reached the bridge, and the reminder fired again.

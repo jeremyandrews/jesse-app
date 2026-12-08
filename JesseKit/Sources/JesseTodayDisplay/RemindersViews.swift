@@ -60,21 +60,88 @@ public struct RemindersToolbarButton: View {
     }
 }
 
-/// One reminder: its text, when it fired or fires next, and the buttons that apply.
+/// One reminder: its text, when it fired or fires next, how many notes it has, and the
+/// buttons that apply. Tapping the text opens the reminder's detail view; its context menu
+/// offers Open and Discuss.
 struct ReminderRow: View {
     let item: ReminderListItem
     @Bindable var model: RemindersModel
     var isFocused = false
+    @Environment(\.reminderDiscussRequest) private var discuss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(item.text)
-                .font(.body.weight(item.group == .attention ? .semibold : .regular))
-                .fixedSize(horizontal: false, vertical: true)
-            Text(ReminderRowText.detail(item))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if item.canMarkDone || item.canSnooze || item.canCancel {
+            Button {
+                model.openDetail(item.id)
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(item.text)
+                            .font(.body.weight(item.group == .attention ? .semibold : .regular))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if item.noteCount > 0 {
+                            ReminderNoteCountBadge(count: item.noteCount)
+                        }
+                    }
+                    Text(ReminderRowText.detail(item))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens the reminder, its notes and Discuss")
+            .accessibilityIdentifier("reminder.open.\(item.id)")
+            ReminderActionButtons(item: item, model: model, compact: true)
+        }
+        .padding(.vertical, 2)
+        .listRowBackground(isFocused ? Color.accentColor.opacity(0.12) : nil)
+        .accessibilityElement(children: .contain)
+        .contextMenu {
+            Button {
+                model.openDetail(item.id)
+            } label: {
+                Label("Open", systemImage: "doc.text")
+            }
+            if let discuss {
+                Button {
+                    discuss(item)
+                } label: {
+                    Label("Discuss", systemImage: "bubble.left.and.bubble.right")
+                }
+            }
+        }
+        .id(item.id)
+    }
+}
+
+/// The small count of notes beside a row's text.
+struct ReminderNoteCountBadge: View {
+    let count: Int
+
+    var body: some View {
+        Label("\(count)", systemImage: "note.text")
+            .labelStyle(.titleAndIcon)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(Color.secondary.opacity(0.15)))
+            .accessibilityLabel(count == 1 ? "1 note" : "\(count) notes")
+    }
+}
+
+/// Done, Snooze and Cancel, where they apply. In a row Snooze is a menu; in the detail view
+/// (`compact: false`) its three choices are buttons of their own, all in view.
+struct ReminderActionButtons: View {
+    let item: ReminderListItem
+    @Bindable var model: RemindersModel
+    var compact: Bool
+
+    var body: some View {
+        if item.canMarkDone || item.canSnooze || item.canCancel {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
                     if item.canMarkDone {
                         Button {
@@ -84,7 +151,7 @@ struct ReminderRow: View {
                         }
                         .accessibilityIdentifier("reminder.done.\(item.id)")
                     }
-                    if item.canSnooze {
+                    if item.canSnooze && compact {
                         Menu {
                             ForEach(ReminderSnoozeChoice.allCases) { choice in
                                 Button(choice.title) {
@@ -105,18 +172,52 @@ struct ReminderRow: View {
                         .accessibilityIdentifier("reminder.cancel.\(item.id)")
                     }
                 }
-                // Words as well as symbols, and each button its own natural size: a List row
-                // otherwise draws a bordered Label as a bare, stretched symbol.
-                .labelStyle(.titleAndIcon)
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .fixedSize(horizontal: false, vertical: true)
+                if item.canSnooze && !compact {
+                    // One line where it fits (the Mac); on a phone the label goes above its
+                    // choices, and only a very narrow width stacks them. Never a word broken
+                    // across lines: every piece keeps its natural width.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            snoozeLabel
+                            snoozeChoices
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            snoozeLabel
+                            HStack(spacing: 10) { snoozeChoices }
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            snoozeLabel
+                            snoozeChoices
+                        }
+                    }
+                }
             }
+            // Words as well as symbols, and each button its own natural size: a List row
+            // otherwise draws a bordered Label as a bare, stretched symbol.
+            .labelStyle(.titleAndIcon)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.vertical, 2)
-        .listRowBackground(isFocused ? Color.accentColor.opacity(0.12) : nil)
-        .accessibilityElement(children: .contain)
-        .id(item.id)
+    }
+
+    private var snoozeLabel: some View {
+        Label("Snooze", systemImage: "zzz")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize()
+    }
+
+    @ViewBuilder
+    private var snoozeChoices: some View {
+        ForEach(ReminderSnoozeChoice.allCases) { choice in
+            Button {
+                Task { await model.snooze(item, choice) }
+            } label: {
+                Text(choice.title).fixedSize()
+            }
+            .accessibilityIdentifier("reminder.snooze.\(choice.rawValue).\(item.id)")
+        }
     }
 }
 
@@ -150,10 +251,29 @@ public nonisolated enum ReminderRowText {
 
     /// "Tue 8 Dec 09:00", on the reminder's own wall clock.
     public static func stamp(_ date: Date, _ zone: TimeZone) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_GB")
-        f.timeZone = zone
-        f.dateFormat = "EEE d MMM HH:mm"
+        StampFormatters.shared.string(from: date, in: zone)
+    }
+}
+
+/// One `DateFormatter` per zone, built once: a row's stamp is drawn on every render.
+nonisolated final class StampFormatters: @unchecked Sendable {
+    static let shared = StampFormatters()
+    private let lock = NSLock()
+    private var byZone: [String: DateFormatter] = [:]
+
+    func string(from date: Date, in zone: TimeZone) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        let f: DateFormatter
+        if let cached = byZone[zone.identifier] {
+            f = cached
+        } else {
+            f = DateFormatter()
+            f.locale = Locale(identifier: "en_GB")
+            f.timeZone = zone
+            f.dateFormat = "EEE d MMM HH:mm"
+            byZone[zone.identifier] = f
+        }
         return f.string(from: date)
     }
 }
@@ -209,11 +329,20 @@ public struct RemindersListView: View {
         .accessibilityIdentifier("reminders.list")
     }
 
+    /// What an empty section says: its own empty line once a list has arrived; until then
+    /// "Loading…", or, when the request failed, that it could not be loaded.
+    public nonisolated static func placeholder(hasLoaded: Bool, lastLoadFailed: Bool,
+                                               empty: String) -> String {
+        if hasLoaded { return empty }
+        return lastLoadFailed ? "Couldn't load reminders. Pull to try again." : "Loading…"
+    }
+
     @ViewBuilder
     private func section(_ title: String, _ rows: [ReminderListItem], empty: String) -> some View {
         Section(title) {
             if rows.isEmpty {
-                Text(model.hasLoaded ? empty : "Loading…")
+                Text(Self.placeholder(hasLoaded: model.hasLoaded,
+                                      lastLoadFailed: model.lastLoadFailed, empty: empty))
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
@@ -235,17 +364,23 @@ public struct RemindersScreen: View {
     }
 
     public var body: some View {
-        NavigationStack {
+        NavigationStack(path: $model.detailPath) {
             RemindersListView(model: model)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Done") {
                             model.presentsList = false
                             model.focusedReminderId = nil
+                            model.detailPath = []
                         }
                     }
                 }
+                .navigationDestination(for: String.self) { id in
+                    ReminderDetailView(model: model, reminderId: id)
+                }
         }
+        // Discuss from a row or the detail view opens its conversation over this sheet.
+        .reminderDiscussPresenter(model: model)
         #if os(macOS)
         .frame(minWidth: 480, minHeight: 520)
         #endif

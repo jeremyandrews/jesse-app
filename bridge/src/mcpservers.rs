@@ -828,8 +828,8 @@ pub const MCP_SERVERS: &[McpServerRow] = &[
     // the child's `PATH` like `jesse-places-mcp`, and in `deploy-bins.toml`. It reads and writes
     // one file, `<state_dir>/reminders.json`, and reads `<state_dir>/profile.json` for the zone,
     // so its environment is the state dir alone (`HOME`, in [`BASE_ENV`], is its fallback, as
-    // it is the bridge's). No credential, no host. The three tools that change the store are
-    // `write`; `list_reminders` only reads.
+    // it is the bridge's). No credential, no host. The four tools that change the store are
+    // `write` (`add_reminder_note` since 0.249.0); `list_reminders` only reads.
     writes(
         stdio(
             "reminders",
@@ -837,7 +837,12 @@ pub const MCP_SERVERS: &[McpServerRow] = &[
             &[],
             &["JESSE_STATE_DIR"],
         ),
-        &["create_reminder", "cancel_reminder", "snooze_reminder"],
+        &[
+            "create_reminder",
+            "cancel_reminder",
+            "snooze_reminder",
+            "add_reminder_note",
+        ],
     ),
     // THE HOUSE HISTORY (0.215.0): this repository's own `jesse-housedb-mcp`, the same server
     // as `healthdb` over Home Assistant's recorder on the home cluster, as `house_ro`. Like

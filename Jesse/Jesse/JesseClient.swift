@@ -669,12 +669,25 @@ enum ConfigStore {
                             update: updateItem)
     }
 
+    /// Where the app remembers that the Keychain upgrade below has been done. A seam so a test
+    /// can use a scratch suite.
+    nonisolated(unsafe) static var upgradeDefaults: UserDefaults = .standard
+    static let accessibilityUpgradedKey = "keychain.accessibilityUpgraded.afterFirstUnlock"
+
     /// Move a pairing saved by an older build to the accessibility a LOCKED phone can read
     /// (`KeychainConfigStore.upgradeAccessibility`), so a reminder's Done or Snooze pressed
     /// on the lock screen reaches the bridge. Called each time the app comes to the
-    /// foreground, which is when the device is certainly unlocked; idempotent and cheap.
+    /// foreground, which is when the device is certainly unlocked, but done ONCE: after the
+    /// Keychain has taken it, every item is in the new class for good (every later save
+    /// writes it there), so later activations return at once without touching the Keychain.
+    /// A failure is not remembered, and the next activation tries again.
     @discardableResult
-    static func upgradeKeychainAccessibility() -> Bool { store.upgradeAccessibility() }
+    static func upgradeKeychainAccessibility() -> Bool {
+        if upgradeDefaults.bool(forKey: accessibilityUpgradedKey) { return true }
+        let ok = store.upgradeAccessibility()
+        if ok { upgradeDefaults.set(true, forKey: accessibilityUpgradedKey) }
+        return ok
+    }
 
     static func load() -> JesseConfig { uiTestOverride ?? store.load() }
 

@@ -70,6 +70,12 @@ pub const LATE_NOTE_SECS: i64 = 90;
 /// The longest reminder text accepted. It lands on a lock screen, so it is a line, not a page.
 pub const MAX_TEXT_CHARS: usize = 300;
 
+/// The longest note accepted on a reminder: a thought or a conclusion, not a document.
+pub const MAX_NOTE_CHARS: usize = 2000;
+
+/// How many notes one reminder may carry.
+pub const MAX_NOTES: usize = 100;
+
 /// The snooze bounds, in minutes.
 pub const MAX_SNOOZE_MINUTES: i64 = 24 * 60;
 pub const DEFAULT_SNOOZE_MINUTES: i64 = 10;
@@ -323,6 +329,45 @@ impl<'de> Deserialize<'de> for Recurrence {
     }
 }
 
+/// Who wrote a note on a reminder.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteAuthor {
+    /// The owner, from the app.
+    User,
+    /// Jesse, through `add_reminder_note`, recording where a discussion landed.
+    Agent,
+}
+
+impl NoteAuthor {
+    pub fn label(self) -> &'static str {
+        match self {
+            NoteAuthor::User => "user",
+            NoteAuthor::Agent => "agent",
+        }
+    }
+}
+
+/// One note on a reminder: a thought, a follow up, the outcome of a discussion. Notes never
+/// change when or whether the reminder fires.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct ReminderNote {
+    /// Short and stable within its reminder: `n` and six hex digits.
+    pub id: String,
+    pub text: String,
+    pub author: NoteAuthor,
+    #[serde(with = "utc")]
+    pub at: DateTime<Utc>,
+    /// The key the app chose for this note when it first sent it. A second request carrying
+    /// the same key (a retry after a lost answer, or a replay from the app's offline queue)
+    /// answers this note rather than adding another. Left out of the file when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<String>,
+}
+
+/// The longest `client_key` a note request may carry.
+pub const MAX_NOTE_KEY_CHARS: usize = 64;
+
 /// One reminder, as stored.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Reminder {
@@ -370,6 +415,10 @@ pub struct Reminder {
     /// When it stopped being active: the clock [`KEEP_CLOSED_DAYS`] runs from.
     #[serde(with = "utc_opt", default)]
     pub closed_at: Option<DateTime<Utc>>,
+    /// Notes, oldest first. Absent in a store written before notes existed, and left out of
+    /// the file while there are none, so such a store reads and writes back unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<ReminderNote>,
 }
 
 impl Reminder {
@@ -643,11 +692,19 @@ pub fn reresolve(file: &mut ReminderFile, profile_zone: &SchedulerZone) -> usize
 }
 
 /// Drop every reminder closed more than [`KEEP_CLOSED_DAYS`] ago. Returns how many went.
+///
+/// A fired one-off is stored `done` with its `closed_at` at the fire, but until the owner
+/// answers it it is waiting, not finished: it is kept however long it waits, and its clock
+/// starts when Done is pressed ([`mark_done`]). Notes play no part: a closed reminder with
+/// notes goes on the same day as one without.
 pub fn prune(file: &mut ReminderFile, now: DateTime<Utc>) -> usize {
     let cutoff = now - ChronoDuration::days(KEEP_CLOSED_DAYS);
     let before = file.reminders.len();
-    file.reminders
-        .retain(|r| r.state == ReminderState::Active || r.closed_at.is_none_or(|c| c > cutoff));
+    file.reminders.retain(|r| {
+        r.state == ReminderState::Active
+            || r.needs_attention()
+            || r.closed_at.is_none_or(|c| c > cutoff)
+    });
     before - file.reminders.len()
 }
 
@@ -799,6 +856,11 @@ pub fn tick(
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActionError {
     NotFound(String),
+    /// The reminder exists and has no note by that id.
+    NoteNotFound {
+        id: String,
+        note_id: String,
+    },
     Invalid(String),
 }
 
@@ -806,6 +868,9 @@ impl std::fmt::Display for ActionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ActionError::NotFound(id) => write!(f, "no reminder with id {id:?}"),
+            ActionError::NoteNotFound { id, note_id } => {
+                write!(f, "reminder {id} has no note with id {note_id:?}")
+            }
             ActionError::Invalid(why) => f.write_str(why),
         }
     }
@@ -821,10 +886,15 @@ pub fn mark_done(
     let r = file
         .get_mut(id)
         .ok_or_else(|| ActionError::NotFound(id.to_string()))?;
+    let was_waiting = r.needs_attention();
     r.acked = true;
     r.snooze_until = None;
     if r.state == ReminderState::Active && (r.recurrence.is_none() || r.next_fire.is_none()) {
         r.close(ReminderState::Done, now);
+    } else if was_waiting && r.state != ReminderState::Active {
+        // A fired one-off (or a finished series) was closed by the tick at its fire, but it
+        // is answered NOW: Recent shows it from now, and the retention clock starts now.
+        r.closed_at = Some(now);
     }
     Ok(r.clone())
 }
@@ -897,6 +967,114 @@ pub fn cancel(
         .ok_or_else(|| ActionError::NotFound(id.to_string()))?;
     if r.state != ReminderState::Cancelled {
         r.close(ReminderState::Cancelled, now);
+    }
+    Ok(r.clone())
+}
+
+/// Add a note to reminder `id`. The text is trimmed; control characters other than a line
+/// break become spaces. Never touches the reminder's state, schedule, snooze or attention.
+pub fn add_note(
+    file: &mut ReminderFile,
+    id: &str,
+    text: &str,
+    author: NoteAuthor,
+    now: DateTime<Utc>,
+) -> Result<(Reminder, ReminderNote), ActionError> {
+    add_note_once(file, id, text, author, None, now)
+}
+
+/// [`add_note`], idempotent on `client_key`: when the reminder already has a note with that
+/// key, that note is the answer and nothing is added. The key is the app's (letters, digits
+/// and `-`, at most [`MAX_NOTE_KEY_CHARS`]), so a request whose answer was lost can be sent
+/// again without writing the note twice.
+pub fn add_note_once(
+    file: &mut ReminderFile,
+    id: &str,
+    text: &str,
+    author: NoteAuthor,
+    client_key: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<(Reminder, ReminderNote), ActionError> {
+    let client_key = match client_key.map(str::trim).filter(|k| !k.is_empty()) {
+        None => None,
+        Some(k)
+            if k.len() <= MAX_NOTE_KEY_CHARS
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') =>
+        {
+            Some(k.to_string())
+        }
+        Some(_) => {
+            return Err(ActionError::Invalid(format!(
+                "`client_key` must be letters, digits and `-`, at most {MAX_NOTE_KEY_CHARS}"
+            )))
+        }
+    };
+    if let Some(key) = &client_key {
+        let r = file
+            .get_mut(id)
+            .ok_or_else(|| ActionError::NotFound(id.to_string()))?;
+        if let Some(existing) = r.notes.iter().find(|n| n.client_key.as_ref() == Some(key)) {
+            let existing = existing.clone();
+            return Ok((r.clone(), existing));
+        }
+    }
+    let text: String = text
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
+        .collect();
+    if text.is_empty() {
+        return Err(ActionError::Invalid(
+            "`text` is empty: say what the note is".into(),
+        ));
+    }
+    let chars = text.chars().count();
+    if chars > MAX_NOTE_CHARS {
+        return Err(ActionError::Invalid(format!(
+            "`text` is {chars} characters; the limit is {MAX_NOTE_CHARS}"
+        )));
+    }
+    let r = file
+        .get_mut(id)
+        .ok_or_else(|| ActionError::NotFound(id.to_string()))?;
+    if r.notes.len() >= MAX_NOTES {
+        return Err(ActionError::Invalid(format!(
+            "reminder {id} already has {MAX_NOTES} notes; delete one first"
+        )));
+    }
+    let note_id = loop {
+        let candidate = format!("n{}", &crate::random_hex()[..6]);
+        if !r.notes.iter().any(|n| n.id == candidate) {
+            break candidate;
+        }
+    };
+    let note = ReminderNote {
+        id: note_id,
+        text,
+        author,
+        at: now,
+        client_key,
+    };
+    r.notes.push(note.clone());
+    Ok((r.clone(), note))
+}
+
+/// Remove note `note_id` from reminder `id`. An unknown reminder or note is `NotFound`.
+pub fn delete_note(
+    file: &mut ReminderFile,
+    id: &str,
+    note_id: &str,
+) -> Result<Reminder, ActionError> {
+    let r = file
+        .get_mut(id)
+        .ok_or_else(|| ActionError::NotFound(id.to_string()))?;
+    let before = r.notes.len();
+    r.notes.retain(|n| n.id != note_id);
+    if r.notes.len() == before {
+        return Err(ActionError::NoteNotFound {
+            id: id.to_string(),
+            note_id: note_id.to_string(),
+        });
     }
     Ok(r.clone())
 }
@@ -989,6 +1167,7 @@ pub fn build_reminder(
         snooze_until: None,
         acked: false,
         closed_at: None,
+        notes: Vec::new(),
     };
     if explicit {
         let first = resolve_local(&zone, start_date, time);
@@ -1073,6 +1252,15 @@ pub fn reminder_view(r: &Reminder, profile_zone: &SchedulerZone) -> Value {
         "group": r.group(),
         "last_fired_local": r.last_fired_at.map(local),
         "closed_at": r.closed_at.map(utc),
+        // Additive: the notes, oldest first, and how many there are.
+        "notes": r.notes.iter().map(|n| json!({
+            "id": n.id,
+            "text": n.text,
+            "author": n.author.label(),
+            "at": utc(n.at),
+            "client_key": n.client_key,
+        })).collect::<Vec<_>>(),
+        "note_count": r.notes.len(),
     })
 }
 
@@ -1201,21 +1389,24 @@ pub fn profile_zone_in(state_dir: &Path, now: DateTime<Utc>) -> SchedulerZone {
 
 // ---- The MCP tools -----------------------------------------------------------------------
 
-/// The four tools `jesse-reminders-mcp` serves: the whole server, and all four are granted.
+/// The five tools `jesse-reminders-mcp` serves: the whole server, and all five are granted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReminderTool {
     Create,
     List,
     Cancel,
     Snooze,
+    /// Record a note (author `agent`) on a reminder: where a discussion about it landed.
+    AddNote,
 }
 
 impl ReminderTool {
-    pub const ALL: [ReminderTool; 4] = [
+    pub const ALL: [ReminderTool; 5] = [
         ReminderTool::Create,
         ReminderTool::List,
         ReminderTool::Cancel,
         ReminderTool::Snooze,
+        ReminderTool::AddNote,
     ];
 
     pub fn tool_name(self) -> &'static str {
@@ -1224,6 +1415,7 @@ impl ReminderTool {
             ReminderTool::List => "list_reminders",
             ReminderTool::Cancel => "cancel_reminder",
             ReminderTool::Snooze => "snooze_reminder",
+            ReminderTool::AddNote => "add_reminder_note",
         }
     }
 
@@ -1245,14 +1437,21 @@ impl ReminderTool {
                  in local time and UTC: read it back to the owner."
             }
             ReminderTool::List => {
-                "List reminders: id, text, state, recurrence and next fire (local and UTC). \
-                 Active and fired-but-unacknowledged ones by default; include_inactive adds \
-                 done, cancelled and missed ones from the last 30 days."
+                "List reminders: id, text, state, recurrence, next fire (local and UTC) and \
+                 notes (oldest first, each with its author, user or agent, and time). Active \
+                 and fired-but-unacknowledged ones by default; include_inactive adds done, \
+                 cancelled and missed ones from the last 30 days."
             }
             ReminderTool::Cancel => "Cancel a reminder by id. It will not fire again.",
             ReminderTool::Snooze => {
                 "Snooze a reminder by id: it fires once more `minutes` from now (1-1440). A \
                  repeating reminder keeps its own schedule as well."
+            }
+            ReminderTool::AddNote => {
+                "Add a note to a reminder by id, written as Jesse (author agent): record what \
+                 a discussion about the reminder concluded, a decision, or a follow up. The \
+                 note never changes the reminder: it stays as it is (waiting, upcoming or \
+                 done) and fires exactly as before. Up to 2000 characters."
             }
         }
     }
@@ -1287,6 +1486,14 @@ impl ReminderTool {
                     "minutes": {"type": "integer", "minimum": 1, "maximum": MAX_SNOOZE_MINUTES}
                 },
                 "required": ["id", "minutes"]
+            }),
+            ReminderTool::AddNote => json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "The reminder's id, e.g. r1a2b3c."},
+                    "text": {"type": "string", "description": "The note, as the owner will read it on the reminder."}
+                },
+                "required": ["id", "text"]
             }),
         }
     }
@@ -1373,6 +1580,16 @@ pub fn run_reminder_tool(
                 .update(|file| snooze(file, &id, minutes, now))?
                 .map_err(|e| e.to_string())?;
             Ok(reminder_view(&r, profile_zone))
+        }
+        ReminderTool::AddNote => {
+            let id = id_arg()?;
+            let text = str_arg("text").unwrap_or_default();
+            let (r, note) = store
+                .update(|file| add_note(file, &id, &text, NoteAuthor::Agent, now))?
+                .map_err(|e| e.to_string())?;
+            let mut v = reminder_view(&r, profile_zone);
+            v["added_note_id"] = json!(note.id);
+            Ok(v)
         }
     }
 }

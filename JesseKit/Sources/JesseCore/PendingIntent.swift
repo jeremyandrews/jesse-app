@@ -72,6 +72,17 @@ public nonisolated enum PendingIntentKind: String, Codable, CaseIterable, Sendab
     /// be reached (`POST /jesse/reminders/{id}/snooze`, `payload.minutes`). Same rules as
     /// `reminderDone`.
     case reminderSnooze
+    /// **Cancel** pressed on a reminder in the Reminders list while the bridge could not be
+    /// reached (`POST /jesse/reminders/{id}/cancel`). Same rules as `reminderDone`.
+    case reminderCancel
+    /// A note added to a reminder while the bridge could not be reached
+    /// (`POST /jesse/reminders/{id}/notes`, `payload.text`). Same rules as `reminderDone`:
+    /// a `404` means the reminder is gone, and the note with it.
+    case reminderNoteAdd
+    /// A note deleted from a reminder while the bridge could not be reached
+    /// (`DELETE /jesse/reminders/{id}/notes/{payload.noteId}`). A `404` means it is
+    /// already gone, which is what was asked for.
+    case reminderNoteDelete
 
     /// Whether replaying this intent writes to the DAY FILE (as opposed to opening a
     /// conversation). The two families have completely different replay rules — one
@@ -81,15 +92,21 @@ public nonisolated enum PendingIntentKind: String, Codable, CaseIterable, Sendab
         switch self {
         case .check, .uncheck, .defer, .undefer, .move: return true
         case .quickLog, .startNewDay, .processUpdates, .logWorkouts,
-             .reminderDone, .reminderSnooze: return false
+             .reminderDone, .reminderSnooze, .reminderCancel,
+             .reminderNoteAdd, .reminderNoteDelete: return false
         }
     }
 
-    /// Whether this is one of a timed reminder's two notification actions. Neither pending
-    /// list shows these — they are not a fact about the day or the diet, and a reminder
-    /// that cannot be delivered is dropped rather than held for a decision.
+    /// Whether this is an action on a timed reminder: a notification's two buttons, the
+    /// list's Cancel, or a note added or deleted. Neither pending list shows these — they
+    /// are not a fact about the day or the diet, and a reminder action that cannot be
+    /// delivered is dropped rather than held for a decision.
     public var isReminderAction: Bool {
-        self == .reminderDone || self == .reminderSnooze
+        switch self {
+        case .reminderDone, .reminderSnooze, .reminderCancel,
+             .reminderNoteAdd, .reminderNoteDelete: return true
+        default: return false
+        }
     }
 
     /// The checkbox/postponement state this kind asserts, for the two pairs that have
@@ -116,6 +133,9 @@ public nonisolated enum PendingIntentKind: String, Codable, CaseIterable, Sendab
         case .logWorkouts: return "Log workouts"
         case .reminderDone: return "Reminder done"
         case .reminderSnooze: return "Reminder snoozed"
+        case .reminderCancel: return "Reminder cancelled"
+        case .reminderNoteAdd: return "Reminder note"
+        case .reminderNoteDelete: return "Reminder note deleted"
         }
     }
 }
@@ -163,11 +183,18 @@ public nonisolated struct PendingIntentPayload: Codable, Equatable, Sendable {
     /// A `reminderSnooze` to an instant (the Reminders list's "Tomorrow 09:00"). When set
     /// and still ahead, the replay snoozes to it rather than by `minutes`.
     public var snoozeUntil: Date?
+    /// The bridge's id of the note a `reminderNoteDelete` removes. (A `reminderNoteAdd`'s
+    /// words ride in `text`.)
+    public var noteId: String?
+    /// The key a `reminderNoteAdd` was first sent with, so its replay is the same note on
+    /// the bridge, not a second one.
+    public var noteKey: String?
 
     public init(evidence: String? = nil, moveOp: String? = nil,
                 moveSection: String? = nil, text: String? = nil,
                 origin: String? = nil, reminderId: String? = nil,
-                minutes: Int? = nil, snoozeUntil: Date? = nil) {
+                minutes: Int? = nil, snoozeUntil: Date? = nil, noteId: String? = nil,
+                noteKey: String? = nil) {
         self.evidence = evidence
         self.moveOp = moveOp
         self.moveSection = moveSection
@@ -176,6 +203,8 @@ public nonisolated struct PendingIntentPayload: Codable, Equatable, Sendable {
         self.reminderId = reminderId
         self.minutes = minutes
         self.snoozeUntil = snoozeUntil
+        self.noteId = noteId
+        self.noteKey = noteKey
     }
 
     /// Serialized for storage. An encode failure yields `"{}"` rather than throwing: a

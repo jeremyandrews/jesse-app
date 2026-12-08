@@ -266,6 +266,12 @@
 //! `main-write` and `main-write-resume` moved their `--allowedTools` digest for the one new
 //! `mcp__devjob__*` grant, for the reason 0.197.0 gives. No other site moved.
 //!
+//! **AND AGAIN, in bridge 0.249.0, for `add_reminder_note`, on both harnesses' two write sites.**
+//! Claude Code's `main-write` and `main-write-resume` moved their `--allowedTools` digest for the
+//! one new `mcp__reminders__*` grant; Codex's two write sites moved their
+//! `mcp_servers.reminders.enabled_tools` line, now five tools and so long enough to be hashed.
+//! No other site moved, and no child gained an argument or a variable.
+//!
 //! To regenerate — which should only ever happen alongside a DELIBERATE argv change, in the
 //! same commit as its changelog entry: `JESSE_ARGV_FIXTURE_WRITE=1 cargo test --test
 //! argv_split_fixture`.

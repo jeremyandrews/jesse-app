@@ -1013,7 +1013,7 @@ and read-only). Only the servers named in that config load:
 | `house` | The owner's house model on the home k3s cluster, added 2026-10-10: all twenty-four `mcp__house__*` tools, twelve reads and twelve writes, each write with a recorded `reason`. Registered only when the bridge config has a `[house]` table. See [House model](#house-model-spatial-reads-and-writes-2026-10-10) |
 | `healthdb` | The owner's health archive, **read only**, added 2026-10-12 (bridge 0.173.0): this repository's own `jesse-healthdb-mcp`, both `mcp__healthdb__*` tools (`healthdb_schema`, `healthdb_query`), every guard in the server. Registered only when the `[healthdb]` table has an `ro_url_file`. See [Health archive](#health-archive-read-only-sql-2026-10-12) |
 | `runn-rs` | Tag1's own Runn server, **read only**, added 2026-10-16 (bridge 0.180.0): all thirteen `mcp__runn-rs__*` tools, every one a read, GET only. Staff schedules, leave and skills reach the turn; money follows the owner's Runn financial permission and notes are never read. See [Runn, Tag1's own server](#runn-tag1s-own-server-staffing-and-schedules-read-only-2026-10-16) |
-| `reminders` | Timed reminders, added 2026-11-10 (bridge 0.208.0): this repository's own `jesse-reminders-mcp`, all four `mcp__reminders__*` tools (`create_reminder`, `list_reminders`, `cancel_reminder`, `snooze_reminder`). One file in the state dir, no credential, no host. A reminder becomes a push, never a turn. See [Timed reminders](#timed-reminders-reminders-0208)
+| `reminders` | Timed reminders, added 2026-11-10 (bridge 0.208.0): this repository's own `jesse-reminders-mcp`, all five `mcp__reminders__*` tools (`create_reminder`, `list_reminders`, `cancel_reminder`, `snooze_reminder`, and `add_reminder_note` since bridge 0.249.0). One file in the state dir, no credential, no host. A reminder becomes a push, never a turn. See [Timed reminders](#timed-reminders-reminders-0208)
 | `housedb` | The house's history, **read only**, added 2026-11-20 (bridge 0.215.0): this repository's own `jesse-housedb-mcp`, the same server as `healthdb` over Home Assistant's recorder, both `mcp__housedb__*` tools (`housedb_schema`, `housedb_query`). Registered only when the `[housedb]` table is ready. See [House history](#house-history-read-only-sql-2026-11-20) |
 
 **All five servers load on BOTH harnesses.** Until 0.66.0 Claude Code had
@@ -2912,8 +2912,8 @@ actions.
 
 | | |
 |---|---|
-| Tools | `create_reminder`, `list_reminders`, `cancel_reminder`, `snooze_reminder`: the whole `tools/list` (`ReminderTool::ALL`), **all four granted, none withheld**, pinned by equality in `the_reminders_grant_is_all_four_tools_and_nothing_else` |
-| Classes | `create_reminder`, `cancel_reminder` and `snooze_reminder` are `write` (write turns only, like every main-set write); `list_reminders` is a read |
+| Tools | `create_reminder`, `list_reminders`, `cancel_reminder`, `snooze_reminder`, `add_reminder_note` (0.249.0): the whole `tools/list` (`ReminderTool::ALL`), **all five granted, none withheld**, pinned by equality in `the_reminders_grant_is_all_five_tools_and_nothing_else` |
+| Classes | `create_reminder`, `cancel_reminder`, `snooze_reminder` and `add_reminder_note` are `write` (write turns only, like every main-set write); `list_reminders` is a read |
 | Reads | `<state_dir>/reminders.json` and `<state_dir>/profile.json` (the zone, read through `ProfileStore` exactly as the bridge reads it) |
 | Writes | `<state_dir>/reminders.json` only, atomically (`write_atomic`), under an exclusive advisory `flock` on `reminders.json.lock`, which it creates `0600` |
 | Environment | `JESSE_STATE_DIR` beside the base five; `HOME/.jesse-bridge` when it is unset, as the bridge itself does |
@@ -2934,7 +2934,17 @@ written. A store that does not parse is never overwritten.
 
 **The routes** `GET /jesse/reminders`, `POST /jesse/reminders/{id}/done` and `POST
 /jesse/reminders/{id}/snooze` take the same bearer token and rate limiter as `/jesse/schedule`.
-They are what the app's notification actions call.
+They are what the app's notification actions call. Since 0.249.0, `POST
+/jesse/reminders/{id}/notes` and `DELETE /jesse/reminders/{id}/notes/{note_id}` sit behind the
+same token and limiter. A note is text on the reminder, at most 2,000 characters with control
+characters replaced and at most 100 per reminder, written by the owner (the app) or by a turn
+(`add_reminder_note`, author `agent`). A note never changes the reminder's state, its next fire
+or whether it needs attention, and never keeps a closed reminder from being pruned. An optional
+`client_key` (at most 64 ASCII letters, digits and dashes) makes an add idempotent per
+reminder: a resend with the same key returns the note already kept. The notes and snooze POST
+routes cap their body at 16 KiB (`REMINDER_BODY_LIMIT`), below the router's attachment limit,
+and the notes route answers an oversized body `413` before the token is checked, so an
+unauthenticated caller cannot make the bridge buffer more than that.
 
 **Not in the vault.** The store is the bridge's state directory, never the vault, so no reminder
 reaches git, qmd or a turn's file tools.

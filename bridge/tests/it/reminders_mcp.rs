@@ -123,7 +123,8 @@ fn tools_list_is_exactly_the_four_tools() {
             "create_reminder",
             "list_reminders",
             "cancel_reminder",
-            "snooze_reminder"
+            "snooze_reminder",
+            "add_reminder_note"
         ]
     );
     let _ = std::fs::remove_dir_all(dir);

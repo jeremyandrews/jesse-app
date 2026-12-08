@@ -32,6 +32,31 @@ final class IntentReplayerReminderTests: XCTestCase {
             return try reply()
         }
 
+        private(set) var snoozedUntil: [(id: String, until: Date)] = []
+        private(set) var cancelled: [String] = []
+        private(set) var notesAdded: [(id: String, text: String, key: String?)] = []
+        private(set) var notesDeleted: [(id: String, noteId: String)] = []
+
+        func reminderSnooze(id: String, until: Date) async throws -> ReminderActionResult {
+            snoozedUntil.append((id, until))
+            return try reply()
+        }
+
+        func reminderCancel(id: String) async throws -> ReminderActionResult {
+            cancelled.append(id)
+            return try reply()
+        }
+
+        func reminderAddNote(id: String, text: String, key: String?) async throws -> ReminderActionResult {
+            notesAdded.append((id, text, key))
+            return try reply()
+        }
+
+        func reminderDeleteNote(id: String, noteId: String) async throws -> ReminderActionResult {
+            notesDeleted.append((id, noteId))
+            return try reply()
+        }
+
         private func reply() throws -> ReminderActionResult {
             switch answer {
             case .result(let r): return r
@@ -74,6 +99,19 @@ final class IntentReplayerReminderTests: XCTestCase {
         XCTAssertEqual(fake.done, ["r7k2m9"])
         XCTAssertTrue(fake.snoozed.isEmpty)
         XCTAssertEqual(store.record(row.id)?.state, .applied)
+    }
+
+    /// A kind that reaches the reminder path with no branch of its own is kept, never sent
+    /// as some other press: a stray Done would close a reminder nobody answered.
+    func testAKindWithNoReminderBranchIsKeptNotSentAsDone() async {
+        let fake = FakeReminders()
+        let store = FakeStore()
+        let outcome = await makeReplayer(store, reminders: fake)
+            .replayReminderAction(held(.check, id: "r7k2m9"))
+        XCTAssertEqual(outcome, .deferred)
+        XCTAssertTrue(fake.done.isEmpty)
+        XCTAssertTrue(fake.snoozed.isEmpty)
+        XCTAssertTrue(fake.cancelled.isEmpty)
     }
 
     func testAHeldSnoozeReplaysWithItsMinutes() async {
@@ -171,5 +209,56 @@ final class IntentReplayerReminderTests: XCTestCase {
         XCTAssertTrue(PendingIntentKind.reminderSnooze.isReminderAction)
         XCTAssertFalse(PendingIntentKind.check.isReminderAction)
         XCTAssertNil(PendingIntentKind.reminderDone.asserts)
+    }
+
+    // MARK: - A snooze to an instant, replayed after the instant
+
+    /// "Tomorrow 09:00" pressed offline and replayed after 09:00 has passed asked for the
+    /// reminder back by now: it is sent as the shortest snooze, never as its original length
+    /// again (which would push it out by another night).
+    func testASnoozeToAnInstantReplayedAfterItsInstantIsSentAsTheShortestSnooze() async {
+        let store = FakeStore()
+        let reminders = FakeReminders()
+        let until = Self.replayedAt.addingTimeInterval(-3600)
+        store.append(PendingIntentRecord(
+            kind: .reminderSnooze, dayDate: "",
+            payload: PendingIntentPayload(reminderId: "r1", minutes: 1440, snoozeUntil: until),
+            createdAt: Self.capturedAt))
+        _ = await makeReplayer(store, reminders: reminders).replayAll()
+        XCTAssertEqual(reminders.snoozed.map(\.minutes), [1])
+        XCTAssertTrue(reminders.snoozedUntil.isEmpty)
+    }
+
+    // MARK: - Cancel and notes
+
+    func testHeldCancelAndNotesReplayToTheirRoutes() async {
+        let store = FakeStore()
+        let reminders = FakeReminders()
+        store.append(ReminderAction.cancel(reminderId: "r1").pendingRecord(now: Self.capturedAt))
+        store.append(ReminderAction.addNote(reminderId: "r2", text: "call before noon", key: "K-7")
+            .pendingRecord(now: Self.capturedAt))
+        store.append(ReminderAction.deleteNote(reminderId: "r2", noteId: "nabc123")
+            .pendingRecord(now: Self.capturedAt))
+        XCTAssertEqual(store.records.map(\.kind), [.reminderCancel, .reminderNoteAdd, .reminderNoteDelete])
+        XCTAssertTrue(store.records.allSatisfy { $0.kind.isReminderAction && !$0.kind.isDayFileWrite })
+        _ = await makeReplayer(store, reminders: reminders).replayAll()
+        XCTAssertEqual(reminders.cancelled, ["r1"])
+        XCTAssertEqual(reminders.notesAdded.map(\.id), ["r2"])
+        XCTAssertEqual(reminders.notesAdded.map(\.text), ["call before noon"])
+        XCTAssertEqual(reminders.notesAdded.map(\.key), ["K-7"], "replayed with the key it was queued with")
+        XCTAssertEqual(reminders.notesDeleted.map(\.noteId), ["nabc123"])
+        XCTAssertTrue(store.records.allSatisfy { $0.state == .applied })
+    }
+
+    func testAHeldNoteStaysQueuedWhileTheBridgeIsUnreachableAndIsDroppedOnA404() async {
+        let store = FakeStore()
+        let reminders = FakeReminders()
+        reminders.answer = .unreachable
+        store.append(ReminderAction.addNote(reminderId: "r2", text: "x", key: "K-8").pendingRecord(now: Self.capturedAt))
+        _ = await makeReplayer(store, reminders: reminders).replayAll()
+        XCTAssertEqual(store.records.map(\.state), [.queued])
+        reminders.answer = .result(.unknownReminder)
+        _ = await makeReplayer(store, reminders: reminders).replayAll()
+        XCTAssertTrue(store.records.isEmpty, "a note on a reminder the bridge no longer has is dropped")
     }
 }

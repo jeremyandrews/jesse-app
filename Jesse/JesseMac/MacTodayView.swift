@@ -3,6 +3,7 @@ import SwiftData
 import JesseCore
 import JesseNetworking
 import JesseTodayDisplay
+import JesseAsk
 import JesseVault
 
 // The Mac's Today tab: the SAME day-file screen the iPhone shows, rendered from the
@@ -164,6 +165,12 @@ struct MacTodayView: View {
                           strandOpener: strandOpener,
                           runs: runs,
                           reminders: MacNotificationDelegate.reminders)
+                // Discuss on a reminder (RM5): the same Ask path the Health and Ops screens
+                // use on the Mac, staged and never fired, resumed on the reminder's id, in
+                // the same sheet an ask opens.
+                .environment(\.reminderDiscuss, ReminderDiscussAction { context, dismiss in
+                    openReminderDiscussion(context, dismiss: dismiss)
+                })
                 // DECLARATION ORDER IS LEFT-TO-RIGHT, ordered by clicks per day: Settings
                 // is opened least often, Refresh far more, so Refresh sits to its right.
                 // These two are the shell's half of this screen's toolbar and always
@@ -310,6 +317,21 @@ struct MacTodayView: View {
     /// Discuss: open a conversation about the item and start NOTHING. The item, its
     /// links and the frozen framing ride along as attached context and reach the bridge
     /// with Jeremy's own first message — see `MacTodayThreadOpener.stage`.
+    /// Discuss on a reminder: stage (or resume) its conversation through `MacAskOpener`, and
+    /// hand back the conversation sheet for the reminder screens to present. Dismissing a
+    /// staged conversation that was never sent drops its context with it.
+    private func openReminderDiscussion(_ ask: AskContext,
+                                        dismiss: @escaping @MainActor () -> Void) -> ReminderDiscussion {
+        let thread = MacAskOpener.open(ask, coordinator: coordinator, modelContext: context)
+        let staged = thread.modelContext == nil
+        let coordinator = self.coordinator
+        return ReminderDiscussion(
+            id: thread.id,
+            content: AnyView(MacAskSheet(thread: thread, onDone: dismiss)
+                .environment(coordinator)),
+            onDismiss: { if staged { coordinator.clearAttachedContext(for: thread.id) } })
+    }
+
     private func discuss(_ turn: TodayTurn) {
         let thread = MacTodayThreadOpener.stage(turn, coordinator: coordinator)
         stagedThreadID = thread.id

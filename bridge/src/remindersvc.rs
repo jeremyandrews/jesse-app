@@ -12,7 +12,10 @@
 //! The routes are what the app's notification actions and its Reminders list call, with the
 //! bearer auth and rate limiter every `/jesse/schedule` route takes: `GET /jesse/reminders`,
 //! `POST /jesse/reminders/{id}/done`, `POST /jesse/reminders/{id}/snooze` (`{"minutes": N}`,
-//! default 10, or `{"until": "<RFC 3339>"}`) and `POST /jesse/reminders/{id}/cancel`.
+//! default 10, or `{"until": "<RFC 3339>"}`), `POST /jesse/reminders/{id}/cancel`, and the
+//! notes on a reminder: `POST /jesse/reminders/{id}/notes` (`{"text": "…"}`, written as the
+//! owner) and `DELETE /jesse/reminders/{id}/notes/{note_id}`. A note never changes the
+//! reminder's state, schedule or attention flag.
 
 use crate::reminders::{self, ReminderStore, TickOutcome};
 use crate::*;
@@ -242,7 +245,9 @@ async fn act(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
         .map_err(|e| match e {
-            reminders::ActionError::NotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
+            reminders::ActionError::NotFound(_) | reminders::ActionError::NoteNotFound { .. } => {
+                (StatusCode::NOT_FOUND, e.to_string())
+            }
             reminders::ActionError::Invalid(_) => (StatusCode::BAD_REQUEST, e.to_string()),
         })?;
     Ok(Json(
@@ -336,6 +341,87 @@ pub async fn jesse_reminder_cancel(
 ) -> Result<Json<Value>, ApiError> {
     let store = admit(&st, &headers)?;
     act(&st, store, move |f, now| reminders::cancel(f, &id, now)).await
+}
+
+/// `POST /jesse/reminders/{id}/notes`'s body.
+#[derive(Deserialize, Default)]
+pub struct NoteBody {
+    #[serde(default)]
+    pub text: String,
+    /// The app's own key for this note, so sending it again adds nothing.
+    #[serde(default)]
+    pub client_key: Option<String>,
+}
+
+/// The body limit on the reminder routes. A note is at most 2,000 characters; this leaves
+/// room for JSON escaping and nothing like the attachment-sized limit the rest of the API
+/// carries, which an unauthenticated request could otherwise make the bridge read in full
+/// before it is refused.
+pub const REMINDER_BODY_LIMIT: usize = 16 * 1024;
+
+/// `POST /jesse/reminders/{id}/notes` — the app's note on a reminder, written as the owner.
+/// Answers the reminder (notes and all) and the new note.
+pub async fn jesse_reminder_note_add(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    headers: HeaderMap,
+    body: Result<Json<NoteBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    // A body past `REMINDER_BODY_LIMIT` is refused by its size, before anything else: the
+    // limit stopped reading it, and there is nothing in it worth an auth check.
+    if let Err(rejection) = &body {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, rejection.body_text()));
+        }
+    }
+    let store = admit(&st, &headers)?;
+    let (text, key) = body
+        .map(|Json(b)| (b.text, b.client_key))
+        .unwrap_or_default();
+    let now = Utc::now();
+    let (r, note) = tokio::task::spawn_blocking(move || {
+        store.update(|file| {
+            reminders::add_note_once(
+                file,
+                &id,
+                &text,
+                reminders::NoteAuthor::User,
+                key.as_deref(),
+                now,
+            )
+        })
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(|e| match e {
+        reminders::ActionError::Invalid(_) => (StatusCode::BAD_REQUEST, e.to_string()),
+        _ => (StatusCode::NOT_FOUND, e.to_string()),
+    })?;
+    Ok(Json(json!({
+        "reminder": reminders::reminder_view(&r, &profile_zone(&st, now)),
+        "note": {
+            "id": note.id,
+            "text": note.text,
+            "author": note.author.label(),
+            "at": note.at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "client_key": note.client_key,
+        },
+    })))
+}
+
+/// `DELETE /jesse/reminders/{id}/notes/{note_id}` — remove one note. An unknown reminder or
+/// note is a `404`, which the app reads as already gone.
+pub async fn jesse_reminder_note_delete(
+    State(st): State<AppState>,
+    UrlPath((id, note_id)): UrlPath<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let store = admit(&st, &headers)?;
+    act(&st, store, move |f, _now| {
+        reminders::delete_note(f, &id, &note_id)
+    })
+    .await
 }
 
 #[cfg(test)]

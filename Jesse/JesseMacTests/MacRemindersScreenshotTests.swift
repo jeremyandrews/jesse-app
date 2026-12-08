@@ -3,6 +3,8 @@ import AppKit
 import SwiftUI
 import JesseNetworking
 import JesseTodayDisplay
+import JesseAsk
+import SwiftData
 @testable import Jesse_Mac
 
 /// The Reminders surface (RM4) as the Mac draws it, against a scratch bridge serving a seeded
@@ -112,5 +114,58 @@ final class MacRemindersScreenshotTests: XCTestCase {
         print("RM4-MAC-MENUS \(menuTitles(in: list))")
         try await render(RemindersScreen(model: reminders),
                          "rm4-mac-3-all-reminders-full-page.png", width: 620, height: 1_000)
+    }
+
+    /// RM5: one reminder's own screen, a row with its note count, Discuss staged with the
+    /// reminder attached, and the full page. Needs `RM5_NOTED_ID`, a fired reminder with notes.
+    /// Discuss is opened through `MacAskOpener` against an in-memory store and never sent.
+    func testRM5MacShots() async throws {
+        let id = try XCTUnwrap(ProcessInfo.processInfo.environment["RM5_NOTED_ID"])
+        let make: @MainActor () -> JesseBridgeClient = { [config] in
+            JesseBridgeClient(config: config!)
+        }
+        let reminders = RemindersModel(client: { make() }, undelivered: .retryOnce())
+        await reminders.load()
+        let item = try XCTUnwrap(reminders.item(id))
+        XCTAssertGreaterThan(item.noteCount, 0)
+
+        let store = try MacTestFixtures.context()
+        let coordinator = MacCoordinator(configStore: MacConfigStore(config: config))
+        // Only so the Discuss button is drawn; nothing is pressed.
+        let discuss = ReminderDiscussAction { context, _ in
+            let thread = MacAskOpener.open(context, coordinator: coordinator, modelContext: store)
+            return ReminderDiscussion(id: thread.id, content: AnyView(EmptyView()))
+        }
+
+        // A row with its note count, in All reminders and on Today.
+        try await render(RemindersScreen(model: reminders).environment(\.reminderDiscuss, discuss),
+                         "rm5-mac-1-row-with-note-count.png", width: 620, height: 520)
+        let day = TodayDashboardModel(makeClient: make)
+
+        // The reminder's own screen.
+        reminders.detailPath = [id]
+        try await render(RemindersScreen(model: reminders).environment(\.reminderDiscuss, discuss),
+                         "rm5-mac-2-detail.png", width: 620, height: 900)
+
+        // Discuss, staged: what the sheet shows, and the text attached to it.
+        let context = reminders.discussContext(for: item)
+        let thread = MacAskOpener.open(context, coordinator: coordinator, modelContext: store)
+        let attached = try XCTUnwrap(coordinator.attachedContext(for: thread.id))
+        XCTAssertTrue(attached.contains("add_reminder_note"))
+        try await render(MacAskSheet(thread: thread, onDone: {}).environment(coordinator),
+                         "rm5-mac-3-discuss.png", width: 760, height: 620)
+        let dir = try XCTUnwrap(ProcessInfo.processInfo.environment["RM4_SHOTS_DIR"])
+        try attached.write(toFile: dir + "/rm5-discuss-attachment.txt", atomically: true,
+                           encoding: .utf8)
+        coordinator.clearAttachedContext(for: thread.id)
+
+        // The full page: Today with Needs attention, and the detail at full height.
+        reminders.detailPath = []
+        try await render(NavigationStack {
+            TodayListView(model: day, reminders: reminders)
+        }, "rm5-mac-4-today-full-page.png", height: 1_300)
+        reminders.detailPath = [id]
+        try await render(RemindersScreen(model: reminders).environment(\.reminderDiscuss, discuss),
+                         "rm5-mac-5-detail-full-page.png", width: 620, height: 1_300)
     }
 }

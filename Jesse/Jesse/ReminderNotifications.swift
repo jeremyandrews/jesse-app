@@ -50,6 +50,14 @@ nonisolated enum NotificationResponseRoute: Equatable, Sendable {
 /// second queue and no second retry loop.
 extension ReminderActionHandler {
     static let shared = ReminderActionHandler(
-        client: { JesseBridgeClient(config: ConfigStore.load()) },
+        client: { JesseBridgeClient(config: ConfigStore.load(), session: ReminderTransport.session) },
         queue: { RootTabView.pendingStore })
+}
+
+/// The session a reminder press is sent on: the client's own bounded production session. A
+/// seam for ONE purpose: a test swaps in a scratch transport to watch the real delegate, the
+/// real handler and the real client put the authenticated request on the wire.
+@MainActor
+enum ReminderTransport {
+    static var session: URLSession = JesseBridgeClient.boundedSession
 }

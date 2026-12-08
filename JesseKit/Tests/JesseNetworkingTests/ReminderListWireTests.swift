@@ -69,8 +69,9 @@ final class ReminderListWireTests: XCTestCase {
         XCTAssertEqual(sent.request.url?.path, "/jesse/reminders/rdaily1/cancel")
     }
 
-    /// "Tomorrow 09:00" sends the instant, and the same instant in minutes for a bridge that
-    /// predates `until`.
+    /// "Tomorrow 09:00" sends the instant, and for a bridge that predates `until` (which reads
+    /// only `minutes` and refuses more than a day) the same instant in minutes, capped at a
+    /// day: 25 hours out sends 1440, never a number an older bridge would refuse.
     func testSnoozeUntilSendsTheInstantAndItsMinutes() async throws {
         ReminderStubURLProtocol.reply = .init(status: 200, body: #"{"reminder":{}}"#)
         let until = Date().addingTimeInterval(25 * 3600).rounded()
@@ -81,7 +82,56 @@ final class ReminderListWireTests: XCTestCase {
         let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(sent.body)) as? [String: Any])
         XCTAssertEqual(ReminderListItem.parseUTC(try XCTUnwrap(obj["until"] as? String)), until)
         let minutes = try XCTUnwrap(obj["minutes"] as? Int)
-        XCTAssertTrue((1500...1501).contains(minutes), "\(minutes)")
+        XCTAssertEqual(minutes, 1440)
+    }
+
+    /// Within a day the minutes are the instant's, rounded up.
+    func testSnoozeUntilWithinADaySendsItsOwnMinutes() async throws {
+        ReminderStubURLProtocol.reply = .init(status: 200, body: #"{"reminder":{}}"#)
+        let until = Date().addingTimeInterval(90 * 60 + 30).rounded()
+        _ = try await client().reminderSnooze(id: "rfired1", until: until)
+        let sent = try XCTUnwrap(ReminderStubURLProtocol.seen.first)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(sent.body)) as? [String: Any])
+        XCTAssertTrue((90...91).contains(try XCTUnwrap(obj["minutes"] as? Int)))
+    }
+
+    /// The notes: decoded with the list (with the key they were sent with), and added and
+    /// deleted on their own routes.
+    func testNotesDecodeAndTheirRoutes() async throws {
+        let body = #"""
+        {"reminders":[{"id":"r1","text":"x","state":"fired","note_count":2,"notes":[
+          {"id":"na","text":"first","author":"user","at":"2026-12-08T09:05:00Z"},
+          {"id":"nb","text":"agreed: Friday","author":"agent","at":"2026-12-08T10:00:00Z","client_key":"K-1"}]},
+         {"id":"r2","text":"y","state":"active"}]}
+        """#
+        ReminderStubURLProtocol.reply = .init(status: 200, body: body)
+        let list = try await client().listReminders()
+        XCTAssertEqual(list[0].noteCount, 2)
+        XCTAssertEqual(list[0].notes.map(\.id), ["na", "nb"])
+        XCTAssertEqual(list[0].notes.map(\.isByUser), [true, false])
+        XCTAssertEqual(list[0].notes[1].at, ReminderListItem.parseUTC("2026-12-08T10:00:00Z"))
+        XCTAssertEqual(list[0].notes.map(\.clientKey), [nil, "K-1"])
+        XCTAssertEqual(list[1].noteCount, 0, "an older bridge sends no notes")
+        XCTAssertTrue(list[1].notes.isEmpty)
+
+        ReminderStubURLProtocol.seen = []
+        ReminderStubURLProtocol.reply = .init(status: 200, body: #"{"reminder":{}}"#)
+        let added = try await client().reminderAddNote(id: "r1", text: "ring at 9", key: "K-2")
+        XCTAssertEqual(added, .applied)
+        var sent = try XCTUnwrap(ReminderStubURLProtocol.seen.last)
+        XCTAssertEqual(sent.request.httpMethod, "POST")
+        XCTAssertEqual(sent.request.url?.path, "/jesse/reminders/r1/notes")
+        XCTAssertEqual(sent.request.value(forHTTPHeaderField: "Authorization"), "Bearer tok")
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(sent.body)) as? [String: Any])
+        XCTAssertEqual(obj["text"] as? String, "ring at 9")
+        XCTAssertEqual(obj["client_key"] as? String, "K-2", "the key that makes a resend a no-op")
+
+        ReminderStubURLProtocol.reply = .init(status: 404, body: "gone")
+        let deleted = try await client().reminderDeleteNote(id: "r1", noteId: "na")
+        XCTAssertEqual(deleted, .unknownReminder)
+        sent = try XCTUnwrap(ReminderStubURLProtocol.seen.last)
+        XCTAssertEqual(sent.request.httpMethod, "DELETE")
+        XCTAssertEqual(sent.request.url?.path, "/jesse/reminders/r1/notes/na")
     }
 
     func testRecurrenceSummaries() {

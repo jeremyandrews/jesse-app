@@ -585,7 +585,7 @@ final class RemindersModelTests: XCTestCase {
         let model = iPhoneModel(bridge, FakeStore())
         await model.load()
         let context = model.discussContext(for: try XCTUnwrap(model.item("r7k2m9")))
-        XCTAssertEqual(context.scopeKey, "reminder/reminder/item/standing/r7k2m9")
+        XCTAssertEqual(context.scopeKey, "reminder/reminder/item/standing/r7k2m9") // gitleaks:allow (an Ask scope key, not a credential)
         XCTAssertTrue(context.domain.resumesAcrossDays)
         let body = context.attachment.body
         XCTAssertTrue(body.contains("The reminder's id is r7k2m9."))

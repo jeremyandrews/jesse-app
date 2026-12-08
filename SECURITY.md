@@ -2939,7 +2939,12 @@ They are what the app's notification actions call. Since 0.249.0, `POST
 same token and limiter. A note is text on the reminder, at most 2,000 characters with control
 characters replaced and at most 100 per reminder, written by the owner (the app) or by a turn
 (`add_reminder_note`, author `agent`). A note never changes the reminder's state, its next fire
-or whether it needs attention, and never keeps a closed reminder from being pruned.
+or whether it needs attention, and never keeps a closed reminder from being pruned. An optional
+`client_key` (at most 64 ASCII letters, digits and dashes) makes an add idempotent per
+reminder: a resend with the same key returns the note already kept. The notes and snooze POST
+routes cap their body at 16 KiB (`REMINDER_BODY_LIMIT`), below the router's attachment limit,
+and the notes route answers an oversized body `413` before the token is checked, so an
+unauthenticated caller cannot make the bridge buffer more than that.
 
 **Not in the vault.** The store is the bridge's state directory, never the vault, so no reminder
 reaches git, qmd or a turn's file tools.

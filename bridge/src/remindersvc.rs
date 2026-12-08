@@ -348,7 +348,16 @@ pub async fn jesse_reminder_cancel(
 pub struct NoteBody {
     #[serde(default)]
     pub text: String,
+    /// The app's own key for this note, so sending it again adds nothing.
+    #[serde(default)]
+    pub client_key: Option<String>,
 }
+
+/// The body limit on the reminder routes. A note is at most 2,000 characters; this leaves
+/// room for JSON escaping and nothing like the attachment-sized limit the rest of the API
+/// carries, which an unauthenticated request could otherwise make the bridge read in full
+/// before it is refused.
+pub const REMINDER_BODY_LIMIT: usize = 16 * 1024;
 
 /// `POST /jesse/reminders/{id}/notes` — the app's note on a reminder, written as the owner.
 /// Answers the reminder (notes and all) and the new note.
@@ -356,13 +365,31 @@ pub async fn jesse_reminder_note_add(
     State(st): State<AppState>,
     UrlPath(id): UrlPath<String>,
     headers: HeaderMap,
-    body: Option<Json<NoteBody>>,
+    body: Result<Json<NoteBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
+    // A body past `REMINDER_BODY_LIMIT` is refused by its size, before anything else: the
+    // limit stopped reading it, and there is nothing in it worth an auth check.
+    if let Err(rejection) = &body {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, rejection.body_text()));
+        }
+    }
     let store = admit(&st, &headers)?;
-    let text = body.map(|Json(b)| b.text).unwrap_or_default();
+    let (text, key) = body
+        .map(|Json(b)| (b.text, b.client_key))
+        .unwrap_or_default();
     let now = Utc::now();
     let (r, note) = tokio::task::spawn_blocking(move || {
-        store.update(|file| reminders::add_note(file, &id, &text, reminders::NoteAuthor::User, now))
+        store.update(|file| {
+            reminders::add_note_once(
+                file,
+                &id,
+                &text,
+                reminders::NoteAuthor::User,
+                key.as_deref(),
+                now,
+            )
+        })
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -378,6 +405,7 @@ pub async fn jesse_reminder_note_add(
             "text": note.text,
             "author": note.author.label(),
             "at": note.at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "client_key": note.client_key,
         },
     })))
 }

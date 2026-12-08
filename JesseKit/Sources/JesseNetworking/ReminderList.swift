@@ -181,15 +181,19 @@ public nonisolated struct ReminderNote: Decodable, Equatable, Sendable, Identifi
     /// `user` (the owner, from the app) or `agent` (Jesse, through `add_reminder_note`).
     public let author: String
     public let at: Date?
+    /// The key the app sent the note with, when it came from the app: how a note written
+    /// here is recognised once the bridge has it.
+    public let clientKey: String?
 
-    public init(id: String, text: String, author: String, at: Date?) {
+    public init(id: String, text: String, author: String, at: Date?, clientKey: String? = nil) {
         self.id = id
         self.text = text
         self.author = author
         self.at = at
+        self.clientKey = clientKey
     }
 
-    enum CodingKeys: String, CodingKey { case id, text, author, at }
+    enum CodingKeys: String, CodingKey { case id, text, author, at, clientKey = "client_key" }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -197,6 +201,7 @@ public nonisolated struct ReminderNote: Decodable, Equatable, Sendable, Identifi
         text = try c.decode(String.self, forKey: .text)
         author = (try? c.decodeIfPresent(String.self, forKey: .author)) ?? "user"
         at = ((try? c.decodeIfPresent(String.self, forKey: .at)) ?? nil).flatMap(ReminderWireTime.parse)
+        clientKey = (try? c.decodeIfPresent(String.self, forKey: .clientKey)) ?? nil
     }
 
     /// Whether the owner wrote it, and so may delete it from the app.

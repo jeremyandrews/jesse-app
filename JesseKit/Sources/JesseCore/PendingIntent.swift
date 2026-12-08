@@ -186,11 +186,15 @@ public nonisolated struct PendingIntentPayload: Codable, Equatable, Sendable {
     /// The bridge's id of the note a `reminderNoteDelete` removes. (A `reminderNoteAdd`'s
     /// words ride in `text`.)
     public var noteId: String?
+    /// The key a `reminderNoteAdd` was first sent with, so its replay is the same note on
+    /// the bridge, not a second one.
+    public var noteKey: String?
 
     public init(evidence: String? = nil, moveOp: String? = nil,
                 moveSection: String? = nil, text: String? = nil,
                 origin: String? = nil, reminderId: String? = nil,
-                minutes: Int? = nil, snoozeUntil: Date? = nil, noteId: String? = nil) {
+                minutes: Int? = nil, snoozeUntil: Date? = nil, noteId: String? = nil,
+                noteKey: String? = nil) {
         self.evidence = evidence
         self.moveOp = moveOp
         self.moveSection = moveSection
@@ -200,6 +204,7 @@ public nonisolated struct PendingIntentPayload: Codable, Equatable, Sendable {
         self.minutes = minutes
         self.snoozeUntil = snoozeUntil
         self.noteId = noteId
+        self.noteKey = noteKey
     }
 
     /// Serialized for storage. An encode failure yields `"{}"` rather than throwing: a

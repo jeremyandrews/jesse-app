@@ -346,17 +346,20 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             return await AppDelegate.delivery.periodicRefresh()
         })
 
+    /// What launch does first, before any notification response can be handed over: become
+    /// the notification-center delegate, so foreground presentation, taps and a reminder's
+    /// buttons reach this app (a button pressed while the app was not running cold launches
+    /// it and is delivered right after this), and register the reminder's Done / Snooze
+    /// category, without which the center draws a reminder with no buttons at all.
+    /// Authorization is requested later (after a turn succeeds), not here.
+    func installNotificationHandling() {
+        UNUserNotificationCenter.current().delegate = self
+        ReminderNotification.register()
+    }
+
     func application(_ application: UIApplication,
                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        // Become the notification-center delegate so foreground presentation and
-        // taps reach us. Authorization is requested later (after a turn succeeds),
-        // not here on cold launch.
-        UNUserNotificationCenter.current().delegate = self
-        // The timed reminder's Done / Snooze buttons. Registered on every launch, before
-        // any push can be shown: a category the center does not know is drawn with no
-        // buttons at all, and a reminder's whole point is that it can be acted on from the
-        // lock screen.
-        ReminderNotification.register()
+        installNotificationHandling()
         // A UI test that screenshots a delivered reminder needs the permission up front.
         // A no-op on every ordinary launch (see the seam).
         MainActor.assumeIsolated { ReminderNotificationUITestSeam.arm() }

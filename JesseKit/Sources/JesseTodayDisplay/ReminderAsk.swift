@@ -25,8 +25,10 @@ public enum ReminderAsk {
     /// The domain for one reminder. Built per reminder so the frozen prompt can name its id;
     /// two of them are the same domain (equality is the key).
     static func domain(reminderId: String) -> AskDomain {
-        AskDomain(key: domainKey, label: "Reminders", resumesAcrossDays: true) { title, _, _, snapshot in
-            ReminderAskPrompt.prompt(reminderId: reminderId, title: title, snapshot: snapshot)
+        // The title is the reminder's own words, so it stays out of the instructions: the
+        // prompt names the reminder by its id and quotes its words only inside the fence.
+        AskDomain(key: domainKey, label: "Reminders", resumesAcrossDays: true) { _, _, _, snapshot in
+            ReminderAskPrompt.prompt(reminderId: reminderId, snapshot: snapshot)
         }
     }
 
@@ -57,7 +59,7 @@ public enum ReminderAsk {
     static func facts(for item: ReminderListItem, notes: [ReminderNote],
                       pending: [PendingReminderNote]) -> AskFacts {
         let zone = item.timeZone
-        var lines = ["Id: \(item.id)", "Text: \(item.text)", "State: \(stateWords(item))"]
+        var lines = ["Id: \(item.id)", "Text: \(quoted(item.text))", "State: \(stateWords(item))"]
         if let fired = item.lastFiredAt {
             lines.append("Last fired: \(ReminderRowText.stamp(fired, zone)) (\(zone.identifier))")
         }
@@ -77,18 +79,50 @@ public enum ReminderAsk {
         var noteLines = notes.map { note -> String in
             let who = note.isByUser ? "Owner" : "Jesse"
             let when = note.at.map { ReminderRowText.stamp($0, zone) } ?? "undated"
-            return "\(when), \(who): \(note.text)"
+            return "\(when), \(who): \(quoted(note.text))"
         }
         noteLines += pending.map {
-            "\(ReminderRowText.stamp($0.at, zone)), Owner (not yet saved): \($0.text)"
+            "\(ReminderRowText.stamp($0.at, zone)), Owner (not yet saved): \(quoted($0.text))"
         }
-        let capped = AskBudget.cap(noteLines, limit: 40, noun: "older notes", totalsCoverAll: false)
-        // The newest notes matter most in a long list, so the cap keeps the last ones.
-        let kept = noteLines.count > 40 ? Array(noteLines.suffix(40)) : capped.kept
+        let kept = newestWithinBudget(noteLines)
+        let left = noteLines.count - kept.count
         let notesBlock = AskFacts(heading: "Notes (oldest first)",
                                   lines: kept.isEmpty ? ["none yet"] : kept,
-                                  note: capped.note)
+                                  note: left > 0 ? "\(left) older \(left == 1 ? "note" : "notes") left out" : nil)
         return AskFacts(heading: "Reminder", lines: lines, children: [notesBlock])
+    }
+
+    /// How many notes the snapshot carries at most, and how many characters of them. The
+    /// characters keep the whole snapshot under `AskBudget.maxCharacters`, whose clamp keeps
+    /// the START of a block: a long list cut there would lose its newest notes, which are the
+    /// ones a discussion is most likely about. So the notes are chosen here, newest first.
+    static let maxNotes = 40
+    static let maxNoteCharacters = 9_000
+
+    /// The newest of `lines` (given oldest first) that fit `maxNotes` and
+    /// `maxNoteCharacters`, returned oldest first. The newest one is always kept.
+    static func newestWithinBudget(_ lines: [String]) -> [String] {
+        var kept: [String] = []
+        var used = 0
+        for line in lines.reversed() {
+            let cost = line.count + 8
+            if !kept.isEmpty && (kept.count >= maxNotes || used + cost > maxNoteCharacters) { break }
+            kept.append(line)
+            used += cost
+        }
+        return kept.reversed()
+    }
+
+    /// Words the owner or an earlier conversation wrote, made safe to quote inside the fence:
+    /// one line (a line break shown as ⏎, so a note cannot start a line of its own), and no
+    /// run of three dashes, so nothing quoted can read as the fence that closes it.
+    static func quoted(_ text: String) -> String {
+        var out = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\n", with: " ⏎ ")
+        out = out.replacingOccurrences(of: "-{3,}", with: "—", options: .regularExpression)
+        return out
     }
 
     private static func stateWords(_ item: ReminderListItem) -> String {

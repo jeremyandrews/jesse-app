@@ -3135,20 +3135,30 @@ pub fn app(state: AppState) -> Router {
         .route("/jesse/reminders", get(crate::remindersvc::jesse_reminders))
         .route(
             "/jesse/reminders/:id/done",
-            post(crate::remindersvc::jesse_reminder_done),
+            post(crate::remindersvc::jesse_reminder_done).layer(DefaultBodyLimit::max(
+                crate::remindersvc::REMINDER_BODY_LIMIT,
+            )),
         )
         .route(
             "/jesse/reminders/:id/snooze",
-            post(crate::remindersvc::jesse_reminder_snooze),
+            post(crate::remindersvc::jesse_reminder_snooze).layer(DefaultBodyLimit::max(
+                crate::remindersvc::REMINDER_BODY_LIMIT,
+            )),
         )
         .route(
             "/jesse/reminders/:id/cancel",
-            post(crate::remindersvc::jesse_reminder_cancel),
+            post(crate::remindersvc::jesse_reminder_cancel).layer(DefaultBodyLimit::max(
+                crate::remindersvc::REMINDER_BODY_LIMIT,
+            )),
         )
         // Notes on a reminder (0.249.0): add one, remove one. Neither changes the reminder.
+        // The two reminder routes that read a body read a small one, so each carries a small
+        // limit of its own.
         .route(
             "/jesse/reminders/:id/notes",
-            post(crate::remindersvc::jesse_reminder_note_add),
+            post(crate::remindersvc::jesse_reminder_note_add).layer(DefaultBodyLimit::max(
+                crate::remindersvc::REMINDER_BODY_LIMIT,
+            )),
         )
         .route(
             "/jesse/reminders/:id/notes/:note_id",

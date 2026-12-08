@@ -791,3 +791,97 @@ async fn notes_are_added_listed_and_deleted_over_http_without_moving_the_reminde
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// One press of Add is one note, however many times it reaches the bridge: a second POST with
+/// the same `client_key` (a retry after the first answer was lost, or a replay from the
+/// app's offline queue) answers the note the first one wrote and adds nothing.
+#[tokio::test]
+async fn a_note_sent_again_with_its_key_is_kept_once() {
+    use tower::ServiceExt;
+    let (dir, store) = scratch_store();
+    let id = add(&store, "call the plumber", "2026-11-10T10:00", None);
+    let app = crate::app(route_state(&dir));
+    let post = |body: &'static str| {
+        let app = app.clone();
+        let uri = format!("/jesse/reminders/{id}/notes");
+        async move {
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("authorization", "Bearer test-token")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let body = r#"{"text":"ask about the pressure","client_key":"note-key-1"}"#;
+    let (first_status, first) = post(body).await;
+    let (second_status, second) = post(body).await;
+    assert_eq!(first_status, StatusCode::OK);
+    assert_eq!(second_status, StatusCode::OK);
+    assert_eq!(first["note"]["id"], second["note"]["id"]);
+    assert_eq!(second["reminder"]["note_count"], 1);
+    let notes = store.load().unwrap().get(&id).unwrap().notes.clone();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].client_key.as_deref(), Some("note-key-1"));
+    // The same words under another key are another note.
+    let (status, _) = post(r#"{"text":"ask about the pressure","client_key":"another-key"}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(store.load().unwrap().get(&id).unwrap().notes.len(), 2);
+    // A key that is not letters, digits and `-` is refused.
+    let (status, _) = post(r#"{"text":"x","client_key":"no spaces please"}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The note route reads a small body, and a larger one is refused by its size rather than
+/// buffered as an attachment-sized body: with no token at all, a body past the limit is
+/// `413`, and a small one is `401`.
+#[tokio::test]
+async fn a_reminder_route_refuses_a_large_body_by_its_size() {
+    use tower::ServiceExt;
+    let (dir, store) = scratch_store();
+    let id = add(&store, "call the plumber", "2026-11-10T10:00", None);
+    let app = crate::app(route_state(&dir));
+    let big = format!(
+        r#"{{"text":"{}"}}"#,
+        "x".repeat(crate::remindersvc::REMINDER_BODY_LIMIT + 1)
+    );
+    for path in ["notes"] {
+        let send = |body: String| {
+            let app = app.clone();
+            let uri = format!("/jesse/reminders/{id}/{path}");
+            async move {
+                let req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .header("content-length", body.len().to_string())
+                    .body(axum::body::Body::from(body))
+                    .unwrap();
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+        assert_eq!(
+            send(big.clone()).await,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{path}"
+        );
+        assert_eq!(
+            send(r#"{"text":"x"}"#.to_string()).await,
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+    }
+    assert!(store.load().unwrap().get(&id).unwrap().notes.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -175,7 +175,7 @@ final class MacReminderNotificationTests: XCTestCase {
             return try reply()
         }
 
-        func reminderAddNote(id: String, text: String) async throws -> ReminderActionResult {
+        func reminderAddNote(id: String, text: String, key: String?) async throws -> ReminderActionResult {
             notesAdded.append((id, text))
             return try reply()
         }

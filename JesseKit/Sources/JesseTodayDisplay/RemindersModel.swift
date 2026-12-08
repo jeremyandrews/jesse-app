@@ -65,6 +65,21 @@ public nonisolated struct PendingReminderNote: Equatable, Sendable, Identifiable
     public let at: Date
     /// On the offline queue, waiting for the bridge (rather than in flight).
     public var isQueued: Bool
+
+    /// The key the note is sent with, on every attempt: how the bridge keeps it once, and
+    /// how this app recognises it in the next list.
+    public var key: String { id.uuidString }
+}
+
+/// What a reminder's own screen shows (`RemindersModel.detailState`).
+public nonisolated enum ReminderDetailState: Equatable, Sendable {
+    case shown(ReminderListItem)
+    /// Not in the list yet, and a list is on its way.
+    case loading
+    /// Not in the list, and the last request for one failed: say so, and offer to try again.
+    case failed
+    /// A list arrived without it: the bridge no longer keeps it.
+    case gone
 }
 
 @MainActor
@@ -74,7 +89,7 @@ public final class RemindersModel {
 
     /// Every reminder the bridge last listed.
     public private(set) var items: [ReminderListItem] = [] {
-        didSet { regroup() }
+        didSet { if !batching { regroup() } }
     }
     /// Whether a list has ever arrived. Until then the attention section draws nothing.
     public private(set) var hasLoaded = false
@@ -102,8 +117,10 @@ public final class RemindersModel {
 
     /// Notes written here that the bridge does not have yet, by reminder id.
     public private(set) var pendingNotes: [String: [PendingReminderNote]] = [:]
-    /// Notes deleted here that the bridge still has (in flight, or queued on the iPhone).
-    public private(set) var deletedNoteIds: Set<String> = []
+    /// Notes deleted here that the bridge still has (in flight, or queued on the iPhone), by
+    /// reminder id. A note's id is unique only within its reminder, so a deletion hides that
+    /// note on that reminder and nowhere else.
+    public private(set) var deletedNotes: [String: Set<String>] = [:]
 
     /// Presses held on the offline queue (iPhone), by reminder id, each with the fire it
     /// answered (`lastFiredAt` when it was pressed). The row stays off Needs attention until
@@ -111,8 +128,11 @@ public final class RemindersModel {
     /// next refresh while it waits — but only for THAT fire: once the reminder fires again it
     /// is a new occurrence, waiting for a new answer, and it shows.
     private var held: [String: Date?] = [:] {
-        didSet { regroup() }
+        didSet { if !batching { regroup() } }
     }
+    /// Set while a refresh changes the list and the held presses together, so the groups are
+    /// rebuilt once for both rather than once for each.
+    private var batching = false
 
     private let client: @MainActor () -> any ReminderManaging
     private let handler: ReminderActionHandler
@@ -144,6 +164,15 @@ public final class RemindersModel {
     /// The reminder with this id, as last listed.
     public func item(_ id: String) -> ReminderListItem? {
         items.first { $0.id == id }
+    }
+
+    /// What one reminder's own screen shows: the reminder; or, while it is not in the list,
+    /// whether a list is on its way, could not be fetched, or came back without it.
+    public func detailState(_ id: String) -> ReminderDetailState {
+        if let item = item(id) { return .shown(item) }
+        if isLoading || (!hasLoaded && !lastLoadFailed) { return .loading }
+        if lastLoadFailed { return .failed }
+        return .gone
     }
 
     private func regroup() {
@@ -186,37 +215,42 @@ public final class RemindersModel {
     /// notification tap's always ends with a list fetched after it was asked for. Every
     /// caller returns only once that list (or its failure) is in.
     public func load() async {
-        if let running = loadTask {
-            reloadWanted = true
-            await running.value
-            // The first waiter to wake starts the follow-up; the rest wait for it.
-            if let next = loadTask {
-                await next.value
-            } else if reloadWanted {
-                reloadWanted = false
-                await startLoad().value
-            }
-            return
-        }
-        await startLoad().value
+        requestLoad()
+        await loadTask?.value
     }
 
-    private func startLoad() -> Task<Void, Never> {
-        let task = Task { @MainActor in
-            await self.fetchOnce()
+    /// Ask for a list without waiting for it: starts a request, or (one already running)
+    /// marks that another is wanted once it lands. `isLoading` is true from this call on, so a
+    /// view drawn right after it says "Loading…" rather than reading the previous list as
+    /// the answer.
+    public func requestLoad() {
+        if loadTask == nil {
+            startLoad()
+        } else {
+            reloadWanted = true
+        }
+    }
+
+    private func startLoad() {
+        loadTask = Task { @MainActor in
+            repeat {
+                self.reloadWanted = false
+                await self.fetchOnce()
+            } while self.reloadWanted
             self.loadTask = nil
         }
-        loadTask = task
-        return task
     }
 
     private func fetchOnce() async {
         do {
             let list = try await client().listReminders()
+            batching = true
             items = list
+            reconcile(list)
+            batching = false
+            regroup()
             hasLoaded = true
             lastLoadFailed = false
-            reconcile(list)
         } catch {
             // Silent: the Today screen already says when the bridge cannot be reached.
             lastLoadFailed = true
@@ -224,28 +258,42 @@ public final class RemindersModel {
     }
 
     /// Bring the held presses and the unsent notes in line with what the bridge now says.
+    /// With nothing held here, there is nothing to look up.
     private func reconcile(_ list: [ReminderListItem]) {
+        guard !held.isEmpty || !pendingNotes.isEmpty || !deletedNotes.isEmpty else { return }
         let byId = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         // A held press the bridge has now applied shows as a changed row (no longer waiting,
         // or waiting on a later fire); one whose row is still waiting on the same fire stays.
-        held = held.filter { id, answered in
-            guard let row = byId[id] else { return false }
-            return row.group == .attention && row.lastFiredAt == answered
-        }
-        // A note the bridge now has (the owner's words, written at or after the one held
-        // here) is no longer pending; nor is a note on a reminder the bridge no longer has.
-        var still: [String: [PendingReminderNote]] = [:]
-        for (id, notes) in pendingNotes {
-            guard let row = byId[id] else { continue }
-            let left = notes.filter { pending in
-                !row.notes.contains { $0.isByUser && $0.text == pending.text
-                    && ($0.at ?? .distantFuture) >= pending.at.addingTimeInterval(-120) }
+        if !held.isEmpty {
+            let still = held.filter { id, answered in
+                guard let row = byId[id] else { return false }
+                return row.group == .attention && row.lastFiredAt == answered
             }
-            if !left.isEmpty { still[id] = left }
+            if still.count != held.count { held = still }
         }
-        pendingNotes = still
-        let present = Set(list.flatMap { $0.notes.map(\.id) })
-        deletedNoteIds = deletedNoteIds.intersection(present)
+        // A note written here is settled once the bridge has a note with its key; a note on a
+        // reminder the bridge no longer has is gone with it. Never by its words: the same
+        // words written twice are two notes.
+        if !pendingNotes.isEmpty {
+            var still: [String: [PendingReminderNote]] = [:]
+            for (id, notes) in pendingNotes {
+                guard let row = byId[id] else { continue }
+                let keys = Set(row.notes.compactMap(\.clientKey))
+                let left = notes.filter { !keys.contains($0.key) }
+                if !left.isEmpty { still[id] = left }
+            }
+            pendingNotes = still
+        }
+        // A deletion is settled once that reminder no longer has the note.
+        if !deletedNotes.isEmpty {
+            var still: [String: Set<String>] = [:]
+            for (id, gone) in deletedNotes {
+                guard let row = byId[id] else { continue }
+                let left = gone.intersection(row.notes.map(\.id))
+                if !left.isEmpty { still[id] = left }
+            }
+            deletedNotes = still
+        }
     }
 
     // MARK: - The buttons
@@ -299,7 +347,8 @@ public final class RemindersModel {
     /// The notes to draw for `item`: the bridge's, minus any deleted here and not yet gone
     /// there, oldest first.
     public func notes(for item: ReminderListItem) -> [ReminderNote] {
-        item.notes.filter { !deletedNoteIds.contains($0.id) }
+        let gone = deletedNotes[item.id] ?? []
+        return gone.isEmpty ? item.notes : item.notes.filter { !gone.contains($0.id) }
     }
 
     /// Add a note. Returns whether it was taken (sent, or held on the iPhone's queue); `false`
@@ -310,7 +359,7 @@ public final class RemindersModel {
         guard !words.isEmpty else { return false }
         let pending = PendingReminderNote(id: UUID(), text: words, at: now(), isQueued: false)
         pendingNotes[item.id, default: []].append(pending)
-        switch await handler.handle(.addNote(reminderId: item.id, text: words)) {
+        switch await handler.handle(.addNote(reminderId: item.id, text: words, key: pending.key)) {
         case .applied:
             notice = nil
             await load()
@@ -334,7 +383,7 @@ public final class RemindersModel {
 
     /// Delete one of the owner's own notes.
     public func deleteNote(_ note: ReminderNote, from item: ReminderListItem) async {
-        deletedNoteIds.insert(note.id)
+        deletedNotes[item.id, default: []].insert(note.id)
         switch await handler.handle(.deleteNote(reminderId: item.id, noteId: note.id)) {
         case .applied, .dropped:
             notice = nil
@@ -342,7 +391,8 @@ public final class RemindersModel {
         case .queued:
             notice = "Saved. It will reach Jesse when the bridge is back."
         case .lost:
-            deletedNoteIds.remove(note.id)
+            deletedNotes[item.id]?.remove(note.id)
+            if deletedNotes[item.id]?.isEmpty == true { deletedNotes[item.id] = nil }
             notice = "Couldn't reach Jesse, so the note was not deleted. Try again when you're back online."
         }
     }
@@ -380,6 +430,6 @@ public nonisolated enum ReminderNotificationRefresh {
     @MainActor
     public static func open(_ id: String, in model: RemindersModel) {
         model.openDetail(id)
-        Task { await model.load() }
+        model.requestLoad()
     }
 }

@@ -23,10 +23,24 @@ public struct ReminderDetailView: View {
 
     public var body: some View {
         Group {
-            if let item = model.item(reminderId) {
+            switch model.detailState(reminderId) {
+            case .shown(let item):
                 content(item)
-            } else {
-                Text(model.hasLoaded ? "This reminder is no longer kept." : "Loading…")
+            case .loading:
+                ProgressView("Loading…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .failed:
+                VStack(spacing: 12) {
+                    Text("Couldn't load this reminder.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Button("Try again") { model.requestLoad() }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("reminder.detail.retry")
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .gone:
+                Text("This reminder is no longer kept.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -137,8 +151,9 @@ public struct ReminderDetailView: View {
         isSending = true
         Task {
             let taken = await model.addNote(words, to: item)
-            // Not taken: the words go back in the field rather than being lost.
-            if !taken && draft.isEmpty { draft = words }
+            // Not taken: the words go back in the field rather than being lost, ahead of
+            // anything typed while they were on their way.
+            if !taken { draft = ReminderDetailText.restoredDraft(unsent: words, typedSince: draft) }
             isSending = false
         }
     }
@@ -193,6 +208,13 @@ public nonisolated enum ReminderDetailText {
         }
         out.append(item.recurrence?.summary ?? "Once")
         return out
+    }
+
+    /// The add-note field after a note did not go through: its words back, and below them
+    /// whatever was typed while it was being sent, so neither is lost.
+    public static func restoredDraft(unsent: String, typedSince: String) -> String {
+        let typed = typedSince.trimmingCharacters(in: .whitespacesAndNewlines)
+        return typed.isEmpty ? unsent : unsent + "\n" + typedSince
     }
 
     /// "You · Tue 8 Dec 09:00" or "Jesse · Tue 8 Dec 09:00".

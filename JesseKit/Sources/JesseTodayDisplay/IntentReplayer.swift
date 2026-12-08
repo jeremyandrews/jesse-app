@@ -381,7 +381,7 @@ public final class IntentReplayer {
     /// snooze to an instant ("Tomorrow 09:00") whose instant has already passed asked for the
     /// reminder back by now, so it is sent as the shortest snooze there is: the reminder
     /// comes back at once rather than its original length later (another night).
-    private func replayReminderAction(_ intent: PendingIntentRecord) async -> IntentReplayOutcome {
+    func replayReminderAction(_ intent: PendingIntentRecord) async -> IntentReplayOutcome {
         guard let id = intent.payload.reminderId?.trimmingCharacters(in: .whitespacesAndNewlines),
               !id.isEmpty else { return .dropped }
         guard let reminders else { return .deferred }
@@ -406,12 +406,17 @@ public final class IntentReplayer {
             case .reminderNoteAdd:
                 guard let text = intent.payload.text?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !text.isEmpty else { return .dropped }
-                result = try await client.reminderAddNote(id: id, text: text)
+                result = try await client.reminderAddNote(id: id, text: text,
+                                                          key: intent.payload.noteKey)
             case .reminderNoteDelete:
                 guard let noteId = intent.payload.noteId, !noteId.isEmpty else { return .dropped }
                 result = try await client.reminderDeleteNote(id: id, noteId: noteId)
-            default:
+            case .reminderDone:
                 result = try await client.reminderDone(id: id)
+            default:
+                // A kind routed here with no branch of its own: sending some other press in
+                // its place would act on the reminder in a way nobody asked for. Keep it.
+                return .deferred
             }
         } catch {
             return .deferred

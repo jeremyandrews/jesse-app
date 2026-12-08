@@ -1,5 +1,6 @@
 import XCTest
 import UserNotifications
+import AppKit
 @testable import Jesse_Mac
 import JesseNetworking
 import JesseTodayDisplay
@@ -61,7 +62,7 @@ final class MacReminderNotificationPressTests: XCTestCase {
     private func settle() async {
         let model = MacNotificationDelegate.reminders
         for _ in 0..<500 {
-            let refreshed = MacPressStubURLProtocol.seen.contains { $0.request.httpMethod == "GET" }
+            let refreshed = MacPressStubURLProtocol.recorded.contains { $0.request.httpMethod == "GET" }
             if refreshed && !model.isLoading { return }
             try? await Task.sleep(for: .milliseconds(10))
         }
@@ -70,7 +71,7 @@ final class MacReminderNotificationPressTests: XCTestCase {
 
     /// The one request the press put on the wire.
     private func sentPress() throws -> (request: URLRequest, body: [String: Any]?) {
-        let presses = MacPressStubURLProtocol.seen.filter { $0.request.httpMethod == "POST" }
+        let presses = MacPressStubURLProtocol.recorded.filter { $0.request.httpMethod == "POST" }
         XCTAssertEqual(presses.count, 1, "\(presses.map { $0.request.url?.path ?? "" })")
         let sent = try XCTUnwrap(presses.first)
         XCTAssertEqual(sent.request.url?.host, "studio")
@@ -95,11 +96,15 @@ final class MacReminderNotificationPressTests: XCTestCase {
     /// way `applicationWillFinishLaunching` installs it, gets the response before anything
     /// else in the app has run.
     func testASnoozePressThatColdLaunchesTheAppReachesTheBridge() async throws {
-        let center = MacReminderNotificationTests.FakeCenter()
-        // Held here: the center, like the real one, holds its delegate weakly.
-        let delegate = MacNotificationDelegate.production()
-        delegate.install(on: center)
-        let installed = try XCTUnwrap(center.delegate as? MacNotificationDelegate)
+        let center = UNUserNotificationCenter.current()
+        let running = center.delegate
+        defer { center.delegate = running }
+        center.delegate = nil
+        // The app delegate's own launch step, as AppKit calls it before launch finishes.
+        MacPushRegistrar().applicationWillFinishLaunching(
+            Notification(name: NSApplication.willFinishLaunchingNotification))
+        let installed = try XCTUnwrap(center.delegate as? MacNotificationDelegate,
+                                      "launch installs the delegate")
         try await deliver(ReminderNotification.snoozeActionIdentifier, to: installed)
         let sent = try sentPress()
         XCTAssertEqual(sent.request.url?.path, "/jesse/reminders/r7k2m9/snooze")
@@ -138,8 +143,14 @@ final class MacReminderNotificationPressTests: XCTestCase {
 
 /// The scratch transport under the real client: records every request and answers `200`.
 final class MacPressStubURLProtocol: URLProtocol {
-    nonisolated(unsafe) static var seen: [(request: URLRequest, body: Data?)] = []
+    nonisolated(unsafe) private static var seen: [(request: URLRequest, body: Data?)] = []
     private static let lock = NSLock()
+
+    /// Every request so far, read under the same lock the loading thread writes under.
+    static var recorded: [(request: URLRequest, body: Data?)] {
+        lock.lock(); defer { lock.unlock() }
+        return seen
+    }
 
     static func reset() {
         lock.lock(); defer { lock.unlock() }

@@ -358,7 +358,15 @@ pub struct ReminderNote {
     pub author: NoteAuthor,
     #[serde(with = "utc")]
     pub at: DateTime<Utc>,
+    /// The key the app chose for this note when it first sent it. A second request carrying
+    /// the same key (a retry after a lost answer, or a replay from the app's offline queue)
+    /// answers this note rather than adding another. Left out of the file when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<String>,
 }
+
+/// The longest `client_key` a note request may carry.
+pub const MAX_NOTE_KEY_CHARS: usize = 64;
 
 /// One reminder, as stored.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -972,6 +980,44 @@ pub fn add_note(
     author: NoteAuthor,
     now: DateTime<Utc>,
 ) -> Result<(Reminder, ReminderNote), ActionError> {
+    add_note_once(file, id, text, author, None, now)
+}
+
+/// [`add_note`], idempotent on `client_key`: when the reminder already has a note with that
+/// key, that note is the answer and nothing is added. The key is the app's (letters, digits
+/// and `-`, at most [`MAX_NOTE_KEY_CHARS`]), so a request whose answer was lost can be sent
+/// again without writing the note twice.
+pub fn add_note_once(
+    file: &mut ReminderFile,
+    id: &str,
+    text: &str,
+    author: NoteAuthor,
+    client_key: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<(Reminder, ReminderNote), ActionError> {
+    let client_key = match client_key.map(str::trim).filter(|k| !k.is_empty()) {
+        None => None,
+        Some(k)
+            if k.len() <= MAX_NOTE_KEY_CHARS
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') =>
+        {
+            Some(k.to_string())
+        }
+        Some(_) => {
+            return Err(ActionError::Invalid(format!(
+                "`client_key` must be letters, digits and `-`, at most {MAX_NOTE_KEY_CHARS}"
+            )))
+        }
+    };
+    if let Some(key) = &client_key {
+        let r = file
+            .get_mut(id)
+            .ok_or_else(|| ActionError::NotFound(id.to_string()))?;
+        if let Some(existing) = r.notes.iter().find(|n| n.client_key.as_ref() == Some(key)) {
+            let existing = existing.clone();
+            return Ok((r.clone(), existing));
+        }
+    }
     let text: String = text
         .trim()
         .chars()
@@ -1007,6 +1053,7 @@ pub fn add_note(
         text,
         author,
         at: now,
+        client_key,
     };
     r.notes.push(note.clone());
     Ok((r.clone(), note))
@@ -1211,6 +1258,7 @@ pub fn reminder_view(r: &Reminder, profile_zone: &SchedulerZone) -> Value {
             "text": n.text,
             "author": n.author.label(),
             "at": utc(n.at),
+            "client_key": n.client_key,
         })).collect::<Vec<_>>(),
         "note_count": r.notes.len(),
     })

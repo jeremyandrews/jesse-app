@@ -638,9 +638,9 @@ public struct JesseBridgeClient: BridgeClientProtocol {
 
     /// `POST /jesse/reminders/{id}/notes` with `{"text": …}` — a note the owner wrote on a
     /// reminder. The bridge keeps the reminder exactly as it was.
-    public func reminderAddNote(id: String, text: String) async throws -> ReminderActionResult {
+    public func reminderAddNote(id: String, text: String, key: String?) async throws -> ReminderActionResult {
         try await reminderCall("/jesse/reminders/\(Self.pathEscaped(id))/notes", method: "POST",
-                               body: ReminderNoteBody(text: text))
+                               body: ReminderNoteBody(text: text, clientKey: key))
     }
 
     /// `DELETE /jesse/reminders/{id}/notes/{noteId}`.

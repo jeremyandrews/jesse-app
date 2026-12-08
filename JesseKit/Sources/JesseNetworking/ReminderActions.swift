@@ -57,7 +57,7 @@ public protocol ReminderActing: Sendable {
     func reminderCancel(id: String) async throws -> ReminderActionResult
     /// `POST /jesse/reminders/{id}/notes`: a note written by the owner. Never changes the
     /// reminder itself.
-    func reminderAddNote(id: String, text: String) async throws -> ReminderActionResult
+    func reminderAddNote(id: String, text: String, key: String?) async throws -> ReminderActionResult
     /// `DELETE /jesse/reminders/{id}/notes/{noteId}`. A `404` (already gone) is
     /// `.unknownReminder`, which is what was asked for.
     func reminderDeleteNote(id: String, noteId: String) async throws -> ReminderActionResult
@@ -111,4 +111,9 @@ struct ReminderSnoozeBody: Encodable, Sendable {
 /// `POST /jesse/reminders/{id}/notes`'s body.
 struct ReminderNoteBody: Encodable, Sendable {
     let text: String
+    /// The app's key for the note: the bridge keeps one note per key, so sending it again
+    /// after a lost answer adds nothing.
+    let clientKey: String?
+
+    enum CodingKeys: String, CodingKey { case text, clientKey = "client_key" }
 }

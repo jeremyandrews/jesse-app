@@ -66,8 +66,9 @@ public nonisolated enum ReminderAction: Equatable, Sendable {
     case snoozeUntil(reminderId: String, until: Date)
     /// The Reminders list's Cancel: it will not fire again.
     case cancel(reminderId: String)
-    /// A note the owner wrote on a reminder. Never changes the reminder.
-    case addNote(reminderId: String, text: String)
+    /// A note the owner wrote on a reminder, with the key the app chose for it (the same on
+    /// every attempt, so a retry or a replay is the same note). Never changes the reminder.
+    case addNote(reminderId: String, text: String, key: String)
     /// A note the owner deleted.
     case deleteNote(reminderId: String, noteId: String)
 
@@ -88,7 +89,7 @@ public nonisolated enum ReminderAction: Equatable, Sendable {
     public var reminderId: String {
         switch self {
         case .done(let id), .snooze(let id, _), .snoozeUntil(let id, _), .cancel(let id),
-             .addNote(let id, _), .deleteNote(let id, _): return id
+             .addNote(let id, _, _), .deleteNote(let id, _): return id
         }
     }
 
@@ -117,9 +118,10 @@ public nonisolated enum ReminderAction: Equatable, Sendable {
             return PendingIntentRecord(kind: .reminderCancel, dayDate: "",
                                        payload: PendingIntentPayload(reminderId: id),
                                        createdAt: now)
-        case .addNote(let id, let text):
+        case .addNote(let id, let text, let key):
             return PendingIntentRecord(kind: .reminderNoteAdd, dayDate: "",
-                                       payload: PendingIntentPayload(text: text, reminderId: id),
+                                       payload: PendingIntentPayload(text: text, reminderId: id,
+                                                                     noteKey: key),
                                        createdAt: now)
         case .deleteNote(let id, let noteId):
             return PendingIntentRecord(kind: .reminderNoteDelete, dayDate: "",
@@ -255,8 +257,8 @@ public final class ReminderActionHandler {
             return try await bridge.reminderSnooze(id: id, until: until)
         case .cancel(let id):
             return try await bridge.reminderCancel(id: id)
-        case .addNote(let id, let text):
-            return try await bridge.reminderAddNote(id: id, text: text)
+        case .addNote(let id, let text, let key):
+            return try await bridge.reminderAddNote(id: id, text: text, key: key)
         case .deleteNote(let id, let noteId):
             return try await bridge.reminderDeleteNote(id: id, noteId: noteId)
         }

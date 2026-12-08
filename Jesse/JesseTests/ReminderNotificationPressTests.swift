@@ -77,7 +77,7 @@ final class ReminderNotificationPressTests: XCTestCase {
         for _ in 0..<20 { await Task.yield() }
         for _ in 0..<500 {
             let refreshed = !paired
-                || PressStubURLProtocol.seen.contains { $0.request.httpMethod == "GET" }
+                || PressStubURLProtocol.recorded.contains { $0.request.httpMethod == "GET" }
             if refreshed && !model.isLoading { return }
             try? await Task.sleep(for: .milliseconds(10))
         }
@@ -86,7 +86,7 @@ final class ReminderNotificationPressTests: XCTestCase {
 
     /// The one request the press put on the wire.
     private func sentPress() throws -> (request: URLRequest, body: [String: Any]?) {
-        let presses = PressStubURLProtocol.seen.filter { $0.request.httpMethod == "POST" }
+        let presses = PressStubURLProtocol.recorded.filter { $0.request.httpMethod == "POST" }
         XCTAssertEqual(presses.count, 1, "\(presses.map { $0.request.url?.path ?? "" })")
         let sent = try XCTUnwrap(presses.first)
         XCTAssertEqual(sent.request.url?.host, "studio")
@@ -106,9 +106,20 @@ final class ReminderNotificationPressTests: XCTestCase {
         XCTAssertEqual(sent.body?["minutes"] as? Int, 10)
     }
 
+    /// A press that cold launches the app: a fresh delegate, with nothing installed on the
+    /// center, goes through the same launch step `didFinishLaunching` runs, and the response
+    /// is handed to whatever that step installed.
     func testASnoozePressThatColdLaunchesTheAppReachesTheBridge() async throws {
         pair()
-        try await respond(AppDelegate(), action: ReminderNotification.snoozeActionIdentifier)
+        let center = UNUserNotificationCenter.current()
+        let running = center.delegate
+        defer { center.delegate = running }
+        center.delegate = nil
+        let launched = AppDelegate()
+        launched.installNotificationHandling()
+        let installed = try XCTUnwrap(center.delegate as? AppDelegate, "launch installs the delegate")
+        XCTAssertTrue(installed === launched)
+        try await respond(installed, action: ReminderNotification.snoozeActionIdentifier)
         let sent = try sentPress()
         XCTAssertEqual(sent.request.url?.path, "/jesse/reminders/r7k2m9/snooze")
         XCTAssertEqual(sent.body?["minutes"] as? Int, 10)
@@ -130,7 +141,7 @@ final class ReminderNotificationPressTests: XCTestCase {
         try await respond(AppDelegate(), action: UNNotificationDefaultActionIdentifier)
         // The open hops to the main actor after the completion handler.
         for _ in 0..<50 where !model.presentsList { await Task.yield() }
-        XCTAssertTrue(PressStubURLProtocol.seen.allSatisfy { $0.request.httpMethod != "POST" },
+        XCTAssertTrue(PressStubURLProtocol.recorded.allSatisfy { $0.request.httpMethod != "POST" },
                       "a body tap presses nothing")
         XCTAssertEqual(model.focusedReminderId, "r7k2m9")
         XCTAssertEqual(model.detailPath, ["r7k2m9"])
@@ -143,8 +154,14 @@ final class ReminderNotificationPressTests: XCTestCase {
 
 /// The scratch transport under the real client: records every request and answers `200`.
 final class PressStubURLProtocol: URLProtocol {
-    nonisolated(unsafe) static var seen: [(request: URLRequest, body: Data?)] = []
+    nonisolated(unsafe) private static var seen: [(request: URLRequest, body: Data?)] = []
     private static let lock = NSLock()
+
+    /// Every request so far, read under the same lock the loading thread writes under.
+    static var recorded: [(request: URLRequest, body: Data?)] {
+        lock.lock(); defer { lock.unlock() }
+        return seen
+    }
 
     static func reset() {
         lock.lock(); defer { lock.unlock() }

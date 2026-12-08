@@ -773,3 +773,46 @@ fn the_add_note_tool_is_a_write_tool() {
         crate::mcpservers::ToolClass::Read
     );
 }
+
+/// `add_note_once` with a key the reminder already has answers that note and adds nothing;
+/// without a key every call adds.
+#[test]
+fn a_note_key_makes_adding_it_again_a_no_op() {
+    let mut file = ReminderFile::default();
+    file.reminders.push(make("2026-11-12T07:30", None, now()));
+    let (_, first) = add_note_once(
+        &mut file,
+        "rtest01",
+        "ring first",
+        NoteAuthor::User,
+        Some("k-1"),
+        now(),
+    )
+    .unwrap();
+    let later = now() + ChronoDuration::minutes(3);
+    let (r, again) = add_note_once(
+        &mut file,
+        "rtest01",
+        "ring first",
+        NoteAuthor::User,
+        Some("k-1"),
+        later,
+    )
+    .unwrap();
+    assert_eq!(first, again);
+    assert_eq!(r.notes.len(), 1);
+    add_note(&mut file, "rtest01", "ring first", NoteAuthor::User, later).unwrap();
+    add_note(&mut file, "rtest01", "ring first", NoteAuthor::User, later).unwrap();
+    assert_eq!(file.get("rtest01").unwrap().notes.len(), 3);
+    assert!(matches!(
+        add_note_once(
+            &mut file,
+            "rtest01",
+            "x",
+            NoteAuthor::User,
+            Some("a b"),
+            later
+        ),
+        Err(ActionError::Invalid(_))
+    ));
+}

@@ -83,6 +83,11 @@ public struct TodayListView: View {
     /// close it when a report opens in the Vault tab.
     private let runs: StudioRunsModel?
 
+    /// **The Reminders list** (RM4), or `nil` in a shell, preview or test with none. Its
+    /// Needs attention section is the FIRST thing in the day, a bell in the toolbar opens All
+    /// reminders, and the sheet it opens hangs here. `nil` draws the day exactly as before.
+    private let reminders: RemindersModel?
+
     /// Which segment is showing, remembered on this device. `@AppStorage` rather than a
     /// value the shell threads through: it is view state with nothing behind it, and
     /// both shells would otherwise have to write the same three lines.
@@ -112,8 +117,10 @@ public struct TodayListView: View {
                 onOpenLocalDayFile: (() -> Void)? = nil,
                 strands: StrandsModel? = nil,
                 strandOpener: StrandOpener? = nil,
-                runs: StudioRunsModel? = nil) {
+                runs: StudioRunsModel? = nil,
+                reminders: RemindersModel? = nil) {
         self.model = model
+        self.reminders = reminders
         self.strands = strands
         self.strandOpener = strandOpener
         self.runs = runs
@@ -222,6 +229,21 @@ public struct TodayListView: View {
                 StudioRunsScreen(model: runs) { runs.presentsList = false }
             }
         }
+        // ALL REMINDERS, from the bell, from the Needs attention header, or from a tapped
+        // reminder notification. On both segments: a notification can land on either.
+        .toolbar {
+            if let reminders {
+                ToolbarItem(placement: .navigation) {
+                    RemindersToolbarButton(model: reminders)
+                }
+            }
+        }
+        .sheet(isPresented: Binding(get: { reminders?.presentsList ?? false },
+                                    set: { reminders?.presentsList = $0 })) {
+            if let reminders {
+                RemindersScreen(model: reminders)
+            }
+        }
     }
 
     /// The one new control: two segments, and nothing else.
@@ -238,6 +260,21 @@ public struct TodayListView: View {
         .accessibilityLabel("Show")
     }
 
+    /// An empty state with the Needs attention section above it, when there is one.
+    @ViewBuilder
+    private func withReminders<Content: View>(@ViewBuilder _ empty: () -> Content) -> some View {
+        if let reminders, !reminders.needsAttention.isEmpty {
+            VStack(spacing: 0) {
+                List { RemindersAttentionSection(model: reminders) }
+                    .listStyle(.plain)
+                    .frame(maxHeight: 360)
+                empty()
+            }
+        } else {
+            empty()
+        }
+    }
+
     /// The day itself, exactly as it was before the segment existed.
     private var day: some View {
         Group {
@@ -245,14 +282,19 @@ public struct TodayListView: View {
             case .loading:
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             case .noDayFile:
-                TodayEmptyState(
-                    symbol: "sun.horizon",
-                    title: "No day file yet",
-                    message: "Today.md is written by the morning routine. Once it has run, the day shows up here.")
+                // A reminder that needs answering does not wait for the morning routine.
+                withReminders {
+                    TodayEmptyState(
+                        symbol: "sun.horizon",
+                        title: "No day file yet",
+                        message: "Today.md is written by the morning routine. Once it has run, the day shows up here.")
+                }
             case .unavailable(let message):
-                TodayEmptyState(symbol: "wifi.exclamationmark",
-                                title: "Can't reach Jesse",
-                                message: message)
+                withReminders {
+                    TodayEmptyState(symbol: "wifi.exclamationmark",
+                                    title: "Can't reach Jesse",
+                                    message: message)
+                }
             case .offline:
                 // Nothing cached and no network: a fresh install on a plane. Say that,
                 // rather than spinning or reporting a transport string — and never the
@@ -303,6 +345,12 @@ public struct TodayListView: View {
     @ViewBuilder
     private func content(_ snapshot: TodaySnapshot) -> some View {
         List(selection: selection) {
+            // FIRST, above everything the day has to say: a reminder that fired and was
+            // never answered is the one thing on this screen with a clock on it. Draws
+            // nothing when there is none (`RemindersAttentionSection`).
+            if let reminders {
+                RemindersAttentionSection(model: reminders)
+            }
             if let notice = model.notice {
                 TodayNoticeRow(message: notice) { model.dismissNotice() }
                     .listRowSeparator(.hidden)

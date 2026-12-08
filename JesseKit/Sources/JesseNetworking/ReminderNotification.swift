@@ -61,6 +61,9 @@ public nonisolated enum ReminderNotification {
 public nonisolated enum ReminderAction: Equatable, Sendable {
     case done(reminderId: String)
     case snooze(reminderId: String, minutes: Int)
+    /// The Reminders list's "Tomorrow 09:00": a snooze to an instant. Never from a
+    /// notification, whose one Snooze is ten minutes.
+    case snoozeUntil(reminderId: String, until: Date)
 
     /// The press a notification response stands for, or `nil` when it is not a reminder
     /// button (or the payload carries no reminder id to act on).
@@ -78,7 +81,7 @@ public nonisolated enum ReminderAction: Equatable, Sendable {
 
     public var reminderId: String {
         switch self {
-        case .done(let id), .snooze(let id, _): return id
+        case .done(let id), .snooze(let id, _), .snoozeUntil(let id, _): return id
         }
     }
 
@@ -93,6 +96,15 @@ public nonisolated enum ReminderAction: Equatable, Sendable {
             return PendingIntentRecord(kind: .reminderSnooze, dayDate: "",
                                        payload: PendingIntentPayload(reminderId: id,
                                                                      minutes: minutes),
+                                       createdAt: now)
+        case .snoozeUntil(let id, let until):
+            // `minutes` too, as the same instant from the press, so a replayer that predates
+            // `snoozeUntil` still sends a snooze.
+            return PendingIntentRecord(kind: .reminderSnooze, dayDate: "",
+                                       payload: PendingIntentPayload(
+                                           reminderId: id,
+                                           minutes: max(1, Int((until.timeIntervalSince(now) / 60).rounded(.up))),
+                                           snoozeUntil: until),
                                        createdAt: now)
         }
     }
@@ -220,6 +232,8 @@ public final class ReminderActionHandler {
             return try await bridge.reminderDone(id: id)
         case .snooze(let id, let minutes):
             return try await bridge.reminderSnooze(id: id, minutes: minutes)
+        case .snoozeUntil(let id, let until):
+            return try await bridge.reminderSnooze(id: id, until: until)
         }
     }
 

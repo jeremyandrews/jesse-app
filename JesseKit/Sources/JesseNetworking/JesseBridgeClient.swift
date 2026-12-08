@@ -611,20 +611,37 @@ public struct JesseBridgeClient: BridgeClientProtocol {
     /// See `ReminderActionResult` for what each answer means; a transport failure, a `5xx`
     /// and an auth refusal THROW, because those are the answers a retry can change.
     public func reminderDone(id: String) async throws -> ReminderActionResult {
-        try await reminderCall("/jesse/reminders/\(Self.pathEscaped(id))/done", body: nil)
+        try await reminderPost("/jesse/reminders/\(Self.pathEscaped(id))/done", body: nil)
     }
 
     /// `POST /jesse/reminders/{id}/snooze` with `{"minutes": n}` — the **Snooze** button.
     /// The bridge's default is ten minutes; the app always says so explicitly.
     public func reminderSnooze(id: String, minutes: Int) async throws -> ReminderActionResult {
-        try await reminderCall("/jesse/reminders/\(Self.pathEscaped(id))/snooze",
+        try await reminderPost("/jesse/reminders/\(Self.pathEscaped(id))/snooze",
                                body: ReminderSnoozeBody(minutes: minutes))
+    }
+
+    /// `POST /jesse/reminders/{id}/snooze` with `{"minutes": n, "until": "<RFC 3339>"}` — the
+    /// Reminders list's "Tomorrow 09:00". A bridge that knows `until` (0.248.0 on) snoozes to
+    /// that instant; an older one reads `minutes`, the same instant rounded up to a minute.
+    public func reminderSnooze(id: String, until: Date) async throws -> ReminderActionResult {
+        try await reminderPost("/jesse/reminders/\(Self.pathEscaped(id))/snooze",
+                               body: ReminderSnoozeBody(until: until, now: Date()))
+    }
+
+    /// The two halves of a reminder call the list's own calls reuse (`ReminderList.swift`).
+    func authorizedReminderRequest(_ path: String, method: String) -> URLRequest? {
+        authorized(path, method: method)
+    }
+
+    func performReminderRequest(_ req: URLRequest) async throws -> (Data, URLResponse) {
+        try await perform(req)
     }
 
     /// One reminder action. Bounded at `ReminderActionResult.requestTimeout` rather than
     /// the session's 30s: the caller is a notification action running in the background,
     /// which must finish (or queue) inside the few seconds iOS grants it.
-    private func reminderCall(_ path: String, body: ReminderSnoozeBody?) async throws
+    func reminderPost(_ path: String, body: ReminderSnoozeBody?) async throws
         -> ReminderActionResult {
         guard var req = authorized(path, method: "POST") else { throw JesseError.notConfigured }
         req.timeoutInterval = ReminderActionResult.requestTimeout

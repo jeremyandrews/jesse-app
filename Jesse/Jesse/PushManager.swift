@@ -443,13 +443,6 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         }
     }
 
-    /// What a reminder button does: press it on the bridge through `ReminderActionHandler`.
-    /// A seam so a test can deliver a real notification response to this delegate and see
-    /// the press arrive, without the network.
-    @MainActor static var pressReminder: (ReminderAction) async -> Void = { action in
-        _ = await ReminderActionHandler.shared.handle(action)
-    }
-
     /// The self-imposed ceiling on a push wake-up. iOS allows roughly 30 seconds; finishing
     /// inside 25 leaves room for the completion handler to actually be delivered rather
     /// than the process being killed a moment before it is.
@@ -527,7 +520,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         case .reminder(let action):
             let done = UncheckedCompletion(completionHandler)
             Task { @MainActor in
-                await AppDelegate.pressReminder(action)
+                // The shared handler: the paired bridge, and the offline queue on failure.
+                _ = await ReminderActionHandler.shared.handle(action)
                 done.call()
                 // The list, if anyone is looking at it, shows what the press did.
                 await RootTabView.remindersModel.load()

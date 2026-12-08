@@ -9,9 +9,20 @@ import Security
 @MainActor
 final class ConfigStoreKeychainTests: XCTestCase {
 
+    private var savedUpgradeDefaults: UserDefaults?
+
+    override func setUp() {
+        super.setUp()
+        // A scratch suite, so whether this host has run the upgrade before is not the test's
+        // starting point.
+        savedUpgradeDefaults = ConfigStore.upgradeDefaults
+        ConfigStore.upgradeDefaults = UserDefaults(suiteName: "ConfigStoreKeychainTests.\(UUID().uuidString)")!
+    }
+
     override func tearDown() {
         ConfigStore.addItem = SecItemAdd   // restore the real Keychain add
         ConfigStore.updateItem = SecItemUpdate
+        if let savedUpgradeDefaults { ConfigStore.upgradeDefaults = savedUpgradeDefaults }
         super.tearDown()
     }
 
@@ -65,5 +76,20 @@ final class ConfigStoreKeychainTests: XCTestCase {
         XCTAssertEqual(calls.first?.0[kSecAttrService as String] as? String, "com.tag1.jesse")
         XCTAssertEqual(calls.first?.1[kSecAttrAccessible as String] as! CFString,
                        kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
+    }
+
+    /// Once the Keychain has taken the upgrade, a later activation does not ask again; a
+    /// failed one is tried again on the next.
+    func testTheUpgradeRunsOnceAfterItSucceeds() {
+        var calls = 0
+        ConfigStore.updateItem = { _, _ in
+            calls += 1
+            return calls == 1 ? errSecInteractionNotAllowed : errSecSuccess
+        }
+        XCTAssertFalse(ConfigStore.upgradeKeychainAccessibility(), "a locked Keychain refused it")
+        XCTAssertTrue(ConfigStore.upgradeKeychainAccessibility())
+        XCTAssertTrue(ConfigStore.upgradeKeychainAccessibility())
+        XCTAssertTrue(ConfigStore.upgradeKeychainAccessibility())
+        XCTAssertEqual(calls, 2, "tried again after the failure, then never again")
     }
 }

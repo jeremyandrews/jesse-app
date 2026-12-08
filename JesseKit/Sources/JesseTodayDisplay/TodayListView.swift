@@ -244,6 +244,8 @@ public struct TodayListView: View {
                 RemindersScreen(model: reminders)
             }
         }
+        // Discuss from a Needs attention row on the day opens its conversation over the day.
+        .modifier(OptionalReminderDiscussPresenter(model: reminders))
     }
 
     /// The one new control: two segments, and nothing else.
@@ -286,9 +288,15 @@ public struct TodayListView: View {
     /// The day itself, exactly as it was before the segment existed.
     private var day: some View {
         Group {
-            switch model.displayState {
+            // Every state but the day itself draws Needs attention above it, so the section is
+            // on screen whenever the tab badge counts a reminder: loading, offline, no day
+            // file, an unreachable bridge, and the badge filter with nothing of the day's left.
+            // The day draws the section as its own first rows.
+            switch TodayDayBody(model.displayState, isBadgeFilterEmpty: model.isBadgeFilterEmpty) {
             case .loading:
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                withReminders {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             case .noDayFile:
                 // A reminder that needs answering does not wait for the morning routine.
                 withReminders {
@@ -307,20 +315,23 @@ public struct TodayListView: View {
                 // Nothing cached and no network: a fresh install on a plane. Say that,
                 // rather than spinning or reporting a transport string — and never the
                 // pairing CTA, which would tell a paired user to pair again.
-                TodayEmptyState(
-                    symbol: "wifi.slash",
-                    title: "You're offline",
-                    message: "This device hasn't loaded a day file yet. It appears once Jesse can be reached.")
-            case .content(let snapshot):
+                withReminders {
+                    TodayEmptyState(
+                        symbol: "wifi.slash",
+                        title: "You're offline",
+                        message: "This device hasn't loaded a day file yet. It appears once Jesse can be reached.")
+                }
+            case .badgeFilterEmpty:
                 // The filtered day with nothing in it is an ANSWER, not an empty list:
                 // the user asked which rows the badge counts, and none is the useful
                 // reply. Never a silent fall back to the full day, which would tell
-                // them the question was refused.
-                if model.isBadgeFilterEmpty {
+                // them the question was refused. A reminder the badge counts is still
+                // listed above it.
+                withReminders {
                     TodayBadgeFilterEmptyState { model.isBadgeFilterOn = false }
-                } else {
-                    content(snapshot)
                 }
+            case .content(let snapshot):
+                content(snapshot)
             }
         }
         // Entering the screen is one of the two moments the filter drops the rows it was
@@ -1234,4 +1245,51 @@ struct TodayEmptyState: View {
 /// to have the same idea.
 struct EvidenceTarget: Identifiable, Equatable {
     let id: String
+}
+
+/// What the Today segment's body draws, decided once from the day's state and the badge
+/// filter. Every case but `content` draws Needs attention above itself (`withReminders`);
+/// `content` draws it as the list's first section.
+enum TodayDayBody: Equatable {
+    case loading
+    case noDayFile
+    case unavailable(String)
+    case offline
+    /// The badge filter is on and none of the day's rows are left.
+    case badgeFilterEmpty
+    case content(TodaySnapshot)
+
+    init(_ state: TodayDashboardModel.DisplayState, isBadgeFilterEmpty: Bool) {
+        switch state {
+        case .loading: self = .loading
+        case .noDayFile: self = .noDayFile
+        case .unavailable(let message): self = .unavailable(message)
+        case .offline: self = .offline
+        case .content(let snapshot):
+            self = isBadgeFilterEmpty ? .badgeFilterEmpty : .content(snapshot)
+        }
+    }
+
+    /// Whether Needs attention is drawn on this body. Always: the tab badge counts every
+    /// reminder waiting, so there is no state in which the section may be missing.
+    var drawsNeedsAttention: Bool { true }
+
+    /// Whether the section is drawn ABOVE this body by `withReminders`, rather than inside it.
+    var wrapsInNeedsAttention: Bool {
+        if case .content = self { return false }
+        return true
+    }
+}
+
+/// `reminderDiscussPresenter` when there is a reminders model, nothing otherwise.
+struct OptionalReminderDiscussPresenter: ViewModifier {
+    let model: RemindersModel?
+
+    func body(content: Content) -> some View {
+        if let model {
+            content.reminderDiscussPresenter(model: model)
+        } else {
+            content
+        }
+    }
 }

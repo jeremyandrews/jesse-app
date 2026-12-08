@@ -167,7 +167,8 @@ public final class IntentReplayer {
             outcome = await replayStartNewDay(intent)
         case .logWorkouts:
             outcome = await replayWorkoutLog(intent)
-        case .reminderDone, .reminderSnooze:
+        case .reminderDone, .reminderSnooze, .reminderCancel,
+             .reminderNoteAdd, .reminderNoteDelete:
             outcome = await replayReminderAction(intent)
         case .processUpdates:
             // Never captured (see `PendingIntentKind.processUpdates`); a row of this
@@ -370,13 +371,16 @@ public final class IntentReplayer {
 
     // MARK: - The reminder kinds
 
-    /// A held Done or Snooze, sent now. No day guard: the reminder is the bridge's own
-    /// object and its id is the whole identity. A throw — still unreachable, a `5xx`, an
-    /// auth failure — leaves it queued; any final answer settles it.
+    /// A held Done, Snooze, Cancel or note, sent now. No day guard: the reminder is the
+    /// bridge's own object and its id is the whole identity. A throw — still unreachable, a
+    /// `5xx`, an auth failure — leaves it queued; any final answer settles it.
     ///
-    /// A snooze replayed late is still sent: the bridge reschedules from the moment it
-    /// RECEIVES the snooze, so a late one is a reminder that comes back later than asked,
-    /// which is the honest consequence of the button having been pressed offline.
+    /// A snooze by minutes replayed late is still sent: the bridge reschedules from the
+    /// moment it RECEIVES the snooze, so a late one is a reminder that comes back later than
+    /// asked, which is the honest consequence of the button having been pressed offline. A
+    /// snooze to an instant ("Tomorrow 09:00") whose instant has already passed asked for the
+    /// reminder back by now, so it is sent as the shortest snooze there is: the reminder
+    /// comes back at once rather than its original length later (another night).
     private func replayReminderAction(_ intent: PendingIntentRecord) async -> IntentReplayOutcome {
         guard let id = intent.payload.reminderId?.trimmingCharacters(in: .whitespacesAndNewlines),
               !id.isEmpty else { return .dropped }
@@ -384,14 +388,29 @@ public final class IntentReplayer {
         let client = reminders()
         let result: ReminderActionResult
         do {
-            if intent.kind == .reminderSnooze, let until = intent.payload.snoozeUntil,
-               until > now() {
-                // "Tomorrow 09:00" pressed offline still means tomorrow 09:00.
-                result = try await client.reminderSnooze(id: id, until: until)
-            } else if intent.kind == .reminderSnooze {
-                result = try await client.reminderSnooze(
-                    id: id, minutes: intent.payload.minutes ?? Self.defaultSnoozeMinutes)
-            } else {
+            switch intent.kind {
+            case .reminderSnooze:
+                if let until = intent.payload.snoozeUntil {
+                    if until > now() {
+                        // "Tomorrow 09:00" pressed offline still means tomorrow 09:00.
+                        result = try await client.reminderSnooze(id: id, until: until)
+                    } else {
+                        result = try await client.reminderSnooze(id: id, minutes: 1)
+                    }
+                } else {
+                    result = try await client.reminderSnooze(
+                        id: id, minutes: intent.payload.minutes ?? Self.defaultSnoozeMinutes)
+                }
+            case .reminderCancel:
+                result = try await client.reminderCancel(id: id)
+            case .reminderNoteAdd:
+                guard let text = intent.payload.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !text.isEmpty else { return .dropped }
+                result = try await client.reminderAddNote(id: id, text: text)
+            case .reminderNoteDelete:
+                guard let noteId = intent.payload.noteId, !noteId.isEmpty else { return .dropped }
+                result = try await client.reminderDeleteNote(id: id, noteId: noteId)
+            default:
                 result = try await client.reminderDone(id: id)
             }
         } catch {

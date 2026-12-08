@@ -80,4 +80,46 @@ final class RemindersScreenshotUITests: XCTestCase {
         app.swipeUp()
         shot("rm4-iphone-4-all-reminders-scrolled")
     }
+
+    /// RM5: one reminder's own screen (its notes, the add field, its actions), a row with its
+    /// note count, and Discuss staged with the reminder attached. Presses nothing and sends
+    /// nothing: Discuss stages, and the sheet is dismissed unsent.
+    ///
+    /// - `RM5_NOTED_TEXT` / `RM5_NOTED_ID`: a fired reminder that has notes.
+    func testOneReminderItsNotesAndDiscuss() throws {
+        let text = try XCTUnwrap(env["RM5_NOTED_TEXT"])
+        let id = try XCTUnwrap(env["RM5_NOTED_ID"])
+
+        let app = XCUIApplication()
+        app.launchEnvironment["JESSE_UITEST_BRIDGE"] = env["RM4_BRIDGE"]
+        app.launchEnvironment["JESSE_MUTE"] = "1"
+        app.launch()
+
+        let today = app.tabBars.buttons["Today"]
+        XCTAssertTrue(today.waitForExistence(timeout: 30))
+        today.tap()
+        let row = app.buttons["reminder.open.\(id)"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 30), "Needs attention has drawn")
+        XCTAssertTrue(element(app, containing: "3 notes").waitForExistence(timeout: 10),
+                      "the row shows its note count")
+        shot("rm5-iphone-1-row-with-note-count")
+
+        row.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["reminder.detail"].firstMatch
+                        .waitForExistence(timeout: 10), "the reminder's own screen is up")
+        XCTAssertTrue(element(app, containing: text).waitForExistence(timeout: 10))
+        shot("rm5-iphone-2-detail")
+        app.swipeUp()
+        XCTAssertTrue(app.descendants(matching: .any)["reminder.note.field"].firstMatch
+                        .waitForExistence(timeout: 10))
+        shot("rm5-iphone-3-detail-scrolled")
+        app.swipeDown()
+
+        let discuss = app.buttons["reminder.discuss.\(id)"].firstMatch
+        XCTAssertTrue(discuss.waitForExistence(timeout: 10))
+        discuss.tap()
+        XCTAssertTrue(element(app, containing: "Asking about").waitForExistence(timeout: 10),
+                      "Discuss is staged with the reminder attached")
+        shot("rm5-iphone-4-discuss")
+    }
 }

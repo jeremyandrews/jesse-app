@@ -64,6 +64,12 @@ public nonisolated enum ReminderAction: Equatable, Sendable {
     /// The Reminders list's "Tomorrow 09:00": a snooze to an instant. Never from a
     /// notification, whose one Snooze is ten minutes.
     case snoozeUntil(reminderId: String, until: Date)
+    /// The Reminders list's Cancel: it will not fire again.
+    case cancel(reminderId: String)
+    /// A note the owner wrote on a reminder. Never changes the reminder.
+    case addNote(reminderId: String, text: String)
+    /// A note the owner deleted.
+    case deleteNote(reminderId: String, noteId: String)
 
     /// The press a notification response stands for, or `nil` when it is not a reminder
     /// button (or the payload carries no reminder id to act on).
@@ -81,7 +87,8 @@ public nonisolated enum ReminderAction: Equatable, Sendable {
 
     public var reminderId: String {
         switch self {
-        case .done(let id), .snooze(let id, _), .snoozeUntil(let id, _): return id
+        case .done(let id), .snooze(let id, _), .snoozeUntil(let id, _), .cancel(let id),
+             .addNote(let id, _), .deleteNote(let id, _): return id
         }
     }
 
@@ -103,8 +110,20 @@ public nonisolated enum ReminderAction: Equatable, Sendable {
             return PendingIntentRecord(kind: .reminderSnooze, dayDate: "",
                                        payload: PendingIntentPayload(
                                            reminderId: id,
-                                           minutes: max(1, Int((until.timeIntervalSince(now) / 60).rounded(.up))),
+                                           minutes: ReminderSnoozeBody.minutes(until: until, now: now),
                                            snoozeUntil: until),
+                                       createdAt: now)
+        case .cancel(let id):
+            return PendingIntentRecord(kind: .reminderCancel, dayDate: "",
+                                       payload: PendingIntentPayload(reminderId: id),
+                                       createdAt: now)
+        case .addNote(let id, let text):
+            return PendingIntentRecord(kind: .reminderNoteAdd, dayDate: "",
+                                       payload: PendingIntentPayload(text: text, reminderId: id),
+                                       createdAt: now)
+        case .deleteNote(let id, let noteId):
+            return PendingIntentRecord(kind: .reminderNoteDelete, dayDate: "",
+                                       payload: PendingIntentPayload(reminderId: id, noteId: noteId),
                                        createdAt: now)
         }
     }
@@ -234,6 +253,12 @@ public final class ReminderActionHandler {
             return try await bridge.reminderSnooze(id: id, minutes: minutes)
         case .snoozeUntil(let id, let until):
             return try await bridge.reminderSnooze(id: id, until: until)
+        case .cancel(let id):
+            return try await bridge.reminderCancel(id: id)
+        case .addNote(let id, let text):
+            return try await bridge.reminderAddNote(id: id, text: text)
+        case .deleteNote(let id, let noteId):
+            return try await bridge.reminderDeleteNote(id: id, noteId: noteId)
         }
     }
 

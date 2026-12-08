@@ -3,6 +3,7 @@ import SwiftData
 import JesseCore
 import JesseNetworking
 import JesseTodayDisplay
+import JesseAsk
 import JesseOps
 import JesseVault
 
@@ -168,6 +169,11 @@ struct TodayTabView: View {
                           strandOpener: strandOpener,
                           runs: runs,
                           reminders: reminders)
+                // Discuss on a reminder (RM5): the same Ask path the Health tab and Ops
+                // screens use, staged and never fired, resumed on the reminder's id.
+                .environment(\.reminderDiscuss, ReminderDiscussAction { context, _ in
+                    openReminderDiscussion(context)
+                })
                 // The day file's own title is a sentence ("Today: Monday, August 10,
                 // 2026"), which a large title truncates to "Today: Monday, Augus…" on
                 // a phone. Inline fits it and buys back the vertical space the list
@@ -337,6 +343,19 @@ struct TodayTabView: View {
     /// Discuss: open a conversation about the item and start NOTHING. The item, its
     /// links and the frozen framing ride along as attached context and reach the
     /// bridge with the user's own first message — see `TodayThreadOpener.stage`.
+    /// Discuss on a reminder: stage (or resume) its conversation through `AskOpener`, and
+    /// hand back the conversation for the reminder screens to present. Dismissing a staged
+    /// conversation that was never sent drops its context with it.
+    private func openReminderDiscussion(_ context: AskContext) -> ReminderDiscussion {
+        let thread = AskOpener.open(context, coordinator: coordinator, modelContext: self.context)
+        let staged = thread.modelContext == nil
+        let coordinator = self.coordinator
+        return ReminderDiscussion(
+            id: thread.id,
+            content: AnyView(NavigationStack { ThreadDetailView(thread: thread, hidesTabBar: false) }),
+            onDismiss: { if staged { coordinator.clearAttachedContext(for: thread.id) } })
+    }
+
     private func discuss(_ turn: TodayTurn) {
         let thread = TodayThreadOpener.stage(turn, coordinator: coordinator)
         stagedThreadID = thread.id

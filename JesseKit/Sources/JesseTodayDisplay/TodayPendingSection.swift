@@ -160,6 +160,8 @@ struct TodayPendingRow: View {
         case .logWorkouts: return "figure.run"
         case .reminderDone: return "bell.badge"
         case .reminderSnooze: return "bell.and.waves.left.and.right"
+        case .reminderCancel: return "bell.slash"
+        case .reminderNoteAdd, .reminderNoteDelete: return "note.text"
         }
     }
 

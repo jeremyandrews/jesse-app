@@ -117,6 +117,25 @@ final class ReminderNotificationTests: XCTestCase {
             return try reply()
         }
 
+        private(set) var cancelled: [String] = []
+        private(set) var notesAdded: [(id: String, text: String)] = []
+        private(set) var notesDeleted: [(id: String, noteId: String)] = []
+
+        func reminderCancel(id: String) async throws -> ReminderActionResult {
+            cancelled.append(id)
+            return try reply()
+        }
+
+        func reminderAddNote(id: String, text: String) async throws -> ReminderActionResult {
+            notesAdded.append((id, text))
+            return try reply()
+        }
+
+        func reminderDeleteNote(id: String, noteId: String) async throws -> ReminderActionResult {
+            notesDeleted.append((id, noteId))
+            return try reply()
+        }
+
         private func reply() throws -> ReminderActionResult {
             switch answer {
             case .result(let r): return r

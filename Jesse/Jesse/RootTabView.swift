@@ -172,7 +172,7 @@ struct RootTabView: View {
     /// through the same handler a notification's buttons do, so a press the bridge cannot
     /// take waits on the SAME offline capture queue and is sent by the same replayer.
     @MainActor static let remindersModel = RemindersModel(
-        client: { JesseBridgeClient(config: ConfigStore.load()) },
+        client: { JesseBridgeClient(config: ConfigStore.load(), session: ReminderTransport.session) },
         undelivered: .queue({ RootTabView.pendingStore }))
 
     /// This phone's per-device view preferences. Held here, beside the models, because

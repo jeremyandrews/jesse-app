@@ -81,22 +81,34 @@ nonisolated enum MacNotificationRoute: Equatable, Sendable {
 /// The Mac's notification-center delegate. Installed at launch by `MacPushRegistrar`.
 final class MacNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
     /// The center holds its delegate weakly; this is the strong reference.
-    static let shared = MacNotificationDelegate(
-        handle: { action in
-            _ = await MacNotificationDelegate.handler.handle(action)
-        },
-        activate: { NSApplication.shared.activate() })
+    static let shared = MacNotificationDelegate.production()
+
+    /// The delegate as the app builds it at launch: presses go to `handler`, and anything
+    /// else brings the app forward. A function so a test can build the same one a cold
+    /// launch installs.
+    static func production() -> MacNotificationDelegate {
+        MacNotificationDelegate(
+            handle: { action in
+                _ = await MacNotificationDelegate.handler.handle(action)
+            },
+            activate: { NSApplication.shared.activate() })
+    }
+
+    /// The paired bridge's client, on `MacReminderTransport.session`.
+    static func client() -> JesseBridgeClient {
+        JesseBridgeClient(config: MacPushRegistrar.config(), session: MacReminderTransport.session)
+    }
 
     /// The Mac's handler: the paired bridge, and one retry in place of a queue.
     static let handler = ReminderActionHandler(
-        client: { JesseBridgeClient(config: MacPushRegistrar.config()) },
+        client: { MacNotificationDelegate.client() },
         undelivered: .retryOnce())
 
     /// **The Reminders list** on the Mac (RM4), one per process so this delegate can refresh
     /// it and point it at a tapped reminder. Its buttons follow the Mac's rule for a press the
     /// bridge cannot take (RM2): one retry, then the list says it did not go through.
     static let reminders = RemindersModel(
-        client: { JesseBridgeClient(config: MacPushRegistrar.config()) },
+        client: { MacNotificationDelegate.client() },
         undelivered: .retryOnce())
 
     private let handle: @MainActor (ReminderAction) async -> Void
@@ -171,6 +183,14 @@ final class MacNotificationDelegate: NSObject, UNUserNotificationCenterDelegate 
             }
         }
     }
+}
+
+/// The session the Mac's reminder calls go out on: the client's own bounded production
+/// session. A seam for one purpose: a test swaps in a scratch transport to watch the real
+/// delegate, handler and client put the authenticated request on the wire.
+@MainActor
+enum MacReminderTransport {
+    static var session: URLSession = JesseBridgeClient.boundedSession
 }
 
 /// The system's completion handler, carried to the main actor and called exactly once.

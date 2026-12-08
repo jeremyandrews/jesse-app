@@ -5,6 +5,7 @@ import JesseCore
 import JesseNetworking
 import JesseDietDisplay
 import JesseAsk
+import JesseTodayDisplay
 
 /// The iOS half of the Health tab's "Ask about this": what a long-press actually opens,
 /// what the first send carries, and when a second ask RESUMES rather than forking.
@@ -294,6 +295,63 @@ final class HealthAskTabTests: XCTestCase {
         thread.isArchived = true
 
         XCTAssertNil(AskOpener.resumable(ask, modelContext: store))
+    }
+
+    // MARK: - Discuss on a reminder resumes across days (RM5)
+
+    private static let reminder = ReminderListItem(
+        id: "r7k2m9", text: "call the plumber", state: "fired", localTime: "09:00",
+        zone: "Europe/Rome", lastFiredAt: Date(), firedCount: 1, needsAttention: true,
+        group: .attention,
+        notes: [ReminderNote(id: "n1", text: "ask about the price", author: "user", at: Date())])
+
+    /// Discuss on the same reminder a day later reopens the SAME conversation, with a fresh
+    /// snapshot attached: a reminder is a standing thing, not a reading of one day.
+    func testASecondDiscussOnTheSameReminderADayLaterResumes() async throws {
+        let store = try Self.makeContext()
+        let coordinator = Self.coordinator(CapturingAskClient())
+        let discuss = ReminderAsk.context(for: Self.reminder)
+
+        let first = AskOpener.open(discuss, coordinator: coordinator, modelContext: store)
+        XCTAssertNotNil(coordinator.attachment(for: first.id), "staged with its snapshot, nothing fired")
+        coordinator.send(thread: first, text: "When should I call?", voice: false, context: store)
+        await Self.settle()
+        XCTAssertNil(coordinator.attachment(for: first.id))
+
+        let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Date())!
+        let second = AskOpener.open(discuss, coordinator: coordinator, modelContext: store, now: tomorrow)
+        XCTAssertEqual(second.id, first.id)
+        XCTAssertEqual(coordinator.attachment(for: first.id)?.body, discuss.promptText,
+                       "a fresh snapshot rides the next message")
+        let nextWeek = Calendar.current.date(byAdding: .day, value: 8, to: Date())!
+        XCTAssertEqual(AskOpener.resumable(discuss, modelContext: store, now: nextWeek)?.id, first.id)
+    }
+
+    /// The same next-day press on a Health reading still starts a new conversation.
+    func testAHealthAskTheNextDayStillStartsFresh() async throws {
+        let store = try Self.makeContext()
+        let coordinator = Self.coordinator(CapturingAskClient())
+        let ask = Self.modelContext(await Self.loadedModel())
+
+        let first = AskOpener.open(ask, coordinator: coordinator, modelContext: store)
+        coordinator.send(thread: first, text: "About today", voice: false, context: store)
+        await Self.settle()
+        let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Date())!
+        XCTAssertNil(AskOpener.resumable(ask, modelContext: store, now: tomorrow))
+        let second = AskOpener.open(ask, coordinator: coordinator, modelContext: store, now: tomorrow)
+        XCTAssertNotEqual(second.id, first.id)
+    }
+
+    /// An archived discussion is not reopened, on any day.
+    func testAnArchivedReminderDiscussionIsNotResumed() async throws {
+        let store = try Self.makeContext()
+        let coordinator = Self.coordinator(CapturingAskClient())
+        let discuss = ReminderAsk.context(for: Self.reminder)
+        let thread = AskOpener.open(discuss, coordinator: coordinator, modelContext: store)
+        coordinator.send(thread: thread, text: "x", voice: false, context: store)
+        await Self.settle()
+        thread.isArchived = true
+        XCTAssertNil(AskOpener.resumable(discuss, modelContext: store))
     }
 }
 

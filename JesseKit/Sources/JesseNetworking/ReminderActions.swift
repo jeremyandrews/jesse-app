@@ -45,13 +45,22 @@ public enum ReminderActionResult: Equatable, Sendable {
     }
 }
 
-/// The two reminder calls. A seam so the notification handler and the offline queue can
-/// be driven by a fake in a test; `JesseBridgeClient` is the one real conformer.
+/// The calls that act on one reminder: a notification's two buttons, the list's Cancel, and
+/// a note added or deleted. A seam so the notification handler, the list and the offline
+/// queue can be driven by a fake in a test; `JesseBridgeClient` is the one real conformer.
 public protocol ReminderActing: Sendable {
     func reminderDone(id: String) async throws -> ReminderActionResult
     func reminderSnooze(id: String, minutes: Int) async throws -> ReminderActionResult
     /// Snooze to an instant (the Reminders list's "Tomorrow 09:00").
     func reminderSnooze(id: String, until: Date) async throws -> ReminderActionResult
+    /// `POST /jesse/reminders/{id}/cancel`: it will not fire again.
+    func reminderCancel(id: String) async throws -> ReminderActionResult
+    /// `POST /jesse/reminders/{id}/notes`: a note written by the owner. Never changes the
+    /// reminder itself.
+    func reminderAddNote(id: String, text: String) async throws -> ReminderActionResult
+    /// `DELETE /jesse/reminders/{id}/notes/{noteId}`. A `404` (already gone) is
+    /// `.unknownReminder`, which is what was asked for.
+    func reminderDeleteNote(id: String, noteId: String) async throws -> ReminderActionResult
 }
 
 public extension ReminderActing {
@@ -65,6 +74,11 @@ extension JesseBridgeClient: ReminderActing {}
 
 /// `POST /jesse/reminders/{id}/snooze`'s body. `until` is sent only for a snooze to an
 /// instant, so a ten-minute press is byte for byte what it always was.
+///
+/// `minutes` beside `until` is for a bridge from before `until` (0.248.0), which reads only
+/// `minutes` and refuses anything over a day (`maxMinutes`). So it is capped there: an older
+/// bridge snoozes a far "Tomorrow 09:00" by a day rather than refusing the press outright,
+/// and a current one ignores `minutes` when `until` is present.
 struct ReminderSnoozeBody: Encodable, Sendable {
     let minutes: Int
     let until: String?
@@ -83,8 +97,18 @@ struct ReminderSnoozeBody: Encodable, Sendable {
         self.until = f.string(from: until)
     }
 
-    /// Whole minutes from `now` to `until`, rounded up, at least one.
+    /// The longest snooze in minutes any bridge accepts (`MAX_SNOOZE_MINUTES`).
+    static let maxMinutes = 24 * 60
+
+    /// Whole minutes from `now` to `until`, rounded up, at least one and at most a day.
     static func minutes(until: Date, now: Date) -> Int {
-        max(1, Int((until.timeIntervalSince(now) / 60).rounded(.up)))
+        let raw = (until.timeIntervalSince(now) / 60).rounded(.up)
+        guard raw.isFinite else { return 1 }
+        return min(maxMinutes, max(1, Int(raw)))
     }
+}
+
+/// `POST /jesse/reminders/{id}/notes`'s body.
+struct ReminderNoteBody: Encodable, Sendable {
+    let text: String
 }

@@ -629,13 +629,43 @@ public struct JesseBridgeClient: BridgeClientProtocol {
                                body: ReminderSnoozeBody(until: until, now: Date()))
     }
 
-    /// The two halves of a reminder call the list's own calls reuse (`ReminderList.swift`).
-    func authorizedReminderRequest(_ path: String, method: String) -> URLRequest? {
-        authorized(path, method: method)
+    /// `POST /jesse/reminders/{id}/cancel` — the Reminders list's Cancel. The reminder will
+    /// not fire again.
+    public func reminderCancel(id: String) async throws -> ReminderActionResult {
+        try await reminderCall("/jesse/reminders/\(Self.pathEscaped(id))/cancel", method: "POST",
+                               body: nil as ReminderSnoozeBody?)
     }
 
-    func performReminderRequest(_ req: URLRequest) async throws -> (Data, URLResponse) {
-        try await perform(req)
+    /// `POST /jesse/reminders/{id}/notes` with `{"text": …}` — a note the owner wrote on a
+    /// reminder. The bridge keeps the reminder exactly as it was.
+    public func reminderAddNote(id: String, text: String) async throws -> ReminderActionResult {
+        try await reminderCall("/jesse/reminders/\(Self.pathEscaped(id))/notes", method: "POST",
+                               body: ReminderNoteBody(text: text))
+    }
+
+    /// `DELETE /jesse/reminders/{id}/notes/{noteId}`.
+    public func reminderDeleteNote(id: String, noteId: String) async throws -> ReminderActionResult {
+        try await reminderCall(
+            "/jesse/reminders/\(Self.pathEscaped(id))/notes/\(Self.pathEscaped(noteId))",
+            method: "DELETE", body: nil as ReminderSnoozeBody?)
+    }
+
+    /// `GET /jesse/reminders`: every reminder the bridge keeps (closed ones for 30 days),
+    /// each with its notes.
+    public func listReminders() async throws -> [ReminderListItem] {
+        guard var req = authorized("/jesse/reminders", method: "GET") else {
+            throw JesseError.notConfigured
+        }
+        req.timeoutInterval = ReminderActionResult.requestTimeout
+        let (data, resp) = try await perform(req)
+        guard let http = resp as? HTTPURLResponse else { throw JesseError.decoding }
+        guard (200..<300).contains(http.statusCode) else {
+            throw JesseError.badResponse(http.statusCode, String(data: data, encoding: .utf8) ?? "")
+        }
+        guard let body = try? JSONDecoder().decode(ReminderListBody.self, from: data) else {
+            throw JesseError.decoding
+        }
+        return body.reminders
     }
 
     /// One reminder action. Bounded at `ReminderActionResult.requestTimeout` rather than
@@ -643,7 +673,13 @@ public struct JesseBridgeClient: BridgeClientProtocol {
     /// which must finish (or queue) inside the few seconds iOS grants it.
     func reminderPost(_ path: String, body: ReminderSnoozeBody?) async throws
         -> ReminderActionResult {
-        guard var req = authorized(path, method: "POST") else { throw JesseError.notConfigured }
+        try await reminderCall(path, method: "POST", body: body)
+    }
+
+    /// One reminder call with an optional JSON body, classified by `ReminderActionResult`.
+    func reminderCall<Body: Encodable>(_ path: String, method: String, body: Body?) async throws
+        -> ReminderActionResult {
+        guard var req = authorized(path, method: method) else { throw JesseError.notConfigured }
         req.timeoutInterval = ReminderActionResult.requestTimeout
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")

@@ -290,6 +290,11 @@ struct RootTabView: View {
         // waiting for a background wake.
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else { return }
+            // The pairing, moved (once, idempotently) to the Keychain class a LOCKED phone
+            // can read, so a reminder's Done or Snooze pressed on the lock screen reaches the
+            // bridge instead of reading an empty pairing. Here because the phone is unlocked
+            // whenever the app is active. See `KeychainConfigStore.upgradeAccessibility`.
+            ConfigStore.upgradeKeychainAccessibility()
             Task { await HealthAutoTrigger.shared.settle() }
             // Feed the Studio's daily vitals ledger (sleep, resting HR, HRV and the rest) for
             // the Patterns engine: the backfill once per bridge, then the last few days.

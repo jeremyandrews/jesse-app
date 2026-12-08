@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::reminders::{build_reminder, CreateRequest, Recurrence, ReminderState};
-use chrono::TimeZone;
+use chrono::{TimeZone, Timelike};
 
 fn rome() -> SchedulerZone {
     SchedulerZone::Named(chrono_tz::Europe::Rome)
@@ -324,7 +324,10 @@ async fn done_and_snooze_routes_act_and_refuse_without_auth() {
         State(st.clone()),
         UrlPath(id.clone()),
         auth("test-token"),
-        Some(Json(SnoozeBody { minutes: Some(25) })),
+        Some(Json(SnoozeBody {
+            minutes: Some(25),
+            until: None,
+        })),
     )
     .await
     .unwrap();
@@ -342,7 +345,10 @@ async fn done_and_snooze_routes_act_and_refuse_without_auth() {
         State(st.clone()),
         UrlPath(id.clone()),
         auth("test-token"),
-        Some(Json(SnoozeBody { minutes: Some(0) })),
+        Some(Json(SnoozeBody {
+            minutes: Some(0),
+            until: None,
+        })),
     )
     .await;
     assert_eq!(bad.unwrap_err().0, StatusCode::BAD_REQUEST);
@@ -400,5 +406,243 @@ async fn the_routes_are_mounted_behind_auth() {
         let res = app.clone().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- RM4: a fired reminder can be answered from the app ------------------------------------
+
+/// A one-off that has FIRED (listed as `fired`, waiting for the owner) can be snoozed: it becomes
+/// active with a pending snooze, the ticker fires it again when the snooze falls due, and Done
+/// then finishes it. Then the same reminder, done, is no longer waiting for anyone.
+#[tokio::test]
+async fn a_fired_reminder_snoozes_fires_again_and_is_marked_done() {
+    let (dir, store) = scratch_store();
+    let st = route_state(&dir);
+    let id = add(&store, "start the pancakes", "2026-11-10T10:00", None);
+    let sink = FakeSink::default();
+    tick_at(&store, utc(2026, 11, 10, 9, 0, 10), &sink).await;
+    let r = store.load().unwrap().get(&id).unwrap().clone();
+    assert_eq!(r.display_state(), "fired");
+    assert!(r.needs_attention());
+    assert_eq!(r.group(), "attention");
+
+    // Snooze the fired one: active again, its next fire is the snooze, and it no longer
+    // needs attention while the snooze is pending.
+    let pressed = Utc::now();
+    let Json(v) = jesse_reminder_snooze(
+        State(st.clone()),
+        UrlPath(id.clone()),
+        auth("test-token"),
+        Some(Json(SnoozeBody {
+            minutes: Some(10),
+            until: None,
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(v["reminder"]["state"], "active");
+    assert_eq!(v["reminder"]["needs_attention"], false);
+    assert_eq!(v["reminder"]["group"], "upcoming");
+    assert!(v["reminder"]["next_fire_utc"].is_string());
+    let r = store.load().unwrap().get(&id).unwrap().clone();
+    assert_eq!(r.state, ReminderState::Active);
+    let until = r.snooze_until.expect("a pending snooze");
+    assert!(until > pressed + chrono::Duration::minutes(9));
+    assert_eq!(r.fire_at(), Some(until));
+
+    // Nothing before the snooze falls due; at it, the same reminder fires again.
+    tick_at(&store, until - chrono::Duration::seconds(30), &sink).await;
+    assert_eq!(sink.sent.lock_ok().len(), 1);
+    tick_at(&store, until + chrono::Duration::seconds(5), &sink).await;
+    let sent = sink.sent.lock_ok().clone();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1]["reminder_id"], id.as_str());
+    let r = store.load().unwrap().get(&id).unwrap().clone();
+    assert_eq!(r.fired_count, 2);
+    assert_eq!(r.display_state(), "fired");
+    assert!(r.needs_attention());
+
+    // Done: finished and acknowledged, and nothing left to fire.
+    let Json(v) = jesse_reminder_done(State(st.clone()), UrlPath(id.clone()), auth("test-token"))
+        .await
+        .unwrap();
+    assert_eq!(v["reminder"]["state"], "done");
+    assert_eq!(v["reminder"]["needs_attention"], false);
+    assert_eq!(v["reminder"]["group"], "recent");
+    let r = store.load().unwrap().get(&id).unwrap().clone();
+    assert!(r.acked);
+    assert_eq!(r.fire_at(), None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `until` snoozes to an instant (the app's "tomorrow 09:00"), which may be more than the
+/// 1440 minutes `minutes` allows; a past or far-off `until`, or one that does not parse, is a 400.
+#[tokio::test]
+async fn snooze_until_an_instant() {
+    let (dir, store) = scratch_store();
+    let st = route_state(&dir);
+    let id = add(&store, "call the plumber", "2026-11-10T10:00", None);
+    tick_at(&store, utc(2026, 11, 10, 9, 0, 10), &FakeSink::default()).await;
+
+    let target = (Utc::now() + chrono::Duration::hours(30))
+        .with_nanosecond(0)
+        .unwrap();
+    let body = |until: String| {
+        Some(Json(SnoozeBody {
+            minutes: Some(10),
+            until: Some(until),
+        }))
+    };
+    let Json(v) = jesse_reminder_snooze(
+        State(st.clone()),
+        UrlPath(id.clone()),
+        auth("test-token"),
+        body(target.to_rfc3339()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(v["reminder"]["state"], "active");
+    let r = store.load().unwrap().get(&id).unwrap().clone();
+    assert_eq!(r.snooze_until, Some(target), "`until` wins over `minutes`");
+
+    for bad in [
+        (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339(),
+        (Utc::now() + chrono::Duration::days(8)).to_rfc3339(),
+        "tomorrow".to_string(),
+    ] {
+        let res = jesse_reminder_snooze(
+            State(st.clone()),
+            UrlPath(id.clone()),
+            auth("test-token"),
+            body(bad.clone()),
+        )
+        .await;
+        assert_eq!(res.unwrap_err().0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(
+        store.load().unwrap().get(&id).unwrap().snooze_until,
+        Some(target),
+        "a refused snooze changes nothing"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The app's Cancel: the reminder stops, and is refused without the token.
+#[tokio::test]
+async fn cancel_route_cancels_and_refuses_without_auth() {
+    let (dir, store) = scratch_store();
+    let st = route_state(&dir);
+    let id = add(
+        &store,
+        "water the plants",
+        "08:00",
+        Some(json!({"kind": "daily"})),
+    );
+    let refused =
+        jesse_reminder_cancel(State(st.clone()), UrlPath(id.clone()), HeaderMap::new()).await;
+    assert_eq!(refused.unwrap_err().0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        store.load().unwrap().get(&id).unwrap().state,
+        ReminderState::Active
+    );
+    let Json(v) = jesse_reminder_cancel(State(st.clone()), UrlPath(id.clone()), auth("test-token"))
+        .await
+        .unwrap();
+    assert_eq!(v["reminder"]["state"], "cancelled");
+    assert_eq!(v["reminder"]["group"], "recent");
+    assert!(v["reminder"]["next_fire_utc"].is_null());
+    let missing = jesse_reminder_cancel(
+        State(st.clone()),
+        UrlPath("rnope00".into()),
+        auth("test-token"),
+    )
+    .await;
+    assert_eq!(missing.unwrap_err().0, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `GET /jesse/reminders` tells the app which reminders are waiting for the owner, which are
+/// upcoming and which are recent, beside the fields it always had.
+#[tokio::test]
+async fn the_list_groups_fired_upcoming_and_recent() {
+    let (dir, store) = scratch_store();
+    let st = route_state(&dir);
+    let sink = FakeSink::default();
+    let fired = add(&store, "start the pancakes", "2026-11-10T10:00", None);
+    let series_fired = add(
+        &store,
+        "take the pills",
+        "09:30",
+        Some(json!({"kind": "daily"})),
+    );
+    let series_done = add(
+        &store,
+        "stretch",
+        "09:45",
+        Some(json!({"kind": "weekdays"})),
+    );
+    let upcoming = add(&store, "dentist", "2026-11-20T15:00", None);
+    let done = add(&store, "book the train", "2026-11-10T09:15", None);
+    let cancelled = add(&store, "old idea", "2026-11-25T12:00", None);
+    let snoozed = add(&store, "move the car", "2026-11-10T09:20", None);
+    // 09:50 Rome: everything due by then has fired.
+    tick_at(&store, utc(2026, 11, 10, 8, 50, 0), &sink).await;
+    tick_at(&store, utc(2026, 11, 10, 9, 0, 10), &sink).await;
+    for id in [&done, &series_done] {
+        let _ = jesse_reminder_done(State(st.clone()), UrlPath(id.clone()), auth("test-token"))
+            .await
+            .unwrap();
+    }
+    let _ = jesse_reminder_cancel(
+        State(st.clone()),
+        UrlPath(cancelled.clone()),
+        auth("test-token"),
+    )
+    .await
+    .unwrap();
+    let _ = jesse_reminder_snooze(
+        State(st.clone()),
+        UrlPath(snoozed.clone()),
+        auth("test-token"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let Json(v) = jesse_reminders(State(st.clone()), auth("test-token"))
+        .await
+        .unwrap();
+    let by_id = |id: &str| {
+        v["reminders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    let expect = [
+        (&fired, "attention", "fired"),
+        (&series_fired, "attention", "active"),
+        (&series_done, "upcoming", "active"),
+        (&upcoming, "upcoming", "active"),
+        (&done, "recent", "done"),
+        (&cancelled, "recent", "cancelled"),
+        (&snoozed, "upcoming", "active"),
+    ];
+    for (id, group, state) in expect {
+        let r = by_id(id);
+        assert_eq!(r["group"], group, "{r}");
+        assert_eq!(r["state"], state, "{r}");
+        assert_eq!(r["needs_attention"], group == "attention", "{r}");
+    }
+    // When it fired, for the rows that did; when it closed, for the recent ones.
+    assert!(by_id(&fired)["last_fired_at"].is_string());
+    assert!(by_id(&fired)["last_fired_local"].is_string());
+    assert!(by_id(&done)["closed_at"].is_string());
+    assert!(by_id(&upcoming)["closed_at"].is_null());
+    // The recurring one still says how it repeats and when it fires next.
+    assert_eq!(by_id(&series_done)["recurrence"]["kind"], "weekdays");
+    assert!(by_id(&series_done)["next_fire_utc"].is_string());
     let _ = std::fs::remove_dir_all(dir);
 }

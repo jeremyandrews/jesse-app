@@ -11,6 +11,7 @@ final class ConfigStoreKeychainTests: XCTestCase {
 
     override func tearDown() {
         ConfigStore.addItem = SecItemAdd   // restore the real Keychain add
+        ConfigStore.updateItem = SecItemUpdate
         super.tearDown()
     }
 
@@ -27,9 +28,12 @@ final class ConfigStoreKeychainTests: XCTestCase {
     }
 
     /// Every Keychain add must pin accessibility to
-    /// `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, so the bearer token is neither
+    /// `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, so the bearer token is neither
     /// backup-eligible nor device-migratable. Asserted against the exact add dict the
-    /// store passes to `SecItemAdd`, via the injectable seam.
+    /// store passes to `SecItemAdd`, via the injectable seam. (RM4 moved it from
+    /// `WhenUnlockedThisDeviceOnly`: a reminder's Done or Snooze runs on a LOCKED phone,
+    /// and read an empty pairing. `ThisDeviceOnly`, the property this test exists for, is
+    /// unchanged.)
     func testEveryAddPinsThisDeviceOnlyAccessibility() {
         var addedAttributes: [[String: Any]] = []
         ConfigStore.addItem = { query, _ in
@@ -43,8 +47,23 @@ final class ConfigStoreKeychainTests: XCTestCase {
             let accessible = attrs[kSecAttrAccessible as String]
             XCTAssertNotNil(accessible, "every add must set kSecAttrAccessible")
             XCTAssertEqual(accessible as! CFString,
-                           kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-                           "the token must be unlocked-this-device-only: not backup-eligible, not migratable")
+                           kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                           "the token must be this-device-only (not backup-eligible, not migratable) and readable on a locked phone")
         }
+    }
+
+    /// The app's upgrade asks the Keychain to move every item of ITS service, and only that
+    /// service, to the locked-readable class.
+    func testTheUpgradeMovesTheAppsOwnServiceToTheLockedReadableClass() {
+        var calls: [([String: Any], [String: Any])] = []
+        ConfigStore.updateItem = { query, attrs in
+            calls.append((query as! [String: Any], attrs as! [String: Any]))
+            return errSecSuccess
+        }
+        XCTAssertTrue(ConfigStore.upgradeKeychainAccessibility())
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.0[kSecAttrService as String] as? String, "com.tag1.jesse")
+        XCTAssertEqual(calls.first?.1[kSecAttrAccessible as String] as! CFString,
+                       kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
     }
 }

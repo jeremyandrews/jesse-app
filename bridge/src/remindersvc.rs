@@ -9,9 +9,10 @@
 //!
 //! A reminder is a notification and nothing else: nothing here builds a prompt or spawns a model.
 //!
-//! The routes are what the app's notification actions call, with the bearer auth and rate limiter
-//! every `/jesse/schedule` route takes: `GET /jesse/reminders`, `POST /jesse/reminders/{id}/done`
-//! and `POST /jesse/reminders/{id}/snooze` (`{"minutes": N}`, default 10).
+//! The routes are what the app's notification actions and its Reminders list call, with the
+//! bearer auth and rate limiter every `/jesse/schedule` route takes: `GET /jesse/reminders`,
+//! `POST /jesse/reminders/{id}/done`, `POST /jesse/reminders/{id}/snooze` (`{"minutes": N}`,
+//! default 10, or `{"until": "<RFC 3339>"}`) and `POST /jesse/reminders/{id}/cancel`.
 
 use crate::reminders::{self, ReminderStore, TickOutcome};
 use crate::*;
@@ -280,11 +281,15 @@ pub async fn jesse_reminder_done(
     act(&st, store, move |f, now| reminders::mark_done(f, &id, now)).await
 }
 
-/// The snooze body. Absent, or `minutes` absent, is ten minutes.
+/// The snooze body. Absent, or `minutes` absent, is ten minutes. `until` (RFC 3339, e.g.
+/// `2026-12-09T08:00:00Z`) snoozes to that instant instead and wins over `minutes`: the app's
+/// "tomorrow 09:00", which is neither a whole number of minutes away nor always within a day.
 #[derive(Deserialize, Default)]
 pub struct SnoozeBody {
     #[serde(default)]
     pub minutes: Option<i64>,
+    #[serde(default)]
+    pub until: Option<String>,
 }
 
 /// `POST /jesse/reminders/{id}/snooze` — the notification's `Snooze 10 min`.
@@ -295,13 +300,42 @@ pub async fn jesse_reminder_snooze(
     body: Option<Json<SnoozeBody>>,
 ) -> Result<Json<Value>, ApiError> {
     let store = admit(&st, &headers)?;
-    let minutes = body
-        .and_then(|Json(b)| b.minutes)
-        .unwrap_or(reminders::DEFAULT_SNOOZE_MINUTES);
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    if let Some(raw) = body
+        .until
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let until = DateTime::parse_from_rfc3339(raw)
+            .map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("`until` must be an RFC 3339 instant, got {raw:?}"),
+                )
+            })?
+            .with_timezone(&Utc);
+        return act(&st, store, move |f, now| {
+            reminders::snooze_until(f, &id, until, now)
+        })
+        .await;
+    }
+    let minutes = body.minutes.unwrap_or(reminders::DEFAULT_SNOOZE_MINUTES);
     act(&st, store, move |f, now| {
         reminders::snooze(f, &id, minutes, now)
     })
     .await
+}
+
+/// `POST /jesse/reminders/{id}/cancel` — the app's Reminders list's `Cancel`: the reminder
+/// will not fire again. The same rule as the `cancel_reminder` tool.
+pub async fn jesse_reminder_cancel(
+    State(st): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let store = admit(&st, &headers)?;
+    act(&st, store, move |f, now| reminders::cancel(f, &id, now)).await
 }
 
 #[cfg(test)]

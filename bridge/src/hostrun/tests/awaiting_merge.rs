@@ -948,7 +948,7 @@ async fn assert_settled_reported(r: &Rig, rounds: usize) {
     assert_eq!(rec.rounds.len(), rounds);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_pull_request_merged_before_its_round_ended_settles_the_run_reported() {
     // The round merged its own pull request at 09:12:31 and ended at 09:30 saying it awaits it.
     let s = Scratch::new();
@@ -967,12 +967,25 @@ async fn a_pull_request_merged_before_its_round_ended_settles_the_run_reported()
     assert_eq!(p[0].0, "Run GD5 reported");
     assert_eq!(p[0].2, "GD5");
     assert!(p.iter().all(|x| x.0 != MERGE_PUSH_TITLE), "{p:?}");
-    // Its Inbox report is there, as for any round.
+    // Its Inbox report says what the run came to, and keeps the agent's report as written.
     let rel = format!("Inbox/{}-run-GD5.md", today());
-    assert!(s.notes().join(&rel).is_file());
+    let text = std::fs::read_to_string(s.notes().join(&rel)).unwrap();
+    assert!(text.contains("\noutcome: reported\n"), "{text}");
+    assert!(!text.contains("outcome: awaiting merge"), "{text}");
+    assert!(text.contains("AWAITING MERGE: https://github.com/jeremyandrews/k3s/pull/412"));
+    assert_eq!(
+        r.svc
+            .get("GD5")
+            .unwrap()
+            .round()
+            .unwrap()
+            .report_path
+            .as_deref(),
+        Some(&*rel)
+    );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_merge_the_run_was_already_told_of_is_never_sent_twice() {
     // B478e's shape: resumed once for the merge, then three reports in a row that restate the
     // wait on the same pull request. Exactly one resume in all.
@@ -1010,7 +1023,7 @@ async fn a_merge_the_run_was_already_told_of_is_never_sent_twice() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_merge_the_run_was_told_of_is_not_sent_again_even_when_the_clocks_disagree() {
     // The resume round's end reads earlier than GitHub's merge time (a clock off by more than
     // the round): the resume it already had still settles it.
@@ -1025,7 +1038,7 @@ async fn a_merge_the_run_was_told_of_is_not_sent_again_even_when_the_clocks_disa
     assert_eq!(merge_resumes(&r.svc.get("GD5").unwrap()), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_resumed_run_that_waits_on_another_pull_request_is_resumed_when_that_one_merges() {
     const NEXT: &str = "https://github.com/jeremyandrews/k3s/pull/413";
     const NEXT_AT: &str = "2026-11-24T11:00:00Z";
@@ -1069,4 +1082,97 @@ async fn a_resumed_run_that_waits_on_another_pull_request_is_resumed_when_that_o
         Some(&*merged_text(NEXT, NEXT_AT, NEXT_SHA))
     );
     assert_eq!(merge_resumes(&rec), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_merge_round_that_carried_a_message_still_counts_as_told() {
+    // A message the hook never delivered goes ahead of the merge message in the resume round's
+    // text. The resume round's end reads earlier than the merge (clocks that disagree), so only
+    // the resume already sent can settle it.
+    let s = Scratch::new();
+    let r = awaiting(&s).await;
+    update_run(&r.svc.settings.run_dir("GD5"), |x| {
+        x.messages.push(RunMessage {
+            id: "m1".into(),
+            text: "Also bump the chart version.".into(),
+            queued_at: rfc(now_ms()),
+            delivered_at: None,
+            channel: mailbox::CHANNEL_TOOL_CALL.to_string(),
+            round: 1,
+            carried_to_round: None,
+        })
+    })
+    .unwrap();
+    set_pull(&r, merged());
+    step(&r, now_ms() + MERGE_CHECK_EVERY_MS).await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.rounds.len(), 2);
+    let sent = rec.round().unwrap().text.clone().unwrap();
+    assert!(sent.contains("Also bump the chart version."), "{sent}");
+    assert!(sent.contains(&the_merge_text()), "{sent}");
+    assert_ne!(sent, the_merge_text());
+    finish_before_merge(&r, "GD5", MERGE_REPORT);
+    step(&r, now_ms()).await;
+    assert_settled_reported(&r, 2).await;
+    assert_eq!(merge_resumes(&r.svc.get("GD5").unwrap()), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_settlement_that_cannot_be_saved_sends_nothing_and_is_tried_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig(&s);
+    set_pull(&r, open());
+    r.svc.start(item("GD5")).await.unwrap();
+    finish_round_at(&r, "GD5", MERGE_REPORT, "2026-11-24T09:30:00Z");
+    step(&r, now_ms()).await;
+    assert_eq!(r.svc.get("GD5").unwrap().status, RunStatus::AwaitingMerge);
+    let before = pushes(&r).len();
+    // `run.json` cannot be written: the run directory is read only.
+    let dir = r.svc.settings.run_dir("GD5");
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(dir.join("probe"), b"").is_ok() {
+        // Permissions do not hold here (a superuser): nothing to show.
+        let _ = std::fs::remove_file(dir.join("probe"));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        return;
+    }
+    set_pull(&r, merged());
+    step(&r, now_ms() + MERGE_CHECK_EVERY_MS).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.status, RunStatus::AwaitingMerge, "{rec:?}");
+    assert_eq!(rec.rounds.len(), 1);
+    assert_eq!(rec.merge_wait.unwrap().ended, None);
+    assert_eq!(pushes(&r).len(), before, "{:?}", pushes(&r));
+    // Saved at the next check: settled once, one push.
+    step(&r, now_ms() + 2 * MERGE_CHECK_EVERY_MS).await;
+    assert_settled_reported(&r, 1).await;
+    let p = pushes(&r);
+    assert_eq!(p.len(), before + 1, "{p:?}");
+    assert_eq!(p.last().unwrap().0, "Run GD5 reported");
+}
+
+#[test]
+fn only_the_front_matter_outcome_is_restated() {
+    let text = "---\ndevjob: GD5\noutcome: awaiting merge\nround: 1\n---\n\nAWAITING MERGE: x\n\
+outcome: awaiting merge\n";
+    assert_eq!(
+        with_outcome(text, RunStatus::Reported).as_deref(),
+        Some(
+            "---\ndevjob: GD5\noutcome: reported\nround: 1\n---\n\nAWAITING MERGE: x\n\
+outcome: awaiting merge\n"
+        )
+    );
+    assert_eq!(
+        with_outcome("no front matter\noutcome: x\n", RunStatus::Reported),
+        None
+    );
+    assert_eq!(
+        with_outcome("---\noutcome: reported\n---\n\nx\n", RunStatus::Reported),
+        None
+    );
 }

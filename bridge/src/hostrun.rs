@@ -7079,7 +7079,11 @@ impl HostRuns {
             {
                 let _gate = lock(&self.gate);
                 let _ = update_run(&dir, |r| {
-                    if !still(r) || !merge_already_known(r, &w, &at, &sha) {
+                    let known = r
+                        .merge_wait
+                        .as_ref()
+                        .is_some_and(|x| merge_already_known(r, x, &at, &sha));
+                    if !still(r) || !known {
                         return;
                     }
                     r.status = RunStatus::Reported;

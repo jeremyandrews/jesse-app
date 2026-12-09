@@ -1664,6 +1664,74 @@ pub fn merged_text(url: &str, merged_at: &str, sha: &str) -> String {
     )
 }
 
+/// Whether the run already knows of this merge of `w`'s pull request, so resuming it with
+/// [`merged_text`] would tell it nothing: the pull request merged at or before the round that set
+/// the wait ended ([`MergeWait::since`]), so that round saw it (it merged it itself, or it was
+/// resumed for it already), or an earlier merge round of this run carried this very message.
+///
+/// DJ63, run B478e (2026-12-08): its round merged its own pull request and still reported
+/// `AWAITING MERGE:`; the watch, which resumed on any merged pull request, sent "Jeremy merged
+/// ... Continue from the next step.", the resume round restated the wait, and rounds 3 to 9
+/// repeated it. The check reads the merge time and the resumes already sent, not the report's
+/// wording: agents are not asked to report differently, and a wait restated in any words is
+/// settled the same way.
+fn merge_already_known(r: &RunRecord, w: &MergeWait, merged_at: &str, sha: &str) -> bool {
+    let time = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    if let (Some(m), Some(end)) = (time(merged_at), time(&w.since)) {
+        if m <= end {
+            return true;
+        }
+    }
+    // The message may sit among others in the round's text: messages carried to the round go
+    // ahead of it, and a restoration note or the review hold after it.
+    let text = merged_text(&w.url, merged_at, sha);
+    r.rounds.iter().any(|x| {
+        x.auto.as_deref() == Some(AUTO_MERGE)
+            && x.text.as_deref().is_some_and(|t| t.contains(&text))
+    })
+}
+
+/// What one merged check of a waiting run came to ([`HostRuns::check_merge`]).
+enum MergeStep {
+    /// The run no longer waits on that pull request: nothing to do.
+    Gone,
+    /// Its next round was queued with [`merged_text`].
+    Resumed,
+    /// It already knew of the merge and is `reported` ([`merge_already_known`]): the push to
+    /// send, and the round's Inbox report to restate.
+    Settled {
+        body: String,
+        report_path: Option<String>,
+    },
+}
+
+/// An Inbox report with its front matter's `outcome:` line saying `status`. `None` when the
+/// text has no front matter with that line, or it already says so.
+pub fn with_outcome(text: &str, status: RunStatus) -> Option<String> {
+    let body = text.strip_prefix("---\n")?;
+    let end = body.find("\n---\n")?;
+    let front = &body[..end];
+    let line = format!("outcome: {}", status.outcome());
+    let mut found = false;
+    let mut changed = false;
+    let lines: Vec<String> = front
+        .split('\n')
+        .map(|l| {
+            if !found && l.starts_with("outcome:") {
+                found = true;
+                changed = l != line;
+                line.clone()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    if !changed {
+        return None;
+    }
+    Some(format!("---\n{}{}", lines.join("\n"), &body[end..]))
+}
+
 /// Whether the run still waits on the merge of `url`.
 fn still_waiting(r: &RunRecord, url: &str) -> bool {
     r.status == RunStatus::AwaitingMerge && r.merge_wait.as_ref().is_some_and(|x| x.url == url)
@@ -6951,6 +7019,9 @@ impl HostRuns {
     /// [`MERGE_PUSH_EVERY_MS`] has passed since the last. Merged, with its time and commit:
     /// the run's next round is queued exactly as a reply is ([`HostRuns::queue_round_with`]),
     /// with [`merged_text`], and the queue is pumped as [`HostRuns::reply_and_pump`] pumps it.
+    /// Merged before the round that set the wait ended, or already sent to the run: the run is
+    /// `reported`, its Inbox report restated and the push its round held back sent, and not
+    /// resumed ([`merge_already_known`]).
     /// Merged without them yet: asked again at the next check. Closed: the run is
     /// `needs_you`, with one push. A read that fails is logged and asked again at the next
     /// check; it never changes the run, though the first push still goes out so Jeremy hears.
@@ -7049,24 +7120,57 @@ impl HostRuns {
             let url = w.url.clone();
             let res = tokio::task::spawn_blocking(move || {
                 let _gate = lock(&this.gate);
-                // Read again under the gate: a reply or a close since the check wins.
-                match this.get(&id) {
-                    Some(r) if still_waiting(&r, &url) => {}
-                    _ => return Ok(None),
+                // Read again under the gate: a reply or a close since the check wins, and the
+                // decision below is made on the wait as it stands now, in the same hold of the
+                // gate as what it does.
+                let rec = match this.get(&id) {
+                    Some(r) if still_waiting(&r, &url) => r,
+                    _ => return Ok(MergeStep::Gone),
+                };
+                // A merge the run already knows of ([`merge_already_known`]) settles it as
+                // `reported` instead of resuming it. The pull request's merge state is read here, by
+                // the watch, so finishing a round adds no read of it to the round's end.
+                let known = rec
+                    .merge_wait
+                    .as_ref()
+                    .is_some_and(|x| merge_already_known(&rec, x, &at, &sha));
+                if !known {
+                    return this
+                        .queue_round_with(&id, &text, Some(AUTO_MERGE), |r, _| {
+                            if let Some(x) = r.merge_wait.as_mut() {
+                                x.last_check_at = Some(checked.clone());
+                                x.ended = Some(ended.clone());
+                                x.ended_at = Some(checked.clone());
+                            }
+                        })
+                        .map(|_| MergeStep::Resumed);
                 }
-                this.queue_round_with(&id, &text, Some(AUTO_MERGE), |r, _| {
+                let mut report_path = None;
+                update_run(&this.settings.run_dir(&id), |r| {
+                    r.status = RunStatus::Reported;
+                    if let Some(cur) = r.round_mut() {
+                        cur.outcome = Some(RunStatus::Reported);
+                        report_path = cur.report_path.clone();
+                    }
                     if let Some(x) = r.merge_wait.as_mut() {
                         x.last_check_at = Some(checked.clone());
-                        x.ended = Some(ended.clone());
-                        x.ended_at = Some(checked.clone());
+                        x.end(&ended, &checked);
                     }
                 })
-                .map(Some)
+                .map_err(Refusal::Internal)?;
+                Ok(MergeStep::Settled {
+                    body: format!(
+                        "{}: {url} was already merged {}",
+                        run_and_item(&rec),
+                        merged_facts(&at, &sha)
+                    ),
+                    report_path,
+                })
             })
             .await
             .unwrap_or_else(|e| Err(Refusal::Internal(e.to_string())));
             match res {
-                Ok(Some(_)) => {
+                Ok(MergeStep::Resumed) => {
                     eprintln!(
                         "jesse-bridge: hostrun {run_id} MERGED {}: resuming in its session",
                         w.url
@@ -7075,10 +7179,29 @@ impl HostRuns {
                     self.send_effects(effects).await;
                     self.wake();
                 }
-                Ok(None) => {}
+                Ok(MergeStep::Settled { body, report_path }) => {
+                    eprintln!(
+                        "jesse-bridge: hostrun {run_id} REPORTED: {} merged before its round \
+                         ended or was already sent; not resumed",
+                        w.url
+                    );
+                    // The round's Inbox report was written as `awaiting merge`: it now says
+                    // what the run came to. Its strand turn went out when the round finished.
+                    if let Some(rel) = report_path {
+                        self.restate_report_outcome(&run_id, &rel, RunStatus::Reported)
+                            .await;
+                    }
+                    self.send_effects(vec![Effect::Push {
+                        title: format!("Run {run_id} {}", RunStatus::Reported.outcome()),
+                        body,
+                        run_id: run_id.clone(),
+                    }])
+                    .await;
+                }
+                Ok(MergeStep::Gone) => {}
                 Err(e) => eprintln!(
-                    "jesse-bridge: hostrun {run_id}: {} merged but the round could not be \
-                     queued (trying again at the next check): {}",
+                    "jesse-bridge: hostrun {run_id}: {} merged but the run could not be \
+                     resumed or settled (trying again at the next check): {}",
                     w.url,
                     e.message()
                 ),
@@ -10710,6 +10833,24 @@ impl HostRuns {
             }
         })?;
         Ok(())
+    }
+
+    /// Rewrite the `outcome:` line of a run's Inbox report at `rel` to say `status`, under the
+    /// same write lock a report is written with. A report moved or archived since is left as
+    /// it is; a failed write is logged.
+    async fn restate_report_outcome(&self, run_id: &str, rel: &str, status: RunStatus) {
+        let Some(sink) = self.sink.get().cloned() else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(self.notes_root.join(rel)) else {
+            return;
+        };
+        let Some(text) = with_outcome(&text, status) else {
+            return;
+        };
+        if let Err(e) = write_report(&self.notes_root, &sink.broker, run_id, rel, &text).await {
+            eprintln!("jesse-bridge: hostrun {run_id}: its report's outcome was not updated: {e}");
+        }
     }
 
     /// The post-run attribution check of one finished round: for a GitHub repository, every

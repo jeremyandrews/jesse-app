@@ -14,6 +14,14 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.249.1] - 2026-12-09
+
+**A Studio run whose pull request is already merged when its round ends settles as `reported`, and is never told of the same merge twice.** Symptom: run B478e on `jeremyandrews/trovato` merged its own pull request (PR 545) in round 2 and, as the served prompt's hold sentence asks, ended `AWAITING MERGE: <its URL>`. The merge watch read it merged and resumed the run with "Jeremy merged ... Continue from the next step."; round 3 found nothing to do and restated the wait, and so on through round 9, each round queued at urgent priority ahead of real work, until round 10 happened to open its report with a plain line. Root cause: every `AWAITING MERGE:` report started a fresh wait, and the watch resumed the run on any merged pull request, whatever time it merged and whether the run had already been sent that merge.
+
+- **The watch settles a merge the run already knows of.** When it reads the pull request merged at or before the end of the round that set the wait, or the run already had a merge round with that same message, the run is `reported`: its wait ends with the merge facts (`merged at <time> as <sha>`), no round is queued, and the "Run reported" push the wait held back goes out. The round's Inbox report and strand turn were already sent when the round finished. The decision is the watch's, so finishing a round still never waits on GitHub.
+- **Unchanged:** a merge after the round ended that the run has not been told of resumes it once, in its session, as before; a resumed run that waits on a different pull request is resumed when that one merges. The hold sentence and the `AWAITING MERGE:` prefix are as they were. Cloud runs never wait on a merge, so they were not affected.
+- Tests: `hostrun::tests::awaiting_merge` replays B478e (three reports restating the wait after one resume: one resume in all), a pull request merged before its round ended, and the same with the clocks disagreeing; the existing merge tests now end their round before the fixture's merge time, as their story says.
+
 ## [App 1.0 (231)] - 2026-12-08
 
 **A reminder has notes and a Discuss conversation with Jesse, on the iPhone and the Mac, and stays as it is until Done, Snooze or Cancel is pressed.**

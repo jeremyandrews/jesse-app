@@ -11,6 +11,23 @@ const URL: &str = "https://github.com/jeremyandrews/k3s/pull/412";
 const TITLE: &str = "Give dev jobs a second cloud slot";
 const MERGED_AT: &str = "2026-11-24T09:12:31Z";
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+/// When a waiting round ends in these tests: before [`MERGED_AT`], so Jeremy merges after the round
+/// that asked for it, the case the resume is for. (The rounds really end now, after it.)
+const ROUND_ENDED: &str = "2026-11-24T09:00:00Z";
+
+/// Finish the run's round as [`finish_round`] does, ending it at `ended_at`.
+fn finish_round_at(r: &Rig, run_id: &str, report: &str, ended_at: &str) {
+    finish_round(r, run_id, 0, Some(report), "");
+    let dir = r.svc.settings.run_dir(run_id);
+    let mut e = read_exit(&dir).unwrap();
+    e.ended_at = ended_at.to_string();
+    write_exit(&dir, &e).unwrap();
+}
+
+/// Finish the run's round with `report`, ended at [`ROUND_ENDED`], before the merge.
+fn finish_before_merge(r: &Rig, run_id: &str, report: &str) {
+    finish_round_at(r, run_id, report, ROUND_ENDED);
+}
 
 fn open() -> Result<PullMerge, String> {
     Ok(PullMerge {
@@ -68,7 +85,7 @@ async fn awaiting(s: &Scratch) -> Rig {
     let r = rig(s);
     set_pull(&r, open());
     r.svc.start(item("GD5")).await.unwrap();
-    finish_round(&r, "GD5", 0, Some(MERGE_REPORT), "");
+    finish_before_merge(&r, "GD5", MERGE_REPORT);
     step(&r, now_ms()).await;
     r
 }
@@ -225,7 +242,7 @@ async fn a_merge_resume_queues_for_a_slot_like_any_reply() {
     let r = rig_with(&s, st);
     set_pull(&r, open());
     r.svc.start(item("GD5")).await.unwrap();
-    finish_round(&r, "GD5", 0, Some(MERGE_REPORT), "");
+    finish_before_merge(&r, "GD5", MERGE_REPORT);
     step(&r, now_ms()).await;
     assert_eq!(r.svc.get("GD5").unwrap().status, RunStatus::AwaitingMerge);
     // An awaiting run holds no slot: another run starts.
@@ -713,14 +730,8 @@ async fn a_hung_check_holds_up_only_its_own_run() {
     lock(&r.forge.hold).insert(URL.into());
     r.svc.start(item("GD5")).await.unwrap();
     let other = r.svc.start(free("other")).await.unwrap().run_id;
-    finish_round(&r, "GD5", 0, Some(MERGE_REPORT), "");
-    finish_round(
-        &r,
-        &other,
-        0,
-        Some(&format!("AWAITING MERGE: {OTHER}\n")),
-        "",
-    );
+    finish_before_merge(&r, "GD5", MERGE_REPORT);
+    finish_before_merge(&r, &other, &format!("AWAITING MERGE: {OTHER}\n"));
     // The pass comes back, and so does the next one, while GD5's check is stuck.
     r.svc.pass(now_ms()).await;
     r.svc.pass(now_ms()).await;
@@ -821,7 +832,7 @@ async fn a_pull_request_already_closed_gets_only_the_closing_push() {
     let r = rig(&s);
     set_pull(&r, closed());
     r.svc.start(item("GD5")).await.unwrap();
-    finish_round(&r, "GD5", 0, Some(MERGE_REPORT), "");
+    finish_before_merge(&r, "GD5", MERGE_REPORT);
     step(&r, now_ms()).await;
     assert_eq!(pull_asks(&r), 1);
     assert_eq!(r.svc.get("GD5").unwrap().status, RunStatus::NeedsYou);
@@ -830,15 +841,17 @@ async fn a_pull_request_already_closed_gets_only_the_closing_push() {
     assert_eq!(p[0].0, "Run GD5 needs you");
 }
 
+/// Merged after the round ended but before the watch first read it: still Jeremy's merge, news
+/// to the run, so it resumes.
 #[tokio::test]
-async fn a_pull_request_already_merged_resumes_with_no_merge_push() {
+async fn a_pull_request_merged_before_the_first_check_resumes_with_no_merge_push() {
     let s = Scratch::new();
     vault_fixture(&s);
     remote_fixture(&s);
     let r = rig(&s);
     set_pull(&r, merged());
     r.svc.start(item("GD5")).await.unwrap();
-    finish_round(&r, "GD5", 0, Some(MERGE_REPORT), "");
+    finish_before_merge(&r, "GD5", MERGE_REPORT);
     step(&r, now_ms()).await;
     assert_eq!(pull_asks(&r), 1);
     let rec = r.svc.get("GD5").unwrap();
@@ -891,4 +904,169 @@ fn a_query_or_fragment_after_the_number_still_names_the_pull_request() {
         assert_eq!(w.url, URL, "{link}");
         assert_eq!(w.number, 412);
     }
+}
+
+// ---- DJ63: a merge the run already knows of settles it, never resumes it ---------------------
+//
+// B478e (2026-12-08): a round merged its own pull request and still ended `AWAITING MERGE:`;
+// the watch read it merged and resumed it with "Jeremy merged ...", the resume round restated
+// the wait, and so on from round 3 to round 9.
+
+/// The resume message for [`URL`]'s merge at [`MERGED_AT`].
+fn the_merge_text() -> String {
+    merged_text(URL, MERGED_AT, SHA)
+}
+
+/// How many rounds the merge watch queued.
+fn merge_resumes(rec: &RunRecord) -> usize {
+    rec.rounds
+        .iter()
+        .filter(|x| x.auto.as_deref() == Some(AUTO_MERGE))
+        .count()
+}
+
+/// The run is `reported`, with `rounds` rounds and nothing queued, its wait ended with the merge
+/// facts, and later passes neither read the pull request nor queue anything.
+async fn assert_settled_reported(r: &Rig, rounds: usize) {
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.status, RunStatus::Reported, "{rec:?}");
+    assert_eq!(rec.rounds.len(), rounds, "{:?}", rec.rounds);
+    assert_eq!(rec.round().unwrap().outcome, Some(RunStatus::Reported));
+    let w = rec.merge_wait.clone().expect("the wait is kept");
+    assert_eq!(w.url, URL);
+    assert_eq!(
+        w.ended.as_deref(),
+        Some("merged at 2026-11-24T09:12:31Z as 0123456789abcdef0123456789abcdef01234567")
+    );
+    assert!(w.ended_at.is_some());
+    let asked = pull_asks(r);
+    step(r, now_ms() + 3 * MERGE_CHECK_EVERY_MS).await;
+    step(r, now_ms() + 6 * MERGE_CHECK_EVERY_MS).await;
+    assert_eq!(pull_asks(r), asked, "the watch is over");
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.status, RunStatus::Reported);
+    assert_eq!(rec.rounds.len(), rounds);
+}
+
+#[tokio::test]
+async fn a_pull_request_merged_before_its_round_ended_settles_the_run_reported() {
+    // The round merged its own pull request at 09:12:31 and ended at 09:30 saying it awaits it.
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig(&s);
+    set_pull(&r, merged());
+    r.svc.start(item("GD5")).await.unwrap();
+    finish_round_at(&r, "GD5", MERGE_REPORT, "2026-11-24T09:30:00Z");
+    step(&r, now_ms()).await;
+    assert_eq!(pull_asks(&r), 1);
+    assert_settled_reported(&r, 1).await;
+    // Told as any reported round is, once; never asked for the merge it already has.
+    let p = pushes(&r);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].0, "Run GD5 reported");
+    assert_eq!(p[0].2, "GD5");
+    assert!(p.iter().all(|x| x.0 != MERGE_PUSH_TITLE), "{p:?}");
+    // Its Inbox report is there, as for any round.
+    let rel = format!("Inbox/{}-run-GD5.md", today());
+    assert!(s.notes().join(&rel).is_file());
+}
+
+#[tokio::test]
+async fn a_merge_the_run_was_already_told_of_is_never_sent_twice() {
+    // B478e's shape: resumed once for the merge, then three reports in a row that restate the
+    // wait on the same pull request. Exactly one resume in all.
+    let s = Scratch::new();
+    let r = awaiting(&s).await;
+    set_pull(&r, merged());
+    step(&r, now_ms() + MERGE_CHECK_EVERY_MS).await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.rounds.len(), 2);
+    assert_eq!(
+        rec.round().unwrap().text.as_deref(),
+        Some(&*the_merge_text())
+    );
+    // Round 2, the resume: it finds nothing to do and restates the wait.
+    finish_round(&r, "GD5", 0, Some(MERGE_REPORT), "");
+    step(&r, now_ms()).await;
+    assert_settled_reported(&r, 2).await;
+    // Rounds 3 and 4, each after a reply, do the same.
+    for n in 3..=4 {
+        let rec = r.svc.reply_and_pump("GD5", "Go on.").await.unwrap();
+        assert_eq!(rec.status, RunStatus::Running);
+        assert_eq!(rec.rounds.len(), n);
+        finish_round(&r, "GD5", 0, Some(MERGE_REPORT), "");
+        step(&r, now_ms()).await;
+        assert_settled_reported(&r, n).await;
+    }
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(merge_resumes(&rec), 1, "{:?}", rec.rounds);
+    assert_eq!(
+        rec.rounds
+            .iter()
+            .filter(|x| x.text.as_deref() == Some(&*the_merge_text()))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_merge_the_run_was_told_of_is_not_sent_again_even_when_the_clocks_disagree() {
+    // The resume round's end reads earlier than GitHub's merge time (a clock off by more than
+    // the round): the resume it already had still settles it.
+    let s = Scratch::new();
+    let r = awaiting(&s).await;
+    set_pull(&r, merged());
+    step(&r, now_ms() + MERGE_CHECK_EVERY_MS).await;
+    assert_eq!(r.svc.get("GD5").unwrap().rounds.len(), 2);
+    finish_before_merge(&r, "GD5", MERGE_REPORT);
+    step(&r, now_ms()).await;
+    assert_settled_reported(&r, 2).await;
+    assert_eq!(merge_resumes(&r.svc.get("GD5").unwrap()), 1);
+}
+
+#[tokio::test]
+async fn a_resumed_run_that_waits_on_another_pull_request_is_resumed_when_that_one_merges() {
+    const NEXT: &str = "https://github.com/jeremyandrews/k3s/pull/413";
+    const NEXT_AT: &str = "2026-11-24T11:00:00Z";
+    const NEXT_SHA: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    let s = Scratch::new();
+    let r = awaiting(&s).await;
+    set_pull(&r, merged());
+    step(&r, now_ms() + MERGE_CHECK_EVERY_MS).await;
+    assert_eq!(r.svc.get("GD5").unwrap().rounds.len(), 2);
+    // The resume round opens the next pull request and waits on it.
+    lock(&r.forge.pulls).insert(NEXT.into(), open());
+    finish_round_at(
+        &r,
+        "GD5",
+        &format!("AWAITING MERGE: {NEXT}\n\nThe second half needs your merge.\n"),
+        "2026-11-24T10:00:00Z",
+    );
+    step(&r, now_ms()).await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.status, RunStatus::AwaitingMerge);
+    assert_eq!(rec.merge_wait.as_ref().unwrap().url, NEXT);
+    assert_eq!(rec.merge_wait.as_ref().unwrap().ended, None);
+    // Jeremy merges it after that round: the run is resumed for it.
+    lock(&r.forge.pulls).insert(
+        NEXT.into(),
+        Ok(PullMerge {
+            state: PrState::Merged,
+            merged_at: Some(NEXT_AT.into()),
+            merge_commit: Some(NEXT_SHA.into()),
+            title: Some(TITLE.into()),
+        }),
+    );
+    step(&r, now_ms() + 2 * MERGE_CHECK_EVERY_MS).await;
+    let rec = r.svc.get("GD5").unwrap();
+    assert_eq!(rec.status, RunStatus::Running);
+    assert_eq!(rec.rounds.len(), 3);
+    let round = rec.round().unwrap();
+    assert_eq!(round.auto.as_deref(), Some(AUTO_MERGE));
+    assert_eq!(
+        round.text.as_deref(),
+        Some(&*merged_text(NEXT, NEXT_AT, NEXT_SHA))
+    );
+    assert_eq!(merge_resumes(&rec), 2);
 }

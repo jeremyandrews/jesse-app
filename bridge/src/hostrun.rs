@@ -1664,6 +1664,31 @@ pub fn merged_text(url: &str, merged_at: &str, sha: &str) -> String {
     )
 }
 
+/// Whether the run already knows of this merge of `w`'s pull request, so resuming it with
+/// [`merged_text`] would tell it nothing: the pull request merged at or before the round that set
+/// the wait ended ([`MergeWait::since`]), so that round saw it (it merged it itself, or it was
+/// resumed for it already), or an earlier merge round of this run carried this very message.
+///
+/// DJ63, run B478e (2026-12-08): its round merged its own pull request and still reported
+/// `AWAITING MERGE:`; the watch, which resumed on any merged pull request, sent "Jeremy merged
+/// ... Continue from the next step.", the resume round restated the wait, and rounds 3 to 9
+/// repeated it. The check reads the merge time and the resumes already sent, not the report's
+/// wording: agents are not asked to report differently, and a wait restated in any words is
+/// settled the same way.
+fn merge_already_known(r: &RunRecord, w: &MergeWait, merged_at: &str, sha: &str) -> bool {
+    let time = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    let before_end = matches!(
+        (time(merged_at), time(&w.since)),
+        (Some(m), Some(end)) if m <= end
+    );
+    let text = merged_text(&w.url, merged_at, sha);
+    let told = r
+        .rounds
+        .iter()
+        .any(|x| x.auto.as_deref() == Some(AUTO_MERGE) && x.text.as_deref() == Some(text.as_str()));
+    before_end || told
+}
+
 /// Whether the run still waits on the merge of `url`.
 fn still_waiting(r: &RunRecord, url: &str) -> bool {
     r.status == RunStatus::AwaitingMerge && r.merge_wait.as_ref().is_some_and(|x| x.url == url)
@@ -6951,6 +6976,8 @@ impl HostRuns {
     /// [`MERGE_PUSH_EVERY_MS`] has passed since the last. Merged, with its time and commit:
     /// the run's next round is queued exactly as a reply is ([`HostRuns::queue_round_with`]),
     /// with [`merged_text`], and the queue is pumped as [`HostRuns::reply_and_pump`] pumps it.
+    /// Merged before the round that set the wait ended, or already sent to the run: the run is
+    /// `reported`, with the push its round held back, and not resumed ([`merge_already_known`]).
     /// Merged without them yet: asked again at the next check. Closed: the run is
     /// `needs_you`, with one push. A read that fails is logged and asked again at the next
     /// check; it never changes the run, though the first push still goes out so Jeremy hears.
@@ -7044,6 +7071,47 @@ impl HostRuns {
         if let Some((at, sha)) = merged {
             let text = merged_text(&w.url, &at, &sha);
             let ended = format!("merged {}", merged_facts(&at, &sha));
+            // A merge the run already knows of ([`merge_already_known`]) settles it as
+            // `reported` instead of resuming it: the round's report is already in the Inbox and
+            // its strand turn sent, so only the push it held back for the wait goes out. Decided
+            // here, not where the round finishes, so finishing a round never waits on GitHub.
+            let mut settled = None;
+            {
+                let _gate = lock(&self.gate);
+                let _ = update_run(&dir, |r| {
+                    if !still(r) || !merge_already_known(r, &w, &at, &sha) {
+                        return;
+                    }
+                    r.status = RunStatus::Reported;
+                    if let Some(cur) = r.round_mut() {
+                        cur.outcome = Some(RunStatus::Reported);
+                    }
+                    if let Some(x) = r.merge_wait.as_mut() {
+                        x.last_check_at = Some(checked.clone());
+                        x.end(&ended, &checked);
+                    }
+                    settled = Some(format!(
+                        "{}: {} was already merged {}",
+                        run_and_item(r),
+                        w.url,
+                        merged_facts(&at, &sha)
+                    ));
+                });
+            }
+            if let Some(body) = settled {
+                eprintln!(
+                    "jesse-bridge: hostrun {run_id} REPORTED: {} merged before its round ended \
+                     or was already sent; not resumed",
+                    w.url
+                );
+                self.send_effects(vec![Effect::Push {
+                    title: format!("Run {run_id} {}", RunStatus::Reported.outcome()),
+                    body,
+                    run_id: run_id.clone(),
+                }])
+                .await;
+                return;
+            }
             let this = self.clone();
             let id = run_id.clone();
             let url = w.url.clone();

@@ -25,6 +25,7 @@ fn pull(state: PrState, ci: CiVerdict, mergeable: Mergeable) -> PullLanding {
         draft: true,
         mergeable,
         head_sha: Some(HEAD.into()),
+        head_ref: None,
         base: "main".into(),
         ci,
         merged_at: (state == PrState::Merged).then(|| "2026-12-09T10:00:00Z".to_string()),
@@ -114,6 +115,7 @@ fn cloud_run(
 /// The run's current Job ends `reported`, its report naming pull request `n`.
 fn end_job(r: &Rig, id: &str, n: u64) {
     let rec = r.svc.get(id).unwrap();
+    lock(&r.forge.heads_of).insert(url(n), rec.branch.clone());
     let job = rec.cloud.as_ref().unwrap().job_name.clone().unwrap();
     let end = CloudEnd {
         job,
@@ -688,6 +690,7 @@ async fn a_studio_run_that_merges_settled_reported_with_its_pull_request_open_is
     };
     let id = r.svc.start(req).await.unwrap().run_id;
     assert!(r.svc.get(&id).unwrap().merges);
+    lock(&r.forge.heads_of).insert(url(31), r.svc.get(&id).unwrap().branch);
     finish_round(
         &r,
         &id,
@@ -735,6 +738,7 @@ async fn after_a_restart_a_record_from_before_the_sweep_is_picked_up_from_its_re
     let r = rig(&s);
     set_main(&r, M1);
     set_pull(&r, 41, open(CiVerdict::Red));
+    lock(&r.forge.heads_of).insert(url(41), r.svc.get(&id).unwrap().branch);
     step(&r, now_ms()).await;
     let rec = r.svc.get(&id).unwrap();
     assert_eq!(rec.rounds.len(), 2);
@@ -890,6 +894,15 @@ fn the_run_pull_request_is_the_first_one_of_its_own_repository() {
         Some("https://github.com/o/n/pull/9")
     );
     assert_eq!(run_pull_url("nothing here", "o/n"), None);
+    // Of its own repository's, the last: a related one cited first is not the run's.
+    assert_eq!(
+        run_pull_url(
+            "Follow-up to https://github.com/o/n/pull/5. Opened https://github.com/o/n/pull/9.",
+            "o/n"
+        )
+        .as_deref(),
+        Some("https://github.com/o/n/pull/9")
+    );
     assert_eq!(run_pull_url(report, "o/none"), None);
 }
 
@@ -1022,6 +1035,97 @@ async fn after_a_restart_a_record_settled_over_fourteen_days_ago_is_left_alone()
     let r = rig_wide(&s);
     set_main(&r, M1);
     set_pull(&r, 7, open(CiVerdict::Red));
+    lock(&r.forge.heads_of).insert(url(7), "jesse/red".into());
     step(&r, now_ms()).await;
     assert_eq!(rounds(&r, &id), 2);
+}
+
+#[tokio::test]
+async fn a_pull_request_whose_head_is_not_the_runs_branch_is_never_landed() {
+    let s = Scratch::new();
+    let (r, id) = red_cloud_run(&s, None).await;
+    // The report named a related pull request of the same repository, not the run's own.
+    lock(&r.forge.heads_of).insert(url(7), "jesse/someone-else".into());
+    let t = now_ms();
+    step(&r, t).await;
+    step(&r, t + 10 * LAND_CHECK_EVERY_MS).await;
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.rounds.len(), 1);
+    assert_eq!(rec.status, RunStatus::Reported);
+    let ended = rec.landing.unwrap().ended.unwrap();
+    assert!(
+        ended.starts_with("not the run's own pull request"),
+        "{ended}"
+    );
+    assert_eq!(asks(&r, 7), 1, "read once, then left alone");
+}
+
+#[tokio::test]
+async fn a_land_round_carried_on_by_a_restart_still_holds_its_repository_slot() {
+    let s = Scratch::new();
+    remote_fixture(&s);
+    vault_fixture(&s);
+    let r = rig_wide(&s);
+    set_main(&r, M1);
+    let mut ids = Vec::new();
+    for n in 11..=14 {
+        set_pull(&r, n, open(CiVerdict::Red));
+        let id = cloud_run(&r, &s, "o/n", &format!("carry-{n}"), true, None);
+        end_job(&r, &id, n);
+        ids.push(id);
+    }
+    let t = now_ms();
+    step(&r, t).await;
+    assert_eq!(rounds(&r, &ids[3]), 1, "three at once");
+    // The first land round was cut off and carried on by its restart round: still landing.
+    update_run(&r.svc.settings.run_dir(&ids[0]), |x| {
+        let n = x.rounds.len() as u32 + 1;
+        x.rounds.push(Round {
+            n,
+            text: Some(CONTINUE_TEXT.into()),
+            queued_at: rfc(now_ms()),
+            auto: Some(AUTO_RESTART.into()),
+            ..Round::default()
+        });
+        x.status = RunStatus::Queued;
+    })
+    .unwrap();
+    step(&r, t + LAND_CHECK_EVERY_MS).await;
+    step(&r, t + 2 * LAND_CHECK_EVERY_MS).await;
+    assert_eq!(rounds(&r, &ids[3]), 1, "the carried round still counts");
+}
+
+#[tokio::test]
+async fn a_studio_run_on_a_repository_put_on_the_deny_list_later_is_never_swept() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig(&s);
+    set_main(&r, M1);
+    set_pull(&r, 51, open(CiVerdict::Red));
+    let req = StartRequest {
+        merge: Some(true),
+        ..free_in("o/n", "denied-later")
+    };
+    let id = r.svc.start(req).await.unwrap().run_id;
+    assert!(
+        r.svc.get(&id).unwrap().merges,
+        "decided before the deny list changed"
+    );
+    lock(&r.forge.heads_of).insert(url(51), r.svc.get(&id).unwrap().branch);
+    r.svc.set_merge_deny(vec!["o/*".into()]);
+    finish_round(
+        &r,
+        &id,
+        0,
+        Some("Opened https://github.com/o/n/pull/51 and CI is red.\n"),
+        "",
+    );
+    let t = now_ms();
+    step(&r, t).await;
+    step(&r, t + LAND_CHECK_EVERY_MS).await;
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.rounds.len(), 1);
+    assert!(rec.landing.is_none());
+    assert_eq!(asks(&r, 51), 0);
 }

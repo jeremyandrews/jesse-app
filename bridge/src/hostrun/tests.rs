@@ -191,6 +191,8 @@ struct FakeForge {
     landing_asks: Mutex<Vec<String>>,
     /// What `branch_head` answers for `<repo> <branch>`; unanswered when absent.
     heads: Mutex<BTreeMap<String, String>>,
+    /// Each pull request URL's head branch, given to a `pull_landing` answer that names none.
+    heads_of: Mutex<BTreeMap<String, String>>,
 }
 
 impl Forge for FakeForge {
@@ -216,6 +218,12 @@ impl Forge for FakeForge {
             .get(url)
             .cloned()
             .unwrap_or_else(|| Err(format!("no answer for {url}")))
+            .map(|mut p| {
+                if p.head_ref.is_none() {
+                    p.head_ref = lock(&self.heads_of).get(url).cloned();
+                }
+                p
+            })
     }
 
     fn branch_head(&self, repo: &str, branch: &str) -> Result<String, String> {

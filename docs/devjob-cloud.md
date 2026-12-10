@@ -621,12 +621,13 @@ The bridge now lands such a pull request itself (`src/hostrun/land.rs`). A round
 recorded `merges` is true; never a `local/` repository or one on the merge deny list), whose report
 names its pull request and which is not held for its review, marks the run due. The watcher's land
 step, after the merge watch, reads that pull request (`gh pr view --json state,isDraft,mergeable,
-headRefOid,baseRefName,statusCheckRollup,mergedAt,mergeCommit`) and its base branch's head on a
+headRefOid,headRefName,baseRefName,statusCheckRollup,mergedAt,mergeCommit`) and its base branch's head on a
 task of its own, never on a round's finish path or under the record lock, and decides in this
 order:
 
 | The pull request | What the sweep does |
 | --- | --- |
+| Its head is not the run's branch (the report named another pull request) | The landing ends; nothing is rounded |
 | Merged or closed | The landing ends; nothing more |
 | CI pending | Waits and reads it again in 10 minutes (pending on one head for 6 hours counts as red) |
 | Conflicting | A land round: merge `origin/main` and resolve |

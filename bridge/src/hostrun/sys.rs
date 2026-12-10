@@ -545,6 +545,9 @@ pub struct PullLanding {
     pub draft: bool,
     pub mergeable: Mergeable,
     pub head_sha: Option<String>,
+    /// The head branch's name: the sweep acts only on a pull request whose head is the run's own
+    /// branch.
+    pub head_ref: Option<String>,
     /// The base branch's name (`main`).
     pub base: String,
     pub ci: CiVerdict,
@@ -554,7 +557,7 @@ pub struct PullLanding {
 
 /// The fields [`Forge::pull_landing`] asks `gh pr view` for.
 pub const PULL_LANDING_FIELDS: &str =
-    "state,isDraft,mergeable,headRefOid,baseRefName,statusCheckRollup,mergedAt,mergeCommit";
+    "state,isDraft,mergeable,headRefOid,headRefName,baseRefName,statusCheckRollup,mergedAt,mergeCommit";
 
 /// The CI verdict of a `statusCheckRollup` array: check runs (`status`, `conclusion`) and
 /// commit statuses (`state`) alike. Any failure is red, whatever else is still running; else
@@ -616,6 +619,7 @@ pub fn parse_pull_landing(v: &serde_json::Value) -> Result<PullLanding, String> 
         draft: v.get("isDraft").and_then(|x| x.as_bool()).unwrap_or(false),
         mergeable,
         head_sha: s("headRefOid"),
+        head_ref: s("headRefName"),
         base: s("baseRefName").ok_or("gh answered no baseRefName")?,
         ci: ci_verdict(
             v.get("statusCheckRollup")

@@ -160,6 +160,22 @@ pub fn land_rounds_used(r: &RunRecord) -> u32 {
     n
 }
 
+/// Whether the run's current round is a land round, or carries one on (a capped cloud Job's
+/// continuation, the usage limit's resume, an interruption's restart of it): the newest round
+/// that is not such a carry is [`AUTO_LAND`]. What [`LAND_PER_REPO`] counts, while the run moves.
+pub fn land_round_live_kind(r: &RunRecord) -> bool {
+    r.rounds
+        .iter()
+        .rev()
+        .find(|x| {
+            !matches!(
+                x.auto.as_deref(),
+                Some(AUTO_CONTINUATION) | Some(AUTO_LIMIT) | Some(AUTO_RESTART)
+            )
+        })
+        .is_some_and(|x| x.auto.as_deref() == Some(AUTO_LAND))
+}
+
 /// When the newest land round finished, in ms.
 fn last_land_finished_ms(r: &RunRecord) -> Option<u64> {
     let i = r
@@ -192,18 +208,24 @@ pub fn pull_of_repo(url: &str, repo: &str) -> bool {
     repo_of(url).is_some_and(|r| r == repo.to_lowercase())
 }
 
-/// The first pull request of `repo` that `report` names ([`pull_request_url`]): a report may name
-/// another repository's pull request first, which is not the run's.
+/// The last pull request of `repo` that `report` names ([`pull_request_url`]). Another
+/// repository's pull request is never the run's; of its own repository's the last is taken: a
+/// cloud report lists the parts it shipped first and its own last, and undelivered messages go
+/// ahead of a report's text. One that is still not the run's own is caught by its head branch
+/// when it is read ([`HostRuns::check_land`]).
 pub fn run_pull_url(report: &str, repo: &str) -> Option<String> {
     let mut rest = report;
+    let mut found = None;
     while let Some(url) = pull_request_url(rest) {
         if pull_of_repo(&url, repo) {
-            return Some(url);
+            found = Some(url);
         }
-        let at = rest.find("https://github.com/")?;
+        let Some(at) = rest.find("https://github.com/") else {
+            break;
+        };
         rest = &rest[at + "https://github.com/".len()..];
     }
-    None
+    found
 }
 
 /// The verdict a check records: `merged`, `closed`, `conflicting`, or the CI verdict.
@@ -460,7 +482,7 @@ impl HostRuns {
                 r.run_id != except
                     && r.repo.eq_ignore_ascii_case(repo)
                     && !r.status.is_finished()
-                    && r.round().and_then(|x| x.auto.as_deref()) == Some(AUTO_LAND)
+                    && land_round_live_kind(r)
             })
             .count()
     }
@@ -661,14 +683,28 @@ impl HostRuns {
             None => None,
         };
         let used = land_rounds_used(&rec);
-        let step = land_step(
-            &p,
-            &landing,
-            used,
-            last_land_finished_ms(&rec),
-            base_now.as_deref(),
-            now,
-        );
+        // Only the run's own pull request: one whose head is the run's branch. A report that
+        // named another (a related one, a part, one from a message or the prompt) ends the
+        // landing rather than rounding the run on it.
+        let step = match p.head_ref.as_deref() {
+            None => LandStep::Wait("unread".into()),
+            Some(h) if h != rec.branch => {
+                eprintln!(
+                    "jesse-bridge: hostrun {run_id} LAND: {url} is not the run's own pull request \
+                     (its head is {h}, the run's branch {}); not landing it",
+                    rec.branch
+                );
+                LandStep::Ended(format!("not the run's own pull request (head {h})"))
+            }
+            Some(_) => land_step(
+                &p,
+                &landing,
+                used,
+                last_land_finished_ms(&rec),
+                base_now.as_deref(),
+                now,
+            ),
+        };
         let verdict = verdict_of(&p);
         let this = self.clone();
         let id = run_id.clone();

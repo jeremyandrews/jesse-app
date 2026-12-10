@@ -29,9 +29,9 @@
 //! request at once ([`land_step`]): when a CI fix merges, every red pull request of a merging run
 //! is rounded on its next check. (c) A run still queued or running is cut from, or rebased onto,
 //! `main` already, and is swept when it ends. (d) On the first pass after the bridge starts, every
-//! eligible record already on disk is read for its pull request ([`HostRuns::backfill_landings`])
-//! and swept, so pull requests left idle by an older bridge are picked up with no hand reply,
-//! [`LAND_PER_REPO`] at a time, oldest first.
+//! eligible record already on disk that settled in the last [`AUTO_ARCHIVE_AFTER_DAYS`] days is read
+//! for its pull request ([`HostRuns::backfill_landings`]) and swept, so pull requests left idle by an
+//! older bridge are picked up with no hand reply, [`LAND_PER_REPO`] at a time, oldest first.
 
 use serde::{Deserialize, Serialize};
 
@@ -255,7 +255,13 @@ pub fn land_step(
         if p.mergeable == Mergeable::Mergeable {
             return LandStep::Land(LandNeed::Merge);
         }
-        // GitHub computes mergeability lazily: ask again.
+        // GitHub computes mergeability lazily: ask again, once. Green and still unknown on the
+        // same head at the next check is rounded to merge, so an answer that never settles
+        // cannot keep the run waiting (and the cap from firing) for ever.
+        if l.verdict.as_deref() == Some("green") && l.head_sha.is_some() && l.head_sha == p.head_sha
+        {
+            return LandStep::Land(LandNeed::Merge);
+        }
         return LandStep::Wait("green".into());
     }
     // Red (or none, or stuck): a land round, unless the last one started from this very `main`
@@ -265,7 +271,9 @@ pub fn land_step(
         Some(b) => l.base_sha.as_deref() == Some(b),
         None => true,
     };
+    // At the cap nothing more is automatic: Jeremy hears at once rather than after the wait.
     if used > 0
+        && used < LAND_ROUND_CAP
         && same_base
         && last_land_ms.is_some_and(|f| now.saturating_sub(f) < LAND_RED_WAIT_MS)
     {
@@ -461,12 +469,19 @@ impl HostRuns {
     /// for its pull request (its newest report, wherever the note now lives) and, when it names
     /// one of its repository, marked due. A record from before this sweep is picked up on the
     /// first pass; one with no pull request is not read again until the bridge restarts.
-    pub fn backfill_landings(&self) {
+    pub fn backfill_landings(&self, now: u64) {
         let _gate = lock(&self.gate);
         let runs = self.runs();
         let mut seen = lock(&self.land_seen);
         for (i, (dir, r)) in runs.iter().enumerate() {
             if r.landing.is_some() || !seen.insert(r.run_id.clone()) {
+                continue;
+            }
+            // A record left longer than the automatic archive's age is one nobody looked at for
+            // weeks: picking its pull request up again is Jeremy's call, not the restart's.
+            if r.settled_at()
+                .is_none_or(|t| now.saturating_sub(t) > AUTO_ARCHIVE_AFTER_DAYS * DAY_MS)
+            {
                 continue;
             }
             if !self.land_eligible(&runs, i) {
@@ -555,7 +570,7 @@ impl HostRuns {
     pub async fn start_land_checks(self: &Arc<Self>, now: u64) {
         let this = self.clone();
         let picked = tokio::task::spawn_blocking(move || {
-            this.backfill_landings();
+            this.backfill_landings(now);
             this.land_candidates(now)
         })
         .await

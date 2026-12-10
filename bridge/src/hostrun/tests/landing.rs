@@ -7,7 +7,6 @@
 //! head are what the test says. A cloud run's Job is faked as in `cloud_queue.rs`: a cloud slot
 //! takes the run, the Job is named, and its end is handed to [`HostRuns::cloud_ended`].
 
-use super::cloud_review::push_work;
 use super::*;
 use crate::hostrun::land::{land_rounds_used, run_pull_url};
 use crate::hostrun::sys::{CiVerdict, Mergeable, PullLanding};
@@ -97,7 +96,17 @@ fn cloud_run(
         .note_job(&id, &format!("job-{slug}-1"), &branch)
         .unwrap();
     if repo == "o/n" {
-        push_work(s, &branch, &format!("{slug}.txt"), slug, "work", None);
+        // The Job pushed its branch: `main`'s commit under the branch's name is enough here.
+        let remote = s.base.join("remote/o/n.git");
+        sh(
+            &s.base.join("seed"),
+            &[
+                "push",
+                "-q",
+                &remote.to_string_lossy(),
+                &format!("HEAD:refs/heads/{branch}"),
+            ],
+        );
     }
     id
 }
@@ -502,7 +511,7 @@ fn not_swept(r: &Rig, id: &str) {
 }
 
 #[tokio::test]
-async fn a_run_jeremy_closed_or_archived_is_never_swept() {
+async fn a_run_jeremy_closed_is_never_swept() {
     let s = Scratch::new();
     let (r, id) = swept_after(&s, |x| {
         x.status = RunStatus::Closed;
@@ -510,6 +519,10 @@ async fn a_run_jeremy_closed_or_archived_is_never_swept() {
     })
     .await;
     not_swept(&r, &id);
+}
+
+#[tokio::test]
+async fn a_run_jeremy_archived_is_never_swept() {
     let s = Scratch::new();
     let (r, id) = red_cloud_run(&s, None).await;
     r.svc.archive(&id).unwrap();
@@ -522,7 +535,7 @@ async fn a_run_jeremy_closed_or_archived_is_never_swept() {
 }
 
 #[tokio::test]
-async fn a_superseded_run_and_a_run_whose_item_is_ticked_are_never_swept() {
+async fn a_run_whose_item_is_ticked_is_never_swept() {
     let s = Scratch::new();
     let (r, id) = swept_after(&s, |x| {
         x.strand = Some("Gd".into());
@@ -530,7 +543,10 @@ async fn a_superseded_run_and_a_run_whose_item_is_ticked_are_never_swept() {
     })
     .await;
     not_swept(&r, &id);
+}
 
+#[tokio::test]
+async fn a_run_superseded_by_a_newer_run_of_its_item_is_never_swept() {
     let s = Scratch::new();
     let (r, id) = red_cloud_run(&s, None).await;
     let newer = r
@@ -564,21 +580,33 @@ async fn a_run_held_for_its_review_is_never_swept() {
     not_swept(&r, &id);
 }
 
+async fn never_swept_while(status: RunStatus) {
+    let s = Scratch::new();
+    let (r, id) = swept_after(&s, |x| x.status = status).await;
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.rounds.len(), 1, "{status:?}");
+    assert_eq!(asks(&r, 7), 0, "{status:?}");
+}
+
 #[tokio::test]
-async fn a_queued_running_reviewing_or_awaiting_merge_run_is_never_swept() {
-    for status in [
-        RunStatus::Queued,
-        RunStatus::Running,
-        RunStatus::AwaitingMerge,
-    ] {
-        let s = Scratch::new();
-        let (r, id) = swept_after(&s, |x| x.status = status).await;
-        let rec = r.svc.get(&id).unwrap();
-        assert_eq!(rec.rounds.len(), 1, "{status:?}");
-        assert_eq!(asks(&r, 7), 0, "{status:?}");
-    }
-    // `reviewing` by the rule itself: a pass would first let the review step settle a record
-    // that holds no review, which is not a state a real review leaves.
+async fn a_queued_run_is_never_swept() {
+    never_swept_while(RunStatus::Queued).await;
+}
+
+#[tokio::test]
+async fn a_running_run_is_never_swept() {
+    never_swept_while(RunStatus::Running).await;
+}
+
+#[tokio::test]
+async fn an_awaiting_merge_run_is_never_swept() {
+    never_swept_while(RunStatus::AwaitingMerge).await;
+}
+
+#[tokio::test]
+async fn a_reviewing_run_is_never_swept() {
+    // By the rule itself: a pass would first let the review step settle a record that holds no
+    // review, which is not a state a real review leaves.
     let s = Scratch::new();
     let (r, id) = red_cloud_run(&s, None).await;
     update_run(&r.svc.settings.run_dir(&id), |x| {
@@ -599,25 +627,29 @@ async fn a_queued_running_reviewing_or_awaiting_merge_run_is_never_swept() {
     );
 }
 
+async fn ends_with_no_round(state: PrState, how: &str) {
+    let s = Scratch::new();
+    let (r, id) = red_cloud_run(&s, None).await;
+    set_pull(&r, 7, pull(state, CiVerdict::Green, Mergeable::Unknown));
+    let t = now_ms();
+    step(&r, t).await;
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.rounds.len(), 1);
+    assert_eq!(rec.status, RunStatus::Reported);
+    assert_eq!(rec.landing.unwrap().ended.as_deref(), Some(how));
+    // Never asked again.
+    step(&r, t + 10 * LAND_CHECK_EVERY_MS).await;
+    assert_eq!(asks(&r, 7), 1);
+}
+
 #[tokio::test]
-async fn a_merged_or_closed_pull_request_ends_the_landing_with_no_round() {
-    for (state, how) in [
-        (PrState::Merged, "merged at 2026-12-09T10:00:00Z as c0ffee"),
-        (PrState::Closed, "closed without merging"),
-    ] {
-        let s = Scratch::new();
-        let (r, id) = red_cloud_run(&s, None).await;
-        set_pull(&r, 7, pull(state, CiVerdict::Green, Mergeable::Unknown));
-        let t = now_ms();
-        step(&r, t).await;
-        let rec = r.svc.get(&id).unwrap();
-        assert_eq!(rec.rounds.len(), 1);
-        assert_eq!(rec.status, RunStatus::Reported);
-        assert_eq!(rec.landing.unwrap().ended.as_deref(), Some(how));
-        // Never asked again.
-        step(&r, t + 10 * LAND_CHECK_EVERY_MS).await;
-        assert_eq!(asks(&r, 7), 1);
-    }
+async fn a_merged_pull_request_ends_the_landing_with_no_round() {
+    ends_with_no_round(PrState::Merged, "merged at 2026-12-09T10:00:00Z as c0ffee").await;
+}
+
+#[tokio::test]
+async fn a_closed_pull_request_ends_the_landing_with_no_round() {
+    ends_with_no_round(PrState::Closed, "closed without merging").await;
 }
 
 // ---- STILL SWEPT ---------------------------------------------------------------------------------
@@ -871,4 +903,125 @@ fn a_record_without_landing_reads_and_writes_as_before() {
     assert!(v.get("landing").is_none());
     let back: RunRecord = serde_json::from_value(v).unwrap();
     assert_eq!(back.landing, None);
+}
+
+#[test]
+fn land_step_rounds_a_green_pull_request_whose_mergeability_never_settles() {
+    use crate::hostrun::land::{land_step, LandStep};
+    let unknown = pull(PrState::Open, CiVerdict::Green, Mergeable::Unknown);
+    let fresh = Landing::default();
+    let now = 1_800_000_000_000;
+    assert_eq!(
+        land_step(&unknown, &fresh, 0, None, Some(M1), now),
+        LandStep::Wait("green".into())
+    );
+    let seen = Landing {
+        verdict: Some("green".into()),
+        head_sha: Some(HEAD.into()),
+        ..Landing::default()
+    };
+    assert_eq!(
+        land_step(&unknown, &seen, 0, None, Some(M1), now),
+        LandStep::Land(LandNeed::Merge)
+    );
+    // A new head is asked again first.
+    let moved = Landing {
+        head_sha: Some(M2.into()),
+        ..seen
+    };
+    assert_eq!(
+        land_step(&unknown, &moved, 0, None, Some(M1), now),
+        LandStep::Wait("green".into())
+    );
+}
+
+#[test]
+fn land_step_waits_on_red_from_the_same_main_but_not_once_the_cap_is_reached() {
+    use crate::hostrun::land::{land_step, LandStep};
+    let red = open(CiVerdict::Red);
+    let l = Landing {
+        base_sha: Some(M1.into()),
+        ..Landing::default()
+    };
+    let now = 1_800_000_000_000;
+    let just = Some(now - 1000);
+    assert_eq!(
+        land_step(&red, &l, 1, just, Some(M1), now),
+        LandStep::Wait("red".into())
+    );
+    // `main` moved, or the base could not be read (counts as unmoved), or the wait passed.
+    assert_eq!(
+        land_step(&red, &l, 1, just, Some(M2), now),
+        LandStep::Land(LandNeed::Fix(CiVerdict::Red))
+    );
+    assert_eq!(
+        land_step(&red, &l, 1, just, None, now),
+        LandStep::Wait("red".into())
+    );
+    assert_eq!(
+        land_step(&red, &l, 1, Some(now - LAND_RED_WAIT_MS), Some(M1), now),
+        LandStep::Land(LandNeed::Fix(CiVerdict::Red))
+    );
+    // No land round yet: at once. At the cap: at once too, so the caller sends it to Jeremy.
+    assert_eq!(
+        land_step(&red, &l, 0, None, Some(M1), now),
+        LandStep::Land(LandNeed::Fix(CiVerdict::Red))
+    );
+    assert_eq!(
+        land_step(&red, &l, LAND_ROUND_CAP, just, Some(M1), now),
+        LandStep::Land(LandNeed::Fix(CiVerdict::Red))
+    );
+    // Pending on one head for the red wait counts as red; a new head starts over.
+    let pending = open(CiVerdict::Pending);
+    let stuck = Landing {
+        head_sha: Some(HEAD.into()),
+        pending_since: Some(rfc(now - LAND_RED_WAIT_MS)),
+        ..Landing::default()
+    };
+    assert_eq!(
+        land_step(&pending, &stuck, 0, None, Some(M1), now),
+        LandStep::Land(LandNeed::Fix(CiVerdict::Pending))
+    );
+    let newer = Landing {
+        head_sha: Some(M2.into()),
+        ..stuck
+    };
+    assert_eq!(
+        land_step(&pending, &newer, 0, None, Some(M1), now),
+        LandStep::Wait("pending".into())
+    );
+}
+
+#[tokio::test]
+async fn after_a_restart_a_record_settled_over_fourteen_days_ago_is_left_alone() {
+    let s = Scratch::new();
+    let (first, id) = red_cloud_run(&s, None).await;
+    update_run(&first.svc.settings.run_dir(&id), |x| {
+        x.landing = None;
+        x.finished_at = Some(rfc(now_ms() - 15 * DAY_MS));
+    })
+    .unwrap();
+    std::fs::write(
+        s.notes().join(last_round(&first, &id).report_path.unwrap()),
+        "Opened https://github.com/o/n/pull/7 and CI is red.\n",
+    )
+    .unwrap();
+    let r = rig_wide(&s);
+    set_main(&r, M1);
+    set_pull(&r, 7, open(CiVerdict::Red));
+    step(&r, now_ms()).await;
+    assert_eq!(rounds(&r, &id), 1);
+    assert_eq!(asks(&r, 7), 0);
+    // The same record settled yesterday is picked up from its report.
+    update_run(&r.svc.settings.run_dir(&id), |x| {
+        x.finished_at = Some(rfc(now_ms() - DAY_MS));
+        x.archived_at = None;
+        x.archived_reason = None;
+    })
+    .unwrap();
+    let r = rig_wide(&s);
+    set_main(&r, M1);
+    set_pull(&r, 7, open(CiVerdict::Red));
+    step(&r, now_ms()).await;
+    assert_eq!(rounds(&r, &id), 2);
 }

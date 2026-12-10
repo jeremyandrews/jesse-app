@@ -3391,6 +3391,7 @@ impl DevJobs {
                                     error: None,
                                     leaks: Vec::new(),
                                     no_work: false,
+                                    pull_request: None,
                                 };
                                 let _ =
                                     tokio::task::spawn_blocking(move || s.cloud_ended(&end)).await;

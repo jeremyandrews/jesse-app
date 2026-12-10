@@ -478,6 +478,7 @@ async fn an_overflow_job_is_never_the_probe_and_never_lifts_the_hold() {
         error: None,
         leaks: Vec::new(),
         no_work: false,
+        pull_request: None,
     });
     assert_eq!(r.svc.get(&b).unwrap().status, RunStatus::Reported);
     assert!(r.svc.cloud_hold_pass());
@@ -501,6 +502,7 @@ async fn a_started_cloud_run_keeps_its_agent_across_continuations() {
         error: None,
         leaks: Vec::new(),
         no_work: false,
+        pull_request: None,
     });
     let rec = r.svc.get(&b).unwrap();
     assert_eq!(rec.status, RunStatus::Running);
@@ -607,6 +609,7 @@ async fn the_cloud_author_is_never_its_reviewer() {
         error: None,
         leaks: Vec::new(),
         no_work: false,
+        pull_request: None,
     });
     let e = r.svc.request_review(&k, "kimi", None, false).unwrap_err();
     assert!(
@@ -961,6 +964,7 @@ fn ask_cloud(r: &Rig, s: &Scratch, id: &str, job: &str, report: &str) {
             error: None,
             leaks: Vec::new(),
             no_work: true,
+            pull_request: None,
         })
         .unwrap();
     assert_eq!(r.svc.get(id).unwrap().status, RunStatus::NeedsYou, "{id}");
@@ -978,6 +982,7 @@ async fn free_cloud_claude(r: &Rig, s: &Scratch, held: &str) {
         error: None,
         leaks: Vec::new(),
         no_work: true,
+        pull_request: None,
     });
     assert!(!r.svc.cloud_hold_pass(), "the hold is lifted");
 }
@@ -1174,6 +1179,7 @@ async fn the_cloud_reviewer_is_never_the_author_of_the_round_whose_head_it_revie
             error: None,
             leaks: Vec::new(),
             no_work: false,
+            pull_request: None,
         })
         .unwrap();
     assert_eq!(rec.status, RunStatus::Reviewing);
@@ -1245,6 +1251,7 @@ async fn a_cloud_head_claude_wrote_is_never_reviewed_by_claude_stood_in_for_an_e
             error: None,
             leaks: Vec::new(),
             no_work: false,
+            pull_request: None,
         })
         .unwrap();
     assert_eq!(rec.status, RunStatus::Reviewing);
@@ -1274,6 +1281,7 @@ async fn a_gemini_round_names_no_author_and_a_continuation_keeps_its_rounds_auth
         error: None,
         leaks: Vec::new(),
         no_work: false,
+        pull_request: None,
     });
     let rec = r.svc.get(&b).unwrap();
     assert_eq!(rec.rounds.len(), 2);

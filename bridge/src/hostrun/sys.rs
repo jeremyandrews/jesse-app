@@ -7,6 +7,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use serde::{Deserialize, Serialize};
+
 /// The run label prefix when the bridge's own launchd label is unknown: a placeholder, never a
 /// deployment's real namespace (which stays out of tracked files).
 pub const DEFAULT_LABEL_PREFIX: &str = "com.example.jesse-run.";
@@ -367,6 +369,20 @@ pub trait Forge: Send + Sync {
         Err(format!("this forge cannot read {url}"))
     }
 
+    /// One pull request's landing state, read by its URL, for the land sweep (DJ64): its state,
+    /// draft flag, mergeability, head commit, base branch, CI verdict on the head, and its merge
+    /// time and commit once merged. `Err` says why it could not be read; the sweep asks again
+    /// at its next check.
+    fn pull_landing(&self, url: &str) -> Result<PullLanding, String> {
+        Err(format!("this forge cannot read {url}"))
+    }
+
+    /// The head commit of `branch` on `repo` (`owner/name`), for the land sweep: a base branch
+    /// that moved since a land round started is a reason to round a red pull request again.
+    fn branch_head(&self, repo: &str, branch: &str) -> Result<String, String> {
+        Err(format!("this forge cannot read {repo} {branch}"))
+    }
+
     /// The tip of `jesse/<slug>-wip` on `repo`, for a cloud run to continue from. `Ok(None)`
     /// when the ref does not exist. Whether the tip actually looks like one of the entrypoint's
     /// checkpoints ([`Checkpoint::is_valid_for`]) is for the caller to decide: this answers only
@@ -487,6 +503,227 @@ pub fn parse_pull_merge(v: &serde_json::Value) -> Result<PullMerge, String> {
     })
 }
 
+/// What GitHub says of a pull request's CI on its head commit, from `statusCheckRollup`
+/// ([`ci_verdict`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiVerdict {
+    /// Every check concluded success, neutral or skipped.
+    Green,
+    /// At least one check failed, errored, timed out, was cancelled or needs action.
+    Red,
+    /// None failed and at least one has not concluded.
+    Pending,
+    /// No check at all on the head commit.
+    None,
+}
+
+impl CiVerdict {
+    pub fn label(self) -> &'static str {
+        match self {
+            CiVerdict::Green => "green",
+            CiVerdict::Red => "red",
+            CiVerdict::Pending => "pending",
+            CiVerdict::None => "none",
+        }
+    }
+}
+
+/// Whether GitHub can merge a pull request's head into its base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mergeable {
+    Mergeable,
+    Conflicting,
+    /// GitHub has not computed it yet.
+    Unknown,
+}
+
+/// What `gh pr view <url> --json` [`PULL_LANDING_FIELDS`] says, for the land sweep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullLanding {
+    pub state: PrState,
+    pub draft: bool,
+    pub mergeable: Mergeable,
+    pub head_sha: Option<String>,
+    /// The head branch's name: the sweep acts only on a pull request whose head is the run's own
+    /// branch.
+    pub head_ref: Option<String>,
+    /// The head is in another repository (a fork): never the run's own pull request.
+    pub cross_repository: bool,
+    /// The base branch's name (`main`).
+    pub base: String,
+    pub ci: CiVerdict,
+    pub merged_at: Option<String>,
+    pub merge_commit: Option<String>,
+}
+
+/// The fields [`Forge::pull_landing`] asks `gh pr view` for.
+pub const PULL_LANDING_FIELDS: &str =
+    "state,isDraft,mergeable,headRefOid,headRefName,isCrossRepository,baseRefName,statusCheckRollup,mergedAt,mergeCommit";
+
+/// The CI verdict of a `statusCheckRollup` array: check runs (`status`, `conclusion`) and
+/// commit statuses (`state`) alike. Any failure is red, whatever else is still running; else
+/// anything unfinished (or a state this build does not know) is pending; an empty or absent
+/// list is no CI at all.
+pub fn ci_verdict(rollup: &serde_json::Value) -> CiVerdict {
+    let Some(items) = rollup.as_array().filter(|a| !a.is_empty()) else {
+        return CiVerdict::None;
+    };
+    let mut pending = false;
+    for c in items {
+        let s = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("");
+        let outcome = if c.get("state").is_some() && c.get("conclusion").is_none() {
+            // A commit status.
+            match s("state") {
+                "SUCCESS" => Some(true),
+                "FAILURE" | "ERROR" => Some(false),
+                _ => None,
+            }
+        } else if s("status") != "COMPLETED" {
+            None
+        } else {
+            match s("conclusion") {
+                "SUCCESS" | "NEUTRAL" | "SKIPPED" => Some(true),
+                "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+                | "STALE" => Some(false),
+                _ => None,
+            }
+        };
+        match outcome {
+            Some(false) => return CiVerdict::Red,
+            Some(true) => {}
+            None => pending = true,
+        }
+    }
+    if pending {
+        CiVerdict::Pending
+    } else {
+        CiVerdict::Green
+    }
+}
+
+/// [`PullLanding`] from `gh pr view`'s JSON.
+pub fn parse_pull_landing(v: &serde_json::Value) -> Result<PullLanding, String> {
+    let merge = parse_pull_merge(v)?;
+    let s = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+    };
+    let mergeable = match v.get("mergeable").and_then(|x| x.as_str()) {
+        Some("MERGEABLE") => Mergeable::Mergeable,
+        Some("CONFLICTING") => Mergeable::Conflicting,
+        _ => Mergeable::Unknown,
+    };
+    Ok(PullLanding {
+        state: merge.state,
+        draft: v.get("isDraft").and_then(|x| x.as_bool()).unwrap_or(false),
+        mergeable,
+        head_sha: s("headRefOid"),
+        head_ref: s("headRefName"),
+        cross_repository: v
+            .get("isCrossRepository")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        base: s("baseRefName").ok_or("gh answered no baseRefName")?,
+        ci: ci_verdict(
+            v.get("statusCheckRollup")
+                .unwrap_or(&serde_json::Value::Null),
+        ),
+        merged_at: merge.merged_at,
+        merge_commit: merge.merge_commit,
+    })
+}
+
+/// A branch's head commit from `gh api repos/<repo>/git/ref/heads/<branch>`'s JSON.
+pub fn parse_branch_head(v: &serde_json::Value) -> Result<String, String> {
+    v.get("object")
+        .and_then(|o| o.get("sha"))
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "the ref answer has no object.sha".to_string())
+}
+
+/// How long one `gh` read of the land sweep may take before it is killed: a hung `gh` would
+/// otherwise hold its check's slot (and its repository's) for good.
+pub const GH_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `cmd`'s output, its stdin closed, or `Err` when it could not run or ran past `limit` (it is
+/// killed then). Its output is read as it comes, so a large answer never blocks it.
+pub fn output_within(
+    mut cmd: Command,
+    limit: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run it: {e}"))?;
+    let drain = |p: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = p {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let err = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if start.elapsed() >= limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "it ran past {} s and was stopped",
+                    limit.as_secs_f32()
+                ));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(e) => return Err(format!("could not wait for it: {e}")),
+        }
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    })
+}
+
+/// `gh` with `args`, stdin closed, its stdout as JSON; `Err` names what failed.
+fn gh_read(args: &[&str]) -> Result<serde_json::Value, String> {
+    let what = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    let mut cmd = Command::new("gh");
+    cmd.args(args);
+    let out = output_within(cmd, GH_READ_TIMEOUT).map_err(|e| format!("gh {what}: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "gh {what} exited {}: {}",
+            out.status,
+            err.trim().lines().next().unwrap_or("")
+        ));
+    }
+    serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("gh {what} answered something unreadable: {e}"))
+}
+
 /// `gh pr list`, as the bridge user (its own `gh` login).
 pub struct GhForge;
 
@@ -538,6 +775,32 @@ impl Forge for GhForge {
         let v: serde_json::Value = serde_json::from_slice(&out.stdout)
             .map_err(|e| format!("gh pr view answered something unreadable: {e}"))?;
         parse_pull_merge(&v)
+    }
+
+    fn pull_landing(&self, url: &str) -> Result<PullLanding, String> {
+        parse_pull_landing(&gh_read(&[
+            "pr",
+            "view",
+            url,
+            "--json",
+            PULL_LANDING_FIELDS,
+        ])?)
+    }
+
+    fn branch_head(&self, repo: &str, branch: &str) -> Result<String, String> {
+        let ok = |s: &str| {
+            !s.is_empty()
+                && !s.contains("..")
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+        };
+        if !ok(repo) || !ok(branch) {
+            return Err(format!("{repo:?} {branch:?} cannot name a branch to read"));
+        }
+        parse_branch_head(&gh_read(&[
+            "api",
+            &format!("repos/{repo}/git/ref/heads/{branch}"),
+        ])?)
     }
 
     fn checkpoint(&self, repo: &str, slug: &str) -> Result<Option<Checkpoint>, String> {

@@ -609,6 +609,66 @@ managed through Jesse". `src/hostrun/cloud.rs` has the details. Its status:
 | Finished, an outcome this build does not know | `reported` if the Job completed, else `failed` |
 | Finished, outcome `held` (refused by the usage limit) | never listed alone: only a run record's Job is held, and its run shows `queued`, `waiting_for: cloud limit` |
 
+## A run that merges and ends with its pull request open (0.250.0)
+
+`pull request opened` maps to `reported` whether or not the Job merged it, and `reported` is
+terminal: before 0.250.0 nothing watched it, so a run whose three CI waits ran out (flaky checks,
+a moving `main`) sat with its pull request open until someone replied. In December 2026 about 25
+trovato runs did, for up to five days, blocking the runs that depended on them.
+
+The bridge now lands such a pull request itself (`src/hostrun/land.rs`). A round that ends
+`reported` on a run that merges (a cloud run whose merge decision is at green; a Studio run whose
+recorded `merges` is true; never a `local/` repository or one on the merge deny list), whose report
+names its pull request and which is not held for its review, marks the run due. The watcher's land
+step, after the merge watch, reads that pull request (`gh pr view --json state,isDraft,mergeable,
+headRefOid,headRefName,isCrossRepository,baseRefName,statusCheckRollup,mergedAt,mergeCommit`) and its base branch's head on a
+task of its own, never on a round's finish path or under the record lock (each `gh` read is
+stopped after 120 seconds, so a hung call never holds a check), and decides in this order:
+
+| The pull request | What the sweep does |
+| --- | --- |
+| Its head is not the run's branch, or is a branch of that name in another repository (a fork) | The landing ends; nothing is rounded |
+| Merged or closed | The landing ends; nothing more |
+| CI pending | Waits and reads it again in 10 minutes (pending on one head for 6 hours counts as red) |
+| Conflicting | A land round: merge `origin/main` and resolve |
+| Green and mergeable | A land round: merge |
+| Red, or no CI | A land round: fix and re-trigger. When the last land round started from the same `main` and still ended red, only once 6 hours have passed |
+| 4 land rounds in a row already | `needs_you`, first line `NEEDS YOU: <url> is still open (<verdict>) after 4 automatic land rounds.`, one push, nothing queued |
+
+A land round is a round like a reply, `auto: "land"`, at the run's own priority, with its author
+rules and review mode: a cloud land round runs as `ReviewMode::Answer`, so its Job merges at green.
+Its text tells the agent to `git fetch origin` and merge `origin/main` first (never rebase, never
+force push; a cloud Job's own rebase onto `origin/main` before it pushes is kept), then the
+verdict's task, to fix what the change broke, to name a failing check in code the change did not
+touch that passes on `main` and re-trigger CI with an empty commit without editing that test, its
+weight or any time budget, and then to merge by the run's own rule (a Studio run: `gh pr merge <n>
+--squash --delete-branch --admin` once CI is green on the head; a cloud run: the Job merges).
+Any round other than a land round, a continuation, a limit round or a restart round (Jeremy's
+reply, a review hand off) resets the count. A land round that cannot be prepared (its branch
+cannot be fetched or merged locally) is tried at the next check; 4 such checks in a row send the
+run to `needs_you` the same way. The cap reopens a run that was archived or closed with its report
+as a question. At most
+3 land rounds of one repository are queued or running at once, oldest pull request first. A run
+Jeremy closed or archived, one superseded by a newer run of its item, one whose item is ticked, one
+held for its review, and one queued, running, reviewing or awaiting a merge are never swept; a run
+closed only because its report was archived, or archived only for its age, still is.
+
+How a fix on `main` reaches the waiting pull requests, now and later:
+
+- Every land round starts from the newest `main`, so a fix merged there reaches the pull request on
+  its next round.
+- A base head newer than the one the last land round started from rounds a red pull request at
+  once: when a CI fix merges, every red pull request of a merging run is rounded at its next check.
+- A run still queued or running is cut from, or rebased onto, `main` already, and is swept when it
+  ends.
+- On the first pass after the bridge starts, every eligible record already on disk, however old (a run archived
+  only for its age included), is read for its pull request and swept, so pull requests left idle by an older
+  bridge are picked up with no hand reply, 3 per repository at a time, oldest first.
+
+`GET /jesse/runs/:id`, `devjob_list` and `devjob_status` carry `landing` on a run the sweep looked
+at: its `url`, `rounds_used` of `round_cap`, the last `verdict`, `checked_at` and `next_check_at`,
+and `ended` or `stopped` once it is over.
+
 ## Continuing a capped run
 
 When the agent hits its `AGENT_TIMEOUT_SECONDS` wall, the entrypoint pushes its last checkpoint

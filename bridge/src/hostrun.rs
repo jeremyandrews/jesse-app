@@ -54,6 +54,7 @@ pub mod author;
 pub mod cloud;
 pub mod disk;
 pub mod git;
+pub mod land;
 pub mod mailbox;
 pub mod pace;
 pub mod review;
@@ -72,6 +73,10 @@ use crate::strandjobs::{fm, DRAFTS_DIR};
 use crate::strands::{parse_strand, resolve_target, StrandSection, ARCHIVE_SEGMENT, STRANDS_DIR};
 use crate::*;
 
+pub use self::land::{
+    land_text, LandNeed, Landing, AUTO_LAND, LAND_CHECK_EVERY_MS, LAND_PER_REPO, LAND_RED_WAIT_MS,
+    LAND_ROUND_CAP,
+};
 use self::pace::{PaceAccount, PaceHold, PaceSettings, PaceState, UsageReader, WAITING_PACING};
 use self::review::{Finding, Review, ReviewStatus, AUTO_REVIEW};
 use self::sys::{Forge, Launcher, PrState, PullMerge};
@@ -1248,6 +1253,12 @@ pub struct RunRecord {
     /// from what the record still holds, and writes it back. Until then it reads as no.
     #[serde(default)]
     pub merges: bool,
+    /// The land sweep's state for a run that merges its own pull request and ended with it
+    /// still open ([`land`], DJ64): the pull request, the automatic land rounds used, and the
+    /// last check. Absent on every run the sweep never looked at, so older records read and
+    /// serialize unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing: Option<Landing>,
 }
 
 /// One message to a running run ([`RunRecord::messages`]).
@@ -4419,6 +4430,12 @@ pub struct HostRuns {
     /// Each `awaiting_merge` run's check in flight ([`HostRuns::start_merge_checks`]). Not run
     /// state: a restart simply checks again.
     merge_checks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    /// Each land check in flight ([`HostRuns::start_land_checks`]), with its repository. Not run
+    /// state: a restart simply checks again.
+    land_checks: Mutex<HashMap<String, (String, tokio::task::JoinHandle<()>)>>,
+    /// The runs the land sweep already looked for a pull request in their reports, in this
+    /// process ([`HostRuns::backfill_landings`]). Not run state.
+    land_seen: Mutex<HashSet<String>>,
     /// Who runs the cloud's Jobs ([`HostRuns::attach_cloud`]), when this bridge has a cloud.
     cloud_jobs: OnceLock<Arc<dyn CloudJobs>>,
     /// The run ids the cloud's Jobs carry, as its watcher last listed them
@@ -4663,6 +4680,9 @@ pub struct CloudEnd {
     /// The Job's report names no pull request: it pushed no work, so there is nothing to
     /// review yet ([`RunRecord::starts_review`]).
     pub no_work: bool,
+    /// The pull request the Job's report names (its `pull_request`), when it names one: a run
+    /// that merges and ended with it still open is due a land check ([`land`]).
+    pub pull_request: Option<String>,
 }
 
 impl std::fmt::Debug for HostRuns {
@@ -4698,6 +4718,8 @@ impl HostRuns {
             reviewer: OnceLock::new(),
             reviewing: Mutex::new(HashSet::new()),
             merge_checks: Mutex::new(HashMap::new()),
+            land_checks: Mutex::new(HashMap::new()),
+            land_seen: Mutex::new(HashSet::new()),
             cloud_jobs: OnceLock::new(),
             cloud_ids: Mutex::new(HashSet::new()),
             image_wait: Mutex::new(None),
@@ -6819,6 +6841,17 @@ impl HostRuns {
                 rec.status.label()
             )));
         }
+        let restored_note = self.prepare_round(&rec)?;
+        self.queue_round_prepared(&rec, text, auto, restored_note, also)
+    }
+
+    /// What a new round of `rec` needs on disk before it is queued: a cloud run's branch on
+    /// origin (asked of origin), or a Studio run's removed worktree restored from its branch or
+    /// its saved work ([`git::restore_point`]). Returns the note the agent is told when it
+    /// continues from saved work. It may read origin, so the land sweep calls it before it
+    /// takes the gate ([`HostRuns::queue_round_prepared`]).
+    fn prepare_round(&self, rec: &RunRecord) -> Result<Option<String>, Refusal> {
+        let run_id = rec.run_id.as_str();
         let dir = self.settings.run_dir(run_id);
         if rec.on_cloud() {
             // A cloud run's work is its pushed branch; the bridge may never have cloned the
@@ -6857,6 +6890,21 @@ impl HostRuns {
                 restored_note = point.continue_note();
             }
         }
+        Ok(restored_note)
+    }
+
+    /// [`HostRuns::queue_round_with`] once [`HostRuns::prepare_round`] has run for `rec`. The
+    /// caller holds the gate and read `rec` under it.
+    fn queue_round_prepared(
+        &self,
+        rec: &RunRecord,
+        text: &str,
+        auto: Option<&str>,
+        restored_note: Option<String>,
+        also: impl FnOnce(&mut RunRecord, u32),
+    ) -> Result<RunRecord, Refusal> {
+        let run_id = rec.run_id.as_str();
+        let dir = self.settings.run_dir(run_id);
         let mut text = match &restored_note {
             Some(note) => format!("{text}\n\n{note}"),
             None => text.to_string(),
@@ -7784,6 +7832,7 @@ impl HostRuns {
                 Vec::new()
             };
         let now = rfc(now_ms());
+        let lands = self.lands(&owner);
         let mut changed = false;
         let mut reviewing = false;
         let mut probe_past = false;
@@ -7859,6 +7908,19 @@ impl HostRuns {
                     x.finished_at = Some(now.clone());
                     if end.error.is_some() {
                         x.error = end.error.clone();
+                    }
+                    // A run that merges, reported with its pull request named and not held for
+                    // its review: the land sweep reads that pull request at its next pass
+                    // ([`land`]). GitHub is not asked here.
+                    if let Some(url) = end
+                        .pull_request
+                        .as_deref()
+                        .filter(|u| land::pull_of_repo(u, &x.repo))
+                        .filter(|_| {
+                            lands && end.status == RunStatus::Reported && !x.held_for_review()
+                        })
+                    {
+                        x.landing = Some(Landing::after_round(x.landing.take(), url.to_string()));
                     }
                 }
             }
@@ -8540,6 +8602,7 @@ impl HostRuns {
                     error: None,
                     leaks: Vec::new(),
                     no_work: false,
+                    pull_request: None,
                 });
                 Ok(())
             }
@@ -10750,10 +10813,20 @@ impl HostRuns {
                 since: at.clone(),
                 ..w
             });
+        // A run that merges, reported with its pull request named and not held for its review:
+        // the land sweep reads that pull request at its next pass ([`land`]). GitHub is not
+        // asked here.
+        let land_url =
+            (status == RunStatus::Reported && !rec.held_for_review() && self.lands(&rec))
+                .then(|| land::run_pull_url(&report, &rec.repo))
+                .flatten();
         let rec = update_run(&dir, |r| {
             r.status = status;
             if let Some(w) = &wait {
                 r.merge_wait = Some(w.clone());
+            }
+            if let Some(url) = &land_url {
+                r.landing = Some(Landing::after_round(r.landing.take(), url.clone()));
             }
             r.finished_at = Some(at.clone());
             r.stalled_since = None;
@@ -11293,6 +11366,9 @@ impl HostRuns {
         let this = self.clone();
         let _ = tokio::task::spawn_blocking(move || this.archive_settled(now)).await;
         self.start_merge_checks(now);
+        // The land sweep, beside the merge watch: a run that merges and ended with its pull
+        // request open gets its check on its own task ([`land`]).
+        self.start_land_checks(now).await;
         let this = self.clone();
         let _ = tokio::task::spawn_blocking(move || this.resume_due(now)).await;
         let effects = self.pump_blocking().await;
@@ -12184,6 +12260,12 @@ pub fn run_json(r: &RunRecord) -> Value {
     if let Some(o) = v.as_object_mut() {
         // The bridge's own bookkeeping (DJ58): the app has no use for it.
         o.remove("start_turn");
+        // The land sweep's state (DJ64), as the app and the tools read it: rounds used of the
+        // cap, the last verdict and the next check. Absent on a run the sweep never looked at.
+        o.remove("landing");
+        if let Some(l) = land::landing_json(r) {
+            o.insert("landing".into(), l);
+        }
         o.insert("host".into(), json!(r.served_host()));
         // A cloud run names its Job, as a cloud row always has.
         if let Some(job) = r.cloud.as_ref().and_then(|c| c.job_name.as_deref()) {

@@ -222,6 +222,7 @@ async fn each_round_records_its_pool_and_a_further_round_may_go_to_another() {
         error: None,
         leaks: Vec::new(),
         no_work: true,
+        pull_request: None,
     };
     r.svc.cloud_ended(&end).unwrap();
     r.svc.reply_to(&a, "and the tests").unwrap();

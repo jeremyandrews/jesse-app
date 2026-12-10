@@ -29,7 +29,7 @@
 //! request at once ([`land_step`]): when a CI fix merges, every red pull request of a merging run
 //! is rounded on its next check. (c) A run still queued or running is cut from, or rebased onto,
 //! `main` already, and is swept when it ends. (d) On the first pass after the bridge starts, every
-//! eligible record already on disk that settled in the last [`AUTO_ARCHIVE_AFTER_DAYS`] days is read
+//! eligible record already on disk, however old (an automatic archive for age buries nothing), is read
 //! for its pull request ([`HostRuns::backfill_landings`]) and swept, so pull requests left idle by an
 //! older bridge are picked up with no hand reply, [`LAND_PER_REPO`] at a time, oldest first.
 
@@ -61,10 +61,10 @@ pub struct Landing {
     /// A round just ended with it named: check it at the next pass.
     #[serde(default)]
     pub due: bool,
-    /// Land rounds used since the last round that was not one, as of the last check
-    /// ([`land_rounds_used`] is the rule).
-    #[serde(default)]
-    pub rounds: u32,
+    /// Checks in a row whose land round could not be prepared (the run's branch gone from
+    /// origin, its worktree beyond restoring): at [`LAND_ROUND_CAP`] the run needs Jeremy.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prepare_failures: u32,
     /// The base branch's head when the last land round was queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_sha: Option<String>,
@@ -93,6 +93,25 @@ pub struct Landing {
     pub ended: Option<String>,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Whether the run stands where the sweep may check it: `reported`, or closed only because its
+/// report was archived, and not archived by Jeremy or with its item ticked.
+pub fn land_status_ok(r: &RunRecord) -> bool {
+    let status = match r.status {
+        RunStatus::Reported => true,
+        RunStatus::Closed => r.closed_reason.as_deref() == Some(CLOSED_REPORT_ARCHIVED),
+        _ => false,
+    };
+    status
+        && matches!(
+            r.archived_reason.as_deref(),
+            None | Some(ARCHIVED_REPORT_ARCHIVED) | Some(ARCHIVED_AGED)
+        )
+}
+
 impl Landing {
     /// The landing after a round that ended naming `url`: due a check, any earlier end or cap
     /// cleared, the base of the last land round kept (the red wait reads it).
@@ -103,6 +122,7 @@ impl Landing {
                 ended: None,
                 stopped: None,
                 capped_at_round: None,
+                prepare_failures: 0,
                 ..p
             },
             _ => Landing {
@@ -320,7 +340,7 @@ pub fn land_text(need: LandNeed, url: &str, base: &str, cloud: bool) -> String {
              run the tests."
         ),
         LandNeed::Merge => format!(
-            "CI is green on the pull request's head and GitHub can merge it. If the merge of \
+            "CI is green on the pull request's head. If the merge of \
              `origin/{base}` brought anything new, build and run the tests on it before you go \
              on."
         ),
@@ -369,6 +389,14 @@ pub fn land_text(need: LandNeed, url: &str, base: &str, cloud: bool) -> String {
     )
 }
 
+/// The line when a land round could not be prepared [`LAND_ROUND_CAP`] checks in a row.
+pub fn land_unprepared_line(url: &str, why: &str) -> String {
+    format!(
+        "{NEEDS_YOU_PREFIX} {url} is still open and its land round could not be prepared \
+         {LAND_ROUND_CAP} checks in a row: {why}"
+    )
+}
+
 /// The cap's line ([`Landing::stopped`]), the first line of its push.
 pub fn land_cap_line(url: &str, verdict: &str) -> String {
     format!(
@@ -382,7 +410,9 @@ pub fn land_cap_line(url: &str, verdict: &str) -> String {
 /// never looked at.
 pub fn landing_json(r: &RunRecord) -> Option<Value> {
     let l = r.landing.as_ref()?;
-    let watching = l.ended.is_none() && l.capped_at_round != Some(r.rounds.len() as u32);
+    // A queued or running round, a close by Jeremy, an end or the cap: no check is coming.
+    let watching =
+        l.ended.is_none() && l.capped_at_round != Some(r.rounds.len() as u32) && land_status_ok(r);
     let next = if !watching {
         None
     } else if l.due || l.checked_at.is_none() {
@@ -438,23 +468,14 @@ impl HostRuns {
 
     /// Whether the land sweep may look at `runs[i]` at all, whatever its pull request says: its
     /// last round reported and it is `reported`, or closed only because its report was archived
-    /// (archiving a report must not bury a pull request); it merges ([`HostRuns::lands`]); it is
+    /// (archiving a report must not bury a pull request), and not archived but for its report or its age; it merges ([`HostRuns::lands`]); it is
     /// not held for its review; Jeremy did not close or archive it; its Drafts line is not ticked;
     /// no newer run of its strand item exists; the cap has not sent it to Jeremy since its last
     /// round; its landing has not ended.
     pub(crate) fn land_eligible(&self, runs: &[(PathBuf, RunRecord)], i: usize) -> bool {
         let r = &runs[i].1;
-        let status_ok = match r.status {
-            RunStatus::Reported => true,
-            RunStatus::Closed => r.closed_reason.as_deref() == Some(CLOSED_REPORT_ARCHIVED),
-            _ => false,
-        };
-        if !status_ok
+        if !land_status_ok(r)
             || r.round().and_then(|x| x.outcome) != Some(RunStatus::Reported)
-            || !matches!(
-                r.archived_reason.as_deref(),
-                None | Some(ARCHIVED_REPORT_ARCHIVED)
-            )
             || r.held_for_review()
         {
             return false;
@@ -491,19 +512,12 @@ impl HostRuns {
     /// for its pull request (its newest report, wherever the note now lives) and, when it names
     /// one of its repository, marked due. A record from before this sweep is picked up on the
     /// first pass; one with no pull request is not read again until the bridge restarts.
-    pub fn backfill_landings(&self, now: u64) {
+    pub fn backfill_landings(&self) {
         let _gate = lock(&self.gate);
         let runs = self.runs();
         let mut seen = lock(&self.land_seen);
         for (i, (dir, r)) in runs.iter().enumerate() {
             if r.landing.is_some() || !seen.insert(r.run_id.clone()) {
-                continue;
-            }
-            // A record left longer than the automatic archive's age is one nobody looked at for
-            // weeks: picking its pull request up again is Jeremy's call, not the restart's.
-            if r.settled_at()
-                .is_none_or(|t| now.saturating_sub(t) > AUTO_ARCHIVE_AFTER_DAYS * DAY_MS)
-            {
                 continue;
             }
             if !self.land_eligible(&runs, i) {
@@ -592,7 +606,7 @@ impl HostRuns {
     pub async fn start_land_checks(self: &Arc<Self>, now: u64) {
         let this = self.clone();
         let picked = tokio::task::spawn_blocking(move || {
-            this.backfill_landings(now);
+            this.backfill_landings();
             this.land_candidates(now)
         })
         .await
@@ -688,6 +702,15 @@ impl HostRuns {
         // landing rather than rounding the run on it.
         let step = match p.head_ref.as_deref() {
             None => LandStep::Wait("unread".into()),
+            Some(h) if p.cross_repository => {
+                eprintln!(
+                    "jesse-bridge: hostrun {run_id} LAND: {url} comes from another repository \
+                     (head {h}); not the run's own pull request, not landing it"
+                );
+                LandStep::Ended(format!(
+                    "not the run's own pull request (head {h} in another repository)"
+                ))
+            }
             Some(h) if h != rec.branch => {
                 eprintln!(
                     "jesse-bridge: hostrun {run_id} LAND: {url} is not the run's own pull request \
@@ -730,7 +753,6 @@ impl HostRuns {
                 l.due = false;
                 l.checked_at = Some(checked.clone());
                 l.verdict = Some(verdict.clone());
-                l.rounds = used;
                 if p.ci == CiVerdict::Pending && p.state == PrState::Open {
                     if l.head_sha != p.head_sha || l.pending_since.is_none() {
                         l.pending_since = Some(checked.clone());
@@ -739,6 +761,44 @@ impl HostRuns {
                     l.pending_since = None;
                 }
                 l.head_sha = p.head_sha.clone();
+            };
+            // The run goes to Jeremy with `line` first, once: the push goes out only when the
+            // record says so on disk, so a write that fails sends nothing and the next check
+            // decides again. A run closed or archived only for its report or its age shows as an
+            // open question again.
+            let to_jeremy = |line: String, failures: Option<u32>| {
+                let mut body = None;
+                let written = update_run(dir, |r| {
+                    r.status = RunStatus::NeedsYou;
+                    r.closed_reason = None;
+                    r.closed_at = None;
+                    r.archived_at = None;
+                    r.archived_reason = None;
+                    let rounds = r.rounds.len() as u32;
+                    if let Some(l) = r.landing.as_mut() {
+                        noted(l);
+                        l.capped_at_round = Some(rounds);
+                        l.stopped = Some(line.clone());
+                        if let Some(f) = failures {
+                            l.prepare_failures = f;
+                        }
+                    }
+                    body = Some(format!("{line}\n{}", run_and_item(r)));
+                });
+                match (written, body) {
+                    (Ok(_), Some(body)) => {
+                        eprintln!("jesse-bridge: hostrun {id} {line}");
+                        LandOutcome::Capped(body)
+                    }
+                    (Err(e), _) => {
+                        eprintln!(
+                            "jesse-bridge: hostrun {id}: could not record that it needs Jeremy \
+                             (deciding again at the next check): {e}"
+                        );
+                        LandOutcome::Done
+                    }
+                    _ => LandOutcome::Done,
+                }
             };
             match step {
                 LandStep::Ended(how) => {
@@ -761,20 +821,7 @@ impl HostRuns {
                     LandOutcome::Done
                 }
                 LandStep::Land(_) if used >= LAND_ROUND_CAP => {
-                    let line = land_cap_line(&url, &verdict);
-                    let mut body = None;
-                    let _ = update_run(dir, |r| {
-                        r.status = RunStatus::NeedsYou;
-                        let rounds = r.rounds.len() as u32;
-                        if let Some(l) = r.landing.as_mut() {
-                            noted(l);
-                            l.capped_at_round = Some(rounds);
-                            l.stopped = Some(line.clone());
-                        }
-                        body = Some(format!("{line}\n{}", run_and_item(r)));
-                    });
-                    eprintln!("jesse-bridge: hostrun {id} {line}");
-                    body.map_or(LandOutcome::Done, LandOutcome::Capped)
+                    to_jeremy(land_cap_line(&url, &verdict), None)
                 }
                 LandStep::Land(need) => {
                     if Self::lands_in_progress(&runs, &cur.repo, &id) >= LAND_PER_REPO {
@@ -790,9 +837,21 @@ impl HostRuns {
                                 LAND_CHECK_EVERY_MS / 60_000,
                                 e.message()
                             );
+                            // A round that cannot be prepared this many checks in a row never
+                            // will be by itself: Jeremy hears, rather than a check every ten
+                            // minutes for ever.
+                            let failures =
+                                cur.landing.as_ref().map_or(0, |l| l.prepare_failures) + 1;
+                            if failures >= LAND_ROUND_CAP {
+                                return to_jeremy(
+                                    land_unprepared_line(&url, e.message()),
+                                    Some(failures),
+                                );
+                            }
                             let _ = update_run(dir, |r| {
                                 if let Some(l) = r.landing.as_mut() {
                                     noted(l);
+                                    l.prepare_failures = failures;
                                 }
                             });
                             return LandOutcome::Done;
@@ -807,7 +866,7 @@ impl HostRuns {
                         r.archived_reason = None;
                         if let Some(l) = r.landing.as_mut() {
                             noted(l);
-                            l.rounds = used + 1;
+                            l.prepare_failures = 0;
                             l.base_sha = base_sha.clone();
                         }
                     }) {

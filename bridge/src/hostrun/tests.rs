@@ -185,6 +185,12 @@ struct FakeForge {
     /// Pull request URLs whose `pull_merge` hangs until they are taken out again: a `gh` stuck
     /// on the network.
     hold: Mutex<HashSet<String>>,
+    /// What `pull_landing` answers for each pull request URL; unanswered when absent.
+    landings: Mutex<BTreeMap<String, Result<sys::PullLanding, String>>>,
+    /// Every pull request URL `pull_landing` was asked about, in order.
+    landing_asks: Mutex<Vec<String>>,
+    /// What `branch_head` answers for `<repo> <branch>`; unanswered when absent.
+    heads: Mutex<BTreeMap<String, String>>,
 }
 
 impl Forge for FakeForge {
@@ -202,6 +208,21 @@ impl Forge for FakeForge {
             .get(url)
             .cloned()
             .unwrap_or_else(|| Err(format!("no answer for {url}")))
+    }
+
+    fn pull_landing(&self, url: &str) -> Result<sys::PullLanding, String> {
+        lock(&self.landing_asks).push(url.to_string());
+        lock(&self.landings)
+            .get(url)
+            .cloned()
+            .unwrap_or_else(|| Err(format!("no answer for {url}")))
+    }
+
+    fn branch_head(&self, repo: &str, branch: &str) -> Result<String, String> {
+        lock(&self.heads)
+            .get(&format!("{repo} {branch}"))
+            .cloned()
+            .ok_or_else(|| format!("no head for {repo} {branch}"))
     }
 }
 
@@ -4117,6 +4138,7 @@ mod cloud_queue;
 mod cloud_review;
 mod disk_cleanup;
 mod fallback;
+mod landing;
 mod messages;
 mod pacing;
 mod priority;

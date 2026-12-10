@@ -1,0 +1,874 @@
+//! The land sweep (DJ64): a run that merges its own pull request and ended with it open and
+//! unmerged gets an automatic land round ([`AUTO_LAND`]) from the watcher, up to
+//! [`LAND_ROUND_CAP`] in a row, then needs Jeremy. Incident 2026-12-01 to 2026-12-09: about 25
+//! trovato cloud runs sat `reported` with open pull requests and nothing rounded them again.
+//!
+//! The forge is faked ([`FakeForge`]): each pull request's landing state and each base branch's
+//! head are what the test says. A cloud run's Job is faked as in `cloud_queue.rs`: a cloud slot
+//! takes the run, the Job is named, and its end is handed to [`HostRuns::cloud_ended`].
+
+use super::cloud_review::push_work;
+use super::*;
+use crate::hostrun::land::{land_rounds_used, run_pull_url};
+use crate::hostrun::sys::{CiVerdict, Mergeable, PullLanding};
+
+const M1: &str = "1111111111111111111111111111111111111111";
+const M2: &str = "2222222222222222222222222222222222222222";
+const HEAD: &str = "abababababababababababababababababababab";
+
+fn url(n: u64) -> String {
+    format!("https://github.com/o/n/pull/{n}")
+}
+
+fn pull(state: PrState, ci: CiVerdict, mergeable: Mergeable) -> PullLanding {
+    PullLanding {
+        state,
+        draft: true,
+        mergeable,
+        head_sha: Some(HEAD.into()),
+        base: "main".into(),
+        ci,
+        merged_at: (state == PrState::Merged).then(|| "2026-12-09T10:00:00Z".to_string()),
+        merge_commit: (state == PrState::Merged).then(|| "c0ffee".to_string()),
+    }
+}
+
+fn open(ci: CiVerdict) -> PullLanding {
+    pull(PrState::Open, ci, Mergeable::Mergeable)
+}
+
+fn set_pull(r: &Rig, n: u64, p: PullLanding) {
+    lock(&r.forge.landings).insert(url(n), Ok(p));
+}
+
+fn set_main(r: &Rig, sha: &str) {
+    lock(&r.forge.heads).insert("o/n main".into(), sha.into());
+}
+
+fn asks(r: &Rig, n: u64) -> usize {
+    lock(&r.forge.landing_asks)
+        .iter()
+        .filter(|u| **u == url(n))
+        .count()
+}
+
+fn pushes(r: &Rig) -> Vec<(String, String, String)> {
+    lock(&r.rec.pushes).clone()
+}
+
+/// One watcher pass at `now`, then every land check it started, answered.
+async fn step(r: &Rig, now: u64) {
+    r.svc.pass(now).await;
+    r.svc.land_checks_settled().await;
+    r.svc.merge_checks_settled().await;
+}
+
+fn rig_wide(s: &Scratch) -> Rig {
+    let mut st = settings(s);
+    st.max_concurrent = 10;
+    st.max_per_repo = 10;
+    rig_with(s, st)
+}
+
+/// A cloud run on `repo` that asked to merge (`merge`), taken by a cloud slot and running its
+/// first Job, its branch pushed to the local origin when the repository is `o/n`.
+fn cloud_run(
+    r: &Rig,
+    s: &Scratch,
+    repo: &str,
+    slug: &str,
+    merge: bool,
+    prio: Option<Priority>,
+) -> String {
+    let req = StartRequest {
+        merge: Some(merge),
+        priority: prio,
+        ..free_in(repo, slug)
+    };
+    let part = CloudPart {
+        merge: Some(merge),
+        ..CloudPart::default()
+    };
+    let id = r.svc.create_on(&req, Some(part)).unwrap().run_id;
+    let taken = r.svc.take_for_cloud(&s.notes()).unwrap();
+    assert_eq!(taken.run_id, id);
+    let branch = format!("jesse/{slug}");
+    r.svc
+        .note_job(&id, &format!("job-{slug}-1"), &branch)
+        .unwrap();
+    if repo == "o/n" {
+        push_work(s, &branch, &format!("{slug}.txt"), slug, "work", None);
+    }
+    id
+}
+
+/// The run's current Job ends `reported`, its report naming pull request `n`.
+fn end_job(r: &Rig, id: &str, n: u64) {
+    let rec = r.svc.get(id).unwrap();
+    let job = rec.cloud.as_ref().unwrap().job_name.clone().unwrap();
+    let end = CloudEnd {
+        job,
+        status: RunStatus::Reported,
+        report_path: Some(format!("Inbox/2026-12-09-{id}-{}.md", rec.rounds.len())),
+        continued_as: None,
+        error: None,
+        leaks: Vec::new(),
+        no_work: false,
+        pull_request: Some(url(n)),
+    };
+    let after = r.svc.cloud_ended(&end).unwrap();
+    assert_eq!(after.status, RunStatus::Reported, "{after:?}");
+}
+
+/// A cloud slot takes the run's queued round as its next Job, and that Job ends `reported`
+/// naming pull request `n`.
+fn run_round(r: &Rig, s: &Scratch, id: &str, n: u64) {
+    let taken = r.svc.take_for_cloud(&s.notes()).unwrap();
+    assert_eq!(taken.run_id, id);
+    let job = format!("job-{id}-{}", taken.rounds.len());
+    r.svc.note_job(id, &job, &taken.branch).unwrap();
+    end_job(r, id, n);
+}
+
+fn last_round(r: &Rig, id: &str) -> Round {
+    r.svc.get(id).unwrap().round().unwrap().clone()
+}
+
+fn rounds(r: &Rig, id: &str) -> usize {
+    r.svc.get(id).unwrap().rounds.len()
+}
+
+/// The incident: a cloud run that merges ended `reported`, its pull request open and red.
+async fn red_cloud_run(s: &Scratch, prio: Option<Priority>) -> (Rig, String) {
+    remote_fixture(s);
+    vault_fixture(s);
+    let r = rig_wide(s);
+    set_main(&r, M1);
+    set_pull(&r, 7, open(CiVerdict::Red));
+    let id = cloud_run(&r, s, "o/n", "red", true, prio);
+    end_job(&r, &id, 7);
+    (r, id)
+}
+
+// ---- THE INCIDENT ------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_merging_cloud_run_left_red_gets_a_land_round_at_its_own_priority() {
+    let s = Scratch::new();
+    let (r, id) = red_cloud_run(&s, Some(Priority::High)).await;
+    let rec = r.svc.get(&id).unwrap();
+    assert!(
+        rec.landing
+            .as_ref()
+            .is_some_and(|l| l.due && l.url == url(7)),
+        "the round's end marks it due: {:?}",
+        rec.landing
+    );
+    step(&r, now_ms()).await;
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.status, RunStatus::Queued);
+    assert_eq!(rec.priority, Priority::High);
+    assert_eq!(rec.rounds.len(), 2);
+    let round = rec.round().unwrap();
+    assert_eq!(round.auto.as_deref(), Some(AUTO_LAND));
+    let text = round.text.as_deref().unwrap();
+    assert!(
+        text.starts_with("First run `git fetch origin` and merge `origin/main` into this branch"),
+        "{text}"
+    );
+    assert!(
+        text.contains("CI is red on the pull request's head"),
+        "{text}"
+    );
+    assert!(text.contains("This Job pushes, waits for CI"), "{text}");
+    let l = rec.landing.unwrap();
+    assert_eq!(l.rounds, 1);
+    assert_eq!(l.base_sha.as_deref(), Some(M1));
+    assert!(!l.due);
+    // A cloud land round answers: its Job merges at green.
+    let job = crate::devjob::cloud::record_job(
+        &rec_for_job(&r, &id),
+        "Do it.",
+        crate::devjob::cloud::MergeDecision::AtGreen,
+        crate::devjob::Agent::Claude,
+        120,
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(job.review, Some(crate::devjob::cloud::ReviewMode::Answer));
+    // The served run carries the landing.
+    let v = run_json(&r.svc.get(&id).unwrap());
+    assert_eq!(v["landing"]["rounds_used"], 1);
+    assert_eq!(v["landing"]["round_cap"], LAND_ROUND_CAP);
+    assert_eq!(v["landing"]["verdict"], "red");
+    assert!(v["landing"]["next_check_at"].is_string());
+}
+
+fn rec_for_job(r: &Rig, id: &str) -> RunRecord {
+    r.svc.get(id).unwrap()
+}
+
+#[tokio::test]
+async fn a_green_mergeable_pull_request_gets_a_land_round_to_merge() {
+    let s = Scratch::new();
+    let (r, id) = red_cloud_run(&s, None).await;
+    set_pull(&r, 7, open(CiVerdict::Green));
+    step(&r, now_ms()).await;
+    let round = last_round(&r, &id);
+    assert_eq!(round.auto.as_deref(), Some(AUTO_LAND));
+    let text = round.text.unwrap();
+    assert!(text.starts_with("First run `git fetch origin`"), "{text}");
+    assert!(
+        text.contains("CI is green on the pull request's head"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_conflicting_pull_request_gets_a_land_round_to_merge_main_and_resolve() {
+    let s = Scratch::new();
+    let (r, id) = red_cloud_run(&s, None).await;
+    set_pull(
+        &r,
+        7,
+        pull(PrState::Open, CiVerdict::Red, Mergeable::Conflicting),
+    );
+    step(&r, now_ms()).await;
+    let round = last_round(&r, &id);
+    assert_eq!(round.auto.as_deref(), Some(AUTO_LAND));
+    let text = round.text.unwrap();
+    assert!(text.starts_with("First run `git fetch origin`"), "{text}");
+    assert!(
+        text.contains("The pull request conflicts with `origin/main`: resolve every conflict"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_pending_pull_request_waits_and_is_asked_again_after_the_interval() {
+    let s = Scratch::new();
+    let (r, id) = red_cloud_run(&s, None).await;
+    set_pull(&r, 7, open(CiVerdict::Pending));
+    let t0 = now_ms();
+    step(&r, t0).await;
+    assert_eq!(rounds(&r, &id), 1);
+    assert_eq!(r.svc.get(&id).unwrap().status, RunStatus::Reported);
+    assert_eq!(asks(&r, 7), 1);
+    let l = r.svc.get(&id).unwrap().landing.unwrap();
+    assert_eq!(l.verdict.as_deref(), Some("pending"));
+    assert!(!l.due);
+    // Inside the interval: not even asked.
+    step(&r, t0 + 60_000).await;
+    step(&r, t0 + LAND_CHECK_EVERY_MS - 1).await;
+    assert_eq!(asks(&r, 7), 1);
+    // After it: asked again, and still nothing queued.
+    step(&r, t0 + LAND_CHECK_EVERY_MS).await;
+    assert_eq!(asks(&r, 7), 2);
+    assert_eq!(rounds(&r, &id), 1);
+}
+
+#[tokio::test]
+async fn red_again_from_the_same_main_waits_until_main_moves_or_the_red_wait_passes() {
+    let s = Scratch::new();
+    let (r, id) = red_cloud_run(&s, None).await;
+    let t0 = now_ms();
+    step(&r, t0).await;
+    assert_eq!(rounds(&r, &id), 2, "the first land round, from M1");
+    // The land round ran and still ended red, `main` still at M1.
+    run_round(&r, &s, &id, 7);
+    let t1 = now_ms();
+    step(&r, t1).await;
+    step(&r, t1 + LAND_CHECK_EVERY_MS).await;
+    step(&r, t1 + 2 * LAND_CHECK_EVERY_MS).await;
+    assert_eq!(rounds(&r, &id), 2, "red from the same main waits");
+    assert_eq!(r.svc.get(&id).unwrap().status, RunStatus::Reported);
+    // `main` moves (a CI fix merged): the next check rounds it at once.
+    set_main(&r, M2);
+    step(&r, t1 + 3 * LAND_CHECK_EVERY_MS).await;
+    assert_eq!(rounds(&r, &id), 3);
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.round().unwrap().auto.as_deref(), Some(AUTO_LAND));
+    assert_eq!(rec.landing.as_ref().unwrap().base_sha.as_deref(), Some(M2));
+    // That round ends red too, `main` still at M2: only once the red wait has passed.
+    run_round(&r, &s, &id, 7);
+    let t2 = now_ms();
+    step(&r, t2 + LAND_RED_WAIT_MS - LAND_CHECK_EVERY_MS).await;
+    assert_eq!(rounds(&r, &id), 3);
+    step(&r, t2 + LAND_RED_WAIT_MS + 1000).await;
+    assert_eq!(rounds(&r, &id), 4);
+}
+
+#[tokio::test]
+async fn four_land_rounds_then_needs_you_with_one_push_and_a_reply_resets_the_count() {
+    let s = Scratch::new();
+    let (r, id) = red_cloud_run(&s, None).await;
+    // Conflicting every time: no red wait in the way.
+    set_pull(
+        &r,
+        7,
+        pull(PrState::Open, CiVerdict::Red, Mergeable::Conflicting),
+    );
+    let mut t = now_ms();
+    for n in 1..=LAND_ROUND_CAP {
+        step(&r, t).await;
+        let rec = r.svc.get(&id).unwrap();
+        assert_eq!(rec.status, RunStatus::Queued, "land round {n}");
+        assert_eq!(land_rounds_used(&rec), n);
+        run_round(&r, &s, &id, 7);
+        t += LAND_CHECK_EVERY_MS;
+    }
+    let before = pushes(&r).len();
+    step(&r, t).await;
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.status, RunStatus::NeedsYou);
+    assert_eq!(
+        rec.rounds.len() as u32,
+        1 + LAND_ROUND_CAP,
+        "nothing queued"
+    );
+    let line = rec.landing.as_ref().unwrap().stopped.clone().unwrap();
+    assert!(
+        line.starts_with("NEEDS YOU: https://github.com/o/n/pull/7"),
+        "{line}"
+    );
+    assert!(line.contains("conflicting"), "{line}");
+    assert!(line.contains("4 automatic land rounds"), "{line}");
+    let p = pushes(&r);
+    assert_eq!(p.len(), before + 1, "{p:?}");
+    assert_eq!(p[before].0, format!("Run {id} needs you"));
+    assert_eq!(p[before].1.lines().next(), Some(line.as_str()));
+    // Later passes queue nothing and push nothing more.
+    step(&r, t + LAND_CHECK_EVERY_MS).await;
+    step(&r, t + LAND_RED_WAIT_MS * 2).await;
+    assert_eq!(rounds(&r, &id) as u32, 1 + LAND_ROUND_CAP);
+    assert_eq!(pushes(&r).len(), before + 1);
+    // Jeremy replies: a round that is not `land`, which resets the count.
+    r.svc
+        .reply(&id, "Merge main by hand and look again.")
+        .unwrap();
+    run_round(&r, &s, &id, 7);
+    assert_eq!(land_rounds_used(&r.svc.get(&id).unwrap()), 0);
+    step(&r, t + LAND_RED_WAIT_MS * 3).await;
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.status, RunStatus::Queued);
+    assert_eq!(rec.round().unwrap().auto.as_deref(), Some(AUTO_LAND));
+    assert_eq!(land_rounds_used(&rec), 1);
+}
+
+#[tokio::test]
+async fn six_runs_on_one_repository_land_three_at_a_time_oldest_pull_request_first() {
+    let s = Scratch::new();
+    remote_fixture(&s);
+    vault_fixture(&s);
+    let r = rig_wide(&s);
+    set_main(&r, M1);
+    // Created newest pull request first, so creation order is not what decides.
+    let mut ids = Vec::new();
+    for n in (11..=16).rev() {
+        set_pull(&r, n, open(CiVerdict::Red));
+        let id = cloud_run(&r, &s, "o/n", &format!("six-{n}"), true, None);
+        end_job(&r, &id, n);
+        ids.push((n, id));
+    }
+    ids.sort();
+    let landing = |r: &Rig| -> Vec<u64> {
+        ids.iter()
+            .filter(|(_, id)| {
+                let x = r.svc.get(id).unwrap();
+                !x.status.is_finished() && x.round().unwrap().auto.as_deref() == Some(AUTO_LAND)
+            })
+            .map(|(n, _)| *n)
+            .collect()
+    };
+    let t = now_ms();
+    step(&r, t).await;
+    assert_eq!(landing(&r), vec![11, 12, 13]);
+    step(&r, t + LAND_CHECK_EVERY_MS).await;
+    assert_eq!(
+        landing(&r),
+        vec![11, 12, 13],
+        "never more than three at once"
+    );
+    // The first three land: their rounds end, their pull requests merged.
+    for (n, id) in &ids[..3] {
+        set_pull(
+            &r,
+            *n,
+            pull(PrState::Merged, CiVerdict::Green, Mergeable::Unknown),
+        );
+        let taken = r.svc.take_for_cloud(&s.notes()).unwrap();
+        r.svc
+            .note_job(
+                &taken.run_id,
+                &format!("job-{}-2", taken.run_id),
+                &taken.branch,
+            )
+            .unwrap();
+        let _ = id;
+        end_job(&r, &taken.run_id, *n);
+    }
+    step(&r, t + 2 * LAND_CHECK_EVERY_MS).await;
+    step(&r, t + 2 * LAND_CHECK_EVERY_MS + 15_000).await;
+    assert_eq!(landing(&r), vec![14, 15, 16]);
+    for (n, id) in &ids[..3] {
+        let l = r.svc.get(id).unwrap().landing.unwrap();
+        assert!(
+            l.ended.as_deref().is_some_and(|e| e.starts_with("merged")),
+            "{n}: {l:?}"
+        );
+    }
+}
+
+// ---- NEVER SWEPT ---------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn runs_that_do_not_merge_are_never_swept() {
+    let s = Scratch::new();
+    remote_fixture(&s);
+    vault_fixture(&s);
+    let r = rig_wide(&s);
+    set_main(&r, M1);
+    // A cloud run that did not ask to merge.
+    set_pull(&r, 21, open(CiVerdict::Red));
+    let no = cloud_run(&r, &s, "o/n", "no-merge", false, None);
+    end_job(&r, &no, 21);
+    // Cloud runs on the deny list that asked to merge.
+    lock(&r.forge.landings).insert(
+        "https://github.com/tag1consulting/goose/pull/3".into(),
+        Ok(open(CiVerdict::Red)),
+    );
+    let goose = cloud_run(&r, &s, "tag1consulting/goose", "goose", true, None);
+    let scolta = cloud_run(&r, &s, "tag1consulting/scolta-x", "scolta", true, None);
+    for (id, u) in [
+        (&goose, "https://github.com/tag1consulting/goose/pull/3"),
+        (&scolta, "https://github.com/tag1consulting/scolta-x/pull/4"),
+    ] {
+        let rec = r.svc.get(id).unwrap();
+        let end = CloudEnd {
+            job: rec.cloud.unwrap().job_name.unwrap(),
+            status: RunStatus::Reported,
+            report_path: Some(format!("Inbox/{id}.md")),
+            continued_as: None,
+            error: None,
+            leaks: Vec::new(),
+            no_work: false,
+            pull_request: Some(u.into()),
+        };
+        r.svc.cloud_ended(&end).unwrap();
+    }
+    // A Studio run whose recorded decision is not to merge.
+    let studio = r
+        .svc
+        .start(free_in("o/n", "studio-no"))
+        .await
+        .unwrap()
+        .run_id;
+    assert!(!r.svc.get(&studio).unwrap().merges);
+    set_pull(&r, 22, open(CiVerdict::Red));
+    finish_round(
+        &r,
+        &studio,
+        0,
+        Some("Done: https://github.com/o/n/pull/22\n"),
+        "",
+    );
+    let t = now_ms();
+    step(&r, t).await;
+    step(&r, t + LAND_CHECK_EVERY_MS).await;
+    for id in [&no, &goose, &scolta, &studio] {
+        let rec = r.svc.get(id).unwrap();
+        assert_eq!(rec.status, RunStatus::Reported, "{id}");
+        assert!(rec.landing.is_none(), "{id}: {:?}", rec.landing);
+        assert!(rec.round().unwrap().auto.is_none(), "{id}");
+    }
+    assert!(lock(&r.forge.landing_asks).is_empty());
+}
+
+/// A merging cloud run left red, then `change` applied to its record before any pass.
+async fn swept_after(s: &Scratch, change: impl FnOnce(&mut RunRecord)) -> (Rig, String) {
+    let (r, id) = red_cloud_run(s, None).await;
+    update_run(&r.svc.settings.run_dir(&id), change).unwrap();
+    let t = now_ms();
+    step(&r, t).await;
+    step(&r, t + LAND_CHECK_EVERY_MS).await;
+    (r, id)
+}
+
+fn not_swept(r: &Rig, id: &str) {
+    let rec = r.svc.get(id).unwrap();
+    assert_eq!(rec.rounds.len(), 1, "{:?}", rec.round());
+    assert_eq!(asks(r, 7), 0);
+}
+
+#[tokio::test]
+async fn a_run_jeremy_closed_or_archived_is_never_swept() {
+    let s = Scratch::new();
+    let (r, id) = swept_after(&s, |x| {
+        x.status = RunStatus::Closed;
+        x.closed_reason = Some(CLOSED_BY_JEREMY.into());
+    })
+    .await;
+    not_swept(&r, &id);
+    let s = Scratch::new();
+    let (r, id) = red_cloud_run(&s, None).await;
+    r.svc.archive(&id).unwrap();
+    assert_eq!(
+        r.svc.get(&id).unwrap().archived_reason.as_deref(),
+        Some(ARCHIVED_BY_JEREMY)
+    );
+    step(&r, now_ms()).await;
+    not_swept(&r, &id);
+}
+
+#[tokio::test]
+async fn a_superseded_run_and_a_run_whose_item_is_ticked_are_never_swept() {
+    let s = Scratch::new();
+    let (r, id) = swept_after(&s, |x| {
+        x.strand = Some("Gd".into());
+        x.item_id = Some("GD6".into());
+    })
+    .await;
+    not_swept(&r, &id);
+
+    let s = Scratch::new();
+    let (r, id) = red_cloud_run(&s, None).await;
+    let newer = r
+        .svc
+        .create_on(&free_in("o/n", "newer"), Some(CloudPart::default()))
+        .unwrap()
+        .run_id;
+    for x in [&id, &newer] {
+        update_run(&r.svc.settings.run_dir(x), |y| {
+            y.strand = Some("Gd".into());
+            y.item_id = Some("GD5".into());
+        })
+        .unwrap();
+    }
+    update_run(&r.svc.settings.run_dir(&newer), |y| {
+        y.created_at = rfc(now_ms() + 60_000);
+    })
+    .unwrap();
+    step(&r, now_ms()).await;
+    not_swept(&r, &id);
+}
+
+#[tokio::test]
+async fn a_run_held_for_its_review_is_never_swept() {
+    let s = Scratch::new();
+    let (r, id) = swept_after(&s, |x| {
+        x.reviewers = vec!["codex".into()];
+    })
+    .await;
+    assert!(r.svc.get(&id).unwrap().held_for_review());
+    not_swept(&r, &id);
+}
+
+#[tokio::test]
+async fn a_queued_running_reviewing_or_awaiting_merge_run_is_never_swept() {
+    for status in [
+        RunStatus::Queued,
+        RunStatus::Running,
+        RunStatus::AwaitingMerge,
+    ] {
+        let s = Scratch::new();
+        let (r, id) = swept_after(&s, |x| x.status = status).await;
+        let rec = r.svc.get(&id).unwrap();
+        assert_eq!(rec.rounds.len(), 1, "{status:?}");
+        assert_eq!(asks(&r, 7), 0, "{status:?}");
+    }
+    // `reviewing` by the rule itself: a pass would first let the review step settle a record
+    // that holds no review, which is not a state a real review leaves.
+    let s = Scratch::new();
+    let (r, id) = red_cloud_run(&s, None).await;
+    update_run(&r.svc.settings.run_dir(&id), |x| {
+        x.status = RunStatus::Reviewing
+    })
+    .unwrap();
+    let runs = r.svc.runs();
+    let i = runs.iter().position(|(_, x)| x.run_id == id).unwrap();
+    assert!(!r.svc.land_eligible(&runs, i));
+    update_run(&r.svc.settings.run_dir(&id), |x| {
+        x.status = RunStatus::Reported
+    })
+    .unwrap();
+    let runs = r.svc.runs();
+    assert!(
+        r.svc.land_eligible(&runs, i),
+        "the same record, reported, is"
+    );
+}
+
+#[tokio::test]
+async fn a_merged_or_closed_pull_request_ends_the_landing_with_no_round() {
+    for (state, how) in [
+        (PrState::Merged, "merged at 2026-12-09T10:00:00Z as c0ffee"),
+        (PrState::Closed, "closed without merging"),
+    ] {
+        let s = Scratch::new();
+        let (r, id) = red_cloud_run(&s, None).await;
+        set_pull(&r, 7, pull(state, CiVerdict::Green, Mergeable::Unknown));
+        let t = now_ms();
+        step(&r, t).await;
+        let rec = r.svc.get(&id).unwrap();
+        assert_eq!(rec.rounds.len(), 1);
+        assert_eq!(rec.status, RunStatus::Reported);
+        assert_eq!(rec.landing.unwrap().ended.as_deref(), Some(how));
+        // Never asked again.
+        step(&r, t + 10 * LAND_CHECK_EVERY_MS).await;
+        assert_eq!(asks(&r, 7), 1);
+    }
+}
+
+// ---- STILL SWEPT ---------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_run_closed_because_its_report_was_archived_is_still_swept() {
+    let s = Scratch::new();
+    let (r, id) = swept_after(&s, |x| {
+        x.status = RunStatus::Closed;
+        x.closed_reason = Some(CLOSED_REPORT_ARCHIVED.into());
+        x.archived_at = Some(rfc(now_ms()));
+        x.archived_reason = Some(ARCHIVED_REPORT_ARCHIVED.into());
+    })
+    .await;
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.rounds.len(), 2);
+    assert_eq!(rec.round().unwrap().auto.as_deref(), Some(AUTO_LAND));
+    assert_eq!(rec.status, RunStatus::Queued);
+    assert_eq!(
+        rec.archived_at, None,
+        "a land round brings it back to the list"
+    );
+}
+
+#[tokio::test]
+async fn a_studio_run_that_merges_settled_reported_with_its_pull_request_open_is_swept() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig(&s);
+    set_main(&r, M1);
+    set_pull(&r, 31, open(CiVerdict::Red));
+    let req = StartRequest {
+        merge: Some(true),
+        ..free_in("o/n", "studio-land")
+    };
+    let id = r.svc.start(req).await.unwrap().run_id;
+    assert!(r.svc.get(&id).unwrap().merges);
+    finish_round(
+        &r,
+        &id,
+        0,
+        Some("CI is still red on https://github.com/o/n/pull/31 when I stopped.\n"),
+        "",
+    );
+    step(&r, now_ms()).await;
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.rounds.len(), 2, "{:?}", rec.rounds);
+    let round = rec.round().unwrap();
+    assert_eq!(round.auto.as_deref(), Some(AUTO_LAND));
+    let text = round.text.as_deref().unwrap();
+    assert!(text.starts_with("First run `git fetch origin`"), "{text}");
+    assert!(
+        text.contains("`gh pr merge 31 --squash --delete-branch --admin`"),
+        "{text}"
+    );
+    assert!(matches!(rec.status, RunStatus::Queued | RunStatus::Running));
+}
+
+#[tokio::test]
+async fn after_a_restart_a_record_from_before_the_sweep_is_picked_up_from_its_report() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let first = rig(&s);
+    let req = StartRequest {
+        merge: Some(true),
+        ..free_in("o/n", "old-run")
+    };
+    let id = first.svc.start(req).await.unwrap().run_id;
+    finish_round(
+        &first,
+        &id,
+        0,
+        Some("Opened https://github.com/o/n/pull/41 and CI is red.\n"),
+        "",
+    );
+    // The bridge of the day: GitHub unanswered, and then the record as an older bridge left it.
+    step(&first, now_ms()).await;
+    update_run(&first.svc.settings.run_dir(&id), |x| x.landing = None).unwrap();
+    assert_eq!(rounds(&first, &id), 1);
+    // A new bridge process.
+    let r = rig(&s);
+    set_main(&r, M1);
+    set_pull(&r, 41, open(CiVerdict::Red));
+    step(&r, now_ms()).await;
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.rounds.len(), 2);
+    assert_eq!(rec.round().unwrap().auto.as_deref(), Some(AUTO_LAND));
+    assert_eq!(rec.landing.unwrap().url, "https://github.com/o/n/pull/41");
+}
+
+// ---- PURE PARTS ---------------------------------------------------------------------------------
+
+#[test]
+fn the_land_text_is_pinned() {
+    assert_eq!(
+        land_text(
+            LandNeed::Fix(CiVerdict::Red),
+            "https://github.com/o/n/pull/7",
+            "main",
+            false
+        ),
+        "First run `git fetch origin` and merge `origin/main` into this branch: never rebase, \
+         never force push.\n\n\
+         CI is red on the pull request's head: read the failing checks' logs and fix what they \
+         report.\n\n\
+         Fix any failure this change caused. A failing check in code this change did not touch \
+         that passes on `main` is not yours to fix: name it in your report and re-trigger CI \
+         with an empty commit (`git commit --allow-empty -m \"Re-trigger CI\"`). Never edit that \
+         test, its weight or any time budget.\n\n\
+         Push, and once every check is green on the head commit merge it yourself: `gh pr merge \
+         7 --squash --delete-branch --admin` (mark it ready first with `gh pr ready 7` if it is \
+         a draft). If CI is still red when you stop, say so in your report.\n\n\
+         This is an automatic land round: the run merges its own pull request, \
+         https://github.com/o/n/pull/7, and it is still open. The bridge rounds it again while \
+         it stays open, at most 4 times in a row before it asks Jeremy.\n"
+    );
+    let cloud = land_text(
+        LandNeed::Merge,
+        "https://github.com/o/n/pull/7",
+        "main",
+        true,
+    );
+    assert!(cloud.contains(
+        "It already rebases the branch onto a freshly fetched `origin/main` before it pushes: \
+         keep that, and do not fight it."
+    ));
+    assert!(!cloud.contains("gh pr merge"));
+    for text in [
+        cloud,
+        land_text(
+            LandNeed::Resolve,
+            "https://github.com/o/n/pull/7",
+            "main",
+            true,
+        ),
+        land_text(
+            LandNeed::Fix(CiVerdict::None),
+            "https://github.com/o/n/pull/7",
+            "main",
+            false,
+        ),
+    ] {
+        assert!(text.contains("never rebase, never force push"));
+        assert!(text.contains("Never edit that test, its weight or any time budget."));
+    }
+}
+
+#[test]
+fn the_ci_verdict_reads_check_runs_and_commit_statuses() {
+    use crate::hostrun::sys::{ci_verdict, parse_branch_head, parse_pull_landing};
+    let run = |status: &str, conclusion: &str| serde_json::json!({"__typename": "CheckRun", "status": status, "conclusion": conclusion});
+    let ctx = |state: &str| serde_json::json!({"__typename": "StatusContext", "state": state});
+    assert_eq!(ci_verdict(&serde_json::json!([])), CiVerdict::None);
+    assert_eq!(ci_verdict(&Value::Null), CiVerdict::None);
+    assert_eq!(
+        ci_verdict(&serde_json::json!([
+            run("COMPLETED", "SUCCESS"),
+            run("COMPLETED", "SKIPPED"),
+            ctx("SUCCESS")
+        ])),
+        CiVerdict::Green
+    );
+    assert_eq!(
+        ci_verdict(&serde_json::json!([
+            run("COMPLETED", "SUCCESS"),
+            run("IN_PROGRESS", "")
+        ])),
+        CiVerdict::Pending
+    );
+    assert_eq!(
+        ci_verdict(&serde_json::json!([
+            run("IN_PROGRESS", ""),
+            run("COMPLETED", "FAILURE")
+        ])),
+        CiVerdict::Red
+    );
+    assert_eq!(
+        ci_verdict(&serde_json::json!([ctx("PENDING")])),
+        CiVerdict::Pending
+    );
+    assert_eq!(
+        ci_verdict(&serde_json::json!([ctx("ERROR")])),
+        CiVerdict::Red
+    );
+    assert_eq!(
+        ci_verdict(&serde_json::json!([run("COMPLETED", "TIMED_OUT")])),
+        CiVerdict::Red
+    );
+
+    let v = serde_json::json!({
+        "state": "OPEN",
+        "isDraft": true,
+        "mergeable": "CONFLICTING",
+        "headRefOid": "abc",
+        "baseRefName": "main",
+        "statusCheckRollup": [run("COMPLETED", "FAILURE")],
+        "mergedAt": null,
+        "mergeCommit": null,
+    });
+    let p = parse_pull_landing(&v).unwrap();
+    assert_eq!(p.state, PrState::Open);
+    assert!(p.draft);
+    assert_eq!(p.mergeable, Mergeable::Conflicting);
+    assert_eq!(p.head_sha.as_deref(), Some("abc"));
+    assert_eq!(p.base, "main");
+    assert_eq!(p.ci, CiVerdict::Red);
+    let merged = serde_json::json!({
+        "state": "MERGED",
+        "isDraft": false,
+        "mergeable": "UNKNOWN",
+        "headRefOid": "abc",
+        "baseRefName": "main",
+        "statusCheckRollup": [],
+        "mergedAt": "2026-12-09T10:00:00Z",
+        "mergeCommit": {"oid": "c0ffee"},
+    });
+    let p = parse_pull_landing(&merged).unwrap();
+    assert_eq!(p.state, PrState::Merged);
+    assert_eq!(p.merge_commit.as_deref(), Some("c0ffee"));
+    assert_eq!(p.mergeable, Mergeable::Unknown);
+    assert!(parse_pull_landing(&serde_json::json!({"state": "OPEN"})).is_err());
+
+    assert_eq!(
+        parse_branch_head(&serde_json::json!({"object": {"sha": M1}})).unwrap(),
+        M1
+    );
+    assert!(parse_branch_head(&serde_json::json!({})).is_err());
+}
+
+#[test]
+fn the_run_pull_request_is_the_first_one_of_its_own_repository() {
+    let report = "Depends on https://github.com/o/other/pull/3, then opened \
+                  https://github.com/o/n/pull/9.";
+    assert_eq!(
+        run_pull_url(report, "o/n").as_deref(),
+        Some("https://github.com/o/n/pull/9")
+    );
+    assert_eq!(run_pull_url("nothing here", "o/n"), None);
+    assert_eq!(run_pull_url(report, "o/none"), None);
+}
+
+#[test]
+fn a_record_without_landing_reads_and_writes_as_before() {
+    let rec = RunRecord {
+        run_id: "X1".into(),
+        ..RunRecord::default()
+    };
+    let v = serde_json::to_value(&rec).unwrap();
+    assert!(v.get("landing").is_none());
+    let back: RunRecord = serde_json::from_value(v).unwrap();
+    assert_eq!(back.landing, None);
+}

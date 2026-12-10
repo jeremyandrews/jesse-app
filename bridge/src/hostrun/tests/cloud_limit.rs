@@ -295,6 +295,7 @@ async fn a_probe_whose_job_ends_without_a_refusal_releases_the_rest() {
             error: None,
             leaks: Vec::new(),
             no_work: false,
+            pull_request: None,
         })
         .unwrap();
     assert_eq!(end.status, RunStatus::Reported);
@@ -430,6 +431,7 @@ async fn a_probe_that_fails_for_another_reason_does_not_lift_the_hold() {
             error: Some("the clone failed".into()),
             leaks: Vec::new(),
             no_work: false,
+            pull_request: None,
         })
         .unwrap();
     assert_eq!(end.status, RunStatus::Failed);

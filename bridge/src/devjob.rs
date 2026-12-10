@@ -4384,6 +4384,10 @@ impl DevJobs {
                 error: report.as_ref().and_then(|r| r.failure.clone()),
                 leaks,
                 no_work: !job_left_work(report.as_ref()),
+                pull_request: report
+                    .as_ref()
+                    .and_then(|r| r.pull_request_url())
+                    .map(str::to_string),
             };
             let s = studio.clone();
             let continuing = end.continued_as.is_some();
@@ -5208,6 +5212,10 @@ fn studio_brief(r: &crate::hostrun::RunRecord) -> Value {
     v["author_model"] = model;
     if let Some(w) = &r.overflow {
         v["overflow"] = json!(w);
+    }
+    // The land sweep's state (DJ64), on a run it looked at.
+    if let Some(l) = crate::hostrun::land::landing_json(r) {
+        v["landing"] = l;
     }
     // A cloud run names its Job too; a Studio run's brief is what it was.
     if let Some(job) = r.cloud.as_ref().and_then(|c| c.job_name.as_deref()) {

@@ -2866,6 +2866,36 @@ and the task abort a cancel performs, so a failed turn never leaves files in the
 tree. A **cancelled** turn is the one case that discards what it staged rather than
 sweeping it — the task is aborted before the sweep runs, which is what "stop" means.
 
+### Returning a file that already exists (`attach_file`, 0.251.0)
+
+The staging directory could only be filled by the agent's own `Write`, which takes text, so a
+finished PDF or image already in the vault could not come back: the Bash surface has no copy
+verb (and gains none, since `Bash(cp:*)` cannot constrain its source or destination), and
+`Bash(mv:*)` would move the only copy into a directory deleted at turn end.
+
+`mcp__inbound__attach_file` (on the bridge's own `jesse-inbound-mcp`) copies one file's bytes
+into the turn's staging directory, where the sweep above carries it unchanged. It takes
+`path` (relative to the turn's working directory, or absolute) and an optional `name`, the
+filename the phone shows (a plain filename; a taken name becomes `name (2).ext`).
+
+- **Source rule.** The path is canonicalized first (every symlink resolved), then must be
+  inside the vault working tree: the nearest directory at or above the working directory that
+  holds a `.git` (`~/jesse`, so `Code/` checkouts under it count), else the working directory.
+  Never inside any `.git` directory or `.jesse-artifacts/`, and only a regular file. The file
+  opened is checked to be the inode that was checked.
+- **Type and size rule.** The sweep's own `sniff_artifact`, `is_executable` and per-turn caps
+  (count, per file, turn total, counting what is already staged). A file the sweep would
+  reject is refused up front, with the reason in the error.
+- **Where it is offered.** The bridge sets `JESSE_ARTIFACT_DIR` (the staging directory) and the
+  three resolved `JESSE_MAX_ARTIFACT*` caps on a turn that has a staging directory: on the
+  child's environment, which the CLI passes to the server it starts (Claude Code; Codex
+  forwards them by name through the `inbound` row's environment column), or in the gateway
+  turn's environment with the gateway on. Without `JESSE_ARTIFACT_DIR` the server does not list
+  the tool, so where the channel degrades to off the tool is absent. Granted at `write` only.
+- **What it does not change.** No Bash entry, no new writable root, no `--add-dir`. The
+  prompt sentence that names the staging directory now ends: "To return a file that already
+  exists, call attach_file with its path instead of rewriting it."
+
 ### On the wire
 
 `artifacts` rides as a third sidecar exactly where `directives` and `provenance` already

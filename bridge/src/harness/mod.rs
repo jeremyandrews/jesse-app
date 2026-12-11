@@ -278,8 +278,9 @@ pub struct TurnRequest<'a> {
     ///
     /// Spawned harnesses learn about it through the PROMPT (`artifact_prompt_suffix` names the
     /// directory to the model) and need nothing on their argv, which is why this field is
-    /// additive for them — no child's command line changes because it exists. An in-process
-    /// harness hands the path to the tool that writes there.
+    /// additive for them — no child's command line changes because it exists. Their child's
+    /// ENVIRONMENT carries it, for `inbound`'s `attach_file` ([`crate::apply_artifact_env`]).
+    /// An in-process harness hands the path to the tool that writes there.
     pub artifact_dir: Option<&'a Path>,
     /// The per-request scratch directory this turn's decoded attachments were written to.
     ///

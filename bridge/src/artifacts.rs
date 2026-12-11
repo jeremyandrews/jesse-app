@@ -208,7 +208,8 @@ pub fn artifact_prompt_suffix(dir: &Path, caps: &ArtifactCaps) -> String {
          written anywhere else is NOT returned. Up to {} file(s), {} MB each. Accepted: \
          PNG, JPEG, PDF, SVG, plain text, CSV, JSON, Markdown, HTML. An image a TOOL hands \
          back — a screenshot, a rendered page — is returned automatically, so ask the tool \
-         to return the image rather than to save it to a filename.)",
+         to return the image rather than to save it to a filename. To return a file that \
+         already exists, call attach_file with its path instead of rewriting it.)",
         dir.display(),
         caps.max_files,
         caps.max_file_bytes / (1024 * 1024),

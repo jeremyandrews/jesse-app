@@ -4776,6 +4776,15 @@ That decision is not reversed. `jesse-inbound-mcp` performs the same downloads f
 bridge's side and **can write to exactly one directory**. What the child is granted is two
 tools that RETURN A PATH; it gains no ability to put bytes anywhere.
 
+**`attach_file` (0.251.0) is this server's one write, and its destination is fixed.** It
+copies one regular file from inside the vault working tree (canonicalized first, so no symlink
+leads out; never inside `.git`) into the turn's own artifact staging directory, which the turn
+could already write, and nowhere else. It is granted at `write` only and listed only on a turn
+the bridge gave a staging directory (`JESSE_ARTIFACT_DIR`). Every copy passes the artifact
+sweep's own type, executable and size checks before and after it is staged. It reaches no
+host, reads no credential, and adds no writable root and no Bash entry. See `bridge/README.md`,
+"Returning a file that already exists".
+
 ### What it reaches, and what it does not add
 
 - **No new host.** Gmail and Fastmail are already reachable through the `google` and

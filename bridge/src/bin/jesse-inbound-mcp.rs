@@ -30,8 +30,9 @@
 //! no new store, nothing added to the plist.
 
 use jesse_bridge::{
-    attachment_support_for, resolve_vision_config, run_inbound_tool, InboundClient, InboundConfig,
-    InboundTool, CLAUDE_CODE_ID,
+    attach_file, attach_file_description, attach_file_schema, attachment_support_for,
+    resolve_vision_config, run_inbound_tool, AttachTarget, InboundClient, InboundConfig,
+    InboundTool, ATTACH_FILE_TOOL, CLAUDE_CODE_ID,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -58,6 +59,10 @@ async fn main() {
     let harness_id =
         std::env::var("JESSE_INBOUND_HARNESS").unwrap_or_else(|_| CLAUDE_CODE_ID.to_string());
     let support = attachment_support_for(&harness_id);
+    // THE TURN'S ARTIFACT STAGING DIRECTORY, when the bridge gave it one (`JESSE_ARTIFACT_DIR`,
+    // see `jesse_bridge::attachfile`). `None` means `attach_file` is not offered at all: a
+    // turn whose artifact channel is off never sees the tool.
+    let attach = AttachTarget::from_env();
 
     let stdin = BufReader::new(tokio::io::stdin());
     let mut lines = stdin.lines();
@@ -114,7 +119,7 @@ async fn main() {
                 )
             }
             "ping" => ok(id, json!({})),
-            "tools/list" => ok(id, json!({"tools": tool_list()})),
+            "tools/list" => ok(id, json!({"tools": tool_list(attach.is_some())})),
             "tools/call" => {
                 let params = req.get("params");
                 let name = params
@@ -125,6 +130,24 @@ async fn main() {
                     .and_then(|p| p.get("arguments"))
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+                if name == ATTACH_FILE_TOOL {
+                    let result = match &attach {
+                        Some(t) => attach_file(t, &args),
+                        None => Err("attach_file is not available on this turn: it has no \
+                                     artifact channel, so nothing can be returned as a file"
+                            .to_string()),
+                    };
+                    let response = match result {
+                        Ok(v) => tool_ok(id, &v),
+                        // A refusal is a FAILURE the model must see, worded so it can say
+                        // why the file did not come back.
+                        Err(e) => tool_err(id, e),
+                    };
+                    if write_line(&mut stdout, &response).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 match InboundTool::parse(name) {
                     Some(tool) => {
                         match run_inbound_tool(&client, &vision, support, tool, &args).await {
@@ -169,8 +192,10 @@ async fn main() {
 
 /// The advertised tools, built from [`InboundTool::ALL`] so a new one cannot be added to the
 /// enum without appearing here.
-fn tool_list() -> Vec<Value> {
-    InboundTool::ALL
+///
+/// `attach_file` is listed only when this turn has a staging directory to copy into.
+fn tool_list(with_attach: bool) -> Vec<Value> {
+    let mut tools: Vec<Value> = InboundTool::ALL
         .into_iter()
         .map(|t| {
             json!({
@@ -179,7 +204,35 @@ fn tool_list() -> Vec<Value> {
                 "inputSchema": t.input_schema(),
             })
         })
-        .collect()
+        .collect();
+    if with_attach {
+        tools.push(json!({
+            "name": ATTACH_FILE_TOOL,
+            "description": attach_file_description(),
+            "inputSchema": attach_file_schema(),
+        }));
+    }
+    tools
+}
+
+fn tool_ok(id: Value, v: &Value) -> Value {
+    ok(
+        id,
+        json!({
+            "content": [{
+                "type": "text",
+                "text": serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()),
+            }],
+            "isError": false,
+        }),
+    )
+}
+
+fn tool_err(id: Value, e: String) -> Value {
+    ok(
+        id,
+        json!({"content": [{"type": "text", "text": e}], "isError": true}),
+    )
 }
 
 fn ok(id: Value, result: Value) -> Value {

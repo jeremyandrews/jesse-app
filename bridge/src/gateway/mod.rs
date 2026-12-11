@@ -1042,6 +1042,13 @@ pub async fn open_for_child(
     if servers.is_empty() {
         return Ok(None);
     }
+    // The turn's staging directory and caps, for `inbound`'s `attach_file`: values only this
+    // turn has, under names the `inbound` row's environment column already lists.
+    let env_overlay =
+        crate::artifact_turn_env(req.artifact_dir, &crate::ArtifactCaps::from_cfg(cfg))
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
     gw.open_turn(TurnSpec {
         job_id: req.turn_id.to_string(),
         capability: req.capability,
@@ -1049,7 +1056,7 @@ pub async fn open_for_child(
         harness_env_value: Some(harness_env_value.to_string()),
         deadline,
         bind_sockets: true,
-        env_overlay: BTreeMap::new(),
+        env_overlay,
     })
     .await
     .map(Some)

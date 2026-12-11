@@ -116,7 +116,7 @@ about a factor of two between runs):
 | CI step | Measured | Budget |
 |---|---|---|
 | `bridge-test` / Test (`cargo nextest run --features containment-probe`) | 48 to 62 s | 93 s |
-| `bridge-lint` / Test (default features) (`cargo nextest run --lib`) | 13 to 27 s | 41 s |
+| `bridge-lint` / Test (default features) (`cargo nextest run --lib`) | 38 to 45 s | 68 s |
 
 The build is its own step and is not in the budget.
 

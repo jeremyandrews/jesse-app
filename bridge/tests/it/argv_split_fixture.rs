@@ -272,6 +272,15 @@
 //! `mcp_servers.reminders.enabled_tools` line, now five tools and so long enough to be hashed.
 //! No other site moved, and no child gained an argument or a variable.
 //!
+//! **AND AGAIN, in bridge 0.251.0, for `attach_file` on `inbound`.** Claude Code's `main-write`
+//! and `main-write-resume` moved their `--allowedTools` digest for `mcp__inbound__attach_file`.
+//! Codex's three main sites moved the hashed `mcp_servers.inbound.env_vars` line, which gained
+//! the four names the tool reads (`JESSE_ARTIFACT_DIR` and the three `JESSE_MAX_ARTIFACT*`
+//! caps; names only, the values are set per turn), and its two write sites' `inbound`
+//! `enabled_tools` gained `attach_file`. No `--mcp-config` digest moved, no site gained or
+//! lost an argument, and no `env_keys` moved: the fixture's children have no staging directory.
+//! Regenerated with no `GIT_CONFIG_*` in the environment.
+//!
 //! To regenerate — which should only ever happen alongside a DELIBERATE argv change, in the
 //! same commit as its changelog entry: `JESSE_ARGV_FIXTURE_WRITE=1 cargo test --test
 //! argv_split_fixture`.

@@ -700,6 +700,16 @@ pub const DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 // review. The credentials it uses are the ones the deployment already exports for
 // the `fastmail` and `google` servers; no new secret and no new store.
 //
+// `mcp__inbound__attach_file` (0.251.0) is the same server's one WRITE, and it writes to
+// exactly one place: the turn's own artifact staging directory, `.jesse-artifacts/<job>`,
+// which the turn could already write. It copies one regular file from inside the vault
+// working tree (canonicalized first, never inside `.git`) there, so an existing PDF or image
+// can be returned to the phone byte for byte; before it, the only way into staging was
+// `Write`, which takes text. It is listed by the server only on a turn the bridge gave a
+// staging directory, so where the artifact channel degrades to off the tool is absent. No
+// Bash entry was added for it: `Bash(cp:*)` could constrain neither source nor destination.
+// See `crate::attachfile`.
+//
 // iMESSAGE IS A CHANNEL VALUE THAT ALWAYS REFUSES, and that is deliberate rather
 // than unfinished. Reading `~/Library/Messages/chat.db` needs Full Disk Access
 // SECURITY.md forbids the bridge holding (its cdhash moves on every rebuild, so
@@ -1179,6 +1189,7 @@ mcp__google-perseido__get_drive_shareable_link,\
 mcp__build__build_bridge,mcp__build__test_bridge,\
 mcp__places__places_search,mcp__places__place_details,\
 mcp__inbound__list_attachments,mcp__inbound__fetch_attachment,\
+mcp__inbound__attach_file,\
 mcp__kubernetes__configuration_view,mcp__kubernetes__namespaces_list,\
 mcp__kubernetes__events_list,mcp__kubernetes__projects_list,\
 mcp__kubernetes__nodes_log,mcp__kubernetes__nodes_top,\

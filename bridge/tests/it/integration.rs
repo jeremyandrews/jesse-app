@@ -9724,6 +9724,85 @@ async fn artifacts_a_turn_that_writes_two_files_returns_them_both() {
     let _ = std::fs::remove_dir_all(&state_dir);
 }
 
+/// `attach_file` END TO END: a turn whose child calls `inbound`'s `attach_file` on an existing
+/// vault PDF gets that PDF back as an artifact, byte for byte.
+///
+/// The fake `claude` is the MCP client. It finds the staging directory ONLY through the
+/// environment the bridge put on it (`JESSE_ARTIFACT_DIR`), starts the real
+/// `jesse-inbound-mcp` exactly as the CLI would (it inherits the child's environment), lists
+/// the tools and calls `attach_file` with a path relative to its working directory. The
+/// sweep, the store and the sidecar are the unchanged artifact channel.
+#[tokio::test]
+async fn artifacts_attach_file_returns_an_existing_vault_pdf_byte_for_byte() {
+    let server = env!("CARGO_BIN_EXE_jesse-inbound-mcp");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ -z \"$JESSE_ARTIFACT_DIR\" ]; then \
+             printf '%s' '{{\"type\":\"result\",\"is_error\":false,\"result\":\"NO ARTIFACT ENV\"}}'; \
+             exit 0; \
+         fi\n\
+         out=$(printf '%s\\n%s\\n%s\\n' \
+           '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2024-11-05\"}}}}' \
+           '{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}}' \
+           '{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"attach_file\",\"arguments\":{{\"path\":\"Docs/report.pdf\"}}}}}}' \
+           | '{server}')\n\
+         listed=NO; printf '%s\\n' \"$out\" | grep '\"id\":2' | grep -q '\"attach_file\"' && listed=YES\n\
+         called=REFUSED; printf '%s\\n' \"$out\" | grep '\"id\":3' | grep -q '\"isError\":false' && called=ATTACHED\n\
+         printf '{{\"type\":\"result\",\"is_error\":false,\"result\":\"%s %s\"}}' \"$listed\" \"$called\"\n"
+    );
+    let (st, vault, state_dir) = artifact_state(&script);
+    let source = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/attach/report.pdf"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(vault.join("Docs")).unwrap();
+    std::fs::write(vault.join("Docs/report.pdf"), &source).unwrap();
+    let source_sha = sha256_hex(&source);
+
+    let resp = app(st.clone())
+        .oneshot(jesse_request(
+            Some("Bearer test-token"),
+            r#"{"mode":"tell","text":"send me the report"}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let body: Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let job_id = body["job_id"].as_str().unwrap().to_string();
+    let done = wait_for_status(&st, &job_id, "done").await;
+
+    assert_eq!(
+        done["response"].as_str().unwrap(),
+        "YES ATTACHED",
+        "the tool was listed and the call succeeded"
+    );
+    let arts = done["artifacts"]
+        .as_array()
+        .expect("the sidecar is present");
+    assert_eq!(arts.len(), 1, "{arts:?}");
+    assert_eq!(arts[0]["filename"], "report.pdf");
+    assert_eq!(arts[0]["mime"], "application/pdf");
+    assert_eq!(arts[0]["sha256"], source_sha.as_str());
+    assert_eq!(arts[0]["bytes"], source.len() as u64);
+
+    // The swept RECORD carries the source's hash and type, and the stored bytes are the
+    // source's bytes.
+    let id = arts[0]["id"].as_str().unwrap();
+    let (record, stored) = st.artifacts.get(id).expect("stored");
+    assert_eq!(record.sha256, source_sha);
+    assert_eq!(record.mime, "application/pdf");
+    assert_eq!(std::fs::read(stored).unwrap(), source, "byte identical");
+    // The source is still in the vault, and the staging directory is gone.
+    assert_eq!(
+        std::fs::read(vault.join("Docs/report.pdf")).unwrap(),
+        source
+    );
+    assert!(!vault.join(".jesse-artifacts").join(&job_id).exists());
+
+    let _ = std::fs::remove_dir_all(&vault);
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
 /// A turn that returns nothing is byte-for-byte the turn it has always been: no
 /// `artifacts` on the wire, and nothing appended to the reply.
 #[tokio::test]

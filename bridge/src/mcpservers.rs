@@ -646,6 +646,8 @@ pub const MCP_SERVERS: &[McpServerRow] = &[
     ),
     McpServerRow {
         harness_env: Some("JESSE_INBOUND_HARNESS"),
+        // `attach_file` copies a vault file into the turn's staging directory: a write.
+        write_tools: &["attach_file"],
         ..stdio(
             "inbound",
             "jesse-inbound-mcp",
@@ -665,6 +667,12 @@ pub const MCP_SERVERS: &[McpServerRow] = &[
                 "JESSE_VISION_PDF_DPI",
                 "JESSE_VISION_MAX_TOKENS",
                 "JESSE_VISION_TIMEOUT_SECS",
+                // `attach_file` (0.251.0): the turn's staging directory and its three caps,
+                // set per turn by the bridge and never in the plist. See `crate::attachfile`.
+                "JESSE_ARTIFACT_DIR",
+                "JESSE_MAX_ARTIFACTS",
+                "JESSE_MAX_ARTIFACT_BYTES",
+                "JESSE_MAX_ARTIFACTS_TOTAL_BYTES",
             ],
         )
     },
@@ -1533,7 +1541,7 @@ mod tests {
             assert_eq!(codex_env_passthrough(name), Some(*vars), "{name}");
         }
         assert_eq!(codex_env_passthrough("places").map(<[_]>::len), Some(15));
-        assert_eq!(codex_env_passthrough("inbound").map(<[_]>::len), Some(14));
+        assert_eq!(codex_env_passthrough("inbound").map(<[_]>::len), Some(18));
         for absent in [
             "qmd",
             "browser",

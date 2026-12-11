@@ -874,8 +874,9 @@ async fn run_spawned_turn(
         // no attachments and on every turn the vision helper serves, which is then
         // byte-for-byte the child 0.60.1 built.
         req.attachment_dir = attachment_dir;
-        // Set for the same reason, and ignored by both spawned harnesses: they learn about the
-        // staging directory from the prompt, so no child's argv changes because this exists.
+        // Set for the same reason. The spawned harnesses learn about the staging directory
+        // from the prompt, so no child's argv changes because this exists; it reaches the
+        // child's environment only, for `inbound`'s `attach_file`.
         req.artifact_dir = artifact_dir;
         let mut cmd = harness.build_turn(cfg, &req)?;
         // THE GATEWAY TURN for this attempt, held until the attempt's child is done: its

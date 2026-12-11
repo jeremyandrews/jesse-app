@@ -2331,6 +2331,15 @@ dependency = "JESSE_VAULT, JESSE_INBOUND_* settings (WhatsApp API and media root
 workflows = "reading an email or WhatsApp attachment into a turn"
 reason = "Lists or fetches a mail or WhatsApp attachment and stages it under the vault for the turn."
 
+[grant."mcp__inbound__attach_file"]
+kind = "mcp"
+server = "inbound"
+harnesses = ["claude-code", "codex"]
+placement = "upstream-pod"
+dependency = "JESSE_ARTIFACT_DIR and the three JESSE_MAX_ARTIFACT* caps, set per turn by the bridge on a turn with an artifact staging directory; no credential"
+workflows = "returning an existing vault file (a finished PDF, an image, a CSV) to the phone as an attachment"
+reason = "Copies one regular file from inside the vault working tree into the turn's artifact staging directory, so the sweep returns it byte for byte."
+
 [grant."mcp__kubernetes__configuration_view"]
 kind = "mcp"
 server = "kubernetes"

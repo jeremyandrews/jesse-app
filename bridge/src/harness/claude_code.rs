@@ -93,6 +93,12 @@ impl ClaudeCode {
         if !cfg.gateway.enabled {
             apply_child_mcp_env(&mut cmd, cfg, req.mcp_config);
         }
+        // THE TURN'S STAGING DIRECTORY, for `inbound`'s `attach_file`, on a child that loads
+        // `inbound` and has one (the CLI passes its environment to the server it starts). With
+        // the gateway on, the gateway turn carries it instead (`gateway::open_for_child`).
+        if !cfg.gateway.enabled {
+            apply_artifact_env(&mut cmd, cfg, req.mcp_config, req.artifact_dir);
+        }
         // NO AI ATTRIBUTION: every git the child runs uses the bridge's hooks, which refuse an
         // attributed commit or push and then run the repository's own.
         if let Some(hooks) = crate::attribution::hooks_dir_of(cfg) {

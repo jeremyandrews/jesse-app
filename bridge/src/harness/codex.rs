@@ -1845,6 +1845,9 @@ impl Codex {
         // the health archive server's paths, which `CODEX_MCP_ENV_PASSTHROUGH` publishes to it.
         if !cfg.gateway.enabled {
             apply_child_mcp_env(&mut cmd, cfg, req.mcp_config);
+            // The turn's staging directory for `inbound`'s `attach_file`, which the `inbound`
+            // row's environment column forwards to the server by name.
+            apply_artifact_env(&mut cmd, cfg, req.mcp_config, req.artifact_dir);
         }
         // NO AI ATTRIBUTION: every git the child runs uses the bridge's hooks.
         if let Some(hooks) = crate::attribution::hooks_dir_of(cfg) {

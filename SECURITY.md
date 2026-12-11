@@ -4781,8 +4781,13 @@ copies one regular file from inside the vault working tree (canonicalized first,
 leads out; never inside `.git`) into the turn's own artifact staging directory, which the turn
 could already write, and nowhere else. It is granted at `write` only and listed only on a turn
 the bridge gave a staging directory (`JESSE_ARTIFACT_DIR`). Every copy passes the artifact
-sweep's own type, executable and size checks before and after it is staged. It reaches no
-host, reads no credential, and adds no writable root and no Bash entry. See `bridge/README.md`,
+sweep's own type, executable and size checks before it is staged. Sources are opened beneath
+a handle on the vault, one component at a time with no link followed, and copies are created
+beneath a handle on the staging directory, so a path swapped during a call cannot lead outside
+either. It reaches no host, needs no credential of its own, and adds no writable root and no
+Bash entry. It can return any regular vault file outside `.git`, the same files the turn can
+already `Read`: a secret kept as a plain text file in the vault is as reachable through it as
+through `Read`, so secrets stay out of the vault. See `bridge/README.md`,
 "Returning a file that already exists".
 
 ### What it reaches, and what it does not add

@@ -451,17 +451,7 @@ impl TurnSession {
                 .map(Upstream::InProcess)
                 .ok_or_else(|| format!("no in-process server is registered as '{server}'")),
             Transport::BridgeStdio => {
-                let mut env = BTreeMap::new();
-                for name in BASE_ENV.iter().chain(r.row.env.iter()) {
-                    if let Some(v) = self
-                        .env_overlay
-                        .get(*name)
-                        .cloned()
-                        .or_else(|| gw.lookup(name))
-                    {
-                        env.insert(name.to_string(), v);
-                    }
-                }
+                let mut env = upstream_env(r.row.env, &self.env_overlay, |n| gw.lookup(n));
                 if let (Some(var), Some(v)) = (r.row.harness_env, &self.harness_env_value) {
                     env.insert(var.to_string(), v.clone());
                 }
@@ -605,4 +595,62 @@ fn record_upstream_failure(server: &str, error: &str) {
 #[cfg(feature = "containment-probe")]
 pub fn take_upstream_failures() -> Vec<(String, String)> {
     std::mem::take(&mut *UPSTREAM_FAILURES.lock().unwrap_or_else(|p| p.into_inner()))
+}
+
+/// The environment a `bridge_stdio` upstream is started with: [`BASE_ENV`] and its row's
+/// names, each from this turn's overlay first and then the deployment and the bridge's own
+/// environment (`lookup`).
+///
+/// A TURN-OWNED name ([`crate::is_turn_owned_env`]) comes from the overlay or not at all. The
+/// artifact staging directory is the one such name: a value for it anywhere but this turn
+/// would hand a turn with no staging directory (its channel off) a tool that writes into
+/// another turn's.
+pub(crate) fn upstream_env(
+    row_env: &[&str],
+    overlay: &BTreeMap<String, String>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for name in BASE_ENV.iter().chain(row_env.iter()) {
+        let value = overlay.get(*name).cloned().or_else(|| {
+            if crate::is_turn_owned_env(name) {
+                None
+            } else {
+                lookup(name)
+            }
+        });
+        if let Some(v) = value {
+            env.insert(name.to_string(), v);
+        }
+    }
+    env
+}
+
+#[cfg(test)]
+mod upstream_env_tests {
+    use super::*;
+
+    /// The staging directory reaches an upstream only from the turn's own overlay; every
+    /// other name still falls back to the deployment.
+    #[test]
+    fn the_staging_dir_never_falls_back_to_the_bridge_environment() {
+        let row = ["JESSE_VAULT", crate::ARTIFACT_DIR_ENV];
+        let lookup = |n: &str| Some(format!("ambient-{n}"));
+        let none = upstream_env(&row, &BTreeMap::new(), lookup);
+        assert_eq!(
+            none.get("JESSE_VAULT").map(String::as_str),
+            Some("ambient-JESSE_VAULT")
+        );
+        assert!(!none.contains_key(crate::ARTIFACT_DIR_ENV), "{none:?}");
+
+        let overlay = BTreeMap::from([(
+            crate::ARTIFACT_DIR_ENV.to_string(),
+            "/v/.jesse-artifacts/j".to_string(),
+        )]);
+        let turn = upstream_env(&row, &overlay, lookup);
+        assert_eq!(
+            turn.get(crate::ARTIFACT_DIR_ENV).map(String::as_str),
+            Some("/v/.jesse-artifacts/j")
+        );
+    }
 }

@@ -1268,7 +1268,11 @@ pub async fn start_turn(
         ArtifactRoute::None => (prompt, None),
         ArtifactRoute::Staged => match StagingDir::create(Path::new(&st.cfg.vault), &job_id) {
             Ok(dir) => {
-                let suffix = artifact_prompt_suffix(&dir.path, &artifact_caps);
+                let suffix = artifact_prompt_suffix(
+                    &dir.path,
+                    &artifact_caps,
+                    st.cfg.harnesses.serving(&active).id(),
+                );
                 (format!("{prompt}{suffix}"), Some(dir))
             }
             Err(e) => {

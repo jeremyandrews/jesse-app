@@ -201,19 +201,36 @@ fn write_staging_gitignore(parent: &Path) -> std::io::Result<()> {
 ///
 /// A NUDGE, NOT A GUARANTEE, and deliberately not treated as one: a model that saves anyway
 /// costs the picture, not the turn, and the file it wrote is still the model's own business.
-pub fn artifact_prompt_suffix(dir: &Path, caps: &ArtifactCaps) -> String {
+///
+/// # The last sentence names `attach_file`, and only where the turn can reach it
+///
+/// `inbound`'s `attach_file` is how a file that ALREADY EXISTS comes back. The spawned
+/// harnesses load `inbound`; the `direct` harness does not (its own artifact tool is
+/// `deliver_artifact`), so a direct turn is never told to call a tool it does not have.
+pub fn artifact_prompt_suffix(dir: &Path, caps: &ArtifactCaps, harness_id: &str) -> String {
+    let attach = if offers_attach_file(harness_id) {
+        " To return a file that already exists, call attach_file with its path instead of \
+         rewriting it."
+    } else {
+        ""
+    };
     format!(
         "\n\n(If this turn produces a file for the user — a chart, a PDF, a CSV export, a \
          rendered page — write it into {} and it is returned with your reply. A file \
          written anywhere else is NOT returned. Up to {} file(s), {} MB each. Accepted: \
          PNG, JPEG, PDF, SVG, plain text, CSV, JSON, Markdown, HTML. An image a TOOL hands \
          back — a screenshot, a rendered page — is returned automatically, so ask the tool \
-         to return the image rather than to save it to a filename. To return a file that \
-         already exists, call attach_file with its path instead of rewriting it.)",
+         to return the image rather than to save it to a filename.{attach})",
         dir.display(),
         caps.max_files,
         caps.max_file_bytes / (1024 * 1024),
     )
+}
+
+/// Whether a turn on this harness can call `attach_file`: every harness that loads the
+/// `inbound` server, which is every spawned one and not `direct`.
+pub fn offers_attach_file(harness_id: &str) -> bool {
+    harness_id != DIRECT_ID
 }
 
 // ---- Sniffing --------------------------------------------------------------
@@ -2216,7 +2233,11 @@ mod tests {
 
     #[test]
     fn the_prompt_fragment_names_the_directory_and_the_caps() {
-        let s = artifact_prompt_suffix(Path::new("/v/.jesse-artifacts/job1"), &caps());
+        let s = artifact_prompt_suffix(
+            Path::new("/v/.jesse-artifacts/job1"),
+            &caps(),
+            CLAUDE_CODE_ID,
+        );
         assert!(s.contains("/v/.jesse-artifacts/job1"));
         assert!(s.contains("10 file(s)"));
         assert!(s.contains("25 MB each"));
@@ -2229,6 +2250,23 @@ mod tests {
             "the returned-image sentence is present: {s}"
         );
         assert!(s.contains("rather than to save it to a filename"));
+        assert!(s.contains("call attach_file with its path"), "{s}");
+    }
+
+    /// `attach_file` is named to the harnesses that load it and to no other: a direct turn
+    /// is never told to call a tool it does not have.
+    #[test]
+    fn the_prompt_names_attach_file_only_where_the_turn_can_call_it() {
+        let dir = Path::new("/v/.jesse-artifacts/job1");
+        for id in [CLAUDE_CODE_ID, CODEX_ID] {
+            assert!(
+                artifact_prompt_suffix(dir, &caps(), id).contains("attach_file"),
+                "{id}"
+            );
+        }
+        let direct = artifact_prompt_suffix(dir, &caps(), DIRECT_ID);
+        assert!(!direct.contains("attach_file"), "{direct}");
+        assert!(direct.ends_with("save it to a filename.)"), "{direct}");
     }
 
     #[test]

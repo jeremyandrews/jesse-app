@@ -2882,19 +2882,25 @@ filename the phone shows (a plain filename; a taken name becomes `name (2).ext`)
   inside the vault working tree: the nearest directory at or above the working directory that
   holds a `.git` (`~/jesse`, so `Code/` checkouts under it count), else the working directory.
   Never inside any `.git` directory or `.jesse-artifacts/`, and only a regular file. The file
-  opened is checked to be the inode that was checked.
+  is opened beneath a handle on the vault, one component at a time with no link followed (and
+  non-blocking, so a FIFO cannot stall the server), and the copy is created with an exclusive
+  create beneath a handle on the staging directory: a path swapped mid-call fails the call
+  rather than leading outside, and an existing staging entry is never replaced or removed.
 - **Type and size rule.** The sweep's own `sniff_artifact`, `is_executable` and per-turn caps
-  (count, per file, turn total, counting what is already staged). A file the sweep would
-  reject is refused up front, with the reason in the error.
+  (count, per file, turn total, counting what is already staged that the sweep would return).
+  A file the sweep would reject is refused up front, with the reason in the error.
 - **Where it is offered.** The bridge sets `JESSE_ARTIFACT_DIR` (the staging directory) and the
   three resolved `JESSE_MAX_ARTIFACT*` caps on a turn that has a staging directory: on the
   child's environment, which the CLI passes to the server it starts (Claude Code; Codex
   forwards them by name through the `inbound` row's environment column), or in the gateway
-  turn's environment with the gateway on. Without `JESSE_ARTIFACT_DIR` the server does not list
-  the tool, so where the channel degrades to off the tool is absent. Granted at `write` only.
-- **What it does not change.** No Bash entry, no new writable root, no `--add-dir`. The
-  prompt sentence that names the staging directory now ends: "To return a file that already
-  exists, call attach_file with its path instead of rewriting it."
+  turn's environment with the gateway on, where the staging variable is taken from the turn
+  and never from the deployment or the bridge's own environment. Without `JESSE_ARTIFACT_DIR`
+  the server does not list the tool, so where the channel degrades to off the tool is absent.
+  Granted at `write` only.
+- **What it does not change.** No Bash entry, no new writable root, no `--add-dir`. On the
+  spawned harnesses the prompt sentence that names the staging directory now ends: "To return
+  a file that already exists, call attach_file with its path instead of rewriting it." A
+  `direct` turn, which does not load `inbound`, is not told about it.
 
 ### On the wire
 

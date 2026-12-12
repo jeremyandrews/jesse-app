@@ -14,6 +14,47 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.254.0] - 2026-12-12
+
+**A cloud run that stops at its time limit after opening its pull request is continued on that
+branch and pull request, and is never left `failed`** ([#406](https://github.com/jeremyandrews/jesse-app/pull/406)). On 2026-12-12 B419f and B419h
+each hit their 120 minute limit with their pull request open and CI red, fixes committed but
+unverified; the bridge wrote "was not continued: the report already names a pull request" and
+marked both `failed`, and nothing restarted them for almost four hours while three of five cloud
+slots sat empty. A reply "Continue where you left off." restarted both at once, so the mechanism
+existed; only the automatic decision refused it.
+
+- **Continued on the pull request.** `continuation_decision` no longer stops on a pull request:
+  a capped link whose report names one continues as `<root>-c<n>`
+  (`ContinueOnPullRequest`) with the same kind of Job a reply makes (`cloud::record_job`'s next
+  link), built by `plan_capped` and created through `create_cloud_run`: `REVIEW=continue-hold` while the
+  run's review is not answered, else `answer`, so the entrypoint checks out the pushed branch and
+  restores the `-wip` checkpoint on top. Its prompt is the continuation prompt plus the pull
+  request's paragraph (get CI green on its head, answer the review, the run merges only when it
+  merges). `max_continuations` and the no progress check apply as to any link; the chain table,
+  run ids, "Cloud run continuing" push and report lines follow today's continuations.
+- **A chain on a pull request that stops waits on a reply.** At the cap, with no progress, with
+  an unusable checkpoint or when the continuation cannot be created, the run ends `needs_you`
+  (not `failed`), its report and push leading with `NEEDS YOU: Hit its N minute time limit with
+  its pull request <url> open and was not continued: <reason>; reply to continue it ...`. A plain
+  `Continue where you left off.` is accepted for it; only the report's lead lines are read for
+  that line, so prompt or agent text cannot pass for it. A retried watcher pass ends the run the
+  same way, with its pull request and start review. Cancelled, out of memory, `NEEDS YOU` and
+  every other failure keep today's status.
+- **Cloud default timeout.** A cloud run (or draft) with no `timeout_minutes` gets
+  `effective_max_timeout_minutes()` (555 at the defaults), not the cluster's 120. The
+  `devjob_start` description says so. Studio and cluster defaults are unchanged.
+- **Unchanged:** Studio runs, cluster runs, how a pull request is merged, reviewed or landed;
+  no new config key.
+- Tests: `devjob::cloud::tests` (the decision table's pull request rows, the stops that still
+  come first, the cloud default timeout and the tool description; the two tests that pinned the
+  old 120 default and the rule 3 stop now pin the new behaviour), and
+  `tests/it/devjob_capped_pull_request.rs` (a capped Job with a pull request through
+  `plan_capped` into the run record: continued on the same branch and pull request, or
+  `needs_you` with a reply taken; a retried pass; the line's place and where it is read; kc1's
+  Jobs read only for a continuing link). `tests/it/devjob_live.rs` passes the `strandjobs::fire`
+  argument it was missing, so `--all-features` builds again.
+
 ## [bridge 0.253.0] - 2026-12-12
 
 **Bridge turns, scheduled and interactive, can run `node vault/whatsapp-staleness.js` and call

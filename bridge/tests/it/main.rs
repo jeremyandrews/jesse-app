@@ -33,6 +33,7 @@ mod codex_streaming;
 mod codex_write_turn;
 #[cfg(feature = "containment-probe")]
 mod containment;
+mod devjob_capped_pull_request;
 #[cfg(feature = "devjob-live")]
 mod devjob_live;
 mod direct_driver;

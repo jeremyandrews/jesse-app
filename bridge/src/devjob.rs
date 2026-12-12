@@ -2776,6 +2776,378 @@ pub fn capped_not_continued_line(minutes: u64, reason: &str) -> String {
     format!("Hit its {minutes} minute time limit and was not continued: {reason}.")
 }
 
+/// A capped link whose report names a pull request, when it continues on it (DJ67): the line
+/// its report starts with ([`lead_with`]).
+pub fn capped_continued_on_pull_request_line(
+    minutes: u64,
+    pull_request: &str,
+    slug: &str,
+    sha: &str,
+    continued_as: &str,
+    link: u32,
+    max: u32,
+) -> String {
+    format!(
+        "Hit its {minutes} minute time limit with its pull request {pull_request} open; its work \
+         is saved on jesse/{slug}-wip at {sha} and continues as {continued_as} on the same branch \
+         and pull request (continuation {link} of {max})."
+    )
+}
+
+/// A capped link whose report names a pull request, when its chain stops there (DJ67): the line
+/// its report starts with ([`lead_with`]). The run ends `needs_you`, so the line leads with
+/// `NEEDS YOU:` and says a reply continues it.
+pub fn capped_needs_reply_line(minutes: u64, pull_request: &str, reason: &str) -> String {
+    format!(
+        "NEEDS YOU: Hit its {minutes} minute time limit with its pull request {pull_request} open \
+         and was not continued: {reason}; reply to continue it on the same branch and pull \
+         request."
+    )
+}
+
+/// What a capped cloud run's finalize reads for it ([`plan_capped`]): the finished Job, what kc1
+/// and its report say of it, and the checkpoint read back from GitHub.
+pub struct CappedInput<'a> {
+    pub job: &'a Job,
+    pub view: &'a JobView,
+    pub report: &'a DevJobReport,
+    pub oom_killed: bool,
+    /// The finished Job's own `prompt.md`, `None` once its ConfigMap is gone.
+    pub prompt_md: Option<&'a str>,
+    pub run_id: &'a str,
+    /// Where the finished link's own report is going.
+    pub own_report_rel: &'a str,
+    pub checkpoint: Result<&'a crate::hostrun::sys::Checkpoint, &'a str>,
+    pub settings: &'a cloud::CloudSettings,
+    pub default_agent: Agent,
+}
+
+/// What a capped cloud run's finalize does ([`plan_capped`]).
+#[derive(Debug, Clone)]
+pub struct CappedPlan {
+    /// The line the finished link's report starts with.
+    pub lead_line: String,
+    /// The next link to create, when it continues and kc1 does not have it yet.
+    pub create: Option<cloud::CloudRun>,
+    /// The run id it continues as (made now, or already there).
+    pub continued_as: Option<String>,
+    /// It stops, its report names a pull request, and a reply continues it (DJ67): the run
+    /// ends `needs_you` ([`capped_end_status`]).
+    pub needs_you: bool,
+    /// The pull request its report names, when it does.
+    pub pull_request: Option<String>,
+    minutes: u64,
+    /// Why the next link could not be built (its prompt ConfigMap already gone, say): it stops
+    /// on that only when kc1 does not already have the link ([`CappedPlan::listed`]).
+    build_error: Option<String>,
+}
+
+impl CappedPlan {
+    /// The plan once kc1's Jobs are listed (`existing_run_ids`, every listed Job's run id): a
+    /// continuation kc1 already has (a retried pass) is reused, not made again
+    /// ([`cloud::continuation_create_or_reuse`]). A plan that makes nothing is unchanged.
+    pub fn listed(self, existing_run_ids: Result<&[String], &str>) -> CappedPlan {
+        let Some(id) = self.continued_as.clone().filter(|_| self.must_list()) else {
+            return self;
+        };
+        match existing_run_ids {
+            Err(e) => self.not_created(e),
+            Ok(ids) => match cloud::continuation_create_or_reuse(ids, &id) {
+                cloud::ContinuationCreate::Reuse => CappedPlan {
+                    create: None,
+                    build_error: None,
+                    ..self
+                },
+                cloud::ContinuationCreate::Create => match self.build_error.clone() {
+                    Some(e) => self.not_created(&e),
+                    None => self,
+                },
+            },
+        }
+    }
+
+    /// Whether [`CappedPlan::listed`] has anything to decide: a plan that continues and has not
+    /// been told yet whether kc1 already has its link.
+    pub fn must_list(&self) -> bool {
+        self.continued_as.is_some() && (self.create.is_some() || self.build_error.is_some())
+    }
+
+    /// The plan once the continuation it would create could not be: not continued, with why.
+    /// A run with a pull request waits on a reply, as any stopped chain with one does.
+    pub fn not_created(self, error: &str) -> CappedPlan {
+        let reason = format!("could not create the continuation: {error}");
+        let (lead_line, needs_you) = match &self.pull_request {
+            Some(pr) => (capped_needs_reply_line(self.minutes, pr, &reason), true),
+            None => (capped_not_continued_line(self.minutes, &reason), false),
+        };
+        CappedPlan {
+            lead_line,
+            create: None,
+            continued_as: None,
+            needs_you,
+            build_error: None,
+            ..self
+        }
+    }
+}
+
+/// A capped cloud run (one that stopped at its time limit): whether it continues, as what, and
+/// the line its report leads with ([`cloud::continuation_decision`]). A link continues as
+/// `<root>-c<link + 1>` from its checkpoint; one whose report names a pull request continues on
+/// that branch and pull request (DJ67), as a reply to the run would, with the continuation
+/// prompt and that pull request's work named
+/// ([`cloud::pull_request_continuation_prompt`]). Whether kc1 already has that link is
+/// [`CappedPlan::listed`]'s, asked only of a plan that continues.
+pub fn plan_capped(i: &CappedInput) -> CappedPlan {
+    let v = i.view;
+    let minutes = v.spec.timeout_minutes;
+    let slug = v.spec.branch_slug.clone();
+    let pull_request = i.report.pull_request_url().map(str::to_string);
+    let chain = ChainInfo::of(i.job, i.run_id);
+    let needs_you = i
+        .report
+        .agent_final_message
+        .as_deref()
+        .and_then(|m| m.lines().next())
+        .is_some_and(|l| l.trim_start().starts_with("NEEDS YOU"));
+    let previous = chain
+        .chain
+        .last()
+        .and_then(|l| l.checkpoint_tree.as_deref().map(|t| (l.run_id.as_str(), t)));
+    let max = i.settings.max_continuations;
+    let decision = cloud::continuation_decision(
+        v.cancelled,
+        i.oom_killed,
+        pull_request.is_some(),
+        cloud::stopped_at_time_limit(i.report, v.failure_reason.as_deref()),
+        needs_you,
+        i.checkpoint,
+        chain.link,
+        max,
+        previous,
+    );
+    let plan = |lead_line: String, needs_you: bool| CappedPlan {
+        lead_line,
+        create: None,
+        continued_as: None,
+        needs_you,
+        pull_request: pull_request.clone(),
+        minutes,
+        build_error: None,
+    };
+    let (link, on_pull_request) = match decision {
+        cloud::ContinuationDecision::Stop(reason) => {
+            return plan(capped_not_continued_line(minutes, &reason), false);
+        }
+        cloud::ContinuationDecision::StopForReply(reason) => {
+            let pr = pull_request.as_deref().unwrap_or_default();
+            return plan(capped_needs_reply_line(minutes, pr, &reason), true);
+        }
+        cloud::ContinuationDecision::Continue { link } => (link, false),
+        cloud::ContinuationDecision::ContinueOnPullRequest { link } => (link, true),
+    };
+    let cp = i
+        .checkpoint
+        .expect("a continuation only follows a usable checkpoint");
+    let new_run_id = format!("{}-c{}", chain.root, link + 1);
+    let lead_line = match pull_request.as_deref().filter(|_| on_pull_request) {
+        Some(pr) => capped_continued_on_pull_request_line(
+            minutes,
+            pr,
+            &slug,
+            &cp.sha,
+            &new_run_id,
+            link,
+            max,
+        ),
+        None => capped_continued_line(minutes, &slug, &cp.sha, &new_run_id, link, max),
+    };
+    let continued = CappedPlan {
+        lead_line,
+        create: None,
+        continued_as: Some(new_run_id.clone()),
+        needs_you: false,
+        pull_request: pull_request.clone(),
+        minutes,
+        build_error: None,
+    };
+    let mut new_chain = chain.chain.clone();
+    new_chain.push(ChainLink {
+        run_id: i.run_id.to_string(),
+        report_path: i.own_report_rel.to_string(),
+        outcome: format!("hit its {minutes} minute limit"),
+        wall_seconds: wall_secs(i.report, v.started_ms, v.finished_ms),
+        checkpoint_sha: Some(cp.sha.clone()),
+        checkpoint_tree: Some(cp.tree.clone()),
+    });
+    let on = pull_request.as_deref().filter(|_| on_pull_request);
+    match continuation_run(i, &chain, link, &new_run_id, cp, new_chain, on) {
+        Ok(run) => CappedPlan {
+            create: Some(run),
+            ..continued
+        },
+        Err(e) => CappedPlan {
+            build_error: Some(e),
+            ..continued
+        },
+    }
+}
+
+/// The next link of a capped run's chain, numbered `link` and named `new_run_id`: its prompt
+/// resumes from `cp`'s checkpoint, its timeout and image are the capped Job's, its merge
+/// decision the Job's own. A capped held Job's continuation is still held and a capped answer
+/// still answers; one on `pull_request` (DJ67) continues that branch and pull request as a
+/// reply's Job does ([`cloud::pull_request_continuation_review`]).
+fn continuation_run(
+    i: &CappedInput,
+    chain: &ChainInfo,
+    link: u32,
+    new_run_id: &str,
+    cp: &crate::hostrun::sys::Checkpoint,
+    new_chain: Vec<ChainLink>,
+    pull_request: Option<&str>,
+) -> Result<cloud::CloudRun, String> {
+    let (job, v) = (i.job, i.view);
+    let prompt_md = i
+        .prompt_md
+        .ok_or_else(|| "the prompt ConfigMap was already gone".to_string())?;
+    let minutes = v.spec.timeout_minutes;
+    let branch = format!("jesse/{}", v.spec.branch_slug);
+    let previous = v.run_id.as_deref().unwrap_or(&v.name);
+    let input = cloud::ContinuationPromptInput {
+        link,
+        max: i.settings.max_continuations,
+        root: &chain.root,
+        previous,
+        minutes,
+        branch: &branch,
+        sha: &cp.sha,
+    };
+    let prompt = match pull_request {
+        Some(pr) => cloud::pull_request_continuation_prompt(prompt_md, &input, pr),
+        None => cloud::continuation_prompt(prompt_md, &input),
+    };
+    let mut spec = continuation_spec(&v.spec, prompt, minutes, i.default_agent)?;
+    spec.timeout_minutes = cloud::cloud_capped_timeout_minutes(
+        Some(minutes),
+        i.settings.effective_max_timeout_minutes(),
+    );
+    let merge = cloud::MergeDecision::from_annotation(
+        job.metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(cloud::ANN_MERGE))
+            .map(String::as_str)
+            .unwrap_or(""),
+    );
+    let chain_json = serde_json::to_string(&new_chain).map_err(|e| e.to_string())?;
+    let review = match pull_request {
+        Some(_) => Some(cloud::pull_request_continuation_review(cloud::review_mode(
+            job,
+        ))),
+        None => cloud::review_mode(job),
+    };
+    Ok(cloud::CloudRun {
+        spec,
+        run_id: new_run_id.to_string(),
+        merge,
+        strand: strand_of(job),
+        timeout_note: None,
+        chain: Some(ChainExtras {
+            root: chain.root.clone(),
+            link,
+            continuation_of: previous.to_string(),
+            chain_json,
+        }),
+        review,
+        // A Job keeps its image for its life, its continuations included (DJ61).
+        image: cloud::channel::job_image(job),
+    })
+}
+
+/// A written cloud report's [`capped_needs_reply_line`]: the line, and the pull request it
+/// names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedsReply {
+    pub line: String,
+    pub pull_request: String,
+}
+
+/// Whether a written cloud report is a capped run's that waits on a reply
+/// ([`capped_needs_reply_line`]): how a retried pass, which no longer has its plan, still ends
+/// the run `needs_you` with its pull request, and how a plain continue is told from an answer.
+/// Only the report's lead lines are read: those the bridge puts between the front matter and
+/// the title. The prompt, the agent's final message and the log come after the title, so
+/// nothing an agent or a prompt writes can pass for this line.
+pub fn reported_needs_reply(text: &str) -> Option<NeedsReply> {
+    let body = text
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.find("\n---\n").map(|end| &rest[end + 5..]))
+        .unwrap_or(text);
+    body.lines()
+        .take_while(|l| !l.starts_with('#'))
+        .find_map(|l| {
+            let rest = l.strip_prefix("NEEDS YOU: Hit its ")?;
+            if !l.contains("; reply to continue it") {
+                return None;
+            }
+            let (_, after) = rest.split_once(" with its pull request ")?;
+            let (pr, _) = after.split_once(" open and was not continued: ")?;
+            Some(NeedsReply {
+                line: l.to_string(),
+                pull_request: pr.to_string(),
+            })
+        })
+}
+
+/// What a cloud Job's end says of its work ([`crate::hostrun::CloudEnd::no_work`] and
+/// [`crate::hostrun::CloudEnd::pull_request`]): read from its report block, or, on a retried pass
+/// that has none, from the written report of a capped run that waits on a reply, which names
+/// its pull request. A retried pass then ends the record as the first pass would have, its start
+/// review included.
+pub fn cloud_end_work(
+    report: Option<&DevJobReport>,
+    needs_reply: Option<&NeedsReply>,
+) -> (bool, Option<String>) {
+    let pull_request = report
+        .and_then(|r| r.pull_request_url())
+        .map(str::to_string)
+        .or_else(|| needs_reply.map(|n| n.pull_request.clone()));
+    (
+        !job_left_work(report) && needs_reply.is_none(),
+        pull_request,
+    )
+}
+
+/// The last lead lines of a cloud report, applied once every other one is: a capped run that
+/// waits on a reply leads with its [`capped_needs_reply_line`] (above an undelivered message
+/// or a review mark), and only a disk eviction comes before that, as it comes before every
+/// line (DJ51).
+pub fn with_final_leads(text: String, needs_reply: Option<&str>, eviction: Option<&str>) -> String {
+    let text = match needs_reply {
+        Some(line) => lead_with(&text, line),
+        None => text,
+    };
+    match eviction {
+        Some(line) => lead_with(&text, line),
+        None => text,
+    }
+}
+
+/// The status a capped cloud run's record ends with: `needs_you` when its plan says a reply
+/// continues it ([`CappedPlan::needs_you`], DJ67), else [`cloud_end_status`] as for any Job.
+pub fn capped_end_status(
+    v: &JobView,
+    outcome: Option<RunOutcome>,
+    needs_you: bool,
+) -> crate::hostrun::RunStatus {
+    if needs_you {
+        crate::hostrun::RunStatus::NeedsYou
+    } else {
+        cloud_end_status(v, outcome)
+    }
+}
+
 /// Any other failed cloud run whose report does not already name a checkpoint, when one was
 /// found anyway: the line it starts with, so the work a run left is never invisible.
 pub fn checkpoint_visibility_line(slug: &str, sha: &str) -> String {
@@ -4002,7 +4374,13 @@ impl DevJobs {
         let rel = match existing {
             Some(rel) => {
                 eprintln!("jesse-bridge: devjob {}: already reported at {rel}", v.name);
-                (rel, None, None, None, Vec::new(), None)
+                // A retried pass: a capped run that waits on a reply said so in its report.
+                let needs_reply = cloud_run
+                    .and_then(|_| std::fs::read_to_string(sink.notes_root.join(&rel)).ok())
+                    .and_then(|t| reported_needs_reply(&t));
+                // Its report names the pull request it waits on: a retried pass ends the record
+                // with that work, as the first pass would have ([`cloud_end_work`]).
+                (rel, None, None, None, Vec::new(), None, needs_reply)
             }
             None => {
                 let pods = self.pods_of(&v.name).await;
@@ -4168,7 +4546,7 @@ impl DevJobs {
                 }
                 // A capped cloud run only: reads the checkpoint and decides whether to continue,
                 // before the report below is rendered, so its lead line can say what happened.
-                let (lead_line, continued_as) = match cloud_run {
+                let (lead_line, continued_as, needs_you) = match cloud_run {
                     Some(id) => {
                         self.plan_continuation(
                             job,
@@ -4181,7 +4559,7 @@ impl DevJobs {
                         )
                         .await
                     }
-                    None => (None, None),
+                    None => (None, None, false),
                 };
                 // NO AI ATTRIBUTION, the backstop: the pull request and commits the run pushed,
                 // read back from GitHub before the run is reported.
@@ -4231,7 +4609,9 @@ impl DevJobs {
                 // comes before the lines above it: applied after them, since `lead_with` always
                 // inserts at the very top. The lines applied below it (the undelivered messages,
                 // the review marks, a disk eviction) come before it in turn.
-                let text = match &lead_line {
+                // A line that waits on a reply goes on last instead ([`with_final_leads`]), so it
+                // stays the report's first.
+                let text = match lead_line.as_ref().filter(|_| !needs_you) {
                     Some(line) => lead_with(&text, line),
                     None => text,
                 };
@@ -4274,21 +4654,24 @@ impl DevJobs {
                             .cloud_report_marks(
                                 &v.name,
                                 text,
-                                cloud_end_status(v, Some(RunOutcome::of(&report))),
+                                capped_end_status(v, Some(RunOutcome::of(&report)), needs_you),
                                 report.pull_request_url(),
                             )
                             .await
                     }
                     _ => (text, Vec::new()),
                 };
-                // A disk eviction comes first of all: applied last, after every other lead line.
-                let text = match &eviction {
-                    Some(line) => {
-                        eprintln!("jesse-bridge: devjob {}: {line}", v.name);
-                        lead_with(&text, line)
-                    }
-                    None => text,
-                };
+                // A capped run that waits on a reply leads with that, and a disk eviction comes
+                // first of all: both applied last, after every other lead line.
+                if let Some(line) = &eviction {
+                    eprintln!("jesse-bridge: devjob {}: {line}", v.name);
+                }
+                let reply_line = lead_line.filter(|_| needs_you);
+                let needs_reply = reply_line.clone().and_then(|line| {
+                    let pull_request = report.pull_request_url()?.to_string();
+                    Some(NeedsReply { line, pull_request })
+                });
+                let text = with_final_leads(text, reply_line.as_deref(), eviction.as_deref());
                 let rel = write_report(sink, &v.name, &date, &stem, &text).await?;
                 eprintln!(
                     "jesse-bridge: devjob REPORT {} outcome={} at {rel}",
@@ -4302,10 +4685,11 @@ impl DevJobs {
                     continued_as,
                     leaks,
                     eviction,
+                    needs_reply,
                 )
             }
         };
-        let (rel, report, attribution, continued_as, leaks, eviction) = rel;
+        let (rel, report, attribution, continued_as, leaks, eviction, needs_reply) = rel;
         // A reviewed cloud run's implementing Job that opened its pull request: nothing is sent,
         // as for a Studio run's implementing round; the push is the answer's.
         let held = matches!(
@@ -4327,6 +4711,23 @@ impl DevJobs {
                         format!(
                             "{run_id} hit its {} min limit · continuing as {continued_as}",
                             v.spec.timeout_minutes
+                        ),
+                        v.name.clone(),
+                    )
+                    .await;
+                } else if let Some(NeedsReply { line, .. }) = &needs_reply {
+                    // A capped chain on a pull request that stopped (DJ67): it waits on a reply,
+                    // and the push says so, as a Studio run's `needs_you` push does.
+                    let run_id = v.run_id.as_deref().unwrap_or(&v.name);
+                    let line = line.strip_prefix("NEEDS YOU: ").unwrap_or(line);
+                    n.notify(
+                        format!(
+                            "Run {run_id} {}",
+                            crate::hostrun::RunStatus::NeedsYou.outcome()
+                        ),
+                        eviction_push_body(
+                            eviction.as_deref(),
+                            line.chars().take(240).collect::<String>(),
                         ),
                         v.name.clone(),
                     )
@@ -4376,18 +4777,16 @@ impl DevJobs {
             if let (Some(id), None) = (&continued_as, &continued_job) {
                 return Err(format!("its continuation {id} is not listed yet"));
             }
+            let work = cloud_end_work(report.as_ref(), needs_reply.as_ref());
             let end = crate::hostrun::CloudEnd {
                 job: v.name.clone(),
-                status: cloud_end_status(v, outcome),
+                status: capped_end_status(v, outcome, needs_reply.is_some()),
                 report_path: Some(rel.clone()),
                 continued_as: continued_job,
                 error: report.as_ref().and_then(|r| r.failure.clone()),
                 leaks,
-                no_work: !job_left_work(report.as_ref()),
-                pull_request: report
-                    .as_ref()
-                    .and_then(|r| r.pull_request_url())
-                    .map(str::to_string),
+                no_work: work.0,
+                pull_request: work.1,
             };
             let s = studio.clone();
             let continuing = end.continued_as.is_some();
@@ -4512,9 +4911,12 @@ impl DevJobs {
     }
 
     /// For a cloud run only, in [`DevJobs::finalize`]'s `None` branch: whether a capped run
-    /// continues, and the line to lead its own report with. `(None, None)` for a run that is
-    /// not capped and has no checkpoint worth pointing at. Reads `jesse/<slug>-wip` fresh from
-    /// GitHub every time; there is no cache, since GitHub is the only truth here.
+    /// continues, the line to lead its own report with, and whether it ends `needs_you`
+    /// ([`plan_capped`]). `(None, None, false)` for a run that is not capped and has no
+    /// checkpoint worth pointing at. Reads `jesse/<slug>-wip` fresh from GitHub every time; there
+    /// is no cache, since GitHub is the only truth here. The next link is made through
+    /// [`DevJobs::create_cloud_run`], so the slots, the worker life check and the daily cost cap
+    /// all apply unchanged.
     #[allow(clippy::too_many_arguments)]
     async fn plan_continuation(
         &self,
@@ -4525,12 +4927,12 @@ impl DevJobs {
         prompt_md: Option<&str>,
         run_id: &str,
         own_report_rel: &str,
-    ) -> (Option<String>, Option<String>) {
+    ) -> (Option<String>, Option<String>, bool) {
         let Some(rt) = self.cloud_runtime() else {
-            return (None, None);
+            return (None, None, false);
         };
         if report.ok() {
-            return (None, None);
+            return (None, None, false);
         }
         let slug = v.spec.branch_slug.clone();
         let repo = v.spec.repo.clone();
@@ -4554,166 +4956,44 @@ impl DevJobs {
         if !stopped {
             // Not a capped run: a generic pointer at the work it saved, never a continuation.
             return match &checkpoint {
-                Ok(cp) if !report.extra.contains_key("checkpoint") => {
-                    (Some(checkpoint_visibility_line(&slug, &cp.sha)), None)
-                }
-                _ => (None, None),
+                Ok(cp) if !report.extra.contains_key("checkpoint") => (
+                    Some(checkpoint_visibility_line(&slug, &cp.sha)),
+                    None,
+                    false,
+                ),
+                _ => (None, None, false),
             };
         }
-        let minutes = v.spec.timeout_minutes;
-        let chain = ChainInfo::of(job, run_id);
-        let needs_you = report
-            .agent_final_message
-            .as_deref()
-            .and_then(|m| m.lines().next())
-            .is_some_and(|l| l.trim_start().starts_with("NEEDS YOU"));
-        let previous = chain
-            .chain
-            .last()
-            .and_then(|l| l.checkpoint_tree.as_deref().map(|t| (l.run_id.as_str(), t)));
-        let decision = cloud::continuation_decision(
-            v.cancelled,
+        let plan = plan_capped(&CappedInput {
+            job,
+            view: v,
+            report,
             oom_killed,
-            report.pull_request_url().is_some(),
-            stopped,
-            needs_you,
-            checkpoint.as_ref().map_err(String::as_str),
-            chain.link,
-            rt.settings.max_continuations,
-            previous,
-        );
-        match decision {
-            cloud::ContinuationDecision::Stop(reason) => {
-                (Some(capped_not_continued_line(minutes, &reason)), None)
-            }
-            cloud::ContinuationDecision::Continue { link } => {
-                let cp = checkpoint.expect("Continue only follows a usable checkpoint");
-                let new_run_id = format!("{}-c{}", chain.root, link + 1);
-                let mut new_chain = chain.chain.clone();
-                new_chain.push(ChainLink {
-                    run_id: run_id.to_string(),
-                    report_path: own_report_rel.to_string(),
-                    outcome: format!("hit its {minutes} minute limit"),
-                    wall_seconds: wall_secs(report, v.started_ms, v.finished_ms),
-                    checkpoint_sha: Some(cp.sha.clone()),
-                    checkpoint_tree: Some(cp.tree.clone()),
-                });
-                let max = rt.settings.max_continuations;
-                match self
-                    .create_continuation(
-                        job,
-                        v,
-                        &chain,
-                        link,
-                        &new_run_id,
-                        &cp,
-                        prompt_md,
-                        new_chain,
-                    )
-                    .await
-                {
-                    Ok(()) => (
-                        Some(capped_continued_line(
-                            minutes,
-                            &slug,
-                            &cp.sha,
-                            &new_run_id,
-                            link,
-                            max,
-                        )),
-                        Some(new_run_id),
-                    ),
-                    Err(e) => (
-                        Some(capped_not_continued_line(
-                            minutes,
-                            &format!("could not create the continuation: {e}"),
-                        )),
-                        None,
-                    ),
-                }
-            }
-        }
-    }
-
-    /// Create (or, on a retried pass, reuse — [`cloud::continuation_create_or_reuse`]) a capped
-    /// run's continuation: the next link, suspended, through [`DevJobs::create_cloud_run`] (so
-    /// the slots, the worker life check and the daily cost cap all apply unchanged), whose
-    /// prompt resumes from `cp`'s checkpoint.
-    #[allow(clippy::too_many_arguments)]
-    async fn create_continuation(
-        &self,
-        job: &Job,
-        v: &JobView,
-        chain: &ChainInfo,
-        link: u32,
-        new_run_id: &str,
-        cp: &crate::hostrun::sys::Checkpoint,
-        prompt_md: Option<&str>,
-        new_chain: Vec<ChainLink>,
-    ) -> Result<(), String> {
-        let rt = self
-            .cloud_runtime()
-            .ok_or_else(|| "this is not the cloud host's server".to_string())?;
-        let existing_ids: Vec<String> = self
-            .views()
-            .await?
-            .into_iter()
-            .filter_map(|(_, vv)| vv.run_id)
-            .collect();
-        if let cloud::ContinuationCreate::Reuse =
-            cloud::continuation_create_or_reuse(&existing_ids, new_run_id)
-        {
-            return Ok(());
-        }
-        let prompt_md =
-            prompt_md.ok_or_else(|| "the prompt ConfigMap was already gone".to_string())?;
-        let minutes = v.spec.timeout_minutes;
-        let branch = format!("jesse/{}", v.spec.branch_slug);
-        let previous = v.run_id.as_deref().unwrap_or(&v.name);
-        let prompt = cloud::continuation_prompt(
             prompt_md,
-            &cloud::ContinuationPromptInput {
-                link,
-                max: rt.settings.max_continuations,
-                root: &chain.root,
-                previous,
-                minutes,
-                branch: &branch,
-                sha: &cp.sha,
-            },
-        );
-        let mut spec = continuation_spec(&v.spec, prompt, minutes, self.default_agent)?;
-        spec.timeout_minutes = cloud::cloud_capped_timeout_minutes(
-            Some(minutes),
-            rt.settings.effective_max_timeout_minutes(),
-        );
-        let merge = cloud::MergeDecision::from_annotation(
-            job.metadata
-                .annotations
-                .as_ref()
-                .and_then(|a| a.get(cloud::ANN_MERGE))
-                .map(String::as_str)
-                .unwrap_or(""),
-        );
-        let chain_json = serde_json::to_string(&new_chain).map_err(|e| e.to_string())?;
-        let run = cloud::CloudRun {
-            spec,
-            run_id: new_run_id.to_string(),
-            merge,
-            strand: strand_of(job),
-            timeout_note: None,
-            chain: Some(ChainExtras {
-                root: chain.root.clone(),
-                link,
-                continuation_of: previous.to_string(),
-                chain_json,
-            }),
-            // A capped held Job's continuation is still held; a capped answer still answers.
-            review: cloud::review_mode(job),
-            // A Job keeps its image for its life, its continuations included (DJ61).
-            image: cloud::channel::job_image(job),
+            run_id,
+            own_report_rel,
+            checkpoint: checkpoint.as_ref().map_err(String::as_str),
+            settings: &rt.settings,
+            default_agent: self.default_agent,
+        });
+        // kc1's Jobs are listed only for a plan that continues: one that stops needs nothing.
+        let plan = if plan.must_list() {
+            let existing: Result<Vec<String>, String> = self
+                .views()
+                .await
+                .map(|views| views.into_iter().filter_map(|(_, vv)| vv.run_id).collect());
+            plan.listed(existing.as_ref().map(Vec::as_slice).map_err(String::as_str))
+        } else {
+            plan
         };
-        self.create_cloud_run(&run, &v.origin).await.map(|_| ())
+        let plan = match &plan.create {
+            Some(run) => match self.create_cloud_run(run, &v.origin).await {
+                Ok(_) => plan,
+                Err(e) => plan.not_created(&e),
+            },
+            None => plan,
+        };
+        (Some(plan.lead_line), plan.continued_as, plan.needs_you)
     }
 
     /// The watcher: a pass now, then one every [`WATCH_INTERVAL`] or whenever a start wakes it.
@@ -5402,6 +5682,7 @@ pub fn with_cloud_pools(
              devjob-host: cloud or any) or prompt, branch_slug and repo, as on the Studio, with \
              agent as on the Studio (claude, codex, kimi or any, the default and a draft's \
              devjob-agent:) or gemini, test_command as on the cluster, and timeout_minutes \
+             (none named is the cloud's most, not the cluster's {DEFAULT_TIMEOUT_MINUTES}) \
              capped at \
              {max_timeout_minutes} by the bridge's [devjob.cloud] max_timeout_minutes config, \
              not the cluster's {MAX_TIMEOUT_MINUTES}; a reduced value is named in the reply's \
@@ -5506,10 +5787,11 @@ pub fn with_cloud_pools(
         }
         props["timeout_minutes"] = json!({ "type": "integer", "minimum": 1,
             "description": format!(
-                "the agent's time limit; default {DEFAULT_TIMEOUT_MINUTES}, capped at \
-                 {MAX_TIMEOUT_MINUTES} on the cluster and, with host cloud, at \
-                 {max_timeout_minutes} from [devjob.cloud] max_timeout_minutes; a reduced \
-                 value is named in the reply's timeout_note"
+                "the agent's time limit; on the cluster default {DEFAULT_TIMEOUT_MINUTES}, \
+                 capped at {MAX_TIMEOUT_MINUTES}; with host cloud, at {max_timeout_minutes} \
+                 from [devjob.cloud] max_timeout_minutes, both default and cap, so a cloud run \
+                 that names none gets the most the cloud allows; a reduced value is named in \
+                 the reply's timeout_note"
             ) });
         start["inputSchema"]["required"] = json!([]);
     }

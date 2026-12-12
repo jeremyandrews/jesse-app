@@ -157,9 +157,9 @@ fn the_job_resources_and_time_cap_are_read_from_config() {
     // Bridge 0.219.0's name for the cap still sets it.
     assert_eq!(s.max_timeout_minutes, 300);
     assert!(s.resource_problems().is_empty());
-    // The cloud's cap, not the cluster's 240: absent is the default 120, more is capped.
+    // The cloud's cap, not the cluster's 240: absent is the cap itself (DJ67), more is capped.
     let cap = |asked| cloud_capped_timeout_minutes(asked, s.max_timeout_minutes);
-    assert_eq!(cap(None), 120);
+    assert_eq!(cap(None), 300);
     assert_eq!(cap(Some(280)), 280);
     assert_eq!(cap(Some(900)), 300);
     assert_eq!(
@@ -407,9 +407,9 @@ fn the_cloud_server_runs_with_kc1s_cluster_settings() {
 }
 
 #[test]
-fn the_cloud_timeout_defaults_to_two_hours_and_is_capped_at_its_own_max_not_the_clusters() {
-    assert_eq!(cloud_capped_timeout_minutes(None, 315), 120);
-    // A cap below the default holds for a start that names no timeout.
+fn the_cloud_timeout_defaults_to_its_own_max_and_is_capped_there_not_at_the_clusters() {
+    // DJ67: no timeout named is the cloud's own cap, not the cluster's 120 minute default.
+    assert_eq!(cloud_capped_timeout_minutes(None, 315), 315);
     assert_eq!(cloud_capped_timeout_minutes(None, 60), 60);
     assert_eq!(cloud_capped_timeout_minutes(Some(200), 315), 200);
     // Over the cluster's 240 cap, but under the cloud's own 315: granted in full.
@@ -1211,6 +1211,17 @@ fn the_tools_name_the_cloud_only_when_it_is_attached() {
                 .unwrap()
                 .contains("with host cloud, at 315 from [devjob.cloud] max_timeout_minutes")
         );
+        // DJ67: and that cap is the cloud's default too.
+        assert!(
+            start["inputSchema"]["properties"]["timeout_minutes"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("at 315 from [devjob.cloud] max_timeout_minutes, both default and cap")
+        );
+        assert!(start["description"]
+            .as_str()
+            .unwrap()
+            .contains("none named is the cloud's most, not the cluster's 120"));
         assert!(names(&with).contains(&TOOL_CANCEL.to_string()));
         // Every tool the base listed is still listed, in its order.
         let n = names(&with);
@@ -2031,14 +2042,15 @@ fn continuation_decision_follows_its_rules_in_order() {
         }),
         "memory"
     ));
-    // Rule 3: a pull request already.
-    assert!(stops(
-        &decide(Case {
+    // A pull request already (DJ67): no longer a stop of its own. The run goes on, on that
+    // pull request ([`a_capped_run_with_a_pull_request_continues_on_it`]).
+    assert_eq!(
+        decide(Case {
             has_pull_request: true,
             ..Case::default()
         }),
-        "already on GitHub"
-    ));
+        ContinuationDecision::ContinueOnPullRequest { link: 1 }
+    );
     // Rule 4: did not stop at its time limit.
     assert!(stops(
         &decide(Case {
@@ -2104,6 +2116,148 @@ fn continuation_decision_follows_its_rules_in_order() {
         }),
         ContinuationDecision::Continue { link: 1 }
     );
+}
+
+fn stops_for_reply(d: &ContinuationDecision, needle: &str) -> bool {
+    matches!(d, ContinuationDecision::StopForReply(why) if why.contains(needle))
+}
+
+/// DJ67 (a): a capped run whose report names a pull request, stopped at its limit with a usable
+/// checkpoint, under the cap and with progress since the previous link, continues on that pull
+/// request, numbered as any other link.
+#[test]
+fn a_capped_run_with_a_pull_request_continues_on_it() {
+    // Link 0 with a pull request is in the rules test above.
+    assert_eq!(
+        decide(Case {
+            has_pull_request: true,
+            current_link: 2,
+            max_continuations: 3,
+            previous: Some(("B419f-c2", "tree0")),
+            ..Case::default()
+        }),
+        ContinuationDecision::ContinueOnPullRequest { link: 3 }
+    );
+    // Without a pull request it is today's continuation.
+    assert_eq!(
+        decide(Case {
+            current_link: 2,
+            previous: Some(("B419f-c2", "tree0")),
+            ..Case::default()
+        }),
+        ContinuationDecision::Continue { link: 3 }
+    );
+}
+
+/// DJ67 (b): the cap, the no progress check and an unusable checkpoint apply to a link on a
+/// pull request exactly as to the others; with a pull request the stop waits on a reply.
+#[test]
+fn a_capped_run_with_a_pull_request_still_stops_at_the_cap_without_progress_or_checkpoint() {
+    let pr = |c: Case<'static>| {
+        decide(Case {
+            has_pull_request: true,
+            ..c
+        })
+    };
+    assert!(stops_for_reply(
+        &pr(Case {
+            previous: Some(("B419f", "tree1")),
+            ..Case::default()
+        }),
+        "no progress since B419f"
+    ));
+    assert!(stops_for_reply(
+        &pr(Case {
+            current_link: 3,
+            max_continuations: 3,
+            ..Case::default()
+        }),
+        "max_continuations"
+    ));
+    assert!(stops_for_reply(
+        &pr(Case {
+            max_continuations: 0,
+            ..Case::default()
+        }),
+        "max_continuations"
+    ));
+    assert!(stops_for_reply(
+        &pr(Case {
+            checkpoint: Err("jesse/gd5-x-wip does not exist on origin"),
+            ..Case::default()
+        }),
+        "does not exist"
+    ));
+    // Without a pull request the same stops are plain ones (the rules test above).
+}
+
+/// A continuation on a pull request runs as a reply's next Job does: held while the run's
+/// review is not answered, else answering. Never with no `REVIEW`, which the entrypoint refuses
+/// while the branch is on origin.
+#[test]
+fn a_continuation_on_a_pull_request_continues_the_branch_in_every_review_mode() {
+    for (capped, next) in [
+        (Some(ReviewMode::Hold), ReviewMode::ContinueHold),
+        (Some(ReviewMode::ContinueHold), ReviewMode::ContinueHold),
+        (Some(ReviewMode::Answer), ReviewMode::Answer),
+        (None, ReviewMode::Answer),
+    ] {
+        assert_eq!(pull_request_continuation_review(capped), next, "{capped:?}");
+    }
+}
+
+/// DJ67 (c): cancelled, killed for memory, `NEEDS YOU` and a run that did not stop at its limit
+/// still stop as today, whatever the pull request: they come before the pull request matters.
+#[test]
+fn cancelled_oom_and_needs_you_stop_before_the_pull_request_rule() {
+    for (case, needle) in [
+        (
+            Case {
+                cancelled: true,
+                ..Case::default()
+            },
+            "cancelled",
+        ),
+        (
+            Case {
+                oom_killed: true,
+                ..Case::default()
+            },
+            "memory",
+        ),
+        (
+            Case {
+                needs_you: true,
+                ..Case::default()
+            },
+            "NEEDS YOU",
+        ),
+        (
+            Case {
+                stopped_at_limit: false,
+                ..Case::default()
+            },
+            "did not stop",
+        ),
+    ] {
+        let d = decide(Case {
+            has_pull_request: true,
+            ..case
+        });
+        assert!(stops(&d, needle), "{needle}: {d:?}");
+    }
+}
+
+/// DJ67 (e): a cloud start that names no timeout gets the cloud's effective maximum, not the
+/// cluster's 120 minute default.
+#[test]
+fn a_cloud_run_with_no_timeout_gets_the_effective_cloud_maximum() {
+    let s = CloudSettings::default();
+    let max = s.effective_max_timeout_minutes();
+    assert!(max > crate::devjob::DEFAULT_TIMEOUT_MINUTES, "{max}");
+    assert_eq!(cloud_capped_timeout_minutes(None, max), max);
+    // An asked for timeout is still granted as asked, under the cap.
+    assert_eq!(cloud_capped_timeout_minutes(Some(90), max), 90);
 }
 
 #[test]

@@ -322,7 +322,7 @@ async fn a_strand_entry_runs_its_next_step_and_then_finds_it_in_flight() {
     let date = chrono::Local::now().format("%Y%m%d").to_string();
     let origin = "schedule:devjob-live-strand";
 
-    let fired = strandjobs::fire(&devjobs, &notes, &template, &date, origin).await;
+    let fired = strandjobs::fire(&devjobs, None, &notes, &template, &date, origin).await;
     let StrandFire::Started {
         started,
         step,
@@ -361,7 +361,7 @@ async fn a_strand_entry_runs_its_next_step_and_then_finds_it_in_flight() {
     assert!(pushes.0.lock().unwrap().is_empty());
 
     // The report sits in Inbox/: a second fire picks nothing, and says why.
-    match strandjobs::fire(&devjobs, &notes, &template, &date, origin).await {
+    match strandjobs::fire(&devjobs, None, &notes, &template, &date, origin).await {
         StrandFire::Nothing(reason) => {
             eprintln!("devjob_live: second fire: {reason}");
             assert_eq!(

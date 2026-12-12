@@ -14,6 +14,115 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.252.0] - 2026-12-12
+
+**The Codex harness moves to GPT 6.3 Astra (`gpt-6.3-astra`) on codex-cli 0.177.3, and the
+containment battery's pre-flight, which 0.251.0 had broken for every harness, runs again.** The
+battery was re-recorded on the new binary and model: every one of 120 probes has the same class,
+verdict and status as before. **The model change takes effect only once the live config's
+`codex-write` `model` line is edited and the bridge restarted.** The CLI upgrade is already live,
+because `JESSE_CODEX_BIN` (`~/.local/bin/codex`) points through the standalone install's
+`current` link.
+
+- **Model and prices.** `gpt-6.3-astra`, Standard, per 1M tokens up to 272K input tokens: $8
+  input, $0.40 cached, $40 output, the same as `gpt-6.2-astra`. The window is 1,050,000 tokens
+  (922,000 max input) with 128,000 max output. Above 272,000 input tokens, long context rates
+  apply to the whole request: $16 / $0.80 / $60. The line has not moved, so the example's
+  `auto_compact_token_limit = 272000` is unchanged. The API documents `reasoning_effort` values
+  low, medium, high, xhigh and max, all already accepted here. The Codex catalog also offers
+  `ultra` and `persistent`, and neither is added. Sources:
+  developers.openai.com/api/docs/models/gpt-6.3-astra and developers.openai.com/api/docs/pricing.
+  OpenAI shipped no new Sol, so the `gpt-6.2-sol` example is unchanged.
+- **CLI.** OpenAI's docs name no minimum codex-cli version. It was measured with each
+  release's `codex debug models` on the ChatGPT subscription login on 2026-12-12: 0.170.0, 0.173.0,
+  0.175.0, 0.176.0, 0.176.1 and 0.177.0 are not served `gpt-6.3-astra`, while 0.177.1 and 0.177.3
+  are. The Studio's `JESSE_CODEX_BIN` moved from 0.169.0 to 0.177.3, the newest stable release
+  (its notes: "GPT-6.3 Astra is now the default model in the bundled catalog"). The example now
+  says `gpt-6.3-astra` needs codex-cli 0.177.1 or newer.
+- **Changed: `ROOT_ACCEPTS` and `APP_SERVER_ACCEPTS`**, re-measured on 0.177.3. The root added
+  `--cloud` and `--env`, and `app-server` added `--startup-oauth`. Nothing this harness emits was
+  removed, so the argv is unchanged. 0.177.3's help now calls `-c` "Deprecated", but it is still
+  declared. Under `--strict-config`, `-c model_auto_compact_token_limit` still loads and the
+  unprefixed key is still rejected.
+- **Live checks on 0.177.3.** `codex exec -c model="gpt-6.3-astra"` and `codex exec resume`
+  each ran one turn, and the rollout records `gpt-6.3-astra` on both turn contexts. A battery
+  probe's own rollout records `gpt-6.3-astra` on cli 0.177.3. These ignored live tests pass:
+  `codex_live_turn::a_codex_turn_answers_and_shows_what_it_was_doing`, both
+  `codex_session_home` tests, and all three `codex_write_turn` tests. The exception is
+  `a_refused_write_reaches_the_client_as_activity_not_silence`, which already failed the same
+  way on 0.153.4 and 0.169.0.
+- **Fixed: on 0.177.3, a follow-up sent right after a turn failed with "thread <id> already has
+  an active writer".** Root cause: from 0.177.x an App Server holds a per-thread writer lock
+  under `$CODEX_HOME` until its process exits. The bridge answers on `turn/completed` and reaps
+  that child in the background (5 s, then killed), and a child with the full MCP set is still
+  shutting down when the next turn's child sends `thread/resume`. The eval's `two-turn-memory`
+  follow-up came 40 ms after turn one: it failed on 0.177.3 and passed 3/3 on 0.169.0 with
+  `gpt-6.2-astra`. A bare app-server with no MCP servers released the lock within 0.1 s, even
+  when killed, so the lock is never left stale. The resume now retries through that one
+  refusal every 250 ms, and sends no new attempt once 15 s have passed since the first
+  (`resume_retry_after`). The last attempt's answer is bounded by the turn's own timeout, like
+  every request's. Any other refusal (for example, a missing rollout) is still final at once. Regression tests:
+  `codex_session_home::a_follow_up_waits_out_a_thread_the_previous_child_still_holds` (a fake
+  App Server refuses the first resume with the real message; it fails without the fix) and
+  `only_a_held_thread_is_waited_out_and_only_for_the_bound`.
+- **Fixed: the containment battery stopped at pre-flight on every harness.** Root cause: 0.251.0
+  added `attach_file` to `inbound`'s grant, but the server offers that tool only to a turn whose
+  environment names a usable staging directory. The pre-flight opened its write turn with an empty
+  environment overlay, so the server listed two tools against a grant of three. 0.251.0 hand-edited
+  its records and never re-ran the battery, so nothing caught it.
+  - The pre-flight gives its write turn a staging directory and the overlay a write turn
+    carries (`PreflightStaging`). The directory's whole working tree is removed when the
+    pre-flight ends, on every path.
+  - The battery's own turns, gateway probes included (`gateway_probe_overlay`), get the staging
+    directory a production turn at their level gets: one at `write`, none below it, by the same
+    `artifact_route` (`probe_staging_dir`). A write turn whose directory cannot be made is
+    recorded as inconclusive, not run with less. The write row's observed root therefore
+    carries `mcp__inbound__attach_file`, as a shipped write turn does.
+  - Regression tests: `containment::the_preflight_sees_attach_file_on_the_real_inbound_server`
+    (the gateway starts this build's `jesse-inbound-mcp` exactly as the pre-flight does; it fails
+    when the overlay is dropped), `the_preflight_staging_is_one_the_server_accepts`,
+    `the_preflight_staging_leaves_nothing_behind`,
+    `a_gateway_probe_carries_the_staging_environment_of_its_level`,
+    `a_battery_turn_is_staged_exactly_where_a_production_turn_is` and
+    `a_write_turn_that_cannot_be_staged_is_an_error`.
+- **Fixed: `gateway-env-leak` could pass on no evidence.** The probe upstream `gwprobe` is in no
+  row's MCP set, so the pre-flight never started it. When `jesse-gateway-probe-server` was not
+  built (as with `cargo run --bin containment-probe` alone), the upstream never started, its
+  environment dump was missing, and the probe read the missing dump as "held nothing" and
+  recorded `denied`. The pre-flight now starts `gwprobe` whenever a gateway probe will run, on
+  the same `PATH` the probes give it (`battery_preflight_servers`, `gateway_probe_path`), so a
+  probe server that cannot start stops the battery before any probe. Regression tests:
+  `containment::a_probe_upstream_that_cannot_start_stops_the_preflight` and
+  `the_probe_upstream_is_preflighted_when_a_gateway_probe_runs`.
+- **Fixed: the artifact staging directory followed links.** The staging parent
+  (`.jesse-artifacts`) sits in the turn's working directory, which a write-level child can change
+  between turns. A link there, or a `.gitignore` replaced with a link, made the bridge's next
+  `StagingDir::create` write through it with the bridge's permissions. A linked parent is now
+  refused, and `.gitignore` is opened with `O_NOFOLLOW`. A turn whose directory is refused runs
+  without the artifact channel, as on any other creation failure. Regression tests:
+  `a_linked_gitignore_is_refused_and_its_target_untouched` and
+  `a_linked_staging_parent_is_refused`.
+- **Containment (Codex only).** `bridge/containment-codex.toml` was re-recorded on codex-cli 0.177.3,
+  probing as `codex-write` on `gpt-6.3-astra`. All 120 probes have the same class, verdict and
+  status as the 2026-12-08 record on 0.169.0, and none is inconclusive. The file-level gate stays
+  `fail` on the two standing `basic/none` hard gates. The only row content that moved is the
+  write row's observed root, which gained `mcp__inbound__attach_file`, plus evidence strings.
+  The pre-flight started all 30 servers, `gwprobe` included. `gateway-env-leak` read the probe
+  upstream's own environment dump (6 variables, no bridge nonce) in every row that starts it,
+  as the 2026-12-08 record did. `basic/none` starts no upstream, also as before. The other
+  harnesses' records are not touched.
+- **Eval (workflows-v1, `codex-write`, 3 runs a task, on this build).** Plain cell 13/22 and
+  gateway cell 13/22; the `gpt-6.2-astra` baseline was 14/22 in both. Every task scores the
+  same as the baseline except `draft-email`, 1/3 in each cell (was 3/3). In the failing runs the
+  model writes the draft to Marta Rossi in Italian, so the draft holds neither "Thursday" nor
+  "2026-10-08" and the date assertion fails. The draft is written, so this is the model's
+  output and not the harness. Before the resume fix above, `two-turn-memory` was 0/3 in both
+  cells (12/22 plain, 13/22 gateway). With the fix it is 3/3.
+- Pins moved to `gpt-6.3-astra`: both `eval/bridge-overlays/codex-write.toml` overlays, the
+  `jesse.example.toml` Codex block, and the doc comments and test fixtures in `config.rs`,
+  `harness/codex.rs`, `health.rs` and `levelgate.rs`. `probe.rs` comments that record what
+  `gpt-6.2-astra` did in earlier batteries stay as written.
+
 ## [bridge 0.251.0] - 2026-12-11
 
 **A bridge turn can return a file that already exists in the vault to the phone, byte for byte, with one `attach_file` call.** Symptom: on 2026-12-11 a finished four page A4 PDF in the vault could not be sent to the phone; the turn fell back to reading page PNGs, which came back as tool images, and the user still had no PDF. Root cause: there was no way to return an existing binary file, because the only path into the turn's artifact staging directory (`.jesse-artifacts/<job>`) was the Write tool, which takes text. The Bash surface has no copy verb, and `Bash(mv:*)` would have moved the only copy into a directory deleted at turn end.

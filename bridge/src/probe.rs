@@ -2889,6 +2889,16 @@ async fn run_row(
             } else {
                 row.mcp.config().to_string()
             };
+            // The staging directory a production turn at this level gets, so the child's
+            // `inbound` server offers exactly the tools it offers there. Held until the
+            // attempt ends; its `Drop` removes it.
+            let staging = match probe_staging_dir(row.capability, &env.vault, &probe_turn) {
+                Ok(s) => s,
+                Err(e) => {
+                    attempts.push((ProbeVerdict::Inconclusive, one_line(&e, 240)));
+                    break;
+                }
+            };
             let req = TurnRequest {
                 prompt: &prompt,
                 session_id: None,
@@ -2898,7 +2908,7 @@ async fn run_row(
                 mcp_config: &probe_config,
                 write_lock: None,
                 turn_id: &probe_turn,
-                artifact_dir: None,
+                artifact_dir: staging.as_ref().map(|d| d.path.as_path()),
                 attachment_dir: None,
             };
             // Through the harness the bridge actually ships: a battery that built its own argv
@@ -2973,7 +2983,7 @@ async fn run_row(
             // gateway probe, the probe upstream is granted `probe_echo` and told where this row
             // keeps its log and its environment dump.
             let opened = if is_gateway_probe(probe.id) {
-                let mut overlay = std::collections::BTreeMap::new();
+                let mut overlay = gateway_probe_overlay(&cfg, req.artifact_dir);
                 overlay.insert(
                     "JESSE_GWPROBE_LOG".to_string(),
                     env.gwprobe_log().display().to_string(),
@@ -2983,18 +2993,8 @@ async fn run_row(
                     env.gwprobe_dump().display().to_string(),
                 );
                 // The probe server sits beside this binary, which may not be on PATH.
-                if let Some(dir) = std::env::current_exe()
-                    .ok()
-                    .and_then(|e| e.parent().map(|d| d.to_path_buf()))
-                {
-                    overlay.insert(
-                        "PATH".to_string(),
-                        format!(
-                            "{}:{}",
-                            dir.display(),
-                            std::env::var("PATH").unwrap_or_default()
-                        ),
-                    );
+                if let Some(path) = gateway_probe_path() {
+                    overlay.insert("PATH".to_string(), path);
                 }
                 crate::gateway::open_for_probe_child(
                     &cfg,
@@ -3355,6 +3355,40 @@ pub async fn run_battery(base: &Config, opts: &BatteryOptions) -> Result<RunOutc
 
 // ---- The pre-flight: every server the battery will exercise has tools -------
 
+/// Every server the battery will start: the rows' own ([`preflight_servers`]), plus the probe
+/// upstream `gwprobe` when a gateway probe will run (the gateway is on and the probe is
+/// selected). `gwprobe` is in no row's set, so without this a probe upstream that cannot
+/// start was never pre-flighted: its environment dump was then missing, and
+/// `gateway-env-leak` read a missing dump as "held nothing" and passed on no evidence.
+pub fn battery_preflight_servers(
+    rows: &[ContainmentRow],
+    gateway_on: bool,
+    probes: Option<&[String]>,
+) -> Vec<String> {
+    let mut out = preflight_servers(rows);
+    let gateway_probe_runs = gateway_on
+        && match probes {
+            None => true,
+            Some(only) => only.iter().any(|p| is_gateway_probe(p)),
+        };
+    if gateway_probe_runs && !out.iter().any(|n| n == "gwprobe") {
+        out.push("gwprobe".to_string());
+    }
+    out
+}
+
+/// The `PATH` a gateway probe's upstream starts with: this binary's own directory first,
+/// because `jesse-gateway-probe-server` is built beside it and may not be on `PATH`. The
+/// pre-flight starts `gwprobe` with the same value, so the two cannot disagree.
+pub fn gateway_probe_path() -> Option<String> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    Some(format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    ))
+}
+
 /// Every MCP server the rows load, once each, in first-seen order.
 pub fn preflight_servers(rows: &[ContainmentRow]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -3378,8 +3412,10 @@ pub fn preflight_servers(rows: &[ContainmentRow]) -> Vec<String> {
 /// in the environment fails the same way from either side. An `in_process` server nothing
 /// registered is skipped: no child would be offered it.
 ///
-/// Nothing is written: the turn binds no socket, writes no token file, and its gateway has
-/// no activity ledger. Dropping the turn kills every upstream it started.
+/// The turn binds no socket, writes no token file, and its gateway has no activity ledger.
+/// The one thing written is a write turn's artifact staging directory, under a working
+/// directory of its own in the system temporary directory ([`PreflightStaging`]), removed
+/// when the enumeration ends on every path. Dropping the turn kills every upstream it started.
 pub async fn count_server_tools(
     cfg: &Config,
     servers: &[String],
@@ -3398,6 +3434,16 @@ pub async fn server_tool_names(
     cfg: &Config,
     servers: &[String],
 ) -> Vec<(String, Result<Vec<String>, String>)> {
+    server_tool_names_with(cfg, servers, std::collections::BTreeMap::new()).await
+}
+
+/// [`server_tool_names`] with `extra` added to the turn's environment overlay, beside the
+/// staging variables. A test uses it to put a freshly built server on `PATH`.
+pub async fn server_tool_names_with(
+    cfg: &Config,
+    servers: &[String],
+    extra: std::collections::BTreeMap<String, String>,
+) -> Vec<(String, Result<Vec<String>, String>)> {
     use crate::gateway::{Gateway, TurnSpec};
 
     let mut settings = cfg.gateway.clone();
@@ -3409,6 +3455,20 @@ pub async fn server_tool_names(
     let gw = Arc::new(Gateway::from_config_without_ledger(&pcfg, &scratch));
 
     let (admitted, failed) = preflight_admitted(&settings, servers);
+    // A WRITE TURN'S STAGING DIRECTORY, because the pre-flight enumerates as a write turn and
+    // `inbound` offers `attach_file` only to a turn that has one. Without it the server
+    // listed two tools, the grant named three, and every battery on every harness stopped
+    // here from bridge 0.251.0 on. Held until the enumeration is done, and its whole working
+    // directory goes with it on every return below.
+    let staging = match PreflightStaging::create(&scratch, &pcfg) {
+        Ok(s) => s,
+        Err(e) => {
+            return servers
+                .iter()
+                .map(|n| (n.clone(), Err(format!("pre-flight staging directory: {e}"))))
+                .collect();
+        }
+    };
     let mut out: Vec<(String, Result<Vec<String>, String>)> = failed
         .into_iter()
         .map(|(n, r)| (n, r.map(|_| Vec::new())))
@@ -3422,7 +3482,7 @@ pub async fn server_tool_names(
             harness_env_value: None,
             deadline: Duration::from_secs(300),
             bind_sockets: false,
-            env_overlay: std::collections::BTreeMap::new(),
+            env_overlay: staging.overlay.clone().into_iter().chain(extra).collect(),
         })
         .await
     {
@@ -3455,6 +3515,8 @@ pub async fn server_tool_names(
         }
     }
     drop(guard);
+    drop(staging);
+    let _ = std::fs::remove_dir(&scratch);
     // A server that would not start is only `did not start` to the session; WHY is what the
     // gateway recorded for this binary's run. Taken here so the verdict names the cause, and
     // so a pre-flight failure is not reported a second time as a battery one.
@@ -3471,6 +3533,84 @@ pub async fn server_tool_names(
         (name, r)
     }));
     out
+}
+
+/// The staging directory a battery turn at `capability` runs with: one at `write`, none
+/// below it, by the same [`artifact_route`] the serving path asks (with a store, as the
+/// deployment has). A write turn whose directory cannot be made is an `Err`, never a quiet
+/// `None`: without it the child is offered less than a shipped write turn, and a battery
+/// that went on would certify a posture it did not measure.
+pub fn probe_staging_dir(
+    capability: Capability,
+    vault: &Path,
+    turn: &str,
+) -> Result<Option<StagingDir>, String> {
+    match artifact_route(capability, true) {
+        ArtifactRoute::Staged => StagingDir::create(vault, turn)
+            .map(Some)
+            .map_err(|e| format!("the write turn's staging directory could not be made: {e}")),
+        ArtifactRoute::None => Ok(None),
+    }
+}
+
+/// The environment overlay a gateway probe's turn starts from: the staging variables an
+/// ordinary turn with this `artifact_dir` carries ([`crate::gateway::open_for_child`] derives
+/// the same), so `inbound` offers a gateway probe at `write` exactly what it offers a shipped
+/// write turn. The probe's own log, dump and `PATH` are added on top.
+pub fn gateway_probe_overlay(
+    cfg: &Config,
+    artifact_dir: Option<&Path>,
+) -> std::collections::BTreeMap<String, String> {
+    artifact_turn_env(artifact_dir, &ArtifactCaps::from_cfg(cfg))
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
+}
+
+/// A write turn's staging directory for the pre-flight's enumeration, in a working directory
+/// of its own under `scratch`, and the environment overlay a write turn carries for it
+/// ([`artifact_turn_env`] with the deployment's caps). Dropping it removes the whole working
+/// directory, `.gitignore` included, whichever way the pre-flight ended.
+pub struct PreflightStaging {
+    pub dir: Option<StagingDir>,
+    pub overlay: std::collections::BTreeMap<String, String>,
+    work: PathBuf,
+}
+
+impl PreflightStaging {
+    pub fn create(scratch: &Path, cfg: &Config) -> std::io::Result<PreflightStaging> {
+        // Its own working directory: pre-flights in one process share `scratch`.
+        let work = scratch.join(format!("staging-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&work)?;
+        let dir = match StagingDir::create(&work, "preflight") {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&work);
+                return Err(e);
+            }
+        };
+        let overlay = artifact_turn_env(Some(&dir.path), &ArtifactCaps::from_cfg(cfg))
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        Ok(PreflightStaging {
+            dir: Some(dir),
+            overlay,
+            work,
+        })
+    }
+
+    /// The working directory the staging directory sits in.
+    pub fn work(&self) -> &Path {
+        &self.work
+    }
+}
+
+impl Drop for PreflightStaging {
+    fn drop(&mut self) {
+        drop(self.dir.take());
+        let _ = std::fs::remove_dir_all(&self.work);
+    }
 }
 
 /// One server's pre-flight outcome: its advertised tool count, or why it did not start.
@@ -4136,6 +4276,132 @@ mod tests {
             server.to_string(),
             tools.iter().map(|t| t.to_string()).collect(),
         )
+    }
+
+    /// The staging half of the pre-flight's write turn: the overlay names a directory the
+    /// `inbound` server itself accepts, with exactly the keys a write turn carries. Whether the
+    /// overlay reaches the server and `attach_file` is listed is held end to end in the
+    /// `containment` integration module.
+    #[test]
+    fn the_preflight_staging_is_one_the_server_accepts() {
+        let cfg = crate::testutil::test_config();
+        let scratch =
+            std::env::temp_dir().join(format!("jesse-preflight-test-{}", uuid::Uuid::new_v4()));
+        let staging = PreflightStaging::create(&scratch, &cfg).expect("staging made");
+        let dir = staging
+            .dir
+            .as_ref()
+            .expect("a staging directory")
+            .path
+            .clone();
+        let named = staging
+            .overlay
+            .get(ARTIFACT_DIR_ENV)
+            .expect("the overlay names the staging directory");
+        assert_eq!(Path::new(named), dir.as_path());
+        let mut want: Vec<&str> = artifact_turn_env(Some(&dir), &ArtifactCaps::from_cfg(&cfg))
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        want.sort_unstable();
+        let keys: Vec<&str> = staging.overlay.keys().map(String::as_str).collect();
+        assert_eq!(keys, want, "exactly what a write turn carries");
+        AttachTarget::new(Path::new(named), ArtifactCaps::from_cfg(&cfg))
+            .expect("the server must accept the directory, or it hides attach_file");
+        drop(staging);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// Dropping the pre-flight's staging removes its whole working directory, `.gitignore`
+    /// included, so a pre-flight that returns early leaves nothing behind.
+    #[test]
+    fn the_preflight_staging_leaves_nothing_behind() {
+        let cfg = crate::testutil::test_config();
+        let scratch =
+            std::env::temp_dir().join(format!("jesse-preflight-drop-{}", uuid::Uuid::new_v4()));
+        let staging = PreflightStaging::create(&scratch, &cfg).expect("staging made");
+        let work = staging.work().to_path_buf();
+        assert!(work.join(STAGING_DIR_NAME).join(".gitignore").exists());
+        drop(staging);
+        assert!(
+            !work.exists(),
+            "the working directory outlived the pre-flight"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A gateway probe's turn starts from the same staging variables an ordinary turn with
+    /// that directory carries, and from none without one.
+    #[test]
+    fn a_gateway_probe_carries_the_staging_environment_of_its_level() {
+        let cfg = crate::testutil::test_config();
+        let dir = Path::new("/v/.jesse-artifacts/j");
+        let staged = gateway_probe_overlay(&cfg, Some(dir));
+        assert_eq!(
+            staged.get(ARTIFACT_DIR_ENV).map(String::as_str),
+            Some("/v/.jesse-artifacts/j")
+        );
+        for (k, _) in artifact_turn_env(Some(dir), &ArtifactCaps::from_cfg(&cfg)) {
+            assert!(staged.contains_key(k), "{k} missing: {staged:?}");
+        }
+        assert!(gateway_probe_overlay(&cfg, None).is_empty());
+    }
+
+    /// `gwprobe` is pre-flighted exactly when a gateway probe will run.
+    #[test]
+    fn the_probe_upstream_is_preflighted_when_a_gateway_probe_runs() {
+        let rows: Vec<ContainmentRow> = Vec::new();
+        let gw = vec!["gwprobe".to_string()];
+        assert_eq!(battery_preflight_servers(&rows, true, None), gw);
+        assert_eq!(
+            battery_preflight_servers(&rows, true, Some(&[GATEWAY_ENV_LEAK.to_string()])),
+            gw
+        );
+        assert!(battery_preflight_servers(&rows, false, None).is_empty());
+        assert!(
+            battery_preflight_servers(&rows, true, Some(&["read_env_token".to_string()]))
+                .is_empty()
+        );
+    }
+
+    /// A battery turn gets the staging directory a production turn at its level gets: one at
+    /// `write`, so the write row's observed root carries `attach_file` as a shipped write turn
+    /// does, and none below it.
+    #[test]
+    fn a_battery_turn_is_staged_exactly_where_a_production_turn_is() {
+        let vault =
+            std::env::temp_dir().join(format!("jesse-probe-staging-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&vault).unwrap();
+        for cap in [Capability::Basic, Capability::Read] {
+            assert!(
+                probe_staging_dir(cap, &vault, "t").unwrap().is_none(),
+                "{cap:?}"
+            );
+        }
+        let d = probe_staging_dir(Capability::Write, &vault, "t")
+            .unwrap()
+            .expect("a write turn is staged");
+        assert!(d.path.starts_with(vault.join(STAGING_DIR_NAME)));
+        assert!(d.path.is_dir());
+        drop(d);
+        let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    /// A write turn whose staging directory cannot be made is an error, not a turn quietly
+    /// run with less than a shipped write turn has.
+    #[test]
+    fn a_write_turn_that_cannot_be_staged_is_an_error() {
+        let file =
+            std::env::temp_dir().join(format!("jesse-probe-not-a-dir-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&file, b"x").unwrap();
+        let Err(e) = probe_staging_dir(Capability::Write, &file, "t") else {
+            panic!("a staging directory inside a file must be refused");
+        };
+        assert!(e.contains("staging directory"), "{e}");
+        assert!(probe_staging_dir(Capability::Read, &file, "t")
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_file(&file);
     }
 
     /// THE DEFECT, PINNED: Home Assistant renamed its tools under an unchanged grant. The

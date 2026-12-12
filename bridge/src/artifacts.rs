@@ -139,6 +139,15 @@ impl StagingDir {
             .recursive(true)
             .mode(0o700)
             .create(&parent)?;
+        // The parent sits inside the working directory, which a write-level child can change
+        // between turns. A link there would send the `.gitignore` write and the job
+        // directory wherever it points, with the bridge's permissions, so it is refused.
+        if std::fs::symlink_metadata(&parent)?.file_type().is_symlink() {
+            return Err(std::io::Error::other(format!(
+                "{} is a symbolic link",
+                parent.display()
+            )));
+        }
         write_staging_gitignore(&parent)?;
         let path = parent.join(job_id);
         std::fs::DirBuilder::new()
@@ -166,11 +175,14 @@ impl Drop for StagingDir {
 /// or tampered copy must not survive a restart.
 fn write_staging_gitignore(parent: &Path) -> std::io::Result<()> {
     let path = parent.join(".gitignore");
+    // `O_NOFOLLOW`: a `.gitignore` the child replaced with a link fails to open rather than
+    // truncating the file it points at.
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&path)?;
     f.write_all(b"*\n")
 }
@@ -2179,6 +2191,32 @@ mod tests {
             std::fs::write(path.join("a.png"), PNG).expect("staged");
         }
         assert!(!path.exists(), "Drop removes it on every exit path");
+    }
+
+    /// A working directory is writable by a write-level child, so by the next turn its
+    /// `.gitignore` may be a link to a file outside it. The bridge must not truncate that file.
+    #[test]
+    fn a_linked_gitignore_is_refused_and_its_target_untouched() {
+        let work = temp_dir("gitignore-link");
+        let outside = temp_dir("gitignore-target").join("precious");
+        std::fs::write(&outside, b"keep me\n").unwrap();
+        std::fs::create_dir_all(work.join(STAGING_DIR_NAME)).unwrap();
+        std::os::unix::fs::symlink(&outside, work.join(STAGING_DIR_NAME).join(".gitignore"))
+            .unwrap();
+        assert!(StagingDir::create(&work, "job-1").is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep me\n");
+    }
+
+    /// The same for the `.jesse-artifacts` directory itself: a link there is refused, and
+    /// nothing is written where it points.
+    #[test]
+    fn a_linked_staging_parent_is_refused() {
+        let work = temp_dir("parent-link");
+        let elsewhere = temp_dir("parent-target");
+        std::os::unix::fs::symlink(&elsewhere, work.join(STAGING_DIR_NAME)).unwrap();
+        assert!(StagingDir::create(&work, "job-1").is_err());
+        assert!(!elsewhere.join(".gitignore").exists());
+        assert!(!elsewhere.join("job-1").exists());
     }
 
     /// THE GIT PROPERTY, asserted against a real repository rather than a comment.

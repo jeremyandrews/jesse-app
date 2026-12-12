@@ -85,6 +85,33 @@ impl TurnDriver for CodexAppServerDriver {
     }
 }
 
+// ---- A resume refused while the thread is still held --------------------------------
+
+/// What codex-cli 0.177.x's App Server says when another process still holds the thread's
+/// writer lock: "thread <id> already has an active writer".
+const ACTIVE_WRITER_REFUSAL: &str = "already has an active writer";
+
+/// How long a resume keeps retrying through [`ACTIVE_WRITER_REFUSAL`]: no new attempt is sent
+/// once this much time has passed since the first. The child that holds the lock is the
+/// previous turn's, which the bridge reaps within 5 s and then kills, so the lock is gone
+/// well inside this, and a lock still held after it is not that child's and is reported.
+/// This bounds the retrying, not how long one answer may take: the last attempt's answer,
+/// like every request's, is bounded by the turn's own timeout.
+pub const RESUME_WRITER_WAIT: Duration = Duration::from_secs(15);
+
+/// The pause between two resume attempts.
+pub const RESUME_WRITER_POLL: Duration = Duration::from_millis(250);
+
+/// Whether a refused `thread/resume` is retried, and after how long. Only the writer-lock
+/// refusal is retried, and only until [`RESUME_WRITER_WAIT`] has passed since the first
+/// attempt. Any other refusal (a missing rollout, a bad id) is final at once.
+pub fn resume_retry_after(message: &str, waited: Duration) -> Option<Duration> {
+    if !message.contains(ACTIVE_WRITER_REFUSAL) || waited >= RESUME_WRITER_WAIT {
+        return None;
+    }
+    Some(RESUME_WRITER_POLL.min(RESUME_WRITER_WAIT - waited))
+}
+
 // ---- Failure vocabulary ----------------------------------------------------------
 
 /// Why the exchange stopped early. Separated from [`ClaudeOutcome`] only so the happy path
@@ -375,20 +402,38 @@ async fn run_turn(conn: &mut Connection, ctx: &TurnDriveCtx<'_>) -> Step<ClaudeO
         .filter(|sid| !is_synthetic_session_id(sid));
     let thread = match resume {
         Some(sid) => {
-            let id = conn
-                .request(
-                    "thread/resume",
-                    json!({
-                        "threadId": sid,
-                        "cwd": ctx.req.cwd.display().to_string(),
-                        // Hydrating the whole history back into this process is pure waste:
-                        // the thread's items are already in the child, and the App Server
-                        // deprecates full hydration for paginated threads.
-                        "excludeTurns": true,
-                    }),
-                )
-                .await?;
-            await_response(conn, ctx, &mut state, id).await?
+            // THE PREVIOUS TURN'S CHILD MAY STILL HOLD THE THREAD. From codex-cli 0.177.x an
+            // App Server takes a per-thread writer lock under `$CODEX_HOME` and keeps it
+            // until the process exits. The bridge answers as soon as `turn/completed`
+            // arrives and reaps that child in the background (bounded, then killed), and a
+            // child with a full MCP set takes longer than that to exit. A follow-up sent
+            // straight away is refused with "thread <id> already has an active writer".
+            // Measured 2026-12-12: the eval's `two-turn-memory` follow-up, 40 ms after
+            // turn one, failed on 0.177.3 and passed on 0.169.0. So that one refusal is
+            // waited out, see [`resume_retry_after`]. Every other error is returned as before.
+            let started = tokio::time::Instant::now();
+            loop {
+                let id = conn
+                    .request(
+                        "thread/resume",
+                        json!({
+                            "threadId": sid,
+                            "cwd": ctx.req.cwd.display().to_string(),
+                            // Hydrating the whole history back into this process is pure
+                            // waste: the thread's items are already in the child, and the
+                            // App Server deprecates full hydration for paginated threads.
+                            "excludeTurns": true,
+                        }),
+                    )
+                    .await?;
+                match await_response(conn, ctx, &mut state, id).await {
+                    Err(Stop::Turn(m)) => match resume_retry_after(&m, started.elapsed()) {
+                        Some(pause) => tokio::time::sleep(pause).await,
+                        None => return Err(Stop::Turn(m)),
+                    },
+                    other => break other?,
+                }
+            }
         }
         None => {
             let id = conn
@@ -1123,6 +1168,31 @@ fn toml_quoted_key(key: &str) -> String {
 mod tests {
     use super::*;
     use crate::testutil::*;
+
+    /// Only codex-cli 0.177.x's writer-lock refusal is waited out, and only for
+    /// [`RESUME_WRITER_WAIT`]; a refusal that means the thread is not there is final at once.
+    #[test]
+    fn only_a_held_thread_is_waited_out_and_only_for_the_bound() {
+        let held = "thread 01a267a3-bd86-7bf2-a982-0559054d9acf already has an active writer";
+        assert_eq!(
+            resume_retry_after(held, Duration::ZERO),
+            Some(RESUME_WRITER_POLL)
+        );
+        assert_eq!(
+            resume_retry_after(held, RESUME_WRITER_WAIT - Duration::from_millis(100)),
+            Some(Duration::from_millis(100)),
+            "the last pause ends at the bound, not past it"
+        );
+        assert_eq!(resume_retry_after(held, RESUME_WRITER_WAIT), None);
+        assert_eq!(
+            resume_retry_after(
+                "thread/resume failed: no rollout found for thread id sess-x",
+                Duration::ZERO
+            ),
+            None,
+            "a missing thread is not retried"
+        );
+    }
 
     /// A sink that keeps everything it was handed, in order — the client's side of the
     /// mid-turn contract, made inspectable.

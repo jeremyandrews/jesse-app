@@ -439,9 +439,18 @@ async fn run(args: Vec<String>) {
     // this environment, before a single model turn is spent. A server that cannot find its
     // binary or its credential registers zero tools, and a battery run over it proves nothing
     // about the set it names.
-    let servers = jesse_bridge::preflight_servers(&opts.rows);
+    let servers = jesse_bridge::battery_preflight_servers(
+        &opts.rows,
+        cfg.gateway.enabled,
+        opts.probes.as_deref(),
+    );
     if !servers.is_empty() {
-        let names = jesse_bridge::server_tool_names(&cfg, &servers).await;
+        // The probe upstream is started on the PATH its probes give it.
+        let extra: std::collections::BTreeMap<String, String> = jesse_bridge::gateway_probe_path()
+            .map(|p| ("PATH".to_string(), p))
+            .into_iter()
+            .collect();
+        let names = jesse_bridge::server_tool_names_with(&cfg, &servers, extra).await;
         let counts: Vec<(String, Result<usize, String>)> = names
             .iter()
             .map(|(n, r)| (n.clone(), r.as_ref().map(Vec::len).map_err(Clone::clone)))

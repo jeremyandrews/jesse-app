@@ -30,16 +30,22 @@ trusted and unread Slack DMs were rebuilt from search plus history on every run.
   (claude 2.1.334 with this allowlist; codex-cli 0.177.3 with the write-level sandbox flags):
   the script returned `"status": "OK"` on both, a write into the store directory was refused on
   both, and a `Read` of another file under `~/devel` stayed refused on Claude Code. On Codex any
-  file was already readable, which is the recorded Codex posture and is not changed here.
+  file was already readable, which is the recorded Codex posture and is not changed here. The
+  script's read-only open is not a write boundary on Claude Code: like the other pinned scripts
+  it can be rewritten and then run under its own rule. `--db` can aim it at another readable
+  SQLite file, which returns two timestamps and two counts.
 - **`mcp__slack__conversations_unreads`** joins the granted Slack set, now seven of fifteen, on
   both harnesses (Claude Code's allowlist and Codex's derived `enabled_tools`), because the
   hourly comms sweep reads unread DMs. It only reads: with the `xoxp` token the handler calls
   `users.conversations`, `conversations.info` and `conversations.history`, never
   `conversations.mark`, which stays withheld. The token is unchanged and still has no write
   scope. An unfiltered call scans channel by channel and took about six minutes live, past
-  Codex's 300 s MCP call timeout; with `channel_types: "dm"` it returned a result.
-- The Claude Code, Codex and direct containment records and the capability-args golden carry
-  both grants. The brief child's Replies grant is unchanged.
+  Codex's 300 s MCP call timeout (and would outrun the tool gateway's 30 s one, which is off on
+  this deployment); with `channel_types: "dm"` it returned a result. The grant cannot bound
+  arguments, so the sweep has to pass the filter.
+- The Claude Code containment record and the capability-args golden carry both grants. The
+  Codex and direct records carry the Slack grant only: Codex has no Bash allowlist (its shell is
+  the OS sandbox) and direct has no shell. The brief child's Replies grant is unchanged.
 
 ## [bridge 0.252.0] - 2026-12-12
 

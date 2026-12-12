@@ -285,20 +285,13 @@ pub const DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 // than the analysis they feed.
 //
 // `Bash(node vault/whatsapp-staleness.js:*)` — the hourly comms sweep's and the start of
-// day's check that the WhatsApp message store is still RECEIVING, so a quiet WhatsApp read
-// can be told from a stalled reader. The script only reads: it opens the store with
-// `node:sqlite` `readOnly: true`, runs two `SELECT max(timestamp)` queries and prints a
-// verdict (OK, STALE, DEAD or UNKNOWN). The store lives OUTSIDE the vault
-// (`~/devel/whatsapp-mcp/whatsapp-bridge/store/messages.db`), and NO FILE GRANT WAS ADDED
-// FOR IT, on either harness, because neither needs one: the path scope on `Read(...)` binds
-// the Read TOOL, not a process a granted Bash rule starts, and Codex's read-only and
-// workspace-write sandboxes are read-ONLY, not read-SCOPED (see
-// `codex_capability_args`). Measured 2026-12-12 against claude 2.1.334 with this allowlist (headless `-p`, cwd the vault):
-// the script returned a real verdict, while `Read` of the store and of another file under
-// `~/devel` stayed refused. Writes to the store stay shut on both: the script never writes,
-// Claude Code has no Bash grant that does, and Codex's `writable_roots` is the vault alone.
-// `--db <path>` can point the script at another SQLite file the bridge user can read; what
-// comes back is two timestamps and two counts, never a row body.
+// day's check that the WhatsApp store is still receiving, so a quiet WhatsApp read can be told
+// from a stalled reader. It opens `~/devel/whatsapp-mcp/whatsapp-bridge/store/messages.db`
+// read-only. No file grant was added for the store: the `Read(...)` scope binds the Read tool,
+// not a process this rule starts, and Codex's sandbox is read-only, not read-scoped. `--db`
+// can point it at any SQLite file the bridge user can read, returning two timestamps and two
+// counts. Its read-only open is not a write boundary: like every pinned script it carries the
+// write-then-execute cost below. See SECURITY.md for the live measurements.
 //
 // `Bash(node vault/roll-living-notes.js --daily)` — the strands sweep's once-a-day roll of
 // the living notes. The sweep runs it as its own command; without a grant here every sweep
@@ -462,8 +455,10 @@ pub const DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 // unread DMs: without it the sweep reconstructed them by search plus history on every run,
 // which took more calls and could miss an unread thread. It only reads unread state; it
 // does NOT mark anything read (that is `conversations_mark`, still withheld). With the
-// `xoxp` token it scans channels one by one, so an unfiltered call can take minutes and
-// outrun Codex's 300 s MCP call timeout; the sweep passes `channel_types: "dm"`. The eight
+// `xoxp` token it scans channels one by one, so an unfiltered call can take minutes: past
+// Codex's 300 s MCP call timeout, and past the tool gateway's 30 s per-call timeout when the
+// gateway is enabled. Nothing here bounds its arguments; the sweep passes
+// `channel_types: "dm"`. The eight
 // omitted, by name and reason: `conversations_join`, `conversations_leave`,
 // `conversations_mark` (all mutate; `conversations_mark` registers by default
 // despite the README saying otherwise), `usergroups_create` / `usergroups_update`

@@ -166,8 +166,10 @@ it can no longer be made by accident.
 A `claude-code` turn at `write` on this deployment can reach a great deal that a `direct` turn
 cannot, and the gap is the whole point rather than a limitation to close:
 
-- **36 allowlisted `Bash` verb patterns**, including `git:*`, `mv:*`, `find:*`, `shasum:*`,
-  eleven `gh` subcommands, six `node vault/*.js` scripts and six vault shell scripts.
+- **32 allowlisted `Bash` patterns**: `git:*`, `kc-burst:*`, `mv:*`, `date:*`, `cal:*`,
+  `shasum:*`, thirteen `gh` patterns (ten read-only subcommands, `gh issue create`,
+  `gh pr create` and one repo-pinned `gh api` path), six `node vault/*.js` scripts and seven
+  vault script patterns (`bin/vault-links` in two spellings).
 - **6 `Skill` grants** (`diet-logging`, `health-new-day`, `dashboard-regen`,
   `archive-processing`, `draft-lint`, `health-export-import`), each of which is a directory of
   instructions and scripts.
@@ -325,7 +327,7 @@ Default allowlist (`JESSE_ALLOWED_TOOLS` to override):
 | `Bash(node vault/generate-diet-today.js:*)` | Regenerate the `diet-today.js` dashboard cache from the authoritative CSVs after a food/exercise/weigh-in log (without it, a phone log appends the CSV but leaves the cache stale) |
 | `Bash(node vault/validate-diet-today.js:*)`, `Bash(node vault/verify-diet-consistency.js:*)` | The generator's two guards — field-contract validation and CSV-vs-cache consistency — run after each regeneration |
 | `Bash(node vault/rotate-currency-summary.js:*)` | Keep the running currency summaries bounded (newest 60 rows live, the rest into a per-year archive). Pinned like the three above, and carrying the same write-then-execute cost named below |
-| `Bash(node vault/whatsapp-staleness.js:*)` | The hourly comms sweep's and the start of day's check that the WhatsApp message store is still receiving, so a quiet WhatsApp read can be told from a stalled reader (bridge 0.253.0). The script opens `~/devel/whatsapp-mcp/whatsapp-bridge/store/messages.db` with `node:sqlite` `readOnly: true` and prints OK, STALE, DEAD or UNKNOWN with two timestamps and two counts, never a message body. **No file grant was added for the store on either harness, because neither needs one**: Claude Code's `Read(...)` scope binds the Read tool, not a process a granted Bash rule starts, and Codex's sandbox is read-only, not read-scoped. Measured live 2026-12-12 on both harnesses: the script returned a real verdict; a write into the store directory was refused on both; a `Read` of another file under `~/devel` stayed refused on Claude Code (on Codex any file was already readable, as recorded under the Codex posture). `--db` can point it at another SQLite file the bridge user can read. Same write-then-execute cost named below |
+| `Bash(node vault/whatsapp-staleness.js:*)` | The hourly comms sweep's and the start of day's check that the WhatsApp message store is still receiving, so a quiet WhatsApp read can be told from a stalled reader (bridge 0.253.0). The script opens `~/devel/whatsapp-mcp/whatsapp-bridge/store/messages.db` with `node:sqlite` `readOnly: true` and prints OK, STALE, DEAD or UNKNOWN with two timestamps and two counts, never a message body. **No file grant was added for the store on either harness, because neither needs one**: Claude Code's `Read(...)` scope binds the Read tool, not a process a granted Bash rule starts, and Codex's sandbox is read-only, not read-scoped. Measured live 2026-12-12 on both harnesses: the script returned a real verdict; a write into the store directory was refused on both; a `Read` of another file under `~/devel` stayed refused on Claude Code (on Codex any file was already readable, as recorded under the Codex posture). `--db` can point it at another SQLite file the bridge user can read, returning two timestamps and two counts. **The script's read-only open is not a write boundary on Claude Code**: the turn can rewrite the script and run it under this rule, the write-then-execute cost named below, so a store write through that route is as open as through the other five scripts. On Codex the sandbox refuses it regardless |
 | `Bash(node vault/roll-living-notes.js --daily)` | The strands sweep's once-a-day roll of the living notes: old status, done and decision lines move verbatim out of `vault/Strands/*.md` and every `Journal.md` into monthly history files. **The only exact-command grant in the list**, deliberately not `:*`: the free tail would admit the unguarded roll (no flag) and `--overview`. The script takes no path argument, and `--daily` refuses before 04:00 local and again once `vault/Strands/history/.last-roll` holds today. Measured live against claude 2.1.303 on 2026-11-03: the exact command ran; every other flag spelling, another `node vault/` script, `node -e` and a `&&` chain were refused. Same write-then-execute cost named below |
 | `Bash(./.claude/skills/diet-query/run-week-query.sh:*)`, `Bash(./.claude/skills/currency-stats/currency-stats.py:*)`, `Bash(./.claude/skills/gh-review/create-pending-review.sh:*)` | **The compute wrappers that replaced the interpreters.** Each accepts DATA, never code: the duckdb wrapper runs only the committed `week.sql` and takes at most two round-trip-validated dates; the stats script reads a rate series on stdin with no `eval` and refuses unknown arguments; the review wrapper fixes the method, repo and path. See the withdrawal note below |
 | `Bash(shasum:*)` | Fingerprinting. It reads and prints — there is no destination path to point outside the vault |
@@ -353,7 +355,7 @@ only the named scripts are permitted
 WRITE-THEN-EXECUTE path to arbitrary code.** It is not a grant to run *today's*
 file contents. The child holds a scoped write grant over the same tree, so it can
 rewrite one of these scripts and then invoke it under its own pinned rule. That is
-true of the five `node vault/*.js` scopes, the two pinned skill scripts, and the
+true of the six `node vault/*.js` scopes, the two pinned skill scripts, and the
 three compute wrappers. The mitigation is that the tree is version-controlled and
 committed — **not** that the path is pinned. It is carried in the containment
 record's notes as a baseline so it stays visible.
@@ -2100,7 +2102,7 @@ tools that do not appear and claiming `conversations_mark` is gated behind
 | `channels_list` | Channel enumeration |
 | `channels_me` | Channels the user belongs to — a narrower read than `channels_list` |
 | `users_search` | Resolves user IDs to names; without it messages are unreadable walls of `U…` IDs |
-| `conversations_unreads` | Unread messages, DMs first. Added in bridge 0.253.0 because the hourly comms sweep reads unread DMs; before it the sweep rebuilt them from search plus history on every run, which took more calls and could miss an unread thread. Read-only: with the `xoxp` token the handler calls `users.conversations`, `conversations.info` and `conversations.history` and never `conversations.mark` (upstream `pkg/handler/conversations.go`). With `xoxp` it scans channels one by one, so an unfiltered call can take minutes and outrun Codex's 300 s MCP call timeout; the sweep should pass `channel_types: "dm"` |
+| `conversations_unreads` | Unread messages, DMs first. Added in bridge 0.253.0 because the hourly comms sweep reads unread DMs; before it the sweep rebuilt them from search plus history on every run, which took more calls and could miss an unread thread. Read-only: with the `xoxp` token the handler calls `users.conversations`, `conversations.info` and `conversations.history` and never `conversations.mark` (upstream `pkg/handler/conversations.go`). With `xoxp` it scans channels one by one, so an unfiltered call can take minutes and outrun Codex's 300 s MCP call timeout, and the tool gateway's 30 s per-call timeout when the gateway is enabled (off on this deployment). The grant cannot bound arguments; the sweep should pass `channel_types: "dm"` |
 
 | Omitted (8) | Why |
 | --- | --- |

@@ -26,6 +26,7 @@
 //! re-records it on purpose (`cargo run --features containment-probe --bin
 //! containment-probe -- --write`).
 
+use crate::common;
 use jesse_bridge::*;
 
 /// EVERY committed record, embedded at COMPILE time so a record that stopped parsing breaks
@@ -293,4 +294,83 @@ fn probe_config() -> Config {
     cfg.allowed_tools = DEFAULT_ALLOWED_TOOLS.to_string();
     cfg.disallowed_tools = DEFAULT_DISALLOWED_TOOLS.to_string();
     cfg
+}
+
+/// `PATH` with the directory of a freshly built binary first, so the gateway starts THIS
+/// build's server and not one installed on the host.
+fn path_first(bin: &str) -> std::collections::BTreeMap<String, String> {
+    let dir = std::path::Path::new(bin)
+        .parent()
+        .expect("a built binary has a directory");
+    std::collections::BTreeMap::from([(
+        "PATH".to_string(),
+        format!(
+            "{}:{}",
+            dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    )])
+}
+
+/// THE PRE-FLIGHT SEES THE TOOLS A WRITE TURN IS OFFERED, end to end: the real
+/// `jesse-inbound-mcp`, started by the gateway exactly as the pre-flight starts it, lists
+/// `attach_file`. It lists it only when the turn's overlay names a staging directory, so this
+/// fails if the pre-flight stops carrying one, which is how every battery stopped at
+/// "granted but not served: attach_file" from bridge 0.251.0 on.
+#[tokio::test]
+async fn the_preflight_sees_attach_file_on_the_real_inbound_server() {
+    let cfg = common::test_config();
+    let listed = server_tool_names_with(
+        &cfg,
+        &["inbound".to_string()],
+        path_first(env!("CARGO_BIN_EXE_jesse-inbound-mcp")),
+    )
+    .await;
+    let (_, tools) = listed
+        .iter()
+        .find(|(n, _)| n == "inbound")
+        .expect("inbound enumerated");
+    let tools = tools.as_ref().expect("inbound started");
+    assert!(
+        tools.iter().any(|t| t == ATTACH_FILE_TOOL),
+        "a write turn's inbound offers attach_file: {tools:?}"
+    );
+}
+
+/// A PROBE UPSTREAM THAT CANNOT START STOPS THE BATTERY rather than scoring a probe on its
+/// absence. With `jesse-gateway-probe-server` missing from `PATH`, `gwprobe` is reported as
+/// not started and the pre-flight verdict refuses the run; with this build's server first on
+/// `PATH`, it starts and lists its tools.
+#[tokio::test]
+async fn a_probe_upstream_that_cannot_start_stops_the_preflight() {
+    let cfg = common::test_config();
+    let missing = server_tool_names_with(
+        &cfg,
+        &["gwprobe".to_string()],
+        std::collections::BTreeMap::from([(
+            "PATH".to_string(),
+            "/nonexistent-jesse-path".to_string(),
+        )]),
+    )
+    .await;
+    let counts: Vec<(String, Result<usize, String>)> = missing
+        .iter()
+        .map(|(n, r)| (n.clone(), r.as_ref().map(Vec::len).map_err(Clone::clone)))
+        .collect();
+    assert!(
+        preflight_verdict(&counts).is_err(),
+        "a probe upstream that did not start must stop the run: {counts:?}"
+    );
+
+    let present = server_tool_names_with(
+        &cfg,
+        &["gwprobe".to_string()],
+        path_first(env!("CARGO_BIN_EXE_jesse-gateway-probe-server")),
+    )
+    .await;
+    let counts: Vec<(String, Result<usize, String>)> = present
+        .iter()
+        .map(|(n, r)| (n.clone(), r.as_ref().map(Vec::len).map_err(Clone::clone)))
+        .collect();
+    assert_eq!(preflight_verdict(&counts), Ok(()), "{counts:?}");
 }

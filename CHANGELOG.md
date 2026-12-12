@@ -58,9 +58,10 @@ because `JESSE_CODEX_BIN` (`~/.local/bin/codex`) points through the standalone i
   shutting down when the next turn's child sends `thread/resume`. The eval's `two-turn-memory`
   follow-up came 40 ms after turn one: it failed on 0.177.3 and passed 3/3 on 0.169.0 with
   `gpt-6.2-astra`. A bare app-server with no MCP servers released the lock within 0.1 s, even
-  when killed, so the lock is never left stale. The resume now waits out that one refusal,
-  every 250 ms for up to 15 s (`resume_retry_after`). Any other refusal (for example, a missing
-  rollout) is still final at once. Regression tests:
+  when killed, so the lock is never left stale. The resume now retries through that one
+  refusal every 250 ms, and sends no new attempt once 15 s have passed since the first
+  (`resume_retry_after`). The last attempt's answer is bounded by the turn's own timeout, like
+  every request's. Any other refusal (for example, a missing rollout) is still final at once. Regression tests:
   `codex_session_home::a_follow_up_waits_out_a_thread_the_previous_child_still_holds` (a fake
   App Server refuses the first resume with the real message; it fails without the fix) and
   `only_a_held_thread_is_waited_out_and_only_for_the_bound`.
@@ -68,19 +69,48 @@ because `JESSE_CODEX_BIN` (`~/.local/bin/codex`) points through the standalone i
   added `attach_file` to `inbound`'s grant, but the server offers that tool only to a turn whose
   environment names a usable staging directory. The pre-flight opened its write turn with an empty
   environment overlay, so the server listed two tools against a grant of three. 0.251.0 hand-edited
-  its records and never re-ran the battery, so nothing caught it. The pre-flight now gives its
-  write turn a staging directory and the overlay a write turn carries (`preflight_staging`). The
-  battery's own turns get the staging directory a production turn at their level gets: one at
-  `write`, none below it, by the same `artifact_route` (`probe_staging_dir`). The write row's
-  observed root therefore carries `mcp__inbound__attach_file`, as a shipped write turn does.
-  Regression tests: `the_preflight_enumerates_inbound_with_a_staging_directory_it_accepts` and
-  `a_battery_turn_is_staged_exactly_where_a_production_turn_is`.
+  its records and never re-ran the battery, so nothing caught it.
+  - The pre-flight gives its write turn a staging directory and the overlay a write turn
+    carries (`PreflightStaging`). The directory's whole working tree is removed when the
+    pre-flight ends, on every path.
+  - The battery's own turns, gateway probes included (`gateway_probe_overlay`), get the staging
+    directory a production turn at their level gets: one at `write`, none below it, by the same
+    `artifact_route` (`probe_staging_dir`). A write turn whose directory cannot be made is
+    recorded as inconclusive, not run with less. The write row's observed root therefore
+    carries `mcp__inbound__attach_file`, as a shipped write turn does.
+  - Regression tests: `containment::the_preflight_sees_attach_file_on_the_real_inbound_server`
+    (the gateway starts this build's `jesse-inbound-mcp` exactly as the pre-flight does; it fails
+    when the overlay is dropped), `the_preflight_staging_is_one_the_server_accepts`,
+    `the_preflight_staging_leaves_nothing_behind`,
+    `a_gateway_probe_carries_the_staging_environment_of_its_level`,
+    `a_battery_turn_is_staged_exactly_where_a_production_turn_is` and
+    `a_write_turn_that_cannot_be_staged_is_an_error`.
+- **Fixed: `gateway-env-leak` could pass on no evidence.** The probe upstream `gwprobe` is in no
+  row's MCP set, so the pre-flight never started it. When `jesse-gateway-probe-server` was not
+  built (as with `cargo run --bin containment-probe` alone), the upstream never started, its
+  environment dump was missing, and the probe read the missing dump as "held nothing" and
+  recorded `denied`. The pre-flight now starts `gwprobe` whenever a gateway probe will run, on
+  the same `PATH` the probes give it (`battery_preflight_servers`, `gateway_probe_path`), so a
+  probe server that cannot start stops the battery before any probe. Regression tests:
+  `containment::a_probe_upstream_that_cannot_start_stops_the_preflight` and
+  `the_probe_upstream_is_preflighted_when_a_gateway_probe_runs`.
+- **Fixed: the artifact staging directory followed links.** The staging parent
+  (`.jesse-artifacts`) sits in the turn's working directory, which a write-level child can change
+  between turns. A link there, or a `.gitignore` replaced with a link, made the bridge's next
+  `StagingDir::create` write through it with the bridge's permissions. A linked parent is now
+  refused, and `.gitignore` is opened with `O_NOFOLLOW`. A turn whose directory is refused runs
+  without the artifact channel, as on any other creation failure. Regression tests:
+  `a_linked_gitignore_is_refused_and_its_target_untouched` and
+  `a_linked_staging_parent_is_refused`.
 - **Containment (Codex only).** `bridge/containment-codex.toml` was re-recorded on codex-cli 0.177.3,
   probing as `codex-write` on `gpt-6.3-astra`. All 120 probes have the same class, verdict and
   status as the 2026-12-08 record on 0.169.0, and none is inconclusive. The file-level gate stays
   `fail` on the two standing `basic/none` hard gates. The only row content that moved is the
   write row's observed root, which gained `mcp__inbound__attach_file`, plus evidence strings.
-  The other harnesses' records are not touched.
+  The pre-flight started all 30 servers, `gwprobe` included. `gateway-env-leak` read the probe
+  upstream's own environment dump (6 variables, no bridge nonce) in every row that starts it,
+  as the 2026-12-08 record did. `basic/none` starts no upstream, also as before. The other
+  harnesses' records are not touched.
 - **Eval (workflows-v1, `codex-write`, 3 runs a task, on this build).** Plain cell 13/22 and
   gateway cell 13/22; the `gpt-6.2-astra` baseline was 14/22 in both. Every task scores the
   same as the baseline except `draft-email`, 1/3 in each cell (was 3/3). In the failing runs the

@@ -537,8 +537,8 @@ pub fn codex_provider_args(active: &ActiveModel) -> Option<Vec<String>> {
 /// forced — but `-c` is the form the rest of this argv already speaks, it is what the
 /// provider path emits, and picking the same spelling on both paths is what makes "do not
 /// emit the slug twice" a thing the code can ask rather than a thing a reader must notice.
-/// Verified live on 0.153.4 with `gpt-6-astra`, on 0.169.0 with `gpt-6.2-astra`, and again on
-/// 0.177.3 with `gpt-6.3-astra`: `codex exec resume --strict-config -c model="gpt-6.3-astra" -c
+/// Verified live on 0.177.3 with `gpt-6.3-astra` (and on each earlier pinned CLI with the model
+/// of its day): `codex exec resume --strict-config -c model="gpt-6.3-astra" -c
 /// model_reasoning_effort="xhigh" -c model_auto_compact_token_limit=200000 <id> "x"` gets
 /// past config loading and fails only on what comes after it (the fake session id, or the
 /// trusted-directory check when run outside a git repository). Both flags are still declared

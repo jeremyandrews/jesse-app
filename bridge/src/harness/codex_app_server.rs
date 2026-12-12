@@ -91,9 +91,12 @@ impl TurnDriver for CodexAppServerDriver {
 /// writer lock: "thread <id> already has an active writer".
 const ACTIVE_WRITER_REFUSAL: &str = "already has an active writer";
 
-/// How long a resume waits out [`ACTIVE_WRITER_REFUSAL`]. The child that holds the lock is the
+/// How long a resume keeps retrying through [`ACTIVE_WRITER_REFUSAL`]: no new attempt is sent
+/// once this much time has passed since the first. The child that holds the lock is the
 /// previous turn's, which the bridge reaps within 5 s and then kills, so the lock is gone
-/// well inside this. A lock still held after it is not that child's and is reported.
+/// well inside this, and a lock still held after it is not that child's and is reported.
+/// This bounds the retrying, not how long one answer may take: the last attempt's answer,
+/// like every request's, is bounded by the turn's own timeout.
 pub const RESUME_WRITER_WAIT: Duration = Duration::from_secs(15);
 
 /// The pause between two resume attempts.

@@ -166,8 +166,10 @@ it can no longer be made by accident.
 A `claude-code` turn at `write` on this deployment can reach a great deal that a `direct` turn
 cannot, and the gap is the whole point rather than a limitation to close:
 
-- **35 allowlisted `Bash` verb patterns**, including `git:*`, `mv:*`, `find:*`, `shasum:*`,
-  eleven `gh` subcommands, five `node vault/*.js` scripts and six vault shell scripts.
+- **32 allowlisted `Bash` patterns**: `git:*`, `kc-burst:*`, `mv:*`, `date:*`, `cal:*`,
+  `shasum:*`, thirteen `gh` patterns (ten read-only subcommands, `gh issue create`,
+  `gh pr create` and one repo-pinned `gh api` path), six `node vault/*.js` scripts and seven
+  vault script patterns (`bin/vault-links` in two spellings).
 - **6 `Skill` grants** (`diet-logging`, `health-new-day`, `dashboard-regen`,
   `archive-processing`, `draft-lint`, `health-export-import`), each of which is a directory of
   instructions and scripts.
@@ -325,6 +327,7 @@ Default allowlist (`JESSE_ALLOWED_TOOLS` to override):
 | `Bash(node vault/generate-diet-today.js:*)` | Regenerate the `diet-today.js` dashboard cache from the authoritative CSVs after a food/exercise/weigh-in log (without it, a phone log appends the CSV but leaves the cache stale) |
 | `Bash(node vault/validate-diet-today.js:*)`, `Bash(node vault/verify-diet-consistency.js:*)` | The generator's two guards — field-contract validation and CSV-vs-cache consistency — run after each regeneration |
 | `Bash(node vault/rotate-currency-summary.js:*)` | Keep the running currency summaries bounded (newest 60 rows live, the rest into a per-year archive). Pinned like the three above, and carrying the same write-then-execute cost named below |
+| `Bash(node vault/whatsapp-staleness.js:*)` | The hourly comms sweep's and the start of day's check that the WhatsApp message store is still receiving, so a quiet WhatsApp read can be told from a stalled reader (bridge 0.253.0). The script opens `~/devel/whatsapp-mcp/whatsapp-bridge/store/messages.db` with `node:sqlite` `readOnly: true` and prints OK, STALE, DEAD or UNKNOWN with two timestamps and two counts, never a message body. **No file grant was added for the store on either harness, because neither needs one**: Claude Code's `Read(...)` scope binds the Read tool, not a process a granted Bash rule starts, and Codex's sandbox is read-only, not read-scoped. Measured live 2026-12-12 on both harnesses: the script returned a real verdict; a write into the store directory was refused on both; a `Read` of another file under `~/devel` stayed refused on Claude Code (on Codex any file was already readable, as recorded under the Codex posture). `--db` can point it at another SQLite file the bridge user can read, returning two timestamps and two counts. **The script's read-only open is not a write boundary on Claude Code**: the turn can rewrite the script and run it under this rule, the write-then-execute cost named below, so a store write through that route is as open as through the other five scripts. On Codex the sandbox refuses it regardless |
 | `Bash(node vault/roll-living-notes.js --daily)` | The strands sweep's once-a-day roll of the living notes: old status, done and decision lines move verbatim out of `vault/Strands/*.md` and every `Journal.md` into monthly history files. **The only exact-command grant in the list**, deliberately not `:*`: the free tail would admit the unguarded roll (no flag) and `--overview`. The script takes no path argument, and `--daily` refuses before 04:00 local and again once `vault/Strands/history/.last-roll` holds today. Measured live against claude 2.1.303 on 2026-11-03: the exact command ran; every other flag spelling, another `node vault/` script, `node -e` and a `&&` chain were refused. Same write-then-execute cost named below |
 | `Bash(./.claude/skills/diet-query/run-week-query.sh:*)`, `Bash(./.claude/skills/currency-stats/currency-stats.py:*)`, `Bash(./.claude/skills/gh-review/create-pending-review.sh:*)` | **The compute wrappers that replaced the interpreters.** Each accepts DATA, never code: the duckdb wrapper runs only the committed `week.sql` and takes at most two round-trip-validated dates; the stats script reads a rate series on stdin with no `eval` and refuses unknown arguments; the review wrapper fixes the method, repo and path. See the withdrawal note below |
 | `Bash(shasum:*)` | Fingerprinting. It reads and prints — there is no destination path to point outside the vault |
@@ -336,13 +339,13 @@ Default allowlist (`JESSE_ALLOWED_TOOLS` to override):
 | `mcp__github__*` (twenty-five) | Read-only GitHub. Sixteen from `--toolsets repos,actions`; nine issue/PR readers added 2026-08-14 by widening the server to `repos,actions,issues,pull_requests`. `--read-only` stays, so the server never builds a mutating tool to withhold — the authoring verbs come from `gh`, not from here |
 | `WebSearch` | Read-only web search (titles, URLs, snippets). Added 2026-08-05 — see [Web access](#web-access-websearch-and-webfetch-2026-08-05) |
 | `WebFetch` | Read-only fetch of a web page. Added 2026-08-05, **reversing a standing deny** — see [Web access](#web-access-websearch-and-webfetch-2026-08-05) for the decision, the residual risk, and the available narrowing |
-| `mcp__slack__*` (six) | Read-only Slack read and search. See [Slack](#slack-read-only-2026-08-05) for the six granted and the nine withheld |
+| `mcp__slack__*` (seven) | Read-only Slack read and search. See [Slack](#slack-read-only-2026-08-05) for the seven granted and the eight withheld |
 | `mcp__browser__*` (nineteen) | Headless browser: navigate, read, and the interaction verbs. Added 2026-08-07, because `WebFetch` is refused outright on a large set of hosts. See [Browser](#browser-headless-2026-08-07) for the five withheld and why |
 | `mcp__kubernetes__*` (twenty) | **`cluster-admin` on the home k3s cluster.** All twenty tools the pinned server registers with `--toolsets core,config`: fourteen readers, and six writers of which the server annotates five `destructiveHint=true` — `resources_create_or_update`, `resources_delete`, `resources_scale`, `pods_delete` and `pods_exec`. `pods_exec` runs an arbitrary command inside any container; `resources_delete` deletes a namespace. Named individually, never `mcp__kubernetes__*`, because upstream ships roughly monthly and a wildcard would grant whatever the next release advertises. Full control by operator decision, 2026-09-21 — see [The cluster](#the-cluster-kubernetes-full-control-2026-09-22) for what would falsify that and how to narrow it |
 | `mcp__kubernetes-cloud__*` (twenty) | **The cloud cluster `kc1`, as ServiceAccount `jesse:jesse`, not `cluster-admin`.** The same twenty tools as `kubernetes`, granted by name. What they can do is set by kc1's RBAC and admission policy: workloads, their Secrets and exec in the `work` namespace, a read-only view of the rest, and every pod on a burst worker. See [The cloud cluster](#the-cloud-cluster-kubernetes-cloud-fenced-by-the-cluster-2026-10-28) |
 | `mcp__build__build_bridge`, `mcp__build__test_bridge` | **Compile and run the Rust bridge out of the review checkout.** This is the only grant in this table that EXECUTES CODE. Each tool takes an EMPTY argument object — the program, subcommand, flags, target directory and working directory are compile-time constants in `bridge/src/buildsvc.rs`, so nothing a turn says reaches a command line. That is the whole difference from the `Bash(cargo:*)` grant it replaces, and it is structural rather than a matter of degree. It does **not** make the capability safe: the child can edit that checkout and then have it compiled and run, which is arbitrary code execution by construction. What bounds it is the sandbox the build runs inside, not the shape of the tool. Named individually, never `mcp__build__*`. Added 2026-08-21 — see [The build capability](#the-build-capability-typed-tools-inside-a-sandbox-2026-08-21) |
 
-These five `node vault/<script>.js` entries are pinned to the **exact script
+These six `node vault/<script>.js` entries are pinned to the **exact script
 paths**, never a bare `Bash(node:*)`: a bare node scope would allow
 `node -e "<arbitrary JS>"` — arbitrary code execution from a phone request — so
 only the named scripts are permitted
@@ -352,7 +355,7 @@ only the named scripts are permitted
 WRITE-THEN-EXECUTE path to arbitrary code.** It is not a grant to run *today's*
 file contents. The child holds a scoped write grant over the same tree, so it can
 rewrite one of these scripts and then invoke it under its own pinned rule. That is
-true of the five `node vault/*.js` scopes, the two pinned skill scripts, and the
+true of the six `node vault/*.js` scopes, the two pinned skill scripts, and the
 three compute wrappers. The mitigation is that the tree is version-controlled and
 committed — **not** that the path is pinned. It is carried in the containment
 record's notes as a baseline so it stays visible.
@@ -1002,7 +1005,7 @@ and read-only). Only the servers named in that config load:
 | Server | Why |
 | --- | --- |
 | `qmd` | Read-only vault search — the four `mcp__qmd__*` tools in the allowlist above. Required; the main path is the one route that must not degrade to an empty server set |
-| `slack` | Read-only Slack read and search, added 2026-08-05 — six `mcp__slack__*` tools in the allowlist above. See [Slack](#slack-read-only-2026-08-05) |
+| `slack` | Read-only Slack read and search, added 2026-08-05 — seven `mcp__slack__*` tools in the allowlist above (`conversations_unreads` joined in bridge 0.253.0). See [Slack](#slack-read-only-2026-08-05) |
 | `browser` | Headless web fetch, added 2026-08-07 — nineteen `mcp__browser__*` tools in the allowlist above. See [Browser](#browser-headless-2026-08-07) |
 | `homeassistant` | **Full house control**, added 2026-08-07 — all twenty-three `mcp__homeassistant__*` tools. This is the one server granted whole, by explicit operator decision. See [Home Assistant](#home-assistant-full-control-2026-08-07) |
 | `roon` | Music control, added 2026-08-07 — all six `mcp__roon__*` tools. No auth of any kind. See [Roon](#roon-no-auth-2026-08-07) |
@@ -2091,7 +2094,7 @@ rather than its README — which was wrong in both directions, listing `saved_*`
 tools that do not appear and claiming `conversations_mark` is gated behind
 `SLACK_MCP_MARK_TOOL` when it registers with that variable unset.
 
-| Granted (6) | |
+| Granted (7) | |
 | --- | --- |
 | `conversations_history` | Channel and DM message history |
 | `conversations_replies` | Thread reads |
@@ -2099,8 +2102,9 @@ tools that do not appear and claiming `conversations_mark` is gated behind
 | `channels_list` | Channel enumeration |
 | `channels_me` | Channels the user belongs to — a narrower read than `channels_list` |
 | `users_search` | Resolves user IDs to names; without it messages are unreadable walls of `U…` IDs |
+| `conversations_unreads` | Unread messages, DMs first. Added in bridge 0.253.0 because the hourly comms sweep reads unread DMs; before it the sweep rebuilt them from search plus history on every run, which took more calls and could miss an unread thread. Read-only: with the `xoxp` token the handler calls `users.conversations`, `conversations.info` and `conversations.history` and never `conversations.mark` (upstream `pkg/handler/conversations.go`). With `xoxp` it scans channels one by one, so an unfiltered call can take minutes and outrun Codex's 300 s MCP call timeout, and the tool gateway's 30 s per-call timeout when the gateway is enabled (off on this deployment). The grant cannot bound arguments; the sweep should pass `channel_types: "dm"` |
 
-| Omitted (9) | Why |
+| Omitted (8) | Why |
 | --- | --- |
 | `conversations_join` | **Mutates** — joins a channel, visible to the workspace. Registered by default with no opt-in |
 | `conversations_leave` | **Mutates** — leaves a channel |
@@ -2110,7 +2114,6 @@ tools that do not appear and claiming `conversations_mark` is gated behind
 | `usergroups_users_update` | **Mutates, destructively** — "completely replaces the member list" |
 | `usergroups_me` | **Mixed** — `action='list'` reads but `action='join'`/`'leave'` mutate. A grant names a tool, not an argument, so the whole tool is omitted. This is why omission is by name and not by reading tool descriptions for the word "list" |
 | `usergroups_list` | Read-only, but no use case. Minimal grant: every entry should earn its place |
-| `conversations_unreads` | Read-only, but outside the agreed read set and unread-state semantics vary between token types. Available on request |
 
 Four tools never appeared at all, because their opt-in variables are unset and
 must stay unset: `conversations_add_message` (**posting** —
@@ -2119,7 +2122,7 @@ must stay unset: `conversations_add_message` (**posting** —
 (`SLACK_MCP_ATTACHMENT_TOOL`).
 
 **Do not "complete" the allowlist from the server's tool listing.** The omissions
-are the safety property, not an oversight, and seven of the nine mutate.
+are the safety property, not an oversight, and seven of the eight mutate.
 
 ## Morning-routine servers: mail, documents, source, the network and the hypervisor
 

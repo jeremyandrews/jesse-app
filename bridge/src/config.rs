@@ -284,6 +284,15 @@ pub const DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 // Without it the running summaries grow unbounded and eventually cost more context
 // than the analysis they feed.
 //
+// `Bash(node vault/whatsapp-staleness.js:*)` — the hourly comms sweep's and the start of
+// day's check that the WhatsApp store is still receiving, so a quiet WhatsApp read can be told
+// from a stalled reader. It opens `~/devel/whatsapp-mcp/whatsapp-bridge/store/messages.db`
+// read-only. No file grant was added for the store: the `Read(...)` scope binds the Read tool,
+// not a process this rule starts, and Codex's sandbox is read-only, not read-scoped. `--db`
+// can point it at any SQLite file the bridge user can read, returning two timestamps and two
+// counts. Its read-only open is not a write boundary: like every pinned script it carries the
+// write-then-execute cost below. See SECURITY.md for the live measurements.
+//
 // `Bash(node vault/roll-living-notes.js --daily)` — the strands sweep's once-a-day roll of
 // the living notes. The sweep runs it as its own command; without a grant here every sweep
 // recorded `Roll not run` and the `vault/Strands/*.md` notes and the `Journal.md` files grew
@@ -304,7 +313,7 @@ pub const DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 // WRITE-THEN-EXECUTE PATH TO ARBITRARY CODE, not a grant to run today's file
 // contents. The child holds a scoped write grant over the same tree, so it can
 // rewrite the script and then invoke it under its own pinned rule. That is true of
-// the five `node vault/*.js` scopes, the two skill scripts, and the three wrappers
+// the six `node vault/*.js` scopes, the two skill scripts, and the three wrappers
 // above. The mitigation is that the tree is version-controlled and committed — NOT
 // that the path is pinned. The wrappers narrow it further by validating their own
 // inputs and, for `week.sql`, the query file itself; they do not close it.
@@ -441,14 +450,21 @@ pub const DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 // was wrong in both directions, listing scopes that do not exist and omitting
 // mutating tools that do.
 //
-// SLACK: six of fifteen. Granted are the six read-only ones above. The nine
+// SLACK: seven of fifteen. Granted are the seven read-only ones above.
+// `conversations_unreads` joined the six in 0.253.0 because the hourly comms sweep reads
+// unread DMs: without it the sweep reconstructed them by search plus history on every run,
+// which took more calls and could miss an unread thread. It only reads unread state; it
+// does NOT mark anything read (that is `conversations_mark`, still withheld). With the
+// `xoxp` token it scans channels one by one, so an unfiltered call can take minutes: past
+// Codex's 300 s MCP call timeout, and past the tool gateway's 30 s per-call timeout when the
+// gateway is enabled. Nothing here bounds its arguments; the sweep passes
+// `channel_types: "dm"`. The eight
 // omitted, by name and reason: `conversations_join`, `conversations_leave`,
 // `conversations_mark` (all mutate; `conversations_mark` registers by default
 // despite the README saying otherwise), `usergroups_create` / `usergroups_update`
 // / `usergroups_users_update` (mutate), `usergroups_me` (multiplexes read and
 // write behind an `action` argument, so its read half cannot be granted alone),
-// `usergroups_list` (read-only, no use case) and `conversations_unreads`
-// (read-only, outside the agreed set). The TOKEN cannot post either way — it holds
+// and `usergroups_list` (read-only, no use case). The TOKEN cannot post either way — it holds
 // no `chat:write` scope of any kind, verified live: `chat.postMessage` returns
 // `missing_scope`. The allowlist and the token are two independent boundaries and
 // both are shut.
@@ -1069,6 +1085,7 @@ Bash(node vault/generate-diet-today.js:*),\
 Bash(node vault/validate-diet-today.js:*),\
 Bash(node vault/verify-diet-consistency.js:*),\
 Bash(node vault/rotate-currency-summary.js:*),\
+Bash(node vault/whatsapp-staleness.js:*),\
 Bash(node vault/roll-living-notes.js --daily),\
 Bash(./.claude/skills/archive-processing/find-checked-archive-boxes.sh:*),\
 Bash(bin/vault-links:*),Bash(./bin/vault-links:*),\
@@ -1089,6 +1106,7 @@ WebSearch,WebFetch,\
 mcp__slack__conversations_history,mcp__slack__conversations_replies,\
 mcp__slack__conversations_search_messages,mcp__slack__channels_list,\
 mcp__slack__channels_me,mcp__slack__users_search,\
+mcp__slack__conversations_unreads,\
 mcp__browser__browser_navigate,mcp__browser__browser_navigate_back,\
 mcp__browser__browser_snapshot,mcp__browser__browser_find,\
 mcp__browser__browser_wait_for,mcp__browser__browser_console_messages,\
@@ -6427,7 +6445,7 @@ mod tests {
     /// # Why the whole list rather than "nothing but git and gh pr create"
     ///
     /// Stated that way the assertion would be false the day it was written: the allowlist has
-    /// carried `mv`, `date`, `cal`, five `node vault/*.js` scripts, five skill scripts,
+    /// carried `mv`, `date`, `cal`, six `node vault/*.js` scripts, five skill scripts,
     /// `shasum`, ten read-only `gh` subcommands and one scoped `gh api` path for many
     /// versions, each for a reason recorded above. A test asserting an aspiration instead of
     /// reality is red from birth and gets deleted, which is the failure mode this file's
@@ -6454,6 +6472,7 @@ mod tests {
             "Bash(node vault/validate-diet-today.js:*)",
             "Bash(node vault/verify-diet-consistency.js:*)",
             "Bash(node vault/rotate-currency-summary.js:*)",
+            "Bash(node vault/whatsapp-staleness.js:*)",
             "Bash(node vault/roll-living-notes.js --daily)",
             "Bash(./.claude/skills/archive-processing/find-checked-archive-boxes.sh:*)",
             "Bash(bin/vault-links:*)",
@@ -6527,10 +6546,10 @@ mod tests {
     }
 
     /// The strands sweep's daily roll is granted as ONE exact command, and the `node vault/`
-    /// surface is exactly five named scripts. The roll's free-tail spelling
+    /// surface is exactly six named scripts. The roll's free-tail spelling
     /// (`node vault/roll-living-notes.js:*`) would admit the unguarded roll and `--overview`,
     /// and a bare spelling would admit the unguarded roll alone; both are refused here, as are
-    /// `node` scopes that would run arbitrary JavaScript and a sixth script or a glob.
+    /// `node` scopes that would run arbitrary JavaScript and a seventh script or a glob.
     #[test]
     fn the_living_notes_roll_is_granted_as_the_exact_daily_command_only() {
         let granted: Vec<&str> = DEFAULT_ALLOWED_TOOLS.split(',').collect();
@@ -6552,12 +6571,13 @@ mod tests {
             "Bash(node vault/validate-diet-today.js:*)",
             "Bash(node vault/verify-diet-consistency.js:*)",
             "Bash(node vault/rotate-currency-summary.js:*)",
+            "Bash(node vault/whatsapp-staleness.js:*)",
             roll,
         ];
         expected.sort_unstable();
         assert_eq!(
             node, expected,
-            "the `node vault/` grants are exactly five named scripts"
+            "the `node vault/` grants are exactly six named scripts"
         );
 
         for forbidden in [

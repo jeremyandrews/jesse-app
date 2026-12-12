@@ -281,6 +281,14 @@
 //! lost an argument, and no `env_keys` moved: the fixture's children have no staging directory.
 //! Regenerated with no `GIT_CONFIG_*` in the environment.
 //!
+//! **AND AGAIN, in bridge 0.253.0, for `whatsapp-staleness.js` and `conversations_unreads`, on
+//! both harnesses' two write sites.** Claude Code's `main-write` and `main-write-resume` moved
+//! their `--allowedTools` digest for `Bash(node vault/whatsapp-staleness.js:*)` and
+//! `mcp__slack__conversations_unreads`; Codex's two write sites moved their hashed
+//! `mcp_servers.slack.enabled_tools` line, which gained `conversations_unreads`. No other site
+//! moved, and no child gained an argument or a variable. Regenerated with no `GIT_CONFIG_*` in
+//! the environment.
+//!
 //! To regenerate — which should only ever happen alongside a DELIBERATE argv change, in the
 //! same commit as its changelog entry: `JESSE_ARGV_FIXTURE_WRITE=1 cargo test --test
 //! argv_split_fixture`.

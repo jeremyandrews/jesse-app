@@ -1863,7 +1863,9 @@ mcp__qmd__query,mcp__qmd__get,mcp__qmd__multi_get,mcp__qmd__status";
 ///
 /// # What is withheld, per server, and why
 ///
-/// * **`slack`** — the same six read tools the main turn gets. Its posting tool
+/// * **`slack`** — six of the main turn's seven read tools. `conversations_unreads` (0.253.0)
+///   is the main turn's alone: it serves the hourly comms sweep, and a brief has no use for it.
+///   Its posting tool
 ///   `conversations_add_message` is NOT registered by the server at all (its opt-in variable
 ///   is deliberately never set), and the token holds no `chat:write` scope — so this list is
 ///   the third of three shut boundaries, not the only one.

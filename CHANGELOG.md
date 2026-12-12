@@ -17,7 +17,7 @@ CI both run it). See the "Versioning" section of `bridge/README.md`.
 ## [bridge 0.254.0] - 2026-12-12
 
 **A cloud run that stops at its time limit after opening its pull request is continued on that
-branch and pull request, and is never left `failed`** (PRLINK). On 2026-12-12 B419f and B419h
+branch and pull request, and is never left `failed`** ([#406](https://github.com/jeremyandrews/jesse-app/pull/406)). On 2026-12-12 B419f and B419h
 each hit their 120 minute limit with their pull request open and CI red, fixes committed but
 unverified; the bridge wrote "was not continued: the report already names a pull request" and
 marked both `failed`, and nothing restarted them for almost four hours while three of five cloud

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use jesse_bridge::devjob::cloud::{self, CloudSettings, MergeDecision, ReviewMode};
 use jesse_bridge::devjob::{
     build_cloud_job, capped_end_status, lead_with, parse_report, plan_capped, render_report_with,
-    Agent, CappedInput, JobView, ReportInput, RunOutcome,
+    reported_needs_reply, Agent, CappedInput, JobView, ReportInput, RunOutcome,
 };
 use jesse_bridge::hostrun::sys::{Checkpoint, Forge, Launcher, PrState};
 use jesse_bridge::hostrun::{
@@ -87,10 +87,7 @@ struct Rig {
 }
 
 fn rig(tag: &str) -> Rig {
-    let base = std::env::temp_dir().join(format!(
-        "jesse-dj67-{tag}-{}",
-        std::process::id()
-    ));
+    let base = std::env::temp_dir().join(format!("jesse-dj67-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
     let scratch = Scratch(base.clone());
@@ -197,7 +194,15 @@ fn rig(tag: &str) -> Rig {
         first.chain.clone(),
         first.review,
     );
-    let job = build_cloud_job("jesse-dev", "job-1", "cm-1", "img", &first.spec, &extras, "turn");
+    let job = build_cloud_job(
+        "jesse-dev",
+        "job-1",
+        "cm-1",
+        "img",
+        &first.spec,
+        &extras,
+        "turn",
+    );
     Rig {
         _scratch: scratch,
         svc,
@@ -240,8 +245,14 @@ fn checkpoint(slug: &str, tree: &str) -> Checkpoint {
     }
 }
 
-/// The report finalize writes for the Job, led by the plan's line: its first body line.
-fn first_report_line(r: &Rig, v: &JobView, report: &jesse_bridge::devjob::DevJobReport, lead: &str) -> String {
+/// The report finalize writes for the Job, led by the plan's line, written where finalize
+/// writes it (`Inbox/capped.md` under the notes): its first body line.
+fn first_report_line(
+    r: &Rig,
+    v: &JobView,
+    report: &jesse_bridge::devjob::DevJobReport,
+    lead: &str,
+) -> String {
     let text = render_report_with(
         &ReportInput {
             job_name: &v.name,
@@ -258,6 +269,7 @@ fn first_report_line(r: &Rig, v: &JobView, report: &jesse_bridge::devjob::DevJob
         Some(&r.id),
     );
     let text = lead_with(&text, lead);
+    std::fs::write(r.notes.join("Inbox/capped.md"), &text).unwrap();
     text.split("\n---\n\n")
         .nth(1)
         .and_then(|b| b.lines().next())
@@ -350,7 +362,10 @@ async fn a_capped_cloud_run_with_a_pull_request_is_continued_on_it_and_not_faile
     // The report says it was continued, on its pull request.
     let first = first_report_line(&r, &v, &report, &plan.lead_line);
     assert!(first.starts_with("Hit its "), "{first}");
-    assert!(first.contains(&format!("continues as {next_id}")), "{first}");
+    assert!(
+        first.contains(&format!("continues as {next_id}")),
+        "{first}"
+    );
     assert!(first.contains(PR), "{first}");
 
     // The record moves to the next Job, still running: not failed.
@@ -378,7 +393,6 @@ async fn a_capped_cloud_run_with_a_pull_request_is_continued_on_it_and_not_faile
         Some(hostrun::AUTO_CONTINUATION)
     );
     assert_eq!(rec.branch, format!("jesse/{}", r.slug));
-    let _ = &r.notes;
 }
 
 /// A capped chain with a pull request that cannot go on by itself (here: at the cap) ends
@@ -408,12 +422,26 @@ async fn a_capped_chain_with_a_pull_request_that_stops_needs_you_and_a_reply_con
         default_agent: Agent::Claude,
     });
     assert!(plan.needs_you, "{plan:?}");
-    assert!(plan.create.is_none() && plan.continued_as.is_none(), "{plan:?}");
+    assert!(
+        plan.create.is_none() && plan.continued_as.is_none(),
+        "{plan:?}"
+    );
     let first = first_report_line(&r, &v, &report, &plan.lead_line);
     assert!(first.starts_with("NEEDS YOU:"), "{first}");
     assert!(first.contains(PR), "{first}");
     assert!(first.contains("max_continuations"), "{first}");
     assert!(first.contains("reply to continue"), "{first}");
+    // A retried pass, which has only the written report, reads the same line back.
+    let written = std::fs::read_to_string(r.notes.join("Inbox/capped.md")).unwrap();
+    assert_eq!(
+        reported_needs_reply(&written).as_deref(),
+        Some(first.as_str())
+    );
+    // The continued run's report is not read as one waiting on a reply.
+    assert_eq!(
+        reported_needs_reply("Hit its 555 minute time limit; continues"),
+        None
+    );
 
     let status = capped_end_status(&v, Some(RunOutcome::of(&report)), plan.needs_you);
     assert_eq!(status, RunStatus::NeedsYou);
@@ -433,10 +461,18 @@ async fn a_capped_chain_with_a_pull_request_that_stops_needs_you_and_a_reply_con
     assert_eq!(rec.status, RunStatus::NeedsYou, "{rec:?}");
     // A reply continues it on the same branch, as devjob_reply always has.
     r.svc
-        .reply_to(&r.id, "Continue where you left off.")
+        .reply_to(&r.id, hostrun::CONTINUE_TEXT)
         .expect("a reply is taken");
+    // This run is reviewed and its start review (opened by the Job that pushed the work) is
+    // still running: the reply is held for the findings' round, as any reply to a reviewed run
+    // before the hand off is, and that round is the next link on the same branch.
     let rec = r.svc.get(&r.id).unwrap();
-    assert_eq!(rec.rounds.len(), 2, "{rec:?}");
+    assert_eq!(
+        rec.pending_reply.as_deref(),
+        Some(hostrun::CONTINUE_TEXT),
+        "{rec:?}"
+    );
+    assert_ne!(rec.status, RunStatus::Failed);
     assert_eq!(rec.branch, format!("jesse/{}", r.slug));
 
     // A capped run that failed some other way keeps today's status: cancelled is cancelled,

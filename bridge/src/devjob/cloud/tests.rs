@@ -1211,6 +1211,17 @@ fn the_tools_name_the_cloud_only_when_it_is_attached() {
                 .unwrap()
                 .contains("with host cloud, at 315 from [devjob.cloud] max_timeout_minutes")
         );
+        // DJ67: and that cap is the cloud's default too.
+        assert!(
+            start["inputSchema"]["properties"]["timeout_minutes"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("at 315 from [devjob.cloud] max_timeout_minutes, both default and cap")
+        );
+        assert!(start["description"]
+            .as_str()
+            .unwrap()
+            .contains("none named is the cloud's most, not the cluster's 120"));
         assert!(names(&with).contains(&TOOL_CANCEL.to_string()));
         // Every tool the base listed is still listed, in its order.
         let n = names(&with);

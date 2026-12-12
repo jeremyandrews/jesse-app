@@ -14,7 +14,9 @@ the Studio's three shapes (`strand` + `item_id`, `draft`, or `prompt` + `branch_
 Studio's `priority`. `timeout_minutes` is capped
 at `[devjob.cloud] max_timeout_minutes` (default 555), not the cluster's 240 — or less, live,
 when kc-burst's own `max_ttl` leaves less room (see "How long a run may take"); a reduction is
-named in the reply's `timeout_note`.
+named in the reply's `timeout_note`. Since 0.254.0 a cloud start (or draft) that names no
+`timeout_minutes` gets that whole effective cap, not the cluster's 120 minute default, which a
+Trovato prompt routinely overran. Studio and cluster defaults are unchanged.
 
 A draft is **cloud capable** only when its front matter says so, because Studio prompts use
 Studio only things (LAN addresses, the keychain, `kc-burst`, `local/<name>` repositories):
@@ -679,15 +681,52 @@ continue it ([`cloud::continuation_decision`]), first match wins:
 
 1. The run was cancelled: stop.
 2. The pod was killed for memory: stop.
-3. The report already names a pull request (the work is already on GitHub): stop.
-4. The run did not fail by hitting its time limit (a missing report, a test failure, an
+3. The run did not fail by hitting its time limit (a missing report, a test failure, an
    unexplained `BackoffLimitExceeded`): stop — only a capped run ever continues.
-5. The agent's final message began `NEEDS YOU`: stop.
-6. The checkpoint could not be read, none was found, or the one found does not look like the
+4. The agent's final message began `NEEDS YOU`: stop.
+5. The checkpoint could not be read, none was found, or the one found does not look like the
    entrypoint's own: stop, naming why.
-7. This link is already at `max_continuations` (the first run is link 0): stop.
-8. The checkpoint's tree is the same as the one this run itself resumed from (no progress): stop.
-9. Otherwise, continue as the next link.
+6. This link is already at `max_continuations` (the first run is link 0): stop.
+7. The checkpoint's tree is the same as the one this run itself resumed from (no progress): stop.
+8. Otherwise, continue as the next link: **on the existing pull request** when the report names
+   one, else as before.
+
+| Rule | Input | No pull request | Report names a pull request |
+| --- | --- | --- | --- |
+| 1 | cancelled | stop | stop |
+| 2 | killed for memory | stop | stop |
+| 3 | did not stop at its limit | stop | stop |
+| 4 | `NEEDS YOU` | stop | stop |
+| 5 | checkpoint unusable | stop | stop, `needs_you`, reply to continue |
+| 6 | at `max_continuations` | stop | stop, `needs_you`, reply to continue |
+| 7 | no progress since the previous link | stop | stop, `needs_you`, reply to continue |
+| 8 | otherwise | continue (`Continue`) | continue on the pull request (`ContinueOnPullRequest`) |
+
+**A capped run with its pull request open (0.254.0).** Until 0.254.0 a report that named a pull
+request was rule 3 of its own, a stop ("the work is already on GitHub"), because a new Job with
+no `REVIEW` refuses to start while `jesse/<slug>` exists on origin. The run ended `failed` and its
+cloud slot stayed empty until someone replied (B419f and B419h, 2026-12-12: four hours). Now such
+a link continues as a reply to the run would continue it (`devjob_reply`, through
+`HostRuns::reply_to` and `cloud::record_job`, whose further round is the chain's next link on the
+same branch and pull request): its Job runs with `REVIEW=continue-hold` while the run's review is
+not answered and `REVIEW=answer` otherwise (`cloud::pull_request_continuation_review`), so the
+entrypoint checks out the pushed branch with its open pull request and restores the `-wip`
+checkpoint on top of it. Its prompt is the continuation prompt (resume from the checkpoint, read
+`JESSE_PROGRESS_FILE`) followed by the pull request's own paragraph: get CI green on its head,
+answer the review, and leave the merge to the run, which merges only when it merges
+(`cloud::pull_request_continuation_prompt`). The cap and the no progress check apply as to any
+link; its run id is `<root>-c<n>` and the chain table, the "Cloud run continuing" push and the
+record's continuation round are the same. Its report starts `Hit its N minute time limit with its
+pull request <url> open; ... continues as <id> on the same branch and pull request`.
+
+A capped chain on a pull request that does stop (rules 5 to 7, or a continuation that could not
+be created) ends **`needs_you`**, not `failed`: its report starts `NEEDS YOU: Hit its N minute
+time limit with its pull request <url> open and was not continued: <reason>; reply to continue it
+on the same branch and pull request.`, it is in the Needs me list, and the push is `Run <id>
+needs you` with that line. A plain `Continue where you left off.` is accepted for such a run (a
+`needs_you` run that asked a question still refuses it). A retried watcher pass reads that line
+back from the written report, so the record still ends `needs_you`. Any other failed cloud run
+keeps its status.
 
 A continuation is created (or, on a retried watcher pass, reused —
 [`cloud::continuation_create_or_reuse`]) through the same `create_cloud_run` path a fresh start
@@ -723,7 +762,7 @@ SIGKILL.
 
 This half (the bridge's) is in `bridge/src/devjob/cloud.rs` and `bridge/src/devjob.rs`
 (`continuation_decision`, `ChainInfo`, `build_cloud_job`, `DevJobs::finalize`,
-`DevJobs::plan_continuation`, `DevJobs::create_continuation`). The entrypoint's half — restoring
+`DevJobs::plan_continuation`, `plan_capped`). The entrypoint's half — restoring
 a checkpoint onto a fresh clone, the SIGTERM checkpoint push, `JESSE_PROGRESS_FILE`, the
 `stopped_at_limit` and `checkpoint:` report keys — lives in `jeremyandrews/k3s`, out of this
 repository's reach.

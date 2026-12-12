@@ -6477,6 +6477,17 @@ impl HostRuns {
         self.reply_to(run_id, text).map(|o| o.record)
     }
 
+    /// A cloud run `needs_you` because its capped chain stopped on its open pull request
+    /// (DJ67): its last round's report leads with
+    /// [`crate::devjob::capped_needs_reply_line`], and a plain continue goes on with it.
+    fn capped_waits_on_reply(&self, r: &RunRecord) -> bool {
+        r.on_cloud()
+            && r.round()
+                .and_then(|x| x.report_path.as_deref())
+                .and_then(|p| std::fs::read_to_string(self.notes_root.join(p)).ok())
+                .is_some_and(|t| crate::devjob::reported_needs_reply(&t).is_some())
+    }
+
     /// [`HostRuns::reply`], saying what it did. On a `running` run the text is not a round: it
     /// is queued as a message ([`mailbox`]) the agent reads after its current tool call, or,
     /// when its agent takes no added context, at the head of its next round. A run whose start
@@ -6498,7 +6509,9 @@ impl HostRuns {
         let _gate = lock(&self.gate);
         if text.trim() == CONTINUE_TEXT {
             match self.get(run_id) {
-                Some(r) if r.status == RunStatus::NeedsYou => {
+                // A capped cloud chain on a pull request that stopped (DJ67) asked nothing: a
+                // continue is the answer its report asks for.
+                Some(r) if r.status == RunStatus::NeedsYou && !self.capped_waits_on_reply(&r) => {
                     return Err(Refusal::State(format!(
                         "{run_id} asked a question and needs an answer: an empty \
                          \"{CONTINUE_TEXT}\" would answer it blind. Reply with the answer."

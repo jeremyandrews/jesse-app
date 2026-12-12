@@ -942,12 +942,14 @@ pub fn cloud_deadline_secs(spec: &DevJobSpec) -> u64 {
     spec.agent_timeout_secs() + FINISH_ALLOWANCE_SECS + MERGE_WAIT_SECONDS * MERGE_ATTEMPTS
 }
 
-/// A cloud start's granted `timeout_minutes`: the request, or the default when none was asked,
-/// capped at `max_timeout_minutes` — this host's own cap, not [`super::MAX_TIMEOUT_MINUTES`].
-/// The default is capped too, so a cap below it holds for a start that names no timeout.
+/// A cloud start's granted `timeout_minutes`: the request, capped at `max_timeout_minutes`
+/// (this host's own cap, not [`super::MAX_TIMEOUT_MINUTES`]), or that cap itself when none was
+/// asked. Since DJ67 a cloud run (or draft) that names no timeout gets the cloud's whole
+/// effective maximum ([`CloudSettings::effective_max_timeout_minutes`]), not the cluster's
+/// [`super::DEFAULT_TIMEOUT_MINUTES`], which a long prompt routinely overran.
 pub fn cloud_capped_timeout_minutes(requested: Option<u64>, max_timeout_minutes: u64) -> u64 {
     requested
-        .unwrap_or(super::DEFAULT_TIMEOUT_MINUTES)
+        .unwrap_or(max_timeout_minutes)
         .min(max_timeout_minutes)
 }
 
@@ -1173,27 +1175,40 @@ pub fn continuation_create_or_reuse(
 pub enum ContinuationDecision {
     /// Make (or reuse) the next link, numbered `link`.
     Continue { link: u32 },
+    /// Make (or reuse) the next link, numbered `link`, on the branch and pull request the
+    /// report already names (DJ67): the same Job a reply to the run would make, carrying the
+    /// continuation prompt.
+    ContinueOnPullRequest { link: u32 },
     /// Do not continue, and why.
     Stop(String),
+    /// Do not continue a run whose report names a pull request, and why (DJ67): the chain
+    /// cannot go on by itself, so the run ends `needs_you` and a reply continues it.
+    StopForReply(String),
 }
 
 /// The rules, first match wins (`docs/devjob-cloud.md` and the DJ29 prompt's step 6):
 ///
 /// 1. `cancelled`: a person cancelled the run.
 /// 2. `oom_killed`: the pod was killed for memory.
-/// 3. `has_pull_request`: the report already names a pull request — the work is on GitHub, and a
-///    new Job would refuse to start (`jesse/<slug>` already exists).
-/// 4. `!stopped_at_limit`: the run did not fail by hitting its time limit (a missing report, a
+/// 3. `!stopped_at_limit`: the run did not fail by hitting its time limit (a missing report, a
 ///    test failure, an unexplained `BackoffLimitExceeded`, out of memory already covered above).
-/// 5. `needs_you`: the agent's final message began `NEEDS YOU`.
-/// 6. `checkpoint`: `Err(reason)` when the checkpoint could not be read, or none was found, or
+/// 4. `needs_you`: the agent's final message began `NEEDS YOU`.
+/// 5. `checkpoint`: `Err(reason)` when the checkpoint could not be read, or none was found, or
 ///    the one found does not look like the entrypoint's own.
-/// 7. `current_link >= max_continuations`: this link is already at the cap (the first run is
+/// 6. `current_link >= max_continuations`: this link is already at the cap (the first run is
 ///    link 0).
-/// 8. `previous`: `Some((run id, tree))` the checkpoint resumed from; stop when its tree equals
+/// 7. `previous`: `Some((run id, tree))` the checkpoint resumed from; stop when its tree equals
 ///    the checkpoint just read (no progress was made).
 ///
 /// Otherwise, continue as the next link (`current_link + 1`).
+///
+/// `has_pull_request` (the report already names a pull request) is no stop of its own since
+/// DJ67. A run that pushed its branch and opened its pull request before its time limit is
+/// continued on that branch and pull request ([`ContinuationDecision::ContinueOnPullRequest`]),
+/// as a reply to it would continue it: its Job continues the pushed branch rather than starting
+/// a new one, which the entrypoint refuses while `jesse/<slug>` exists. When rules 5 to 7 stop
+/// such a run, the stop is [`ContinuationDecision::StopForReply`]: the work is on GitHub and a
+/// reply continues it. Rules 1 to 4 stop it as any other run.
 #[allow(clippy::too_many_arguments)]
 pub fn continuation_decision(
     cancelled: bool,
@@ -1206,17 +1221,12 @@ pub fn continuation_decision(
     max_continuations: u32,
     previous: Option<(&str, &str)>,
 ) -> ContinuationDecision {
-    use ContinuationDecision::{Continue, Stop};
+    use ContinuationDecision::{Continue, ContinueOnPullRequest, Stop, StopForReply};
     if cancelled {
         return Stop("the run was cancelled".into());
     }
     if oom_killed {
         return Stop("the pod was killed for memory".into());
-    }
-    if has_pull_request {
-        return Stop(
-            "the report already names a pull request: the work is already on GitHub".into(),
-        );
     }
     if !stopped_at_limit {
         return Stop("did not stop at its time limit".into());
@@ -1224,22 +1234,43 @@ pub fn continuation_decision(
     if needs_you {
         return Stop("the agent asked a question (NEEDS YOU)".into());
     }
+    let stop = |why: String| {
+        if has_pull_request {
+            StopForReply(why)
+        } else {
+            Stop(why)
+        }
+    };
     let cp = match checkpoint {
         Ok(cp) => cp,
-        Err(reason) => return Stop(reason.to_string()),
+        Err(reason) => return stop(reason.to_string()),
     };
     if current_link >= max_continuations {
-        return Stop(format!(
+        return stop(format!(
             "link {current_link} is already max_continuations ({max_continuations})"
         ));
     }
     if let Some((previous_id, previous_tree)) = previous {
         if previous_tree == cp.tree {
-            return Stop(format!("no progress since {previous_id}"));
+            return stop(format!("no progress since {previous_id}"));
         }
     }
-    Continue {
-        link: current_link + 1,
+    let link = current_link + 1;
+    if has_pull_request {
+        ContinueOnPullRequest { link }
+    } else {
+        Continue { link }
+    }
+}
+
+/// The review mode of a capped run's continuation on its pull request (DJ67): the mode a reply
+/// to the run gives its next Job ([`record_job_after`]), so the Job continues the pushed branch
+/// and its open pull request. Held while the run's review is not answered
+/// ([`ReviewMode::ContinueHold`]), else [`ReviewMode::Answer`].
+pub fn pull_request_continuation_review(capped: Option<ReviewMode>) -> ReviewMode {
+    match capped {
+        Some(ReviewMode::Hold | ReviewMode::ContinueHold) => ReviewMode::ContinueHold,
+        Some(ReviewMode::Answer) | None => ReviewMode::Answer,
     }
 }
 
@@ -2430,6 +2461,27 @@ pub fn round_prompt(section: &str, round: &str) -> String {
          request. What comes next:\n\n{}\n",
         section.trim_end(),
         round.trim()
+    )
+}
+
+/// A capped run's continuation on the pull request its report names (DJ67): the
+/// [`continuation_prompt`], then what is left on that pull request. Exactly this text, so the
+/// tests pin it.
+pub fn pull_request_continuation_prompt(
+    base_prompt: &str,
+    p: &ContinuationPromptInput,
+    pull_request: &str,
+) -> String {
+    format!(
+        "{}\n\
+         The attempt before this one had already pushed {branch} and opened its pull request \
+         {pull_request}, which is still open: this run continues it, on the same branch and pull \
+         request. Finish the task above, then get CI green on the pull request's head: run every \
+         check the task names, fix what fails and commit. Answer any review findings the task \
+         above gives you. The merge is not yours to do: when this run merges, it merges the pull \
+         request after you exit, as the section above says.\n",
+        continuation_prompt(base_prompt, p),
+        branch = p.branch,
     )
 }
 

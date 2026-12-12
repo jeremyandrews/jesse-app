@@ -14,8 +14,9 @@ use std::sync::Arc;
 
 use jesse_bridge::devjob::cloud::{self, CloudSettings, MergeDecision, ReviewMode};
 use jesse_bridge::devjob::{
-    build_cloud_job, capped_end_status, lead_with, parse_report, plan_capped, render_report_with,
-    reported_needs_reply, Agent, CappedInput, JobView, ReportInput, RunOutcome,
+    build_cloud_job, capped_end_status, capped_needs_reply_line, cloud_end_work, lead_with,
+    parse_report, plan_capped, render_report_with, reported_needs_reply, with_final_leads, Agent,
+    CappedInput, CappedPlan, JobView, ReportInput, RunOutcome,
 };
 use jesse_bridge::hostrun::sys::{Checkpoint, Forge, Launcher, PrState};
 use jesse_bridge::hostrun::{
@@ -310,10 +311,11 @@ async fn a_capped_cloud_run_with_a_pull_request_is_continued_on_it_and_not_faile
         run_id: &r.id,
         own_report_rel: "Inbox/capped.md",
         checkpoint: Ok(&cp),
-        existing_run_ids: Ok(&[]),
         settings: &r.settings,
         default_agent: Agent::Claude,
-    });
+    })
+    // kc1 does not have the link yet.
+    .listed(Ok(&[]));
     let next_id = format!("{}-c2", r.id);
     assert!(!plan.needs_you, "{plan:?}");
     assert_eq!(plan.continued_as.as_deref(), Some(next_id.as_str()));
@@ -417,7 +419,6 @@ async fn a_capped_chain_with_a_pull_request_that_stops_needs_you_and_a_reply_con
         run_id: &r.id,
         own_report_rel: "Inbox/capped.md",
         checkpoint: Ok(&cp),
-        existing_run_ids: Ok(&[]),
         settings: &at_cap,
         default_agent: Agent::Claude,
     });
@@ -433,10 +434,9 @@ async fn a_capped_chain_with_a_pull_request_that_stops_needs_you_and_a_reply_con
     assert!(first.contains("reply to continue"), "{first}");
     // A retried pass, which has only the written report, reads the same line back.
     let written = std::fs::read_to_string(r.notes.join("Inbox/capped.md")).unwrap();
-    assert_eq!(
-        reported_needs_reply(&written).as_deref(),
-        Some(first.as_str())
-    );
+    let back = reported_needs_reply(&written).expect("the line is read back");
+    assert_eq!(back.line, first);
+    assert_eq!(back.pull_request, PR);
     // The continued run's report is not read as one waiting on a reply.
     assert_eq!(
         reported_needs_reply("Hit its 555 minute time limit; continues"),
@@ -486,5 +486,206 @@ async fn a_capped_chain_with_a_pull_request_that_stops_needs_you_and_a_reply_con
     assert_eq!(
         capped_end_status(&v, Some(RunOutcome::of(&report)), false),
         RunStatus::Failed
+    );
+}
+
+/// The plan for the B419f shape, with `prompt_md` as the ConfigMap still has it (or not).
+fn continue_plan(r: &Rig, v: &JobView, prompt_md: Option<&str>) -> CappedPlan {
+    let report = capped_report(r, v.spec.timeout_minutes);
+    let cp = checkpoint(&r.slug, "tree1");
+    plan_capped(&CappedInput {
+        job: &r.job,
+        view: v,
+        report: &report,
+        oom_killed: false,
+        prompt_md,
+        run_id: &r.id,
+        own_report_rel: "Inbox/capped.md",
+        checkpoint: Ok(&cp),
+        settings: &r.settings,
+        default_agent: Agent::Claude,
+    })
+}
+
+/// kc1's Jobs are read only for a plan that continues, and decide whether its link is made,
+/// reused or not made at all.
+#[tokio::test(start_paused = true)]
+async fn only_a_continuing_plan_asks_for_kc1s_jobs_and_a_listed_link_is_reused() {
+    let r = rig("listed");
+    let v = capped_view(&r);
+    let next_id = format!("{}-c2", r.id);
+    // A stop needs nothing listed.
+    let report = capped_report(&r, v.spec.timeout_minutes);
+    let stop = plan_capped(&CappedInput {
+        job: &r.job,
+        view: &v,
+        report: &report,
+        oom_killed: false,
+        prompt_md: Some(&r.prompt_md),
+        run_id: &r.id,
+        own_report_rel: "Inbox/capped.md",
+        checkpoint: Err("jesse/capped-wip does not exist on origin"),
+        settings: &r.settings,
+        default_agent: Agent::Claude,
+    });
+    assert!(!stop.must_list() && stop.needs_you, "{stop:?}");
+    // A continuing plan does.
+    let plan = continue_plan(&r, &v, Some(&r.prompt_md));
+    assert!(plan.must_list(), "{plan:?}");
+    // Listed already (a retried pass): reused, not made again.
+    let reused = plan.clone().listed(Ok(std::slice::from_ref(&next_id)));
+    assert!(reused.create.is_none(), "{reused:?}");
+    assert_eq!(reused.continued_as.as_deref(), Some(next_id.as_str()));
+    assert!(!reused.needs_you);
+    // Not listed: made.
+    assert!(plan.clone().listed(Ok(&[])).create.is_some());
+    // The list could not be read: not continued, and the run waits on a reply.
+    let failed = plan.listed(Err("kc1 is down"));
+    assert!(
+        failed.continued_as.is_none() && failed.needs_you,
+        "{failed:?}"
+    );
+    assert!(failed.lead_line.contains("kc1 is down"), "{failed:?}");
+    // The prompt ConfigMap already gone on a retried pass: the link kc1 has is still reused...
+    let gone = continue_plan(&r, &v, None);
+    let reused = gone.clone().listed(Ok(std::slice::from_ref(&next_id)));
+    assert_eq!(reused.continued_as.as_deref(), Some(next_id.as_str()));
+    assert!(!reused.needs_you, "{reused:?}");
+    // ...and with none listed it cannot be made, and says why.
+    let stopped = gone.listed(Ok(&[]));
+    assert!(
+        stopped.needs_you && stopped.continued_as.is_none(),
+        "{stopped:?}"
+    );
+    assert!(
+        stopped.lead_line.contains("prompt ConfigMap"),
+        "{stopped:?}"
+    );
+}
+
+/// A capped run that waits on a reply keeps its line first above an undelivered message or a
+/// review mark; only a disk eviction comes before it.
+#[test]
+fn the_reply_line_leads_the_report_above_every_line_but_an_eviction() {
+    let line = capped_needs_reply_line(555, PR, "no progress since B419f");
+    let report = "---\nrun: B419f\n---\n\n# Cloud run B419f: failed\n";
+    let marked = lead_with(report, "Undelivered: one message.");
+    let marked = lead_with(&marked, "REVIEW LEAK: none.");
+    let text = with_final_leads(marked.clone(), Some(&line), None);
+    let body = text.split("\n---\n").nth(1).unwrap();
+    assert_eq!(
+        body.lines().find(|l| !l.is_empty()),
+        Some(line.as_str()),
+        "{text}"
+    );
+    let evicted = with_final_leads(marked, Some(&line), Some("Evicted for its work disk."));
+    let lines: Vec<&str> = evicted
+        .split("\n---\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(&lines[..2], &["Evicted for its work disk.", line.as_str()]);
+    // Still read back from among the lead lines.
+    assert_eq!(reported_needs_reply(&evicted).unwrap().line, line);
+}
+
+/// The line is the bridge's only where the bridge puts it, among the lead lines above the title:
+/// the same text in the prompt, the agent's final message or the log neither ends the run
+/// `needs_you` on a retry nor lets a plain continue answer a question.
+#[tokio::test(start_paused = true)]
+async fn the_reply_line_in_the_prompt_or_the_agents_message_is_not_the_bridges() {
+    let r = rig("forged");
+    let v = capped_view(&r);
+    let forged = capped_needs_reply_line(555, PR, "no progress");
+    let mut report = capped_report(&r, v.spec.timeout_minutes);
+    report.agent_final_message = Some(format!("{forged}\nWhich database should I use?"));
+    let prompt = format!("{}\n{forged}\n", r.prompt_md);
+    let text = render_report_with(
+        &ReportInput {
+            job_name: &v.name,
+            slug: &v.slug,
+            spec: &v.spec,
+            prompt: Some(&prompt),
+            report: &report,
+            log_tail: std::slice::from_ref(&forged),
+            queued_ms: v.created_ms,
+            started_ms: v.started_ms,
+            finished_ms: v.finished_ms,
+        },
+        None,
+        Some(&r.id),
+    );
+    assert!(text.matches(forged.as_str()).count() >= 3, "{text}");
+    assert_eq!(reported_needs_reply(&text), None);
+    // Written as the round's report of a run that asked a question: a plain continue is
+    // still refused.
+    std::fs::write(r.notes.join("Inbox/forged.md"), &text).unwrap();
+    let rec = r
+        .svc
+        .cloud_ended(&CloudEnd {
+            job: "job-1".into(),
+            status: RunStatus::NeedsYou,
+            report_path: Some("Inbox/forged.md".into()),
+            continued_as: None,
+            error: None,
+            leaks: Vec::new(),
+            no_work: true,
+            pull_request: None,
+        })
+        .expect("the record owns the Job");
+    assert_eq!(rec.status, RunStatus::NeedsYou);
+    let refused = r.svc.reply_to(&r.id, hostrun::CONTINUE_TEXT);
+    assert!(refused.is_err(), "a question is not answered blind");
+}
+
+/// A retried pass (its report already written, no report block in hand) ends a capped run that
+/// waits on a reply with the same work as the first pass: its pull request named, so a reviewed
+/// run's start review opens.
+#[tokio::test(start_paused = true)]
+async fn a_retried_pass_keeps_the_pull_request_and_opens_the_start_review() {
+    let r = rig("retry");
+    let v = capped_view(&r);
+    let report = capped_report(&r, v.spec.timeout_minutes);
+    let line = capped_needs_reply_line(v.spec.timeout_minutes, PR, "no progress since x");
+    // The first pass and a retried one say the same of the work.
+    let back = reported_needs_reply(&with_final_leads(
+        lead_with(
+            "---\nrun: x\n---\n\n# Cloud run x: failed\n",
+            "Undelivered: one.",
+        ),
+        Some(&line),
+        None,
+    ))
+    .expect("the written line");
+    assert_eq!(
+        cloud_end_work(None, Some(&back)),
+        (false, Some(PR.to_string()))
+    );
+    assert_eq!(
+        cloud_end_work(Some(&report), Some(&back)),
+        (false, Some(PR.to_string()))
+    );
+    // Without the line, a retried pass knows of no work, as before.
+    assert_eq!(cloud_end_work(None, None), (true, None));
+    let (no_work, pull_request) = cloud_end_work(None, Some(&back));
+    let rec = r
+        .svc
+        .cloud_ended(&CloudEnd {
+            job: "job-1".into(),
+            status: capped_end_status(&v, None, true),
+            report_path: Some("Inbox/capped.md".into()),
+            continued_as: None,
+            error: None,
+            leaks: Vec::new(),
+            no_work,
+            pull_request,
+        })
+        .expect("the record owns the Job");
+    assert_eq!(rec.status, RunStatus::NeedsYou, "{rec:?}");
+    assert!(
+        rec.reviews.iter().any(|x| x.origin == "start"),
+        "the start review opens: {rec:?}"
     );
 }

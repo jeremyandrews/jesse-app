@@ -2127,13 +2127,7 @@ fn stops_for_reply(d: &ContinuationDecision, needle: &str) -> bool {
 /// request, numbered as any other link.
 #[test]
 fn a_capped_run_with_a_pull_request_continues_on_it() {
-    assert_eq!(
-        decide(Case {
-            has_pull_request: true,
-            ..Case::default()
-        }),
-        ContinuationDecision::ContinueOnPullRequest { link: 1 }
-    );
+    // Link 0 with a pull request is in the rules test above.
     assert_eq!(
         decide(Case {
             has_pull_request: true,
@@ -2194,22 +2188,22 @@ fn a_capped_run_with_a_pull_request_still_stops_at_the_cap_without_progress_or_c
         }),
         "does not exist"
     ));
-    // Without a pull request the same three are today's plain stops.
-    assert!(stops(
-        &decide(Case {
-            previous: Some(("B419f", "tree1")),
-            ..Case::default()
-        }),
-        "no progress since B419f"
-    ));
-    assert!(stops(
-        &decide(Case {
-            current_link: 3,
-            max_continuations: 3,
-            ..Case::default()
-        }),
-        "max_continuations"
-    ));
+    // Without a pull request the same stops are plain ones (the rules test above).
+}
+
+/// A continuation on a pull request runs as a reply's next Job does: held while the run's
+/// review is not answered, else answering. Never with no `REVIEW`, which the entrypoint refuses
+/// while the branch is on origin.
+#[test]
+fn a_continuation_on_a_pull_request_continues_the_branch_in_every_review_mode() {
+    for (capped, next) in [
+        (Some(ReviewMode::Hold), ReviewMode::ContinueHold),
+        (Some(ReviewMode::ContinueHold), ReviewMode::ContinueHold),
+        (Some(ReviewMode::Answer), ReviewMode::Answer),
+        (None, ReviewMode::Answer),
+    ] {
+        assert_eq!(pull_request_continuation_review(capped), next, "{capped:?}");
+    }
 }
 
 /// DJ67 (c): cancelled, killed for memory, `NEEDS YOU` and a run that did not stop at its limit
@@ -2262,7 +2256,6 @@ fn a_cloud_run_with_no_timeout_gets_the_effective_cloud_maximum() {
     let max = s.effective_max_timeout_minutes();
     assert!(max > crate::devjob::DEFAULT_TIMEOUT_MINUTES, "{max}");
     assert_eq!(cloud_capped_timeout_minutes(None, max), max);
-    assert_eq!(cloud_capped_timeout_minutes(None, 315), 315);
     // An asked for timeout is still granted as asked, under the cap.
     assert_eq!(cloud_capped_timeout_minutes(Some(90), max), 90);
 }

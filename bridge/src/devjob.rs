@@ -2806,8 +2806,7 @@ pub fn capped_needs_reply_line(minutes: u64, pull_request: &str, reason: &str) -
 }
 
 /// What a capped cloud run's finalize reads for it ([`plan_capped`]): the finished Job, what kc1
-/// and its report say of it, the checkpoint read back from GitHub, and the run ids of every Job
-/// kc1 lists (so a retried pass reuses a continuation rather than making it twice).
+/// and its report say of it, and the checkpoint read back from GitHub.
 pub struct CappedInput<'a> {
     pub job: &'a Job,
     pub view: &'a JobView,
@@ -2819,7 +2818,6 @@ pub struct CappedInput<'a> {
     /// Where the finished link's own report is going.
     pub own_report_rel: &'a str,
     pub checkpoint: Result<&'a crate::hostrun::sys::Checkpoint, &'a str>,
-    pub existing_run_ids: Result<&'a [String], &'a str>,
     pub settings: &'a cloud::CloudSettings,
     pub default_agent: Agent,
 }
@@ -2839,9 +2837,41 @@ pub struct CappedPlan {
     /// The pull request its report names, when it does.
     pub pull_request: Option<String>,
     minutes: u64,
+    /// Why the next link could not be built (its prompt ConfigMap already gone, say): it stops
+    /// on that only when kc1 does not already have the link ([`CappedPlan::listed`]).
+    build_error: Option<String>,
 }
 
 impl CappedPlan {
+    /// The plan once kc1's Jobs are listed (`existing_run_ids`, every listed Job's run id): a
+    /// continuation kc1 already has (a retried pass) is reused, not made again
+    /// ([`cloud::continuation_create_or_reuse`]). A plan that makes nothing is unchanged.
+    pub fn listed(self, existing_run_ids: Result<&[String], &str>) -> CappedPlan {
+        let Some(id) = self.continued_as.clone().filter(|_| self.must_list()) else {
+            return self;
+        };
+        match existing_run_ids {
+            Err(e) => self.not_created(e),
+            Ok(ids) => match cloud::continuation_create_or_reuse(ids, &id) {
+                cloud::ContinuationCreate::Reuse => CappedPlan {
+                    create: None,
+                    build_error: None,
+                    ..self
+                },
+                cloud::ContinuationCreate::Create => match self.build_error.clone() {
+                    Some(e) => self.not_created(&e),
+                    None => self,
+                },
+            },
+        }
+    }
+
+    /// Whether [`CappedPlan::listed`] has anything to decide: a plan that continues and has not
+    /// been told yet whether kc1 already has its link.
+    pub fn must_list(&self) -> bool {
+        self.continued_as.is_some() && (self.create.is_some() || self.build_error.is_some())
+    }
+
     /// The plan once the continuation it would create could not be: not continued, with why.
     /// A run with a pull request waits on a reply, as any stopped chain with one does.
     pub fn not_created(self, error: &str) -> CappedPlan {
@@ -2855,6 +2885,7 @@ impl CappedPlan {
             create: None,
             continued_as: None,
             needs_you,
+            build_error: None,
             ..self
         }
     }
@@ -2865,8 +2896,8 @@ impl CappedPlan {
 /// `<root>-c<link + 1>` from its checkpoint; one whose report names a pull request continues on
 /// that branch and pull request (DJ67), as a reply to the run would, with the continuation
 /// prompt and that pull request's work named
-/// ([`cloud::pull_request_continuation_prompt`]). The next link is reused, not made again, when
-/// kc1 already lists it ([`cloud::continuation_create_or_reuse`]).
+/// ([`cloud::pull_request_continuation_prompt`]). Whether kc1 already has that link is
+/// [`CappedPlan::listed`]'s, asked only of a plan that continues.
 pub fn plan_capped(i: &CappedInput) -> CappedPlan {
     let v = i.view;
     let minutes = v.spec.timeout_minutes;
@@ -2902,6 +2933,7 @@ pub fn plan_capped(i: &CappedInput) -> CappedPlan {
         needs_you,
         pull_request: pull_request.clone(),
         minutes,
+        build_error: None,
     };
     let (link, on_pull_request) = match decision {
         cloud::ContinuationDecision::Stop(reason) => {
@@ -2937,16 +2969,8 @@ pub fn plan_capped(i: &CappedInput) -> CappedPlan {
         needs_you: false,
         pull_request: pull_request.clone(),
         minutes,
+        build_error: None,
     };
-    let existing = match i.existing_run_ids {
-        Ok(ids) => ids,
-        Err(e) => return continued.not_created(e),
-    };
-    if let cloud::ContinuationCreate::Reuse =
-        cloud::continuation_create_or_reuse(existing, &new_run_id)
-    {
-        return continued;
-    }
     let mut new_chain = chain.chain.clone();
     new_chain.push(ChainLink {
         run_id: i.run_id.to_string(),
@@ -2962,7 +2986,10 @@ pub fn plan_capped(i: &CappedInput) -> CappedPlan {
             create: Some(run),
             ..continued
         },
-        Err(e) => continued.not_created(&e),
+        Err(e) => CappedPlan {
+            build_error: Some(e),
+            ..continued
+        },
     }
 }
 
@@ -3038,13 +3065,73 @@ fn continuation_run(
     })
 }
 
+/// A written cloud report's [`capped_needs_reply_line`]: the line, and the pull request it
+/// names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedsReply {
+    pub line: String,
+    pub pull_request: String,
+}
+
 /// Whether a written cloud report is a capped run's that waits on a reply
 /// ([`capped_needs_reply_line`]): how a retried pass, which no longer has its plan, still ends
-/// the run `needs_you`.
-pub fn reported_needs_reply(text: &str) -> Option<String> {
-    text.lines()
-        .find(|l| l.starts_with("NEEDS YOU: Hit its ") && l.contains("; reply to continue it"))
+/// the run `needs_you` with its pull request, and how a plain continue is told from an answer.
+/// Only the report's lead lines are read: those the bridge puts between the front matter and
+/// the title. The prompt, the agent's final message and the log come after the title, so
+/// nothing an agent or a prompt writes can pass for this line.
+pub fn reported_needs_reply(text: &str) -> Option<NeedsReply> {
+    let body = text
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.find("\n---\n").map(|end| &rest[end + 5..]))
+        .unwrap_or(text);
+    body.lines()
+        .take_while(|l| !l.starts_with('#'))
+        .find_map(|l| {
+            let rest = l.strip_prefix("NEEDS YOU: Hit its ")?;
+            if !l.contains("; reply to continue it") {
+                return None;
+            }
+            let (_, after) = rest.split_once(" with its pull request ")?;
+            let (pr, _) = after.split_once(" open and was not continued: ")?;
+            Some(NeedsReply {
+                line: l.to_string(),
+                pull_request: pr.to_string(),
+            })
+        })
+}
+
+/// What a cloud Job's end says of its work ([`crate::hostrun::CloudEnd::no_work`] and
+/// [`crate::hostrun::CloudEnd::pull_request`]): read from its report block, or, on a retried pass
+/// that has none, from the written report of a capped run that waits on a reply, which names
+/// its pull request. A retried pass then ends the record as the first pass would have, its start
+/// review included.
+pub fn cloud_end_work(
+    report: Option<&DevJobReport>,
+    needs_reply: Option<&NeedsReply>,
+) -> (bool, Option<String>) {
+    let pull_request = report
+        .and_then(|r| r.pull_request_url())
         .map(str::to_string)
+        .or_else(|| needs_reply.map(|n| n.pull_request.clone()));
+    (
+        !job_left_work(report) && needs_reply.is_none(),
+        pull_request,
+    )
+}
+
+/// The last lead lines of a cloud report, applied once every other one is: a capped run that
+/// waits on a reply leads with its [`capped_needs_reply_line`] (above an undelivered message
+/// or a review mark), and only a disk eviction comes before that, as it comes before every
+/// line (DJ51).
+pub fn with_final_leads(text: String, needs_reply: Option<&str>, eviction: Option<&str>) -> String {
+    let text = match needs_reply {
+        Some(line) => lead_with(&text, line),
+        None => text,
+    };
+    match eviction {
+        Some(line) => lead_with(&text, line),
+        None => text,
+    }
 }
 
 /// The status a capped cloud run's record ends with: `needs_you` when its plan says a reply
@@ -4291,6 +4378,8 @@ impl DevJobs {
                 let needs_reply = cloud_run
                     .and_then(|_| std::fs::read_to_string(sink.notes_root.join(&rel)).ok())
                     .and_then(|t| reported_needs_reply(&t));
+                // Its report names the pull request it waits on: a retried pass ends the record
+                // with that work, as the first pass would have ([`cloud_end_work`]).
                 (rel, None, None, None, Vec::new(), None, needs_reply)
             }
             None => {
@@ -4520,7 +4609,9 @@ impl DevJobs {
                 // comes before the lines above it: applied after them, since `lead_with` always
                 // inserts at the very top. The lines applied below it (the undelivered messages,
                 // the review marks, a disk eviction) come before it in turn.
-                let text = match &lead_line {
+                // A line that waits on a reply goes on last instead ([`with_final_leads`]), so it
+                // stays the report's first.
+                let text = match lead_line.as_ref().filter(|_| !needs_you) {
                     Some(line) => lead_with(&text, line),
                     None => text,
                 };
@@ -4570,14 +4661,17 @@ impl DevJobs {
                     }
                     _ => (text, Vec::new()),
                 };
-                // A disk eviction comes first of all: applied last, after every other lead line.
-                let text = match &eviction {
-                    Some(line) => {
-                        eprintln!("jesse-bridge: devjob {}: {line}", v.name);
-                        lead_with(&text, line)
-                    }
-                    None => text,
-                };
+                // A capped run that waits on a reply leads with that, and a disk eviction comes
+                // first of all: both applied last, after every other lead line.
+                if let Some(line) = &eviction {
+                    eprintln!("jesse-bridge: devjob {}: {line}", v.name);
+                }
+                let reply_line = lead_line.filter(|_| needs_you);
+                let needs_reply = reply_line.clone().and_then(|line| {
+                    let pull_request = report.pull_request_url()?.to_string();
+                    Some(NeedsReply { line, pull_request })
+                });
+                let text = with_final_leads(text, reply_line.as_deref(), eviction.as_deref());
                 let rel = write_report(sink, &v.name, &date, &stem, &text).await?;
                 eprintln!(
                     "jesse-bridge: devjob REPORT {} outcome={} at {rel}",
@@ -4591,7 +4685,7 @@ impl DevJobs {
                     continued_as,
                     leaks,
                     eviction,
-                    lead_line.filter(|_| needs_you),
+                    needs_reply,
                 )
             }
         };
@@ -4621,7 +4715,7 @@ impl DevJobs {
                         v.name.clone(),
                     )
                     .await;
-                } else if let Some(line) = &needs_reply {
+                } else if let Some(NeedsReply { line, .. }) = &needs_reply {
                     // A capped chain on a pull request that stopped (DJ67): it waits on a reply,
                     // and the push says so, as a Studio run's `needs_you` push does.
                     let run_id = v.run_id.as_deref().unwrap_or(&v.name);
@@ -4683,6 +4777,7 @@ impl DevJobs {
             if let (Some(id), None) = (&continued_as, &continued_job) {
                 return Err(format!("its continuation {id} is not listed yet"));
             }
+            let work = cloud_end_work(report.as_ref(), needs_reply.as_ref());
             let end = crate::hostrun::CloudEnd {
                 job: v.name.clone(),
                 status: capped_end_status(v, outcome, needs_reply.is_some()),
@@ -4690,11 +4785,8 @@ impl DevJobs {
                 continued_as: continued_job,
                 error: report.as_ref().and_then(|r| r.failure.clone()),
                 leaks,
-                no_work: !job_left_work(report.as_ref()),
-                pull_request: report
-                    .as_ref()
-                    .and_then(|r| r.pull_request_url())
-                    .map(str::to_string),
+                no_work: work.0,
+                pull_request: work.1,
             };
             let s = studio.clone();
             let continuing = end.continued_as.is_some();
@@ -4872,10 +4964,6 @@ impl DevJobs {
                 _ => (None, None, false),
             };
         }
-        let existing: Result<Vec<String>, String> = self
-            .views()
-            .await
-            .map(|views| views.into_iter().filter_map(|(_, vv)| vv.run_id).collect());
         let plan = plan_capped(&CappedInput {
             job,
             view: v,
@@ -4885,10 +4973,19 @@ impl DevJobs {
             run_id,
             own_report_rel,
             checkpoint: checkpoint.as_ref().map_err(String::as_str),
-            existing_run_ids: existing.as_ref().map(Vec::as_slice).map_err(String::as_str),
             settings: &rt.settings,
             default_agent: self.default_agent,
         });
+        // kc1's Jobs are listed only for a plan that continues: one that stops needs nothing.
+        let plan = if plan.must_list() {
+            let existing: Result<Vec<String>, String> = self
+                .views()
+                .await
+                .map(|views| views.into_iter().filter_map(|(_, vv)| vv.run_id).collect());
+            plan.listed(existing.as_ref().map(Vec::as_slice).map_err(String::as_str))
+        } else {
+            plan
+        };
         let plan = match &plan.create {
             Some(run) => match self.create_cloud_run(run, &v.origin).await {
                 Ok(_) => plan,

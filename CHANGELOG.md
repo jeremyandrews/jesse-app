@@ -26,8 +26,8 @@ existed; only the automatic decision refused it.
 
 - **Continued on the pull request.** `continuation_decision` no longer stops on a pull request:
   a capped link whose report names one continues as `<root>-c<n>`
-  (`ContinueOnPullRequest`) through the same Job a reply makes (`devjob_reply`:
-  `HostRuns::reply_to`, then `cloud::record_job`'s next link): `REVIEW=continue-hold` while the
+  (`ContinueOnPullRequest`) with the same kind of Job a reply makes (`cloud::record_job`'s next
+  link), built by `plan_capped` and created through `create_cloud_run`: `REVIEW=continue-hold` while the
   run's review is not answered, else `answer`, so the entrypoint checks out the pushed branch and
   restores the `-wip` checkpoint on top. Its prompt is the continuation prompt plus the pull
   request's paragraph (get CI green on its head, answer the review, the run merges only when it
@@ -37,7 +37,9 @@ existed; only the automatic decision refused it.
   an unusable checkpoint or when the continuation cannot be created, the run ends `needs_you`
   (not `failed`), its report and push leading with `NEEDS YOU: Hit its N minute time limit with
   its pull request <url> open and was not continued: <reason>; reply to continue it ...`. A plain
-  `Continue where you left off.` is accepted for it. Cancelled, out of memory, `NEEDS YOU` and
+  `Continue where you left off.` is accepted for it; only the report's lead lines are read for
+  that line, so prompt or agent text cannot pass for it. A retried watcher pass ends the run the
+  same way, with its pull request and start review. Cancelled, out of memory, `NEEDS YOU` and
   every other failure keep today's status.
 - **Cloud default timeout.** A cloud run (or draft) with no `timeout_minutes` gets
   `effective_max_timeout_minutes()` (555 at the defaults), not the cluster's 120. The
@@ -49,7 +51,8 @@ existed; only the automatic decision refused it.
   old 120 default and the rule 3 stop now pin the new behaviour), and
   `tests/it/devjob_capped_pull_request.rs` (a capped Job with a pull request through
   `plan_capped` into the run record: continued on the same branch and pull request, or
-  `needs_you` with a reply taken). `tests/it/devjob_live.rs` passes the `strandjobs::fire`
+  `needs_you` with a reply taken; a retried pass; the line's place and where it is read; kc1's
+  Jobs read only for a continuing link). `tests/it/devjob_live.rs` passes the `strandjobs::fire`
   argument it was missing, so `--all-features` builds again.
 
 ## [bridge 0.253.0] - 2026-12-12

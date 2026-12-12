@@ -508,9 +508,9 @@ mod tests {
                 count(GrantKind::Bash),
                 count(GrantKind::Skill)
             ),
-            (4, 31, 6)
+            (4, 32, 6)
         );
-        assert_eq!((count(GrantKind::Web), count(GrantKind::Mcp)), (2, 422));
+        assert_eq!((count(GrantKind::Web), count(GrantKind::Mcp)), (2, 423));
         assert_eq!(servers.len(), 30);
     }
 

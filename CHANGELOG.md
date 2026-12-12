@@ -14,6 +14,33 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.253.0] - 2026-12-12
+
+**Bridge turns, scheduled and interactive, can run `node vault/whatsapp-staleness.js` and call
+the Slack tool `conversations_unreads`.** Both were asked for by the hourly comms sweep and the
+morning start of day and refused ("requires approval"), so a quiet WhatsApp read could not be
+trusted and unread Slack DMs were rebuilt from search plus history on every run.
+
+- **`Bash(node vault/whatsapp-staleness.js:*)`**, beside the other pinned `node vault/` scripts,
+  with its capability map row. The script tells a stalled WhatsApp store from a quiet day: it
+  opens `~/devel/whatsapp-mcp/whatsapp-bridge/store/messages.db` read-only and prints OK, STALE,
+  DEAD or UNKNOWN. **No file grant was added for the store, on either harness, because neither
+  needs one.** Claude Code's `Read(...)` path scope binds the Read tool, not a process a granted
+  Bash rule starts; Codex's sandbox is read-only, not read-scoped. Measured live on 2026-12-12
+  (claude 2.1.334 with this allowlist; codex-cli 0.177.3 with the write-level sandbox flags):
+  the script returned `"status": "OK"` on both, a write into the store directory was refused on
+  both, and a `Read` of another file under `~/devel` stayed refused on Claude Code. On Codex any
+  file was already readable, which is the recorded Codex posture and is not changed here.
+- **`mcp__slack__conversations_unreads`** joins the granted Slack set, now seven of fifteen, on
+  both harnesses (Claude Code's allowlist and Codex's derived `enabled_tools`), because the
+  hourly comms sweep reads unread DMs. It only reads: with the `xoxp` token the handler calls
+  `users.conversations`, `conversations.info` and `conversations.history`, never
+  `conversations.mark`, which stays withheld. The token is unchanged and still has no write
+  scope. An unfiltered call scans channel by channel and took about six minutes live, past
+  Codex's 300 s MCP call timeout; with `channel_types: "dm"` it returned a result.
+- The Claude Code, Codex and direct containment records and the capability-args golden carry
+  both grants. The brief child's Replies grant is unchanged.
+
 ## [bridge 0.252.0] - 2026-12-12
 
 **The Codex harness moves to GPT 6.3 Astra (`gpt-6.3-astra`) on codex-cli 0.177.3, and the

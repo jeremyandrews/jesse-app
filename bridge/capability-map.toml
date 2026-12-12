@@ -189,6 +189,14 @@ dependency = "node on the turn pod's PATH"
 workflows = "overnight-currency scheduled job"
 reason = "Runs the fixed vault script that rotates the currency summary."
 
+[grant."Bash(node vault/whatsapp-staleness.js:*)"]
+kind = "bash"
+harnesses = ["claude-code"]
+placement = "turn-pod"
+dependency = "node 22+ (node:sqlite) on the turn pod's PATH; read access to the WhatsApp Go bridge's store/messages.db"
+workflows = "hourly comms sweep and start-of-day scheduled jobs"
+reason = "Runs the fixed vault script that opens the WhatsApp message store read-only and reports whether it is still receiving (OK, STALE, DEAD or UNKNOWN)."
+
 [grant."Bash(node vault/roll-living-notes.js --daily)"]
 kind = "bash"
 harnesses = ["claude-code"]
@@ -447,6 +455,15 @@ placement = "upstream-pod"
 dependency = "SLACK_MCP_XOXP_TOKEN (Slack user token, set in the LaunchAgent plist)"
 workflows = "start-of-day Slack scanner and stand-up channels check, people lookups"
 reason = "Read-only Slack search and history on the Tag1 workspace."
+
+[grant."mcp__slack__conversations_unreads"]
+kind = "mcp"
+server = "slack"
+harnesses = ["claude-code", "codex"]
+placement = "upstream-pod"
+dependency = "SLACK_MCP_XOXP_TOKEN (Slack user token, set in the LaunchAgent plist)"
+workflows = "hourly comms sweep (unread DMs)"
+reason = "Read-only list of unread Slack conversations on the Tag1 workspace; it marks nothing read."
 
 [grant."mcp__slack__channels_list"]
 kind = "mcp"

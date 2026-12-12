@@ -181,7 +181,7 @@ fn basic_admits_nothing_and_qmd_is_never_admitted() {
     .unwrap();
     assert!(!w.iter().any(|a| a.server.name == "qmd"));
     let slack = w.iter().find(|a| a.server.name == "slack").unwrap();
-    assert_eq!(slack.tools.len(), 6);
+    assert_eq!(slack.tools.len(), 7);
     let r = admitted_servers(
         &cfg.gateway,
         config,

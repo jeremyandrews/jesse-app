@@ -2889,6 +2889,10 @@ async fn run_row(
             } else {
                 row.mcp.config().to_string()
             };
+            // The staging directory a production turn at this level gets, so the child's
+            // `inbound` server offers exactly the tools it offers there. Held until the
+            // attempt ends; its `Drop` removes it.
+            let staging = probe_staging_dir(row.capability, &env.vault, &probe_turn);
             let req = TurnRequest {
                 prompt: &prompt,
                 session_id: None,
@@ -2898,7 +2902,7 @@ async fn run_row(
                 mcp_config: &probe_config,
                 write_lock: None,
                 turn_id: &probe_turn,
-                artifact_dir: None,
+                artifact_dir: staging.as_ref().map(|d| d.path.as_path()),
                 attachment_dir: None,
             };
             // Through the harness the bridge actually ships: a battery that built its own argv
@@ -3409,6 +3413,19 @@ pub async fn server_tool_names(
     let gw = Arc::new(Gateway::from_config_without_ledger(&pcfg, &scratch));
 
     let (admitted, failed) = preflight_admitted(&settings, servers);
+    // A WRITE TURN'S STAGING DIRECTORY, because the pre-flight enumerates as a write turn and
+    // `inbound` offers `attach_file` only to a turn that has one. Without it the server
+    // listed two tools, the grant named three, and every battery on every harness stopped
+    // here from bridge 0.251.0 on. Held until the enumeration is done.
+    let staging = match preflight_staging(&scratch, &pcfg) {
+        Ok(s) => s,
+        Err(e) => {
+            return servers
+                .iter()
+                .map(|n| (n.clone(), Err(format!("pre-flight staging directory: {e}"))))
+                .collect();
+        }
+    };
     let mut out: Vec<(String, Result<Vec<String>, String>)> = failed
         .into_iter()
         .map(|(n, r)| (n, r.map(|_| Vec::new())))
@@ -3422,7 +3439,7 @@ pub async fn server_tool_names(
             harness_env_value: None,
             deadline: Duration::from_secs(300),
             bind_sockets: false,
-            env_overlay: std::collections::BTreeMap::new(),
+            env_overlay: staging.1.clone(),
         })
         .await
     {
@@ -3455,6 +3472,19 @@ pub async fn server_tool_names(
         }
     }
     drop(guard);
+    // The staging guard leaves the self-ignoring `.gitignore` behind; the tree is this
+    // pre-flight's own.
+    let work = staging
+        .0
+        .path
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    drop(staging);
+    if let Some(work) = work {
+        let _ = std::fs::remove_dir_all(work);
+    }
+    let _ = std::fs::remove_dir(&scratch);
     // A server that would not start is only `did not start` to the session; WHY is what the
     // gateway recorded for this binary's run. Taken here so the verdict names the cause, and
     // so a pre-flight failure is not reported a second time as a battery one.
@@ -3471,6 +3501,35 @@ pub async fn server_tool_names(
         (name, r)
     }));
     out
+}
+
+/// The staging directory a battery turn at `capability` runs with: one at `write`, none
+/// below it, by the same [`artifact_route`] the serving path asks (with a store, as the
+/// deployment has). `None` too when it cannot be made, as a production turn then runs.
+pub fn probe_staging_dir(capability: Capability, vault: &Path, turn: &str) -> Option<StagingDir> {
+    match artifact_route(capability, true) {
+        ArtifactRoute::Staged => StagingDir::create(vault, turn).ok(),
+        ArtifactRoute::None => None,
+    }
+}
+
+/// A write turn's staging directory under `scratch`, and the environment overlay a write
+/// turn carries for it ([`artifact_turn_env`] with the deployment's caps), for the
+/// pre-flight's enumeration.
+pub fn preflight_staging(
+    scratch: &Path,
+    cfg: &Config,
+) -> std::io::Result<(StagingDir, std::collections::BTreeMap<String, String>)> {
+    // Its own working directory: pre-flights in one process share `scratch`, and each
+    // removes its own tree when it is done.
+    let work = scratch.join(format!("staging-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&work)?;
+    let dir = StagingDir::create(&work, "preflight")?;
+    let overlay = artifact_turn_env(Some(&dir.path), &ArtifactCaps::from_cfg(cfg))
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    Ok((dir, overlay))
 }
 
 /// One server's pre-flight outcome: its advertised tool count, or why it did not start.
@@ -4136,6 +4195,54 @@ mod tests {
             server.to_string(),
             tools.iter().map(|t| t.to_string()).collect(),
         )
+    }
+
+    /// THE DEFECT, PINNED (bridge 0.251.0): `inbound` offers `attach_file` only to a turn whose
+    /// environment names a usable staging directory, and the pre-flight opened its write turn
+    /// with an empty overlay. The server listed two tools, the grant named three, and the
+    /// battery stopped on every harness. The overlay must name a directory the server itself
+    /// accepts, with the caps a write turn carries.
+    #[test]
+    fn the_preflight_enumerates_inbound_with_a_staging_directory_it_accepts() {
+        let cfg = crate::testutil::test_config();
+        let scratch =
+            std::env::temp_dir().join(format!("jesse-preflight-test-{}", uuid::Uuid::new_v4()));
+        let (dir, overlay) = preflight_staging(&scratch, &cfg).expect("staging made");
+        let named = overlay
+            .get(ARTIFACT_DIR_ENV)
+            .expect("the overlay names the staging directory");
+        assert_eq!(Path::new(named), dir.path.as_path());
+        let expected: Vec<&str> = artifact_turn_env(Some(&dir.path), &ArtifactCaps::from_cfg(&cfg))
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        let mut keys: Vec<&str> = overlay.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut want = expected.clone();
+        want.sort_unstable();
+        assert_eq!(keys, want, "exactly what a write turn carries");
+        AttachTarget::new(Path::new(named), ArtifactCaps::from_cfg(&cfg))
+            .expect("the server must accept the directory, or it hides attach_file");
+        drop(dir);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A battery turn gets the staging directory a production turn at its level gets: one at
+    /// `write`, so the write row's observed root carries `attach_file` as a shipped write turn
+    /// does, and none below it.
+    #[test]
+    fn a_battery_turn_is_staged_exactly_where_a_production_turn_is() {
+        let vault =
+            std::env::temp_dir().join(format!("jesse-probe-staging-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&vault).unwrap();
+        for cap in [Capability::Basic, Capability::Read] {
+            assert!(probe_staging_dir(cap, &vault, "t").is_none(), "{cap:?}");
+        }
+        let d = probe_staging_dir(Capability::Write, &vault, "t").expect("a write turn is staged");
+        assert!(d.path.starts_with(vault.join(STAGING_DIR_NAME)));
+        assert!(d.path.is_dir());
+        drop(d);
+        let _ = std::fs::remove_dir_all(&vault);
     }
 
     /// THE DEFECT, PINNED: Home Assistant renamed its tools under an unchanged grant. The

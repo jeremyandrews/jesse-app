@@ -828,11 +828,11 @@ Answer the question I asked, not the one you wish I had asked.
 #                  own built-in limit.
 #
 #                  NOTE THE `model_` PREFIX ON THE WIRE KEY. The unprefixed
-#                  `auto_compact_token_limit` is rejected by codex-cli 0.153.4 and 0.169.0
-#                  as an unknown configuration field; the operator-facing key here is the
+#                  `auto_compact_token_limit` is rejected by codex-cli 0.153.4, 0.169.0 and
+#                  0.177.3 as an unknown configuration field; the operator-facing key here is the
 #                  short name and the bridge emits the long one.
 #
-#                  WHAT IT IS FOR: a large context is not uniformly priced. `gpt-6.2-astra`
+#                  WHAT IT IS FOR: a large context is not uniformly priced. `gpt-6.3-astra`
 #                  and `gpt-6.2-sol` carry a 1.05M-token window, but a request above 272K
 #                  input tokens bills input and cached input at 2x and output at 1.5x,
 #                  so an operator who wants the model without the surcharge caps the session
@@ -1019,15 +1019,16 @@ Answer the question I asked, not the one you wish I had asked.
 # picker label and nothing else, so the turn silently ran on the CLI's built-in default. If
 # you are reading an older deployment's logs, that is why its argv names no model.
 #
-# THE CLI VERSION MATTERS FOR THE SLUG YOU PICK. `gpt-6.2-astra` and `gpt-6.2-sol` need
-# codex-cli 0.166.0 or newer; the whole harness is measured against 0.169.0. On the ChatGPT
-# subscription login the model list is served by OpenAI per client version, and on
-# 2026-11-17 it listed neither model to 0.165.0 or older (0.153.4 included) and both to
-# 0.166.0 onward. An older binary takes the override and then rejects the model name.
+# THE CLI VERSION MATTERS FOR THE SLUG YOU PICK. `gpt-6.3-astra` needs codex-cli 0.177.1 or
+# newer, and `gpt-6.2-sol` 0.166.0 or newer; the whole harness is measured against 0.177.3.
+# On the ChatGPT subscription login the model list is served by OpenAI per client version:
+# on 2026-12-12 it listed `gpt-6.3-astra` to 0.177.1 and 0.177.3 and not to 0.177.0 or older,
+# and on 2026-11-17 it listed the 6.2 models to 0.166.0 onward and not to 0.165.0 or older.
+# An older binary takes the override and then rejects the model name.
 # `JESSE_CODEX_BIN` names the binary this harness runs.
 #
 # Prices are OpenAI's published Standard rates per 1M tokens for requests up to 272K input
-# tokens (developers.openai.com/api/docs/models/gpt-6.2-astra and .../gpt-6.2-sol). They feed
+# tokens (developers.openai.com/api/docs/models/gpt-6.3-astra and .../gpt-6.2-sol). They feed
 # the cost badge only; a subscription login is not billed per token.
 #
 # Arm it with: JESSE_CODEX_TOKEN=...
@@ -1039,8 +1040,8 @@ Answer the question I asked, not the one you wish I had asked.
 # base_url = "http://127.0.0.1:8900"       # health probe only on this path; the turn does
 #                                          # not use it — auth and endpoint come from the
 #                                          # subscription login in ~/.codex
-# model = "gpt-6.2-astra"                  # emitted as `-c model="gpt-6.2-astra"`; needs
-#                                          # codex-cli >= 0.166.0
+# model = "gpt-6.3-astra"                  # emitted as `-c model="gpt-6.3-astra"`; needs
+#                                          # codex-cli >= 0.177.1
 # auth_token_env = "JESSE_CODEX_TOKEN"     # the NAME of the env var, never the token
 #                                          # read-write by default: OS-sandboxed writes,
 #                                          # scoped to the vault

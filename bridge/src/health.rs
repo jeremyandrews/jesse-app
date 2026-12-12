@@ -1269,7 +1269,7 @@ mod tests {
         m.backend = Some((
             "http://127.0.0.1:9".into(),
             "unused".into(),
-            "gpt-6.2-astra".into(),
+            "gpt-6.3-astra".into(),
         ));
         m.configured = true;
         m

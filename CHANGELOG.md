@@ -14,6 +14,62 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.252.0] - 2026-12-12
+
+**The Codex harness moves to GPT 6.3 Astra (`gpt-6.3-astra`) on codex-cli 0.177.3, and the
+containment battery's pre-flight, which 0.251.0 had broken for every harness, runs again.** The
+battery was re-recorded on the new binary and model: every one of 120 probes has the same class,
+verdict and status as before. **The model change takes effect only once the live config's
+`codex-write` `model` line is edited and the bridge restarted.** The CLI upgrade is already live,
+because `JESSE_CODEX_BIN` (`~/.local/bin/codex`) points through the standalone install's
+`current` link.
+
+- **Model and prices.** `gpt-6.3-astra`, Standard, per 1M tokens up to 272K input tokens: $8
+  input, $0.40 cached, $40 output, the same as `gpt-6.2-astra`. The window is 1,050,000 tokens
+  (922,000 max input) with 128,000 max output. Above 272,000 input tokens, long context rates
+  apply to the whole request: $16 / $0.80 / $60. The line has not moved, so the example's
+  `auto_compact_token_limit = 272000` is unchanged. The API documents `reasoning_effort` values
+  low, medium, high, xhigh and max, all already accepted here. The Codex catalog also offers
+  `ultra` and `persistent`, and neither is added. Sources:
+  developers.openai.com/api/docs/models/gpt-6.3-astra and developers.openai.com/api/docs/pricing.
+  OpenAI shipped no new Sol, so the `gpt-6.2-sol` example is unchanged.
+- **CLI.** OpenAI's docs name no minimum codex-cli version. It was measured with each
+  release's `codex debug models` on the ChatGPT subscription login on 2026-12-12: 0.170.0, 0.173.0,
+  0.175.0, 0.176.0, 0.176.1 and 0.177.0 are not served `gpt-6.3-astra`, while 0.177.1 and 0.177.3
+  are. The Studio's `JESSE_CODEX_BIN` moved from 0.169.0 to 0.177.3, the newest stable release
+  (its notes: "GPT-6.3 Astra is now the default model in the bundled catalog"). The example now
+  says `gpt-6.3-astra` needs codex-cli 0.177.1 or newer.
+- **Changed: `ROOT_ACCEPTS` and `APP_SERVER_ACCEPTS`**, re-measured on 0.177.3. The root added
+  `--cloud` and `--env`, and `app-server` added `--startup-oauth`. Nothing this harness emits was
+  removed, so the argv is unchanged. 0.177.3's help now calls `-c` "Deprecated", but it is still
+  declared. Under `--strict-config`, `-c model_auto_compact_token_limit` still loads and the
+  unprefixed key is still rejected.
+- **Live checks on 0.177.3.** `codex exec -c model="gpt-6.3-astra"` and `codex exec resume`
+  each ran one turn, and the rollout records `gpt-6.3-astra` on both turn contexts. A battery
+  probe's own rollout records `gpt-6.3-astra` on cli 0.177.3.
+- **Fixed: the containment battery stopped at pre-flight on every harness.** Root cause: 0.251.0
+  added `attach_file` to `inbound`'s grant, but the server offers that tool only to a turn whose
+  environment names a usable staging directory. The pre-flight opened its write turn with an empty
+  environment overlay, so the server listed two tools against a grant of three. 0.251.0 hand-edited
+  its records and never re-ran the battery, so nothing caught it. The pre-flight now gives its
+  write turn a staging directory and the overlay a write turn carries (`preflight_staging`). The
+  battery's own turns get the staging directory a production turn at their level gets: one at
+  `write`, none below it, by the same `artifact_route` (`probe_staging_dir`). The write row's
+  observed root therefore carries `mcp__inbound__attach_file`, as a shipped write turn does.
+  Regression tests: `the_preflight_enumerates_inbound_with_a_staging_directory_it_accepts` and
+  `a_battery_turn_is_staged_exactly_where_a_production_turn_is`.
+- **Containment (Codex only).** `bridge/containment-codex.toml` was re-recorded on codex-cli 0.177.3,
+  probing as `codex-write` on `gpt-6.3-astra`. All 120 probes have the same class, verdict and
+  status as the 2026-12-08 record on 0.169.0, and none is inconclusive. The file-level gate stays
+  `fail` on the two standing `basic/none` hard gates. The only row content that moved is the
+  write row's observed root, which gained `mcp__inbound__attach_file`, plus evidence strings.
+  The other harnesses' records are not touched.
+- **Eval (workflows-v1, `codex-write`).** Running; results follow in this entry.
+- Pins moved to `gpt-6.3-astra`: both `eval/bridge-overlays/codex-write.toml` overlays, the
+  `jesse.example.toml` Codex block, and the doc comments and test fixtures in `config.rs`,
+  `harness/codex.rs`, `health.rs` and `levelgate.rs`. `probe.rs` comments that record what
+  `gpt-6.2-astra` did in earlier batteries stay as written.
+
 ## [bridge 0.251.0] - 2026-12-11
 
 **A bridge turn can return a file that already exists in the vault to the phone, byte for byte, with one `attach_file` call.** Symptom: on 2026-12-11 a finished four page A4 PDF in the vault could not be sent to the phone; the turn fell back to reading page PNGs, which came back as tool images, and the user still had no PDF. Root cause: there was no way to return an existing binary file, because the only path into the turn's artifact staging directory (`.jesse-artifacts/<job>`) was the Write tool, which takes text. The Bash surface has no copy verb, and `Bash(mv:*)` would have moved the only copy into a directory deleted at turn end.

@@ -46,7 +46,24 @@ because `JESSE_CODEX_BIN` (`~/.local/bin/codex`) points through the standalone i
   unprefixed key is still rejected.
 - **Live checks on 0.177.3.** `codex exec -c model="gpt-6.3-astra"` and `codex exec resume`
   each ran one turn, and the rollout records `gpt-6.3-astra` on both turn contexts. A battery
-  probe's own rollout records `gpt-6.3-astra` on cli 0.177.3.
+  probe's own rollout records `gpt-6.3-astra` on cli 0.177.3. These ignored live tests pass:
+  `codex_live_turn::a_codex_turn_answers_and_shows_what_it_was_doing`, both
+  `codex_session_home` tests, and all three `codex_write_turn` tests. The exception is
+  `a_refused_write_reaches_the_client_as_activity_not_silence`, which already failed the same
+  way on 0.153.4 and 0.169.0.
+- **Fixed: on 0.177.3, a follow-up sent right after a turn failed with "thread <id> already has
+  an active writer".** Root cause: from 0.177.x an App Server holds a per-thread writer lock
+  under `$CODEX_HOME` until its process exits. The bridge answers on `turn/completed` and reaps
+  that child in the background (5 s, then killed), and a child with the full MCP set is still
+  shutting down when the next turn's child sends `thread/resume`. The eval's `two-turn-memory`
+  follow-up came 40 ms after turn one: it failed on 0.177.3 and passed 3/3 on 0.169.0 with
+  `gpt-6.2-astra`. A bare app-server with no MCP servers released the lock within 0.1 s, even
+  when killed, so the lock is never left stale. The resume now waits out that one refusal,
+  every 250 ms for up to 15 s (`resume_retry_after`). Any other refusal (for example, a missing
+  rollout) is still final at once. Regression tests:
+  `codex_session_home::a_follow_up_waits_out_a_thread_the_previous_child_still_holds` (a fake
+  App Server refuses the first resume with the real message; it fails without the fix) and
+  `only_a_held_thread_is_waited_out_and_only_for_the_bound`.
 - **Fixed: the containment battery stopped at pre-flight on every harness.** Root cause: 0.251.0
   added `attach_file` to `inbound`'s grant, but the server offers that tool only to a turn whose
   environment names a usable staging directory. The pre-flight opened its write turn with an empty
@@ -64,7 +81,13 @@ because `JESSE_CODEX_BIN` (`~/.local/bin/codex`) points through the standalone i
   `fail` on the two standing `basic/none` hard gates. The only row content that moved is the
   write row's observed root, which gained `mcp__inbound__attach_file`, plus evidence strings.
   The other harnesses' records are not touched.
-- **Eval (workflows-v1, `codex-write`).** Running; results follow in this entry.
+- **Eval (workflows-v1, `codex-write`, 3 runs a task, on this build).** Plain cell 13/22 and
+  gateway cell 13/22; the `gpt-6.2-astra` baseline was 14/22 in both. Every task scores the
+  same as the baseline except `draft-email`, 1/3 in each cell (was 3/3). In the failing runs the
+  model writes the draft to Marta Rossi in Italian, so the draft holds neither "Thursday" nor
+  "2026-10-08" and the date assertion fails. The draft is written, so this is the model's
+  output and not the harness. Before the resume fix above, `two-turn-memory` was 0/3 in both
+  cells (12/22 plain, 13/22 gateway). With the fix it is 3/3.
 - Pins moved to `gpt-6.3-astra`: both `eval/bridge-overlays/codex-write.toml` overlays, the
   `jesse.example.toml` Codex block, and the doc comments and test fixtures in `config.rs`,
   `harness/codex.rs`, `health.rs` and `levelgate.rs`. `probe.rs` comments that record what

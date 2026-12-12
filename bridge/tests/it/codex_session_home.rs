@@ -312,6 +312,47 @@ async fn three_turns_of_one_conversation_each_remember_the_last() {
     let _ = std::fs::remove_file(&bin);
 }
 
+/// [`FAKE_CODEX`], except that the FIRST resume of a thread in a home is refused the way
+/// codex-cli 0.177.3 refuses a thread whose writer lock the previous turn's child still holds.
+/// Every later resume is answered normally.
+fn fake_codex_held_once() -> String {
+    let refuse = r#"    thread/resume)
+      want=$(field threadId "$line")
+      if [ ! -f "$CODEX_HOME/.held-once" ]; then
+        : > "$CODEX_HOME/.held-once"
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"error\":{\"code\":-32600,\"message\":\"thread $want already has an active writer\"}}"
+        continue
+      fi
+"#;
+    let s = FAKE_CODEX.replacen(
+        "    thread/resume)\n      want=$(field threadId \"$line\")\n",
+        refuse,
+        1,
+    );
+    assert_ne!(s, FAKE_CODEX, "the resume arm was found and replaced");
+    s
+}
+
+/// REGRESSION, codex-cli 0.177.3 (2026-12-12): a follow-up sent while the previous turn's
+/// child still held the thread was refused with "thread <id> already has an active writer",
+/// and the turn failed. The resume now waits that refusal out, and the follow-up answers
+/// with the first turn's context.
+#[tokio::test]
+async fn a_follow_up_waits_out_a_thread_the_previous_child_still_holds() {
+    let bin = write_fake_claude(&fake_codex_held_once());
+    let s = Scratch::new("held-once", &bin);
+    let model = codex_model();
+    let first = run_turn(&s.cfg, &model, None, "PELICAN")
+        .await
+        .expect("turn one");
+    let sid = first.session.expect("a thread id");
+    let second = run_turn(&s.cfg, &model, Some(&sid), "follow-up")
+        .await
+        .unwrap_or_else(|e| panic!("the held thread was not waited out: {e}"));
+    assert!(second.text.contains("PELICAN"), "{:?}", second.text);
+    let _ = std::fs::remove_file(&bin);
+}
+
 /// The conversation survives the process that started it. Nothing is carried across the
 /// "restart" but the state directory — no store, no cache, no in-memory map.
 #[tokio::test]

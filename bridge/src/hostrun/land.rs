@@ -375,9 +375,13 @@ pub fn land_text(need: LandNeed, url: &str, base: &str, cloud: bool) -> String {
     } else {
         format!(
             "Push, and once every check is green on the head commit merge it yourself: \
-             `gh pr merge {number} --squash --delete-branch --admin` (mark it ready first with \
-             `gh pr ready {number}` if it is a draft). If CI is still red when you stop, say so \
-             in your report."
+             `gh pr merge {number} --squash --delete-branch --admin --subject \"$title \
+             (#{number})\" --body \"$body\"` (mark it ready first with `gh pr ready {number}` \
+             if it is a draft). {rule} Then confirm `{base}` CI started on the merge commit, \
+             and start any workflow that runs on a push to `{base}` and did not with `gh \
+             workflow run <workflow> --ref {base}`. If CI is still red when you stop, say so in \
+             your report.",
+            rule = super::review::SQUASH_MESSAGE_RULE.replace("<n>", &number),
         )
     };
     format!(

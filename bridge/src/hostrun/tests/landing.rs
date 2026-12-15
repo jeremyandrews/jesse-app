@@ -720,7 +720,10 @@ async fn a_studio_run_that_merges_settled_reported_with_its_pull_request_open_is
     let text = round.text.as_deref().unwrap();
     assert!(text.starts_with("First run `git fetch origin`"), "{text}");
     assert!(
-        text.contains("`gh pr merge 31 --squash --delete-branch --admin`"),
+        text.contains(
+            "`gh pr merge 31 --squash --delete-branch --admin --subject \"$title (#31)\" \
+             --body \"$body\"`"
+        ),
         "{text}"
     );
     assert!(matches!(rec.status, RunStatus::Queued | RunStatus::Running));
@@ -780,8 +783,17 @@ fn the_land_text_is_pinned() {
          with an empty commit (`git commit --allow-empty -m \"Re-trigger CI\"`). Never edit that \
          test, its weight or any time budget.\n\n\
          Push, and once every check is green on the head commit merge it yourself: `gh pr merge \
-         7 --squash --delete-branch --admin` (mark it ready first with `gh pr ready 7` if it is \
-         a draft). If CI is still red when you stop, say so in your report.\n\n\
+         7 --squash --delete-branch --admin --subject \"$title (#7)\" --body \"$body\"` (mark \
+         it ready first with `gh pr ready 7` if it is a draft). The squash message is the pull request's own title and body, never its branch's commit \
+         messages: GitHub's default squash message carries every commit message on the branch, \
+         and a `[skip ci]` in one skips CI on `main`. Read them with `gh pr view 7 --json \
+         title,body`, take out any CI skip marker (`[skip ci]`, `[ci skip]`, `[no ci]`, \
+         `[skip actions]`, `[actions skip]`, `***NO_CI***`, in any case), and pass them to `gh \
+         pr merge` as the shell variables `title` and `body`, never pasted into the command, \
+         where a backtick or `$(` in the body would run. Then confirm `main` CI started \
+         on the merge commit, and start any workflow that runs on a push to `main` and did not \
+         with `gh workflow run <workflow> --ref main`. If CI is still red when you stop, say so \
+         in your report.\n\n\
          This is an automatic land round: the run merges its own pull request, \
          https://github.com/o/n/pull/7, and it is still open. The bridge rounds it again while \
          it stays open, at most 4 times in a row before it asks Jeremy.\n"
@@ -815,6 +827,30 @@ fn the_land_text_is_pinned() {
         assert!(text.contains("never rebase, never force push"));
         assert!(text.contains("Never edit that test, its weight or any time budget."));
     }
+}
+
+#[test]
+fn a_land_round_on_another_base_checks_ci_on_that_base() {
+    let text = land_text(
+        LandNeed::Merge,
+        "https://github.com/o/n/pull/9",
+        "release",
+        false,
+    );
+    assert!(
+        text.contains("Then confirm `release` CI started on the merge commit"),
+        "{text}"
+    );
+    assert!(text.contains("runs on a push to `release`"), "{text}");
+    assert!(
+        text.contains("`gh workflow run <workflow> --ref release`"),
+        "{text}"
+    );
+    assert!(!text.contains("--ref main"), "{text}");
+    assert!(!text.contains("`main` CI"), "{text}");
+    // The squash message rule names this pull request, not a placeholder.
+    assert!(text.contains("`gh pr view 9 --json title,body`"), "{text}");
+    assert!(!text.contains("<n>"), "{text}");
 }
 
 #[test]

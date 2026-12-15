@@ -14,6 +14,51 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.255.0] - 2026-12-15
+
+**Time limits catch hangs, not long work** ([#407](https://github.com/jeremyandrews/jesse-app/pull/407)). Between 2026-12-10 and
+2026-12-14 four cloud rounds on Trovato reported `cargo check`, `cargo clippy` or the pre-commit
+check "timed out after 10 minutes" and shipped with no local verification: Claude Code stops any
+one shell command at 10 minutes unless `BASH_MAX_TIMEOUT_MS` raises it, and nothing set it. Each
+limit is now the most its host can really support, and a run that has stopped working is ended by
+the dev-agent entrypoint's idle watchdog instead. Companion: [k3s #306](https://github.com/jeremyandrews/k3s/pull/306).
+
+- **Studio runs.** A Claude or Kimi round gets `BASH_MAX_TIMEOUT_MS` = 24 hours and
+  `BASH_DEFAULT_TIMEOUT_MS` = 60 minutes (`runner::round_env`), unless the repository's env file
+  sets its own. A Studio run still has no wall clock and a quiet one is still only reported
+  (`stalled_since`). Codex names each command's timeout itself and gets neither.
+- **Home cluster.** `MAX_TIMEOUT_MINUTES` 240 → 720 and `DEFAULT_TIMEOUT_MINUTES` 120 → the cap,
+  so a cluster run that names no timeout gets 12 hours (its Job's deadline is twice that). Cluster
+  Jobs now carry `IDLE_WATCHDOG_SECONDS` from a new `[devjob] agent_idle_minutes` (default 45, 0
+  off), as cloud Jobs already did. The default pinned image (2026-10-24) predates the watchdog
+  (2026-11-30) and ignores it until `[devjob] image` names a newer digest.
+- **Cloud.** `MAX_WORKER_LIFE_MINUTES` and `DEFAULT_WORKER_LIFE_MINUTES` 720 → 1440, so
+  `DEFAULT_MAX_TIMEOUT_MINUTES` (now computed from them) 555 → 1275: 1440 less the 15 minute boot,
+  30 minute finish and 120 minutes of merge waits. Twelve hours was a setting, not a limit of
+  kc-burst or DigitalOcean. The bridge still caps live at kc-burst's own `max_ttl`, 12 hours on
+  the Studio today, so nothing changes until the companion k3s change (kc-burst `max_ttl` and the
+  reaper's `--max-age` to 24 hours) lands and the Studio's kc-burst config says `max_ttl = "24h"`.
+  At the live cost settings a fresh run's reserved worst case rises from 3.02 to 5.78 EUR and the
+  45 EUR cap still admits every run `max_concurrent` allows. A config that names
+  `worker_life_minutes` and no `max_timeout_minutes` gets the cap that life fits
+  (`max_timeout_for_life`: 555 for 720), so one written for the 12 hour worker still boots.
+- **`agent_idle_minutes` is at most 1440** in `[devjob]` and `[devjob.cloud]`; a larger value is
+  refused at boot by name, and the seconds are computed saturating.
+- **Docs.** `devjob_start`'s description and `timeout_minutes` schema text, `bridge/README.md` and
+  `docs/devjob-cloud.md` name the new caps; the README's `devjob_start` row no longer says the
+  Studio takes a timeout (it refuses one).
+- Tests: `src/devjob/tests.rs` (the cluster default and cap, the cluster Job's idle watchdog from
+  config; the k3s template fixture test names the template's own two hours and sets aside the new
+  env entry), `src/devjob/cloud/tests.rs` (the day long worker and its cap, the cost cap at the
+  live and shipped settings, the reserve simulation at a 1425 minute deadline; fixtures that
+  relied on the old defaults name them: two hours on the goldens' specs, a 12 hour worker in
+  `cap_settings`, the refusal numbers above the new ceiling, the tool text),
+  `src/devjob/cloud/pools/tests.rs` and `src/strandjobs/tests.rs` (their goldens' specs name
+  the two hours they were rendered with), `src/hostrun/tests.rs` (a Claude Code round's command
+  limits, Codex's none, an env file's own value kept). The cost cap test admits runs through
+  `CloudRuntime::admit` itself; a named worker life with no cap, and the watchdog's bound, are
+  tested where they are read.
+
 ## [bridge 0.254.0] - 2026-12-12
 
 **A cloud run that stops at its time limit after opening its pull request is continued on that

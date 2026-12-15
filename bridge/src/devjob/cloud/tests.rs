@@ -95,10 +95,10 @@ fn the_cloud_is_off_by_default_and_the_deny_list_is_always_seeded() {
         s.merge_deny,
         ["tag1consulting/scolta*", "tag1consulting/goose"]
     );
-    assert_eq!(s.max_timeout_minutes, 555);
-    assert_eq!(s.worker_life_minutes, 720);
+    assert_eq!(s.max_timeout_minutes, 1275);
+    assert_eq!(s.worker_life_minutes, 1440);
     assert!(s.problems(false).is_empty(), "off asks for nothing");
-    // The defaults fit exactly: 555 + 30 (finish) + 120 (merge waits) + 15 (boot) = 720, so
+    // The defaults fit exactly: 1275 + 30 (finish) + 120 (merge waits) + 15 (boot) = 1440, so
     // enabling the cloud with nothing else overridden never trips the fit refusal.
     let mut enabled = s.clone();
     enabled.enabled = true;
@@ -131,7 +131,7 @@ fn the_cloud_is_off_by_default_and_the_deny_list_is_always_seeded() {
     assert_eq!(s.job_memory_request_gi, 12);
     assert_eq!(s.job_cpu, 4);
     assert_eq!(s.job_cpu_request, 3);
-    assert_eq!(s.max_timeout_minutes, 555);
+    assert_eq!(s.max_timeout_minutes, 1275);
     assert!(s.resource_problems().is_empty());
     // An unknown key is an error, as everywhere in [devjob].
     assert!(toml::from_str::<DevJobToml>("[cloud]\nnamespace_typo = 1\n").is_err());
@@ -157,7 +157,7 @@ fn the_job_resources_and_time_cap_are_read_from_config() {
     // Bridge 0.219.0's name for the cap still sets it.
     assert_eq!(s.max_timeout_minutes, 300);
     assert!(s.resource_problems().is_empty());
-    // The cloud's cap, not the cluster's 240: absent is the cap itself (DJ67), more is capped.
+    // The cloud's own cap: absent is the cap itself (DJ67), more is capped.
     let cap = |asked| cloud_capped_timeout_minutes(asked, s.max_timeout_minutes);
     assert_eq!(cap(None), 300);
     assert_eq!(cap(Some(280)), 280);
@@ -168,8 +168,137 @@ fn the_job_resources_and_time_cap_are_read_from_config() {
     );
     assert_eq!(
         cloud_capped_timeout_minutes(Some(600), CloudSettings::default().max_timeout_minutes),
-        555
+        600
     );
+    assert_eq!(
+        cloud_capped_timeout_minutes(Some(2000), CloudSettings::default().max_timeout_minutes),
+        1275
+    );
+}
+
+/// DJ68: a burst worker may live 24 hours, kc-burst's `max_ttl` and the reaper's `--max-age`
+/// once the companion k3s change raises them from 12, so a cloud run's default and cap rise by
+/// the same formula: 1440 less the 15 minute boot, the 30 minute finish and the 120 minutes of
+/// merge waits. The bridge still caps at kc-burst's own `max_ttl` as its config says, so with
+/// the live config still at 12 hours nothing changes until it is raised.
+#[test]
+fn a_burst_worker_may_live_a_day_and_the_cloud_cap_follows() {
+    assert_eq!(MAX_WORKER_LIFE_MINUTES, 1440);
+    assert_eq!(DEFAULT_WORKER_LIFE_MINUTES, 1440);
+    assert_eq!(DEFAULT_MAX_TIMEOUT_MINUTES, 1275);
+    assert_eq!(
+        DEFAULT_WORKER_LIFE_MINUTES
+            - BOOT_ALLOWANCE_MINUTES
+            - FINISH_ALLOWANCE_SECS / 60
+            - MERGE_WAITS_MINUTES,
+        DEFAULT_MAX_TIMEOUT_MINUTES
+    );
+    let day = CloudSettings {
+        kc_burst_max_ttl_minutes: Some(1440),
+        ..CloudSettings::default()
+    };
+    assert_eq!(day.effective_worker_life_minutes(), 1440);
+    assert_eq!(day.effective_max_timeout_minutes(), 1275);
+    assert_eq!(day.max_deadline_secs(), 1425 * 60);
+    // kc-burst's live config still at 12 hours: exactly today's numbers.
+    let twelve = CloudSettings {
+        kc_burst_max_ttl_minutes: Some(720),
+        ..CloudSettings::default()
+    };
+    assert_eq!(twelve.effective_worker_life_minutes(), 720);
+    assert_eq!(twelve.effective_max_timeout_minutes(), 555);
+}
+
+/// DJ68: the longer deadline raises each fresh run's worst case under the daily cost cap, but at
+/// the live config's numbers (`s-8vcpu-32gb-amd` at 0.23 EUR an hour, a 45 EUR cap, a 240
+/// minute first TTL, two runs at once) the cap still admits every run `max_concurrent` allows,
+/// as it did with a 12 hour worker; so does the shipped default config.
+#[test]
+fn a_day_long_worker_admits_as_many_concurrent_runs_under_the_cost_cap() {
+    // How many fresh runs the cap admits from an empty day, through the runtime's own admission
+    // ([`CloudRuntime::admit`] with [`CloudRuntime::fresh_worker_secs`]), each admitted run's
+    // worst case added to the reserve as `carry_out` adds it; and one run's worst case in EUR.
+    fn admit_all(s: CloudSettings) -> (usize, f64) {
+        let base = std::env::temp_dir().join(format!("jesse-cloud-day-{}", random_hex()));
+        let rt = CloudRuntime::new(
+            CloudSettings {
+                ledger: base.join("ledger.json"),
+                ..s
+            },
+            Arc::new(Extends::default()),
+        );
+        let up_secs = rt.fresh_worker_secs();
+        let worst = rt.settings.up_cost() + secs_eur(up_secs, rt.settings.hourly_cost_eur);
+        let mut reserve = Reserve::default();
+        let mut admitted = 0;
+        while rt.admit(rt.settings.up_cost(), &reserve, up_secs).unwrap() {
+            reserve.admit(up_secs);
+            admitted += 1;
+            assert!(admitted < 100);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        (admitted, worst)
+    }
+    let live = |life: u64| CloudSettings {
+        hourly_cost_eur: 0.23,
+        daily_cost_cap_eur: 45.0,
+        burst_ttl_minutes: 240,
+        max_concurrent: 2,
+        kc_burst_max_ttl_minutes: Some(life),
+        ..CloudSettings::default()
+    };
+    let shipped = |life: u64| CloudSettings {
+        kc_burst_max_ttl_minutes: Some(life),
+        ..CloudSettings::default()
+    };
+    for (name, twelve, day) in [
+        ("live", live(720), live(1440)),
+        ("shipped", shipped(720), shipped(1440)),
+    ] {
+        let slots = day.max_concurrent;
+        let (n12, w12) = admit_all(twelve);
+        let (n24, w24) = admit_all(day);
+        assert!(w24 > w12, "{name}: {w12} then {w24}");
+        assert!(n24 < n12, "{name}: fewer fit in a day, {n12} then {n24}");
+        assert!(
+            n12.min(slots) == slots && n24.min(slots) == slots,
+            "{name}: every slot is still admitted, {n12} then {n24} of {slots}"
+        );
+    }
+    // The live numbers, named: 3.02 EUR a run and 14 runs with a 12 hour worker, 5.78 EUR and
+    // 7 runs with a day.
+    let (n, w) = admit_all(live(720));
+    assert!((w - 3.017).abs() < 0.01 && n == 14, "{w} {n}");
+    let (n, w) = admit_all(live(1440));
+    assert!((w - 5.777).abs() < 0.01 && n == 7, "{w} {n}");
+}
+
+/// A config written for a 12 hour worker that names `worker_life_minutes` and no
+/// `max_timeout_minutes` still boots: the cap follows the life it names, not the day long default.
+#[test]
+fn a_named_worker_life_with_no_cap_gets_the_cap_that_life_fits() {
+    for (life, cap) in [(720, 555), (480, 315), (1440, 1275)] {
+        let t: DevJobToml = toml::from_str(&format!(
+            "enabled = true\n[cloud]\nenabled = true\nworker_life_minutes = {life}\n"
+        ))
+        .unwrap();
+        let s = CloudSettings::from_toml(t.cloud, "/home/u");
+        assert_eq!(s.max_timeout_minutes, cap, "{life}");
+        assert_eq!(max_timeout_for_life(life), cap);
+        let p = s.problems(true).join("\n");
+        assert!(!p.contains("more than worker_life_minutes"), "{life}: {p}");
+    }
+    // A cap named beside it is kept as written, and checked as before.
+    let t: DevJobToml = toml::from_str(
+        "[cloud]\nenabled = true\nworker_life_minutes = 720\nmax_timeout_minutes = 600\n",
+    )
+    .unwrap();
+    let s = CloudSettings::from_toml(t.cloud, "/home/u");
+    assert_eq!(s.max_timeout_minutes, 600);
+    assert!(s
+        .problems(true)
+        .join("\n")
+        .contains("more than worker_life_minutes (720)"));
 }
 
 #[test]
@@ -257,9 +386,9 @@ fn the_job_resources_are_refused_when_inconsistent() {
 fn the_cloud_refuses_to_boot_on_each_problem_by_name() {
     let t: DevJobToml = toml::from_str(
         "[cloud]\nenabled = true\nkubeconfig = \"/nonexistent/kc.yaml\"\nimage_pin = \"ghcr.io/x:latest\"\n\
-         kc_burst = \"/nonexistent/kc-burst\"\nmax_concurrent = 0\nburst_ttl_minutes = 900\n\
+         kc_burst = \"/nonexistent/kc-burst\"\nmax_concurrent = 0\nburst_ttl_minutes = 1600\n\
          daily_cost_cap_eur = 0.0\nmerge_deny = [\"not a pattern\"]\nmax_timeout_minutes = 0\n\
-         worker_life_minutes = 800\n",
+         worker_life_minutes = 1500\n",
     )
     .unwrap();
     let s = CloudSettings::from_toml(t.cloud, "/home/u");
@@ -270,11 +399,11 @@ fn the_cloud_refuses_to_boot_on_each_problem_by_name() {
         "is not pinned by digest",
         "max_concurrent must be at least 1",
         "kc_burst /nonexistent/kc-burst is not a file",
-        "burst_ttl_minutes must be 30 to worker_life_minutes (800), not 900",
+        "burst_ttl_minutes must be 30 to worker_life_minutes (1500), not 1600",
         "daily_cost_cap_eur must be above 0",
         "merge_deny \"not a pattern\"",
         "max_timeout_minutes must be at least 1",
-        "worker_life_minutes must be 720 or less: raise the burst system's own limits first",
+        "worker_life_minutes must be 1440 or less: raise the burst system's own limits first",
     ] {
         assert!(p.contains(needle), "{needle} missing from:\n{p}");
     }
@@ -341,17 +470,17 @@ fn the_cloud_refuses_a_timeout_and_worker_life_combination_that_does_not_fit() {
 fn worker_life_minutes_is_refused_above_the_ceiling_and_accepted_at_it() {
     let over = CloudSettings {
         enabled: true,
-        worker_life_minutes: 721,
+        worker_life_minutes: 1441,
         max_timeout_minutes: 1,
         ..CloudSettings::default()
     };
     assert!(over
         .problems(true)
         .join("\n")
-        .contains("worker_life_minutes must be 720 or less"));
+        .contains("worker_life_minutes must be 1440 or less"));
     let at = CloudSettings {
         enabled: true,
-        worker_life_minutes: 720,
+        worker_life_minutes: 1440,
         ..CloudSettings::default()
     };
     assert!(!at
@@ -412,9 +541,9 @@ fn the_cloud_timeout_defaults_to_its_own_max_and_is_capped_there_not_at_the_clus
     assert_eq!(cloud_capped_timeout_minutes(None, 315), 315);
     assert_eq!(cloud_capped_timeout_minutes(None, 60), 60);
     assert_eq!(cloud_capped_timeout_minutes(Some(200), 315), 200);
-    // Over the cluster's 240 cap, but under the cloud's own 315: granted in full.
+    // Under the cloud's own 315: granted in full.
     assert_eq!(cloud_capped_timeout_minutes(Some(300), 315), 300);
-    // Over the cloud's own cap too: capped there, not at the cluster's 240.
+    // Over the cloud's own cap: capped there, whatever the cluster's.
     assert_eq!(cloud_capped_timeout_minutes(Some(10_000), 315), 315);
 }
 
@@ -659,7 +788,10 @@ fn a_run_merges_only_when_asked_and_never_on_the_deny_list() {
 #[test]
 fn the_cloud_job_carries_the_merge_guard_and_the_pool_and_nothing_of_the_home_cluster() {
     let spec = DevJobSpec::validate(
-        args(json!({ "repo": "tag1consulting/goose", "prompt": "x", "branch_slug": "gd5-x" })),
+        // Two hours, named since DJ68 made the cluster's default 12.
+        args(
+            json!({ "repo": "tag1consulting/goose", "prompt": "x", "branch_slug": "gd5-x", "timeout_minutes": 120 }),
+        ),
         Agent::Claude,
     )
     .unwrap();
@@ -1221,7 +1353,7 @@ fn the_tools_name_the_cloud_only_when_it_is_attached() {
         assert!(start["description"]
             .as_str()
             .unwrap()
-            .contains("none named is the cloud's most, not the cluster's 120"));
+            .contains("none named is the cloud's most) capped at 315"));
         assert!(names(&with).contains(&TOOL_CANCEL.to_string()));
         // Every tool the base listed is still listed, in its order.
         let n = names(&with);
@@ -1619,8 +1751,11 @@ fn live_resources() -> JobResources {
 }
 
 fn trovato_job(services: bool) -> Value {
+    // Two hours, as the goldens were rendered, named since DJ68 made the cluster's default 12.
     let spec = DevJobSpec::validate(
-        args(json!({ "repo": "jeremyandrews/trovato", "prompt": "x", "branch_slug": "dj25-x" })),
+        args(
+            json!({ "repo": "jeremyandrews/trovato", "prompt": "x", "branch_slug": "dj25-x", "timeout_minutes": 120 }),
+        ),
         Agent::Claude,
     )
     .unwrap();
@@ -3275,6 +3410,8 @@ fn the_reserve_covers_every_extension_kc_burst_makes_and_the_worker_outlives_its
         (31, 0),
         (5, 0),
         (720, 1),
+        // DJ68: the longest deadline a day long worker allows, 1275 + 30 + 120.
+        (225, 1425),
     ] {
         let (added, expired) = simulate_extensions(expires, left);
         let reserved = extension_secs(
@@ -3489,13 +3626,18 @@ fn a_near_expiry_worker_a_job_is_resumed_onto_is_not_extended_in_that_pass() {
 // ---- DJ41: the cap gates starts only; a started run is extended to its deadline -------------
 
 /// The settings these tests use: an hour costs 0.25 EUR, a fresh worker lives 240 minutes (1 EUR
-/// up front), and the day's cap is `cap`.
+/// up front), and the day's cap is `cap`. A 12 hour worker and its 555 minute cap, so the
+/// longest cloud deadline is 705 minutes, as the numbers below were worked out (named since
+/// DJ68 raised the defaults to a day; `a_day_long_worker_admits_as_many_concurrent_runs_under_
+/// the_cost_cap` covers those).
 fn cap_settings(ledger: &Path, cap: f64) -> CloudSettings {
     CloudSettings {
         ledger: ledger.to_path_buf(),
         daily_cost_cap_eur: cap,
         hourly_cost_eur: 0.25,
         burst_ttl_minutes: 240,
+        worker_life_minutes: 720,
+        max_timeout_minutes: 555,
         ..CloudSettings::default()
     }
 }

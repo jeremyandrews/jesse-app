@@ -732,6 +732,9 @@ fn spec_annotation() -> SpecAnnotation {
                 prompt: Some("Read README.md and make no changes.".into()),
                 agent: Some("claude".into()),
                 branch_slug: Some("read-readme".into()),
+                // The two hours the golden was rendered with, named since DJ68 made the
+                // cluster's default 12.
+                timeout_minutes: Some(120),
                 ..DevJobArgs::default()
             },
             Agent::Claude,

@@ -51,6 +51,8 @@ use crate::*;
 
 pub mod cloud;
 
+pub use cloud::{DEFAULT_AGENT_IDLE_MINUTES, MAX_AGENT_IDLE_MINUTES};
+
 // ---- NAMES ---------------------------------------------------------------------------
 
 /// The server's row name: the middle of every `mcp__devjob__<tool>` grant.
@@ -114,13 +116,19 @@ pub const ANN_PROMPT: &str = "jesse.dev/prompt";
 /// The label Kubernetes puts on a Job's pods.
 const POD_JOB_LABEL: &str = "batch.kubernetes.io/job-name";
 
-/// The default timeout of a run, in minutes: the template's `AGENT_TIMEOUT_SECONDS`.
-pub const DEFAULT_TIMEOUT_MINUTES: u64 = 120;
-/// The longest timeout a cluster or Studio run may ask for, in minutes: larger values are
-/// capped to this (silently in [`DevJobSpec::validate`]; [`timeout_reduced_note`] is what tells
-/// a `devjob_start` caller it happened). A cloud run's own, usually higher, cap is
-/// `[devjob.cloud] max_timeout_minutes` ([`cloud::CloudSettings::max_timeout_minutes`]).
-pub const MAX_TIMEOUT_MINUTES: u64 = 240;
+/// The default timeout of a cluster run, in minutes: the cluster's whole cap (DJ68), so a run
+/// that names no timeout gets the most the cluster allows. The template's own
+/// `AGENT_TIMEOUT_SECONDS` is two hours; the bridge always sets it.
+pub const DEFAULT_TIMEOUT_MINUTES: u64 = MAX_TIMEOUT_MINUTES;
+/// The longest timeout a cluster run may ask for, in minutes: larger values are capped to this
+/// (silently in [`DevJobSpec::validate`]; [`timeout_reduced_note`] is what tells a
+/// `devjob_start` caller it happened). The home cluster's nodes are permanent, so nothing else
+/// limits a run there; 12 hours, with the Job's deadline twice that, is a long build's room,
+/// not an estimate, and a hung run is the entrypoint's idle watchdog's to end
+/// ([`DevJobSettings::agent_idle_minutes`]). A Studio run has no wall clock limit at all. A
+/// cloud run's own cap is `[devjob.cloud] max_timeout_minutes`
+/// ([`cloud::CloudSettings::max_timeout_minutes`]).
+pub const MAX_TIMEOUT_MINUTES: u64 = 720;
 /// The largest prompt, in bytes.
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 /// The largest test command, in bytes.
@@ -860,8 +868,8 @@ impl DevJobSpec {
     }
 
     /// The Job's `activeDeadlineSeconds`: twice the agent timeout, the template's rule ("so the
-    /// entrypoint gets to print its report before Kubernetes kills the pod"). 14400 for the
-    /// default two hours, exactly the template's value.
+    /// entrypoint gets to print its report before Kubernetes kills the pod"). 14400 for two
+    /// hours of agent time, exactly the template's value; 86400 for the default 12.
     pub fn active_deadline_secs(&self) -> u64 {
         self.agent_timeout_secs() * 2
     }
@@ -946,6 +954,10 @@ pub struct DevJobToml {
     pub image: Option<String>,
     pub max_concurrent: Option<usize>,
     pub default_agent: Option<String>,
+    /// The entrypoint's idle watchdog on a cluster Job, as `IDLE_WATCHDOG_SECONDS`: minutes
+    /// with no output, no new checkpoint and an idle process tree before a run is ended as
+    /// failed. Default [`cloud::DEFAULT_AGENT_IDLE_MINUTES`]; `0` turns it off.
+    pub agent_idle_minutes: Option<u64>,
     /// Pacing ([`crate::hostrun::pace`]): no new start on a Claude account whose five hour
     /// window is at or above this percentage, until it resets. Default 85.
     pub pace_five_hour_pct: Option<f64>,
@@ -974,6 +986,10 @@ pub struct DevJobSettings {
     pub max_concurrent: usize,
     /// `Err` holds the unparseable value, for [`DevJobSettings::problems`].
     pub default_agent: Result<Agent, String>,
+    /// `[devjob] agent_idle_minutes`: the entrypoint's idle watchdog on a cluster Job, as
+    /// `IDLE_WATCHDOG_SECONDS` (0 turns it off). The cloud has its own key,
+    /// [`cloud::CloudSettings::agent_idle_minutes`].
+    pub agent_idle_minutes: u64,
     /// The running service, filled at startup when enabled. Cloning shares it.
     pub service: DevJobSlot,
     /// `[devjob.cloud]`, resolved; off unless it says `enabled = true`. Pool `main`.
@@ -1041,6 +1057,7 @@ impl DevJobSettings {
                 None => Ok(Agent::Claude),
                 Some(a) => Agent::parse(&a).map_err(|_| a),
             },
+            agent_idle_minutes: t.agent_idle_minutes.unwrap_or(DEFAULT_AGENT_IDLE_MINUTES),
             service: DevJobSlot::default(),
             cloud_pools: cloud::CloudPools::from_toml(t.cloud.clone(), home),
             cloud: cloud::CloudSettings::from_toml(t.cloud, home),
@@ -1100,6 +1117,11 @@ impl DevJobSettings {
             if !ok {
                 out.push(format!("[devjob] workflow_repos {r:?} is not owner/name"));
             }
+        }
+        if self.agent_idle_minutes > MAX_AGENT_IDLE_MINUTES {
+            out.push(format!(
+                "[devjob] agent_idle_minutes must be {MAX_AGENT_IDLE_MINUTES} or less (0 turns the watchdog off)"
+            ));
         }
         if !self.enabled {
             // Only the cloud table and pacing can be wrong now: the cloud needs this one on.
@@ -1658,7 +1680,9 @@ pub fn build_config_map(namespace: &str, name: &str, spec: &DevJobSpec) -> Confi
 /// The Job: `apps/jesse-dev/job-template.yaml` in the k3s repository at `b8b6c00`, field for
 /// field, with the run's values filled in. The image is the configured digest; the deadline is
 /// [`DevJobSpec::active_deadline_secs`]; `suspend` queues it. The labels and annotations are the
-/// bridge's own. No toleration and no node selector beyond the template's (it has none).
+/// bridge's own, and so is `IDLE_WATCHDOG_SECONDS`, from `agent_idle_minutes` (DJ68), as a cloud
+/// Job has it. No toleration and no node selector beyond the template's (it has none).
+#[allow(clippy::too_many_arguments)]
 pub fn build_job(
     namespace: &str,
     job_name: &str,
@@ -1667,6 +1691,7 @@ pub fn build_job(
     spec: &DevJobSpec,
     suspend: bool,
     origin: &str,
+    agent_idle_minutes: u64,
 ) -> Job {
     let annotation = serde_json::to_string(&SpecAnnotation::from(spec)).expect("serialises");
     serde_json::from_value(json!({
@@ -1707,6 +1732,7 @@ pub fn build_job(
                             { "name": "TEST_COMMAND", "value": spec.test_command.clone().unwrap_or_default() },
                             { "name": "PROMPT_FILE", "value": "/prompt/prompt.md" },
                             { "name": "AGENT_TIMEOUT_SECONDS", "value": spec.agent_timeout_secs().to_string() },
+                            { "name": "IDLE_WATCHDOG_SECONDS", "value": agent_idle_minutes.saturating_mul(60).to_string() },
                         ],
                         "envFrom": [{ "secretRef": { "name": "jesse-dev-agent-keys" } }],
                         "resources": {
@@ -1960,7 +1986,7 @@ pub fn build_cloud_job(
                             { "name": "PROMPT_FILE", "value": "/prompt/prompt.md" },
                             { "name": "AGENT_TIMEOUT_SECONDS", "value": spec.agent_timeout_secs().to_string() },
                             { "name": "JOB_DEADLINE_SECONDS", "value": deadline.to_string() },
-                            { "name": "IDLE_WATCHDOG_SECONDS", "value": (extras.agent_idle_minutes * 60).to_string() },
+                            { "name": "IDLE_WATCHDOG_SECONDS", "value": extras.agent_idle_minutes.saturating_mul(60).to_string() },
                             { "name": "JOB_UID", "valueFrom": { "fieldRef": {
                                 "fieldPath": "metadata.labels['batch.kubernetes.io/controller-uid']",
                             } } },
@@ -3676,6 +3702,7 @@ impl DevJobs {
                 spec,
                 queued,
                 origin,
+                self.settings.agent_idle_minutes,
             ),
             Some(x) => build_cloud_job(
                 ns,
@@ -5104,9 +5131,12 @@ pub fn tool_descriptors() -> Vec<Value> {
                                      "description": "lowercase letters, digits and hyphens, at most 60" },
                     "test_command": { "type": "string", "description": "run after the agent, at most 1 KiB" },
                     "timeout_minutes": { "type": "integer", "minimum": 1,
-                                         "description": "the agent's time limit; default 120, \
-                                             capped at 240; a reduced value is named in the \
-                                             reply's timeout_note" },
+                                         "description": "the agent's time limit; default and \
+                                             cap 720 (12 hours), so a run that names none gets \
+                                             the most the cluster allows; a run that hangs is \
+                                             the idle watchdog's to end, where [devjob] \
+                                             agent_idle_minutes is on and the image has one; a \
+                                             reduced value is named in the reply's timeout_note" },
                 },
             },
         }),
@@ -5682,8 +5712,7 @@ pub fn with_cloud_pools(
              devjob-host: cloud or any) or prompt, branch_slug and repo, as on the Studio, with \
              agent as on the Studio (claude, codex, kimi or any, the default and a draft's \
              devjob-agent:) or gemini, test_command as on the cluster, and timeout_minutes \
-             (none named is the cloud's most, not the cluster's {DEFAULT_TIMEOUT_MINUTES}) \
-             capped at \
+             (none named is the cloud's most) capped at \
              {max_timeout_minutes} by the bridge's [devjob.cloud] max_timeout_minutes config, \
              not the cluster's {MAX_TIMEOUT_MINUTES}; a reduced value is named in the reply's \
              timeout_note. The agent has no GitHub \
@@ -5787,8 +5816,8 @@ pub fn with_cloud_pools(
         }
         props["timeout_minutes"] = json!({ "type": "integer", "minimum": 1,
             "description": format!(
-                "the agent's time limit; on the cluster default {DEFAULT_TIMEOUT_MINUTES}, \
-                 capped at {MAX_TIMEOUT_MINUTES}; with host cloud, at {max_timeout_minutes} \
+                "the agent's time limit; on the cluster {MAX_TIMEOUT_MINUTES}, both default and \
+                 cap; with host cloud, at {max_timeout_minutes} \
                  from [devjob.cloud] max_timeout_minutes, both default and cap, so a cloud run \
                  that names none gets the most the cloud allows; a reduced value is named in \
                  the reply's timeout_note"

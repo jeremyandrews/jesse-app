@@ -2412,6 +2412,76 @@ fn an_env_file_parses_and_its_errors_name_no_value() {
     assert_eq!(last("FOO_TOKEN").as_deref(), Some(ENV_SECRET));
 }
 
+/// DJ68: Claude Code stops any shell command at 10 minutes unless `BASH_MAX_TIMEOUT_MS` raises
+/// it. A Studio run has no wall clock limit, so a Claude or Kimi round lets one command run up to
+/// 24 hours, 60 minutes when the agent names none. Codex picks each command's limit itself and
+/// gets neither. A value the repository's env file already sets is kept.
+#[test]
+fn a_claude_code_round_lets_one_command_run_a_day() {
+    use crate::hostrun::author::Author;
+    let base = runner::agent_env_with(Path::new("/r/runs/X"), "X", |_| None, Vec::new());
+    let get = |env: &[(String, String)], k: &str| {
+        let hits: Vec<String> = env
+            .iter()
+            .filter(|(x, _)| x == k)
+            .map(|(_, v)| v.clone())
+            .collect();
+        assert!(hits.len() <= 1, "{k} set twice: {hits:?}");
+        hits.into_iter().next()
+    };
+    for author in [Author::Claude, Author::Kimi] {
+        let env = runner::round_env(author, base.clone(), Vec::new());
+        assert_eq!(
+            get(&env, "BASH_MAX_TIMEOUT_MS").as_deref(),
+            Some("86400000"),
+            "{author:?}"
+        );
+        assert_eq!(
+            get(&env, "BASH_DEFAULT_TIMEOUT_MS").as_deref(),
+            Some("3600000"),
+            "{author:?}"
+        );
+        assert_eq!(get(&env, "JESSE_RUN_ID").as_deref(), Some("X"));
+    }
+    // The author's own variables come after, as before (Kimi's key, Codex's home).
+    let kimi = runner::round_env(
+        Author::Kimi,
+        base.clone(),
+        vec![("ANTHROPIC_AUTH_TOKEN".into(), "k".into())],
+    );
+    assert_eq!(
+        kimi.last(),
+        Some(&("ANTHROPIC_AUTH_TOKEN".to_string(), "k".to_string()))
+    );
+    let codex = runner::round_env(
+        Author::Codex,
+        base.clone(),
+        vec![("CODEX_HOME".into(), "/r/runs/X/codex-home".into())],
+    );
+    assert_eq!(get(&codex, "BASH_MAX_TIMEOUT_MS"), None);
+    assert_eq!(get(&codex, "BASH_DEFAULT_TIMEOUT_MS"), None);
+    assert_eq!(
+        get(&codex, "CODEX_HOME").as_deref(),
+        Some("/r/runs/X/codex-home")
+    );
+    // A repository that sets its own keeps it.
+    let own = runner::agent_env_with(
+        Path::new("/r/runs/X"),
+        "X",
+        |_| None,
+        vec![("BASH_DEFAULT_TIMEOUT_MS".into(), "120000".into())],
+    );
+    let env = runner::round_env(Author::Claude, own, Vec::new());
+    assert_eq!(
+        get(&env, "BASH_DEFAULT_TIMEOUT_MS").as_deref(),
+        Some("120000")
+    );
+    assert_eq!(
+        get(&env, "BASH_MAX_TIMEOUT_MS").as_deref(),
+        Some("86400000")
+    );
+}
+
 #[tokio::test]
 async fn an_env_file_is_recorded_by_path_only_and_a_missing_one_refuses_the_start() {
     use crate::gateway::InProcessServer;

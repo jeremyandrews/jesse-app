@@ -304,7 +304,9 @@ fn a_pool_s_boot_problems_name_its_own_table() {
 
 fn spec() -> DevJobSpec {
     let args: DevJobArgs = serde_json::from_value(json!({
-        "repo": "jeremyandrews/jesse-app", "prompt": "do it", "branch_slug": "dj55-x"
+        "repo": "jeremyandrews/jesse-app", "prompt": "do it", "branch_slug": "dj55-x",
+        // The two hours the golden was built with, before DJ68 made the cluster's default 12.
+        "timeout_minutes": 120
     }))
     .unwrap();
     DevJobSpec::validate(args, Agent::Claude).unwrap()

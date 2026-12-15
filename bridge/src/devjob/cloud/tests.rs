@@ -369,9 +369,9 @@ fn the_job_resources_are_refused_when_inconsistent() {
 fn the_cloud_refuses_to_boot_on_each_problem_by_name() {
     let t: DevJobToml = toml::from_str(
         "[cloud]\nenabled = true\nkubeconfig = \"/nonexistent/kc.yaml\"\nimage_pin = \"ghcr.io/x:latest\"\n\
-         kc_burst = \"/nonexistent/kc-burst\"\nmax_concurrent = 0\nburst_ttl_minutes = 900\n\
+         kc_burst = \"/nonexistent/kc-burst\"\nmax_concurrent = 0\nburst_ttl_minutes = 1600\n\
          daily_cost_cap_eur = 0.0\nmerge_deny = [\"not a pattern\"]\nmax_timeout_minutes = 0\n\
-         worker_life_minutes = 800\n",
+         worker_life_minutes = 1500\n",
     )
     .unwrap();
     let s = CloudSettings::from_toml(t.cloud, "/home/u");
@@ -382,11 +382,11 @@ fn the_cloud_refuses_to_boot_on_each_problem_by_name() {
         "is not pinned by digest",
         "max_concurrent must be at least 1",
         "kc_burst /nonexistent/kc-burst is not a file",
-        "burst_ttl_minutes must be 30 to worker_life_minutes (800), not 900",
+        "burst_ttl_minutes must be 30 to worker_life_minutes (1500), not 1600",
         "daily_cost_cap_eur must be above 0",
         "merge_deny \"not a pattern\"",
         "max_timeout_minutes must be at least 1",
-        "worker_life_minutes must be 720 or less: raise the burst system's own limits first",
+        "worker_life_minutes must be 1440 or less: raise the burst system's own limits first",
     ] {
         assert!(p.contains(needle), "{needle} missing from:\n{p}");
     }
@@ -453,17 +453,17 @@ fn the_cloud_refuses_a_timeout_and_worker_life_combination_that_does_not_fit() {
 fn worker_life_minutes_is_refused_above_the_ceiling_and_accepted_at_it() {
     let over = CloudSettings {
         enabled: true,
-        worker_life_minutes: 721,
+        worker_life_minutes: 1441,
         max_timeout_minutes: 1,
         ..CloudSettings::default()
     };
     assert!(over
         .problems(true)
         .join("\n")
-        .contains("worker_life_minutes must be 720 or less"));
+        .contains("worker_life_minutes must be 1440 or less"));
     let at = CloudSettings {
         enabled: true,
-        worker_life_minutes: 720,
+        worker_life_minutes: 1440,
         ..CloudSettings::default()
     };
     assert!(!at
@@ -771,7 +771,10 @@ fn a_run_merges_only_when_asked_and_never_on_the_deny_list() {
 #[test]
 fn the_cloud_job_carries_the_merge_guard_and_the_pool_and_nothing_of_the_home_cluster() {
     let spec = DevJobSpec::validate(
-        args(json!({ "repo": "tag1consulting/goose", "prompt": "x", "branch_slug": "gd5-x" })),
+        // Two hours, named since DJ68 made the cluster's default 12.
+        args(
+            json!({ "repo": "tag1consulting/goose", "prompt": "x", "branch_slug": "gd5-x", "timeout_minutes": 120 }),
+        ),
         Agent::Claude,
     )
     .unwrap();
@@ -1333,7 +1336,7 @@ fn the_tools_name_the_cloud_only_when_it_is_attached() {
         assert!(start["description"]
             .as_str()
             .unwrap()
-            .contains("none named is the cloud's most, not the cluster's 120"));
+            .contains("none named is the cloud's most) capped at 315"));
         assert!(names(&with).contains(&TOOL_CANCEL.to_string()));
         // Every tool the base listed is still listed, in its order.
         let n = names(&with);
@@ -1731,8 +1734,11 @@ fn live_resources() -> JobResources {
 }
 
 fn trovato_job(services: bool) -> Value {
+    // Two hours, as the goldens were rendered, named since DJ68 made the cluster's default 12.
     let spec = DevJobSpec::validate(
-        args(json!({ "repo": "jeremyandrews/trovato", "prompt": "x", "branch_slug": "dj25-x" })),
+        args(
+            json!({ "repo": "jeremyandrews/trovato", "prompt": "x", "branch_slug": "dj25-x", "timeout_minutes": 120 }),
+        ),
         Agent::Claude,
     )
     .unwrap();
@@ -3603,13 +3609,18 @@ fn a_near_expiry_worker_a_job_is_resumed_onto_is_not_extended_in_that_pass() {
 // ---- DJ41: the cap gates starts only; a started run is extended to its deadline -------------
 
 /// The settings these tests use: an hour costs 0.25 EUR, a fresh worker lives 240 minutes (1 EUR
-/// up front), and the day's cap is `cap`.
+/// up front), and the day's cap is `cap`. A 12 hour worker and its 555 minute cap, so the
+/// longest cloud deadline is 705 minutes, as the numbers below were worked out (named since
+/// DJ68 raised the defaults to a day; `a_day_long_worker_admits_as_many_concurrent_runs_under_
+/// the_cost_cap` covers those).
 fn cap_settings(ledger: &Path, cap: f64) -> CloudSettings {
     CloudSettings {
         ledger: ledger.to_path_buf(),
         daily_cost_cap_eur: cap,
         hourly_cost_eur: 0.25,
         burst_ttl_minutes: 240,
+        worker_life_minutes: 720,
+        max_timeout_minutes: 555,
         ..CloudSettings::default()
     }
 }

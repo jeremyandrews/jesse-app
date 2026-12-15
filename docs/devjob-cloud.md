@@ -12,11 +12,12 @@ is `bridge/src/devjob/cloud.rs`.
 the Studio's three shapes (`strand` + `item_id`, `draft`, or `prompt` + `branch_slug` with
 `repo`) plus the cluster's `agent` and `test_command`, `merge`, and (since 0.226.0) the
 Studio's `priority`. `timeout_minutes` is capped
-at `[devjob.cloud] max_timeout_minutes` (default 555), not the cluster's 240 — or less, live,
+at `[devjob.cloud] max_timeout_minutes` (default 1275 since 0.255.0, was 555), not the cluster's 720 — or less, live,
 when kc-burst's own `max_ttl` leaves less room (see "How long a run may take"); a reduction is
 named in the reply's `timeout_note`. Since 0.254.0 a cloud start (or draft) that names no
-`timeout_minutes` gets that whole effective cap, not the cluster's 120 minute default, which a
-Trovato prompt routinely overran. Studio and cluster defaults are unchanged.
+`timeout_minutes` gets that whole effective cap, not the cluster's 120 minute default of the
+time, which a Trovato prompt routinely overran. Since 0.255.0 (DJ68) a cluster run that names
+none gets the cluster's whole cap too, 720 minutes; a Studio run still has no clock.
 
 A draft is **cloud capable** only when its front matter says so, because Studio prompts use
 Studio only things (LAN addresses, the keychain, `kc-burst`, `local/<name>` repositories):
@@ -91,8 +92,8 @@ beside the agent"), so cargo never runs more parallel rustc processes than the a
 peak memory. A bigger `burst_size` needs these raised with it. Until 0.219.0 the pod was fixed at
 3 CPU / 6Gi request, 7Gi limit for the 8 GB worker, and trovato's builds were `OOMKilled` there.
 
-A cloud run's agent time is capped at `max_timeout_minutes` (default 555, sized so the whole
-Job fits a worker's 12 hour life; see "How long a run may take"), not the cluster's 240. Bridge
+A cloud run's agent time is capped at `max_timeout_minutes` (default 1275, sized so the whole
+Job fits a worker's 24 hour life; see "How long a run may take"), not the cluster's 720. Bridge
 0.219.0 called this key `max_agent_minutes`, and a config that still says so keeps working.
 
 Each cloud pass ([`plan_burst`]):
@@ -106,25 +107,40 @@ Each cloud pass ([`plan_burst`]):
   the worker, idle since it joined, used to be stopped under it.
 - **Extend** (`kc-burst extend --run <run> --ttl 60m`) a busy worker within 30 minutes of its
   expiry, so a running Job is not reaped. The burst system's own cap still holds — kc-burst's
-  `max_ttl` and the reaper's `--max-age`, 8 hours as of 2026-11-26, 12 hours once a companion
-  change in `jeremyandrews/k3s` lands and the Studio's live config is raised to match.
+  `max_ttl` and the reaper's `--max-age`: 12 hours as of 2026-12-15, 24 hours once the DJ68
+  companion change in `jeremyandrews/k3s` lands and the Studio's live config is raised to match.
 
-**How long a run may take.** `[devjob.cloud] max_timeout_minutes` (default 555) caps
-`timeout_minutes` on this host — higher than the cluster's 240, because a cloud Job's own
+**How long a run may take.** `[devjob.cloud] max_timeout_minutes` (default 1275) caps
+`timeout_minutes` on this host — higher than the cluster's 720, because a cloud Job's own
 deadline (`activeDeadlineSeconds`) is sized to fit a single worker's whole life, not doubled the
 way the cluster's is. The deadline is the agent timeout, plus a 30 minute finish allowance (the
 entrypoint's own rebase, test command, push and pull request after the agent exits), plus the
 merge path's full wait (`MERGE_WAIT_SECONDS x MERGE_ATTEMPTS`, 120 minutes)
 ([`cloud_deadline_secs`]) — and this same number is also passed to the agent container as
 `JOB_DEADLINE_SECONDS`, so the entrypoint knows its own wall-clock budget rather than guessing
-one from `AGENT_TIMEOUT_SECONDS` alone. `worker_life_minutes` (default 720, the ceiling
+one from `AGENT_TIMEOUT_SECONDS` alone. `worker_life_minutes` (default 1440, the ceiling
 `MAX_WORKER_LIFE_MINUTES`) is the burst system's own hard limit on a worker's age — kc-burst's
 `max_ttl` and the reaper's `--max-age`; `CloudSettings::problems` refuses a config where
 `max_timeout_minutes` plus the finish allowance plus the merge waits plus a 15 minute boot
 allowance (the time from `kc-burst up` to a worker being ready, before a Job can resume onto it)
-would exceed it, and refuses `worker_life_minutes` above 720 outright (the burst system's own
-limits must be raised first). At the defaults these four add up to exactly 720:
-`555 + 30 + 120 + 15`.
+would exceed it, and refuses `worker_life_minutes` above 1440 outright (the burst system's own
+limits must be raised first). At the defaults these four add up to exactly 1440:
+`1275 + 30 + 120 + 15`.
+
+**Limits catch hangs, not long work (DJ68, 0.255.0).** None of these limits is an estimate of how
+long a run should take: each is the most its host can really support, and a run that has stopped
+working is ended by the entrypoint's idle watchdog (`agent_idle_minutes`, below), not by a wall
+clock. The 24 hour worker life is a setting, not a limit of kc-burst or DigitalOcean: neither
+limits a droplet's age, and kc-burst's `max_run_cost_eur` (25 EUR a run) leaves room for a day on
+any size the bridge uses. Until the Studio's `~/.config/kc-burst/config.toml` says
+`max_ttl = "24h"`, the live cap below keeps every cloud run at the 12 hour numbers (555 minutes).
+The daily cost cap reserves a fresh run's worst case for the whole deadline, so a day long worker
+reserves more: at the live config (0.23 EUR an hour, a 45 EUR cap, a 240 minute first TTL) a fresh
+run's worst case rises from 3.02 to 5.78 EUR, and the cap still admits every run `max_concurrent`
+allows (seven fit under it where `max_concurrent` allows two). Inside a run, the agent's own limit
+on one shell command is raised too (the dev-agent entrypoint's `BASH_MAX_TIMEOUT_MS` for Claude
+Code, the shell inactivity timeout for Gemini CLI; Codex has none to raise), so a long `cargo
+clippy` is never stopped at Claude Code's 10 minute default.
 
 That boot-time check is on the *configured* `worker_life_minutes` — it never stops the bridge
 booting. The *live* ceiling follows whatever kc-burst's own config actually says: `[devjob.cloud]
@@ -136,7 +152,7 @@ uses — `"8h"`, `"12h"`, `"11h 30m"`), giving `CloudSettings::effective_worker_
 effective worker life leaves once the boot, finish and merge allowances are taken out). Every
 live decision — the granted `timeout_minutes`, which worker a queued Job may resume onto, and the
 `devjob_start` tool description — reads the effective values, not the configured ones, so a
-worker that still only lives 8 hours never gets promised a 555 minute agent run. The file is
+worker that still only lives 12 hours never gets promised a 1275 minute agent run. The file is
 never logged; only its path, the parsed `max_ttl` in minutes, or why it could not be read. When a
 request is reduced, either host's reply names the requested and the granted value in
 `timeout_note`.
@@ -1010,8 +1026,8 @@ kubeconfig = "~/.kube/kc1-devjob.yaml"
                               # false is the single-container pod
 # merge_deny = []            # added to the seed list, never replacing it
 # ledger = "~/.jesse-bridge/devjob-cloud-ledger.json"
-# max_timeout_minutes = 555  # this host's timeout_minutes cap; see "How long a run may take"
-# worker_life_minutes = 720  # the burst system's own ceiling; raise that first to go higher, at most 720
+# max_timeout_minutes = 1275 # this host's timeout_minutes cap; see "How long a run may take"
+# worker_life_minutes = 1440 # the burst system's own ceiling; raise that first to go higher, at most 1440
 # kc_burst_config = "~/.config/kc-burst/config.toml"  # read once at boot for its live max_ttl
 # max_continuations = 3      # a capped run's chain length (<run_id>-c2, -c3, …); 0 turns it off
 # secret = "jesse-dev-agent-keys"  # the Secret, in namespace, the agent's credentials come from

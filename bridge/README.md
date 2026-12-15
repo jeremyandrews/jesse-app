@@ -878,6 +878,7 @@ kubeconfig = "~/.kube/ks-jesse.yaml"        # the default; read by the bridge pr
 # pace_five_hour_pct = 85                   # pacing (0.237.0): no new start at or above this
 # pace_seven_day_pct = 95                   # share of a Claude account's window, until it resets
 # overflow_agents = ["codex", "kimi"]       # 0.238.0: who takes a held Studio run; [] turns it off
+# agent_idle_minutes = 45                   # 0.255.0: a cluster Job's idle watchdog; 0 turns it off
 ```
 
 **Boot refusals, by name:** `enabled` without `[gateway] enabled`; a kubeconfig that cannot be
@@ -890,7 +891,7 @@ harnesses (and `direct`, through the gateway) get them on a write turn:
 
 | Tool | Class | Arguments | Returns |
 |---|---|---|---|
-| `devjob_start` | write | `repo` (`owner/name`), `prompt` (≤ 64 KiB), `branch_slug` (lowercase letters, digits, hyphens, ≤ 60), optional `agent` (`claude`, `codex`, `gemini`), `model` (the agent's own model id), `test_command` (≤ 1 KiB), `timeout_minutes` (default 120, capped at 240 on the cluster or the Studio; higher with `host: "cloud"`, `[devjob.cloud] max_timeout_minutes`) | the job name, whether it is queued, and `timeout_note` naming any reduction |
+| `devjob_start` | write | `repo` (`owner/name`), `prompt` (≤ 64 KiB), `branch_slug` (lowercase letters, digits, hyphens, ≤ 60), optional `agent` (`claude`, `codex`, `gemini`), `model` (the agent's own model id), `test_command` (≤ 1 KiB), `timeout_minutes` (on the cluster 720, both default and cap, since 0.255.0, so a run that names none gets the most the cluster allows; with `host: "cloud"`, `[devjob.cloud] max_timeout_minutes`; refused with `host: "studio"`, which has no clock) | the job name, whether it is queued, and `timeout_note` naming any reduction |
 | `devjob_status` | read | `job_name` | phase (`queued`, `pending`, `running`, `finished`), why it is waiting (queued behind the cap, or the scheduler's reason, e.g. a taint), elapsed, the last 40 log lines, the parsed report once finished |
 | `devjob_list` | read | none | running, queued, and the last 20 finished |
 
@@ -901,7 +902,13 @@ credential. There is no repository allowlist, by decision; see SECURITY.md.
 holds the template at the commit it was read from, and a unit test holds `build_job` to it): the
 pinned image, its security context, resources, volumes and Secret reference, no scheduling of
 its own, `ttlSecondsAfterFinished = 172800`, `AGENT_TIMEOUT_SECONDS` from `timeout_minutes` and
-`activeDeadlineSeconds` twice that (14400 for the default, the template's value). Objects are
+`activeDeadlineSeconds` twice that (86400 for the default 720 minutes; the template's own 14400 is
+two hours), and one addition of the bridge's own, `IDLE_WATCHDOG_SECONDS` from `[devjob]
+agent_idle_minutes` (0.255.0, default 45, 0 off), the entrypoint's idle watchdog a cloud Job
+already had. The cluster's nodes are permanent, so the 12 hour cap is the only wall clock a
+cluster run has; it is room for a long build, not an estimate, and a run that hangs is the
+watchdog's to end (an image older than 2026-11-30, such as the default pinned digest, has no
+watchdog and ignores the variable). Objects are
 named `agent-<slug>-<5 chars>` and `prompt-<slug>-<5 chars>` and labelled `jesse.dev/devjob=true`
 and `jesse.dev/slug=<slug>`.
 
@@ -962,19 +969,19 @@ The table never comes before the namespace: a pool whose namespace is missing st
 pass until it exists. The rules and the rest are in `docs/devjob-cloud.md`, "Cloud pools";
 `src/devjob/cloud/pools.rs` is the code.
 
-**`timeout_minutes` has its own, usually higher, cap: `max_timeout_minutes` (default 555, not
-the cluster's 240).** The Job's own deadline is the agent timeout plus a 30 minute finish
+**`timeout_minutes` has its own, usually higher, cap: `max_timeout_minutes` (default 1275 since
+0.255.0, was 555; not the cluster's 720).** The Job's own deadline is the agent timeout plus a 30 minute finish
 allowance (the entrypoint's rebase, test command, push and pull request after the agent exits)
 plus the merge path's full wait, not the cluster's twice-the-timeout rule — a worker cannot live
-past `worker_life_minutes` (default 720, the ceiling `MAX_WORKER_LIFE_MINUTES`: kc-burst's own
+past `worker_life_minutes` (default 1440, the ceiling `MAX_WORKER_LIFE_MINUTES`: kc-burst's own
 `max_ttl` and the reaper's `--max-age`), so doubling would already not fit one. The same deadline
 is also passed to the agent container as `JOB_DEADLINE_SECONDS`, so the entrypoint knows its real
 wall-clock budget. `CloudSettings::problems` refuses a config where that sum, plus a 15 minute
 boot allowance, would exceed `worker_life_minutes`. That check is on the *configured* value only;
 live, `CloudSettings::effective_worker_life_minutes` and `effective_max_timeout_minutes` cap both
 further at whatever `[devjob.cloud] kc_burst_config` (kc-burst's own config, read once at boot for
-its `max_ttl`) actually allows — so a worker that still only lives 8 hours never gets promised a
-555 minute run. A queued Job is resumed only onto an idle ready worker whose remaining life (the
+its `max_ttl`) actually allows, so a worker that still only lives 12 hours (kc-burst's live config
+until it says `max_ttl = "24h"`) never gets promised a 1275 minute run. A queued Job is resumed only onto an idle ready worker whose remaining life (the
 effective `worker_life_minutes` minus its age) covers its own deadline; otherwise it stays queued
 for a fresh worker. A reduced `timeout_minutes` is named in the reply's `timeout_note`, on both
 hosts.
@@ -991,8 +998,8 @@ kubeconfig = "~/.kube/kc1-devjob.yaml"           # the default: the jesse:devjob
 # daily_cost_cap_eur = 5.0                      # gates starts; a started run is always extended
 # idle_minutes = 10
 # agent_idle_minutes = 45                        # the entrypoint's idle watchdog; 0 turns it off
-# max_timeout_minutes = 555                      # the cloud's timeout_minutes cap
-# worker_life_minutes = 720                      # the burst system's own ceiling; raise that first to go higher
+# max_timeout_minutes = 1275                     # the cloud's timeout_minutes cap
+# worker_life_minutes = 1440                     # the burst system's own ceiling; raise that first to go higher
 # kc_burst_config = "~/.config/kc-burst/config.toml"  # read once at boot for its live max_ttl
 # max_continuations = 3                          # a capped run's chain length; 0 turns it off
 # overflow_agents = ["codex", "kimi"]            # 0.239.0: who takes a held cloud run; default [devjob]'s
@@ -1371,6 +1378,12 @@ written to a note.
 becomes one message in the run's mailbox, `<run dir>/mailbox/<UTC time>-<id>.json`, and one
 entry in `run.json`'s `messages` (`id`, `text`, `queued_at`, `delivered_at`, `channel`, `round`,
 `carried_to_round`). The answer says "queued for delivery after the agent's current tool call".
+A Claude or Kimi round also gets `BASH_MAX_TIMEOUT_MS` (24 hours) and `BASH_DEFAULT_TIMEOUT_MS`
+(60 minutes) unless the repository's env file sets them (0.255.0, `runner::round_env`): Claude
+Code otherwise stops any one shell command at 10 minutes, and a Studio run has no wall clock of
+its own, so a long `cargo clippy` or test suite ran out mid build and the run shipped
+unverified. A quiet run is still only reported (`stalled_since`), never killed. Codex names each
+command's timeout itself and gets neither.
 The runner gives the agent `JESSE_RUN_MAILBOX` and a settings file of the run's own,
 `<run dir>/agent-settings.json`: the attribution settings plus one `PostToolUse` hook on every
 tool, `jesse-hook steer`. After each tool call the hook claims every undelivered message (it
@@ -3653,7 +3666,7 @@ agent = "claude"                     # claude | codex | gemini
 # model = "claude-sonnet-5-5"        # the DEV AGENT's model; see below
 branch_slug = "deps-{date}"          # the date tokens expand from the occurrence
 # test_command = "cargo test"
-# timeout = 120                      # minutes; default 120, capped at 240 (the cluster's cap)
+# timeout = 120                      # minutes; default and cap 720 (the cluster's cap)
 prompt_file = "vault/prompts/scheduled/nightly-deps.md"   # read at fire time
 expect_output = ["Inbox/{date}-dev-job-*.md"]
 ```

@@ -2415,7 +2415,7 @@ fn an_env_file_parses_and_its_errors_name_no_value() {
 /// DJ68: Claude Code stops any shell command at 10 minutes unless `BASH_MAX_TIMEOUT_MS` raises
 /// it. A Studio run has no wall clock limit, so a Claude or Kimi round lets one command run up to
 /// 24 hours, 60 minutes when the agent names none. Codex picks each command's limit itself and
-/// gets neither. A value the repository's env file or the draft already set is kept.
+/// gets neither. A value the repository's env file already sets is kept.
 #[test]
 fn a_claude_code_round_lets_one_command_run_a_day() {
     use crate::hostrun::author::Author;

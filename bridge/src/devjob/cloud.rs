@@ -59,12 +59,14 @@ pub const DEFAULT_KC_BURST: &str = "/usr/local/bin/kc-burst";
 pub const DEFAULT_BURST_SIZE: &str = "g-4vcpu-16gb";
 /// A worker's first TTL. Extended while it is busy, at most [`MAX_WORKER_LIFE_MINUTES`].
 pub const DEFAULT_BURST_TTL_MINUTES: u64 = 240;
-/// The longest a worker lives, extensions included: the burst system's own hard ceiling —
-/// kc-burst's `max_ttl` and the reaper's `--max-age`, both 12 hours once a companion change in
-/// `jeremyandrews/k3s` raises them from 8. [`CloudSettings::problems`] refuses a configured
-/// `worker_life_minutes` above this; [`CloudSettings::effective_worker_life_minutes`] caps it
-/// further, live, at whatever kc-burst's own config actually says.
-pub const MAX_WORKER_LIFE_MINUTES: u64 = 720;
+/// The longest a worker lives, extensions included: the burst system's own hard ceiling,
+/// kc-burst's `max_ttl` and the reaper's `--max-age`, both 24 hours once the DJ68 companion
+/// change in `jeremyandrews/k3s` raises them from 12. Neither kc-burst nor DigitalOcean limits a
+/// droplet's life; the ceiling is a setting, sized so no run is cut off while it works.
+/// [`CloudSettings::problems`] refuses a configured `worker_life_minutes` above this;
+/// [`CloudSettings::effective_worker_life_minutes`] caps it further, live, at whatever
+/// kc-burst's own config actually says.
+pub const MAX_WORKER_LIFE_MINUTES: u64 = 1440;
 /// The default `[devjob.cloud] job_memory_gi`: the pod's memory limit, sized for a 16 GB worker
 /// less what the node itself keeps.
 pub const DEFAULT_JOB_MEMORY_GI: u32 = 14;
@@ -239,14 +241,17 @@ pub const MERGE_WAITS_MINUTES: u64 = MERGE_WAIT_SECONDS * MERGE_ATTEMPTS / 60;
 pub const FINISH_ALLOWANCE_SECS: u64 = 30 * 60;
 /// The default `[devjob.cloud] max_timeout_minutes`: the largest `timeout_minutes` a cloud
 /// start may be granted. Sized so the Job's own deadline ([`cloud_deadline_secs`]) plus
-/// [`BOOT_ALLOWANCE_MINUTES`] exactly fits [`DEFAULT_WORKER_LIFE_MINUTES`]: 720 - 15 - 120 - 30.
-pub const DEFAULT_MAX_TIMEOUT_MINUTES: u64 = 555;
+/// [`BOOT_ALLOWANCE_MINUTES`] exactly fits [`DEFAULT_WORKER_LIFE_MINUTES`]: 1440 - 15 - 120 - 30.
+pub const DEFAULT_MAX_TIMEOUT_MINUTES: u64 = DEFAULT_WORKER_LIFE_MINUTES
+    - BOOT_ALLOWANCE_MINUTES
+    - MERGE_WAITS_MINUTES
+    - FINISH_ALLOWANCE_SECS / 60;
 /// The default `[devjob.cloud] worker_life_minutes`, and [`MAX_WORKER_LIFE_MINUTES`]: a kc1
-/// burst worker may live a full 12 hours once the burst system's own limits are raised to match
-/// (a companion change in `jeremyandrews/k3s`). [`CloudSettings::problems`] refuses more; a
-/// shorter live `max_ttl` is enforced instead by
-/// [`CloudSettings::effective_worker_life_minutes`].
-pub const DEFAULT_WORKER_LIFE_MINUTES: u64 = 720;
+/// burst worker may live a full 24 hours once the burst system's own limits are raised to match
+/// (the DJ68 companion change in `jeremyandrews/k3s`). [`CloudSettings::problems`] refuses more;
+/// a shorter live `max_ttl` (12 hours until kc-burst's config on the Studio is raised) is
+/// enforced instead by [`CloudSettings::effective_worker_life_minutes`].
+pub const DEFAULT_WORKER_LIFE_MINUTES: u64 = MAX_WORKER_LIFE_MINUTES;
 /// Time from `kc-burst up` to a worker being ready and idle, before any Job can resume onto it
 /// and start its own `activeDeadlineSeconds` clock. [`CloudSettings::problems`]'s margin.
 pub const BOOT_ALLOWANCE_MINUTES: u64 = 15;
@@ -902,6 +907,7 @@ impl CloudSettings {
             image: self.image_pin.clone().unwrap_or_default(),
             max_concurrent: self.max_concurrent,
             default_agent: home.default_agent.clone(),
+            agent_idle_minutes: self.agent_idle_minutes,
             service: DevJobSlot::default(),
             cloud: CloudSettings::default(),
             cloud_pools: CloudPools::default(),

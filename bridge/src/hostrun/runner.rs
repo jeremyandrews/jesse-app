@@ -179,6 +179,39 @@ pub fn agent_env_for(
     env
 }
 
+/// The longest one shell command of a Claude Code author (Claude or Kimi) may run, in ms: 24
+/// hours. Claude Code stops a command at 10 minutes unless `BASH_MAX_TIMEOUT_MS` raises it, and
+/// a Studio run has no wall clock limit of its own, so a long `cargo clippy` or test suite is
+/// never stopped while it still works (DJ68). A quiet run is reported (`stalled_since`), never
+/// killed.
+pub const COMMAND_MAX_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+/// The limit of a command whose call names none, in ms: 60 minutes.
+pub const COMMAND_DEFAULT_TIMEOUT_MS: u64 = 60 * 60 * 1000;
+
+/// One round's environment: [`agent_env_for`]'s, then for a Claude Code author (Claude or
+/// Kimi) `BASH_MAX_TIMEOUT_MS` and `BASH_DEFAULT_TIMEOUT_MS` ([`COMMAND_MAX_TIMEOUT_MS`],
+/// [`COMMAND_DEFAULT_TIMEOUT_MS`]) unless the repository's env file already sets
+/// them, then the author's own variables. Codex names each command's timeout itself and has no
+/// ceiling to raise, so it gets neither.
+pub fn round_env(
+    author: Author,
+    mut env: Vec<(String, String)>,
+    author_env: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    if matches!(author, Author::Claude | Author::Kimi) {
+        for (k, v) in [
+            ("BASH_MAX_TIMEOUT_MS", COMMAND_MAX_TIMEOUT_MS),
+            ("BASH_DEFAULT_TIMEOUT_MS", COMMAND_DEFAULT_TIMEOUT_MS),
+        ] {
+            if !env.iter().any(|(n, _)| n == k) {
+                env.push((k.to_string(), v.to_string()));
+            }
+        }
+    }
+    env.extend(author_env);
+    env
+}
+
 /// The run's own settings file, beside `run.json`: what `--settings` names.
 pub const AGENT_SETTINGS: &str = "agent-settings.json";
 
@@ -500,14 +533,17 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
             std::fs::create_dir_all(&v).map_err(|e| format!("could not create {v}: {e}"))?;
         }
     }
-    let mut env = agent_env_for(
-        dir,
-        &rec.run_id,
-        |k| std::env::var(k).ok(),
-        file_env,
-        &rec.agent_env,
+    let env = round_env(
+        author,
+        agent_env_for(
+            dir,
+            &rec.run_id,
+            |k| std::env::var(k).ok(),
+            file_env,
+            &rec.agent_env,
+        ),
+        extra_env,
     );
-    env.extend(extra_env);
     let mut cmd = Command::new(&program);
     cmd.args(&args)
         .current_dir(&worktree)

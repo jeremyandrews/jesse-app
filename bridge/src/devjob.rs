@@ -51,7 +51,7 @@ use crate::*;
 
 pub mod cloud;
 
-pub use cloud::DEFAULT_AGENT_IDLE_MINUTES;
+pub use cloud::{DEFAULT_AGENT_IDLE_MINUTES, MAX_AGENT_IDLE_MINUTES};
 
 // ---- NAMES ---------------------------------------------------------------------------
 
@@ -869,7 +869,7 @@ impl DevJobSpec {
 
     /// The Job's `activeDeadlineSeconds`: twice the agent timeout, the template's rule ("so the
     /// entrypoint gets to print its report before Kubernetes kills the pod"). 14400 for two
-    /// hours, exactly the template's value; 86400 for the default 12.
+    /// hours of agent time, exactly the template's value; 86400 for the default 12.
     pub fn active_deadline_secs(&self) -> u64 {
         self.agent_timeout_secs() * 2
     }
@@ -1117,6 +1117,11 @@ impl DevJobSettings {
             if !ok {
                 out.push(format!("[devjob] workflow_repos {r:?} is not owner/name"));
             }
+        }
+        if self.agent_idle_minutes > MAX_AGENT_IDLE_MINUTES {
+            out.push(format!(
+                "[devjob] agent_idle_minutes must be {MAX_AGENT_IDLE_MINUTES} or less (0 turns the watchdog off)"
+            ));
         }
         if !self.enabled {
             // Only the cloud table and pacing can be wrong now: the cloud needs this one on.
@@ -1727,7 +1732,7 @@ pub fn build_job(
                             { "name": "TEST_COMMAND", "value": spec.test_command.clone().unwrap_or_default() },
                             { "name": "PROMPT_FILE", "value": "/prompt/prompt.md" },
                             { "name": "AGENT_TIMEOUT_SECONDS", "value": spec.agent_timeout_secs().to_string() },
-                            { "name": "IDLE_WATCHDOG_SECONDS", "value": (agent_idle_minutes * 60).to_string() },
+                            { "name": "IDLE_WATCHDOG_SECONDS", "value": agent_idle_minutes.saturating_mul(60).to_string() },
                         ],
                         "envFrom": [{ "secretRef": { "name": "jesse-dev-agent-keys" } }],
                         "resources": {
@@ -1981,7 +1986,7 @@ pub fn build_cloud_job(
                             { "name": "PROMPT_FILE", "value": "/prompt/prompt.md" },
                             { "name": "AGENT_TIMEOUT_SECONDS", "value": spec.agent_timeout_secs().to_string() },
                             { "name": "JOB_DEADLINE_SECONDS", "value": deadline.to_string() },
-                            { "name": "IDLE_WATCHDOG_SECONDS", "value": (extras.agent_idle_minutes * 60).to_string() },
+                            { "name": "IDLE_WATCHDOG_SECONDS", "value": extras.agent_idle_minutes.saturating_mul(60).to_string() },
                             { "name": "JOB_UID", "valueFrom": { "fieldRef": {
                                 "fieldPath": "metadata.labels['batch.kubernetes.io/controller-uid']",
                             } } },
@@ -5129,7 +5134,8 @@ pub fn tool_descriptors() -> Vec<Value> {
                                          "description": "the agent's time limit; default and \
                                              cap 720 (12 hours), so a run that names none gets \
                                              the most the cluster allows; a run that hangs is \
-                                             ended by the idle watchdog, not this limit; a \
+                                             the idle watchdog's to end, where [devjob] \
+                                             agent_idle_minutes is on and the image has one; a \
                                              reduced value is named in the reply's timeout_note" },
                 },
             },

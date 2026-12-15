@@ -157,7 +157,7 @@ fn the_job_resources_and_time_cap_are_read_from_config() {
     // Bridge 0.219.0's name for the cap still sets it.
     assert_eq!(s.max_timeout_minutes, 300);
     assert!(s.resource_problems().is_empty());
-    // The cloud's cap, not the cluster's 240: absent is the cap itself (DJ67), more is capped.
+    // The cloud's own cap: absent is the cap itself (DJ67), more is capped.
     let cap = |asked| cloud_capped_timeout_minutes(asked, s.max_timeout_minutes);
     assert_eq!(cap(None), 300);
     assert_eq!(cap(Some(280)), 280);
@@ -207,25 +207,6 @@ fn a_burst_worker_may_live_a_day_and_the_cloud_cap_follows() {
     };
     assert_eq!(twelve.effective_worker_life_minutes(), 720);
     assert_eq!(twelve.effective_max_timeout_minutes(), 555);
-    // A configured day is allowed; a minute more is refused.
-    let at = CloudSettings {
-        enabled: true,
-        worker_life_minutes: 1440,
-        ..CloudSettings::default()
-    };
-    assert!(!at
-        .problems(true)
-        .join("\n")
-        .contains("worker_life_minutes must be 1440 or less"));
-    let over = CloudSettings {
-        enabled: true,
-        worker_life_minutes: 1441,
-        ..CloudSettings::default()
-    };
-    assert!(over
-        .problems(true)
-        .join("\n")
-        .contains("worker_life_minutes must be 1440 or less"));
 }
 
 /// DJ68: the longer deadline raises each fresh run's worst case under the daily cost cap, but at
@@ -234,22 +215,29 @@ fn a_burst_worker_may_live_a_day_and_the_cloud_cap_follows() {
 /// as it did with a 12 hour worker; so does the shipped default config.
 #[test]
 fn a_day_long_worker_admits_as_many_concurrent_runs_under_the_cost_cap() {
-    // The worst case one fresh run is admitted against: its whole first TTL, and what
-    // extensions can still add for the longest deadline a cloud run can have.
-    fn worst_eur(s: &CloudSettings) -> f64 {
-        let ttl_left = (s.burst_ttl_minutes - BOOT_ALLOWANCE_MINUTES) * 60;
-        s.up_cost()
-            + secs_eur(
-                extension_secs(
-                    Some(Duration::from_secs(ttl_left)),
-                    Duration::from_secs(s.max_deadline_secs()),
-                ),
-                s.hourly_cost_eur,
-            )
-    }
-    fn admitted(s: &CloudSettings) -> usize {
-        let fit = (s.daily_cost_cap_eur / worst_eur(s) + 1e-9).floor() as usize;
-        fit.min(s.max_concurrent)
+    // How many fresh runs the cap admits from an empty day, through the runtime's own admission
+    // ([`CloudRuntime::admit`] with [`CloudRuntime::fresh_worker_secs`]), each admitted run's
+    // worst case added to the reserve as `carry_out` adds it; and one run's worst case in EUR.
+    fn admit_all(s: CloudSettings) -> (usize, f64) {
+        let base = std::env::temp_dir().join(format!("jesse-cloud-day-{}", random_hex()));
+        let rt = CloudRuntime::new(
+            CloudSettings {
+                ledger: base.join("ledger.json"),
+                ..s
+            },
+            Arc::new(Extends::default()),
+        );
+        let up_secs = rt.fresh_worker_secs();
+        let worst = rt.settings.up_cost() + secs_eur(up_secs, rt.settings.hourly_cost_eur);
+        let mut reserve = Reserve::default();
+        let mut admitted = 0;
+        while rt.admit(rt.settings.up_cost(), &reserve, up_secs).unwrap() {
+            reserve.admit(up_secs);
+            admitted += 1;
+            assert!(admitted < 100);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        (admitted, worst)
     }
     let live = |life: u64| CloudSettings {
         hourly_cost_eur: 0.23,
@@ -267,21 +255,50 @@ fn a_day_long_worker_admits_as_many_concurrent_runs_under_the_cost_cap() {
         ("live", live(720), live(1440)),
         ("shipped", shipped(720), shipped(1440)),
     ] {
-        assert!(worst_eur(&day) > worst_eur(&twelve), "{name}");
-        assert_eq!(admitted(&twelve), twelve.max_concurrent, "{name}");
-        assert_eq!(admitted(&day), admitted(&twelve), "{name}");
+        let slots = day.max_concurrent;
+        let (n12, w12) = admit_all(twelve);
+        let (n24, w24) = admit_all(day);
+        assert!(w24 > w12, "{name}: {w12} then {w24}");
+        assert!(n24 < n12, "{name}: fewer fit in a day, {n12} then {n24}");
+        assert!(
+            n12.min(slots) == slots && n24.min(slots) == slots,
+            "{name}: every slot is still admitted, {n12} then {n24} of {slots}"
+        );
     }
-    // The live numbers, named: 3.02 EUR a run with a 12 hour worker, 5.78 EUR with a day.
-    assert!(
-        (worst_eur(&live(720)) - 3.017).abs() < 0.01,
-        "{}",
-        worst_eur(&live(720))
-    );
-    assert!(
-        (worst_eur(&live(1440)) - 5.777).abs() < 0.01,
-        "{}",
-        worst_eur(&live(1440))
-    );
+    // The live numbers, named: 3.02 EUR a run and 14 runs with a 12 hour worker, 5.78 EUR and
+    // 7 runs with a day.
+    let (n, w) = admit_all(live(720));
+    assert!((w - 3.017).abs() < 0.01 && n == 14, "{w} {n}");
+    let (n, w) = admit_all(live(1440));
+    assert!((w - 5.777).abs() < 0.01 && n == 7, "{w} {n}");
+}
+
+/// A config written for a 12 hour worker that names `worker_life_minutes` and no
+/// `max_timeout_minutes` still boots: the cap follows the life it names, not the day long default.
+#[test]
+fn a_named_worker_life_with_no_cap_gets_the_cap_that_life_fits() {
+    for (life, cap) in [(720, 555), (480, 315), (1440, 1275)] {
+        let t: DevJobToml = toml::from_str(&format!(
+            "enabled = true\n[cloud]\nenabled = true\nworker_life_minutes = {life}\n"
+        ))
+        .unwrap();
+        let s = CloudSettings::from_toml(t.cloud, "/home/u");
+        assert_eq!(s.max_timeout_minutes, cap, "{life}");
+        assert_eq!(max_timeout_for_life(life), cap);
+        let p = s.problems(true).join("\n");
+        assert!(!p.contains("more than worker_life_minutes"), "{life}: {p}");
+    }
+    // A cap named beside it is kept as written, and checked as before.
+    let t: DevJobToml = toml::from_str(
+        "[cloud]\nenabled = true\nworker_life_minutes = 720\nmax_timeout_minutes = 600\n",
+    )
+    .unwrap();
+    let s = CloudSettings::from_toml(t.cloud, "/home/u");
+    assert_eq!(s.max_timeout_minutes, 600);
+    assert!(s
+        .problems(true)
+        .join("\n")
+        .contains("more than worker_life_minutes (720)"));
 }
 
 #[test]
@@ -524,9 +541,9 @@ fn the_cloud_timeout_defaults_to_its_own_max_and_is_capped_there_not_at_the_clus
     assert_eq!(cloud_capped_timeout_minutes(None, 315), 315);
     assert_eq!(cloud_capped_timeout_minutes(None, 60), 60);
     assert_eq!(cloud_capped_timeout_minutes(Some(200), 315), 200);
-    // Over the cluster's 240 cap, but under the cloud's own 315: granted in full.
+    // Under the cloud's own 315: granted in full.
     assert_eq!(cloud_capped_timeout_minutes(Some(300), 315), 300);
-    // Over the cloud's own cap too: capped there, not at the cluster's 240.
+    // Over the cloud's own cap: capped there, whatever the cluster's.
     assert_eq!(cloud_capped_timeout_minutes(Some(10_000), 315), 315);
 }
 

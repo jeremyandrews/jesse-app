@@ -39,7 +39,11 @@ the dev-agent entrypoint's idle watchdog instead. Companion: [k3s #306](https://
   the Studio today, so nothing changes until the companion k3s change (kc-burst `max_ttl` and the
   reaper's `--max-age` to 24 hours) lands and the Studio's kc-burst config says `max_ttl = "24h"`.
   At the live cost settings a fresh run's reserved worst case rises from 3.02 to 5.78 EUR and the
-  45 EUR cap still admits every run `max_concurrent` allows.
+  45 EUR cap still admits every run `max_concurrent` allows. A config that names
+  `worker_life_minutes` and no `max_timeout_minutes` gets the cap that life fits
+  (`max_timeout_for_life`: 555 for 720), so one written for the 12 hour worker still boots.
+- **`agent_idle_minutes` is at most 1440** in `[devjob]` and `[devjob.cloud]`; a larger value is
+  refused at boot by name, and the seconds are computed saturating.
 - **Docs.** `devjob_start`'s description and `timeout_minutes` schema text, `bridge/README.md` and
   `docs/devjob-cloud.md` name the new caps; the README's `devjob_start` row no longer says the
   Studio takes a timeout (it refuses one).
@@ -51,7 +55,9 @@ the dev-agent entrypoint's idle watchdog instead. Companion: [k3s #306](https://
   `cap_settings`, the refusal numbers above the new ceiling, the tool text),
   `src/devjob/cloud/pools/tests.rs` and `src/strandjobs/tests.rs` (their goldens' specs name
   the two hours they were rendered with), `src/hostrun/tests.rs` (a Claude Code round's command
-  limits, Codex's none, an env file's own value kept).
+  limits, Codex's none, an env file's own value kept). The cost cap test admits runs through
+  `CloudRuntime::admit` itself; a named worker life with no cap, and the watchdog's bound, are
+  tested where they are read.
 
 ## [bridge 0.254.0] - 2026-12-12
 

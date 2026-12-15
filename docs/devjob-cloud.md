@@ -199,9 +199,10 @@ worked out against it.
 So spend stays within the cap. It can pass it only when runs already going outgrow it (a cap
 lowered in the config, runs started before 0.235.0, a day whose ledger already held 0.234.0's
 prepaid hours), and then by at most the reserve of the runs that were admitted, since their
-extensions are never refused. With `max_concurrent = 2` and the 705 minute longest deadline that
-reserve is at most 772 minutes a run (a Job resumed onto a worker about to expire; 547 minutes
-on a freshly booted 240 minute worker), at `hourly_cost_eur`.
+extensions are never refused. With `max_concurrent = 2` and the 1425 minute longest deadline of a
+day long worker that reserve is at most 1492 minutes a run (a Job resumed onto a worker about to
+expire; 1267 minutes on a freshly booted 240 minute worker), at `hourly_cost_eur`; with a 12 hour
+worker (705 minute deadline) it is 772 and 547 minutes.
 
 ## A run that stops making progress (0.234.0)
 

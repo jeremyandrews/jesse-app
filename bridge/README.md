@@ -878,7 +878,7 @@ kubeconfig = "~/.kube/ks-jesse.yaml"        # the default; read by the bridge pr
 # pace_five_hour_pct = 85                   # pacing (0.237.0): no new start at or above this
 # pace_seven_day_pct = 95                   # share of a Claude account's window, until it resets
 # overflow_agents = ["codex", "kimi"]       # 0.238.0: who takes a held Studio run; [] turns it off
-# agent_idle_minutes = 45                   # 0.255.0: a cluster Job's idle watchdog; 0 turns it off
+# agent_idle_minutes = 45                   # 0.255.0: a cluster Job's idle watchdog; 0 turns it off, at most 1440
 ```
 
 **Boot refusals, by name:** `enabled` without `[gateway] enabled`; a kubeconfig that cannot be
@@ -903,7 +903,7 @@ holds the template at the commit it was read from, and a unit test holds `build_
 pinned image, its security context, resources, volumes and Secret reference, no scheduling of
 its own, `ttlSecondsAfterFinished = 172800`, `AGENT_TIMEOUT_SECONDS` from `timeout_minutes` and
 `activeDeadlineSeconds` twice that (86400 for the default 720 minutes; the template's own 14400 is
-two hours), and one addition of the bridge's own, `IDLE_WATCHDOG_SECONDS` from `[devjob]
+for its two hours of agent time), and one addition of the bridge's own, `IDLE_WATCHDOG_SECONDS` from `[devjob]
 agent_idle_minutes` (0.255.0, default 45, 0 off), the entrypoint's idle watchdog a cloud Job
 already had. The cluster's nodes are permanent, so the 12 hour cap is the only wall clock a
 cluster run has; it is room for a long build, not an estimate, and a run that hangs is the
@@ -998,7 +998,7 @@ kubeconfig = "~/.kube/kc1-devjob.yaml"           # the default: the jesse:devjob
 # daily_cost_cap_eur = 5.0                      # gates starts; a started run is always extended
 # idle_minutes = 10
 # agent_idle_minutes = 45                        # the entrypoint's idle watchdog; 0 turns it off
-# max_timeout_minutes = 1275                     # the cloud's timeout_minutes cap
+# max_timeout_minutes = 1275                     # the cloud's timeout_minutes cap; unset, what worker_life_minutes fits
 # worker_life_minutes = 1440                     # the burst system's own ceiling; raise that first to go higher
 # kc_burst_config = "~/.config/kc-burst/config.toml"  # read once at boot for its live max_ttl
 # max_continuations = 3                          # a capped run's chain length; 0 turns it off

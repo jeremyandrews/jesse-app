@@ -552,6 +552,37 @@ fn the_cluster_job_carries_the_idle_watchdog_from_config() {
     assert_eq!(env_of(45)["IDLE_WATCHDOG_SECONDS"], "2700");
     assert_eq!(env_of(30)["IDLE_WATCHDOG_SECONDS"], "1800");
     assert_eq!(env_of(0)["IDLE_WATCHDOG_SECONDS"], "0");
+    // A day at most, in either table; a value past it is refused by name, never multiplied
+    // into an overflow.
+    assert_eq!(MAX_AGENT_IDLE_MINUTES, 1440);
+    assert_eq!(env_of(1440)["IDLE_WATCHDOG_SECONDS"], "86400");
+    assert_eq!(
+        env_of(u64::MAX)["IDLE_WATCHDOG_SECONDS"],
+        u64::MAX.to_string()
+    );
+    let refused = |text: &str, key: &str| {
+        let t: DevJobToml = toml::from_str(text).unwrap();
+        DevJobSettings::from_toml(Some(t), "/home/u")
+            .problems(false)
+            .iter()
+            .any(|p| p.starts_with(key) && p.contains("must be 1440 or less"))
+    };
+    assert!(!refused(
+        "agent_idle_minutes = 1440\n",
+        "[devjob] agent_idle_minutes"
+    ));
+    assert!(refused(
+        "agent_idle_minutes = 1441\n",
+        "[devjob] agent_idle_minutes"
+    ));
+    assert!(refused(
+        "agent_idle_minutes = 4611686018427387904\n",
+        "[devjob] agent_idle_minutes"
+    ));
+    assert!(refused(
+        "[cloud]\nenabled = true\nagent_idle_minutes = 1441\n",
+        "[devjob.cloud] agent_idle_minutes"
+    ));
 }
 
 #[test]

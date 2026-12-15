@@ -95,10 +95,10 @@ fn the_cloud_is_off_by_default_and_the_deny_list_is_always_seeded() {
         s.merge_deny,
         ["tag1consulting/scolta*", "tag1consulting/goose"]
     );
-    assert_eq!(s.max_timeout_minutes, 555);
-    assert_eq!(s.worker_life_minutes, 720);
+    assert_eq!(s.max_timeout_minutes, 1275);
+    assert_eq!(s.worker_life_minutes, 1440);
     assert!(s.problems(false).is_empty(), "off asks for nothing");
-    // The defaults fit exactly: 555 + 30 (finish) + 120 (merge waits) + 15 (boot) = 720, so
+    // The defaults fit exactly: 1275 + 30 (finish) + 120 (merge waits) + 15 (boot) = 1440, so
     // enabling the cloud with nothing else overridden never trips the fit refusal.
     let mut enabled = s.clone();
     enabled.enabled = true;
@@ -131,7 +131,7 @@ fn the_cloud_is_off_by_default_and_the_deny_list_is_always_seeded() {
     assert_eq!(s.job_memory_request_gi, 12);
     assert_eq!(s.job_cpu, 4);
     assert_eq!(s.job_cpu_request, 3);
-    assert_eq!(s.max_timeout_minutes, 555);
+    assert_eq!(s.max_timeout_minutes, 1275);
     assert!(s.resource_problems().is_empty());
     // An unknown key is an error, as everywhere in [devjob].
     assert!(toml::from_str::<DevJobToml>("[cloud]\nnamespace_typo = 1\n").is_err());
@@ -168,7 +168,119 @@ fn the_job_resources_and_time_cap_are_read_from_config() {
     );
     assert_eq!(
         cloud_capped_timeout_minutes(Some(600), CloudSettings::default().max_timeout_minutes),
-        555
+        600
+    );
+    assert_eq!(
+        cloud_capped_timeout_minutes(Some(2000), CloudSettings::default().max_timeout_minutes),
+        1275
+    );
+}
+
+/// DJ68: a burst worker may live 24 hours, kc-burst's `max_ttl` and the reaper's `--max-age`
+/// once the companion k3s change raises them from 12, so a cloud run's default and cap rise by
+/// the same formula: 1440 less the 15 minute boot, the 30 minute finish and the 120 minutes of
+/// merge waits. The bridge still caps at kc-burst's own `max_ttl` as its config says, so with
+/// the live config still at 12 hours nothing changes until it is raised.
+#[test]
+fn a_burst_worker_may_live_a_day_and_the_cloud_cap_follows() {
+    assert_eq!(MAX_WORKER_LIFE_MINUTES, 1440);
+    assert_eq!(DEFAULT_WORKER_LIFE_MINUTES, 1440);
+    assert_eq!(DEFAULT_MAX_TIMEOUT_MINUTES, 1275);
+    assert_eq!(
+        DEFAULT_WORKER_LIFE_MINUTES
+            - BOOT_ALLOWANCE_MINUTES
+            - FINISH_ALLOWANCE_SECS / 60
+            - MERGE_WAITS_MINUTES,
+        DEFAULT_MAX_TIMEOUT_MINUTES
+    );
+    let day = CloudSettings {
+        kc_burst_max_ttl_minutes: Some(1440),
+        ..CloudSettings::default()
+    };
+    assert_eq!(day.effective_worker_life_minutes(), 1440);
+    assert_eq!(day.effective_max_timeout_minutes(), 1275);
+    assert_eq!(day.max_deadline_secs(), 1425 * 60);
+    // kc-burst's live config still at 12 hours: exactly today's numbers.
+    let twelve = CloudSettings {
+        kc_burst_max_ttl_minutes: Some(720),
+        ..CloudSettings::default()
+    };
+    assert_eq!(twelve.effective_worker_life_minutes(), 720);
+    assert_eq!(twelve.effective_max_timeout_minutes(), 555);
+    // A configured day is allowed; a minute more is refused.
+    let at = CloudSettings {
+        enabled: true,
+        worker_life_minutes: 1440,
+        ..CloudSettings::default()
+    };
+    assert!(!at
+        .problems(true)
+        .join("\n")
+        .contains("worker_life_minutes must be 1440 or less"));
+    let over = CloudSettings {
+        enabled: true,
+        worker_life_minutes: 1441,
+        ..CloudSettings::default()
+    };
+    assert!(over
+        .problems(true)
+        .join("\n")
+        .contains("worker_life_minutes must be 1440 or less"));
+}
+
+/// DJ68: the longer deadline raises each fresh run's worst case under the daily cost cap, but at
+/// the live config's numbers (`s-8vcpu-32gb-amd` at 0.23 EUR an hour, a 45 EUR cap, a 240
+/// minute first TTL, two runs at once) the cap still admits every run `max_concurrent` allows,
+/// as it did with a 12 hour worker; so does the shipped default config.
+#[test]
+fn a_day_long_worker_admits_as_many_concurrent_runs_under_the_cost_cap() {
+    // The worst case one fresh run is admitted against: its whole first TTL, and what
+    // extensions can still add for the longest deadline a cloud run can have.
+    fn worst_eur(s: &CloudSettings) -> f64 {
+        let ttl_left = (s.burst_ttl_minutes - BOOT_ALLOWANCE_MINUTES) * 60;
+        s.up_cost()
+            + secs_eur(
+                extension_secs(
+                    Some(Duration::from_secs(ttl_left)),
+                    Duration::from_secs(s.max_deadline_secs()),
+                ),
+                s.hourly_cost_eur,
+            )
+    }
+    fn admitted(s: &CloudSettings) -> usize {
+        let fit = (s.daily_cost_cap_eur / worst_eur(s) + 1e-9).floor() as usize;
+        fit.min(s.max_concurrent)
+    }
+    let live = |life: u64| CloudSettings {
+        hourly_cost_eur: 0.23,
+        daily_cost_cap_eur: 45.0,
+        burst_ttl_minutes: 240,
+        max_concurrent: 2,
+        kc_burst_max_ttl_minutes: Some(life),
+        ..CloudSettings::default()
+    };
+    let shipped = |life: u64| CloudSettings {
+        kc_burst_max_ttl_minutes: Some(life),
+        ..CloudSettings::default()
+    };
+    for (name, twelve, day) in [
+        ("live", live(720), live(1440)),
+        ("shipped", shipped(720), shipped(1440)),
+    ] {
+        assert!(worst_eur(&day) > worst_eur(&twelve), "{name}");
+        assert_eq!(admitted(&twelve), twelve.max_concurrent, "{name}");
+        assert_eq!(admitted(&day), admitted(&twelve), "{name}");
+    }
+    // The live numbers, named: 3.02 EUR a run with a 12 hour worker, 5.78 EUR with a day.
+    assert!(
+        (worst_eur(&live(720)) - 3.017).abs() < 0.01,
+        "{}",
+        worst_eur(&live(720))
+    );
+    assert!(
+        (worst_eur(&live(1440)) - 5.777).abs() < 0.01,
+        "{}",
+        worst_eur(&live(1440))
     );
 }
 
@@ -3275,6 +3387,8 @@ fn the_reserve_covers_every_extension_kc_burst_makes_and_the_worker_outlives_its
         (31, 0),
         (5, 0),
         (720, 1),
+        // DJ68: the longest deadline a day long worker allows, 1275 + 30 + 120.
+        (225, 1425),
     ] {
         let (added, expired) = simulate_extensions(expires, left);
         let reserved = extension_secs(

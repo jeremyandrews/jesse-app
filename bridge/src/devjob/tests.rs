@@ -107,14 +107,18 @@ fn the_test_command_is_at_most_1_kib() {
     );
 }
 
+/// DJ68: the cluster's nodes are permanent, so nothing but this cap limits a run there, and a
+/// run that names no timeout gets all of it. Hangs are the idle watchdog's to catch.
 #[test]
-fn the_timeout_defaults_to_two_hours_and_is_capped_at_four() {
+fn the_cluster_timeout_defaults_to_its_cap_of_twelve_hours() {
+    assert_eq!(MAX_TIMEOUT_MINUTES, 720);
+    assert_eq!(DEFAULT_TIMEOUT_MINUTES, MAX_TIMEOUT_MINUTES);
     let mut a = args("a/b", "s");
     let s = DevJobSpec::validate(a.clone(), Agent::Claude).unwrap();
-    assert_eq!(s.timeout_minutes, 120);
-    assert_eq!(s.agent_timeout_secs(), 7200);
-    // The template's own pair: 7200 for the agent, 14400 for Kubernetes.
-    assert_eq!(s.active_deadline_secs(), 14400);
+    assert_eq!(s.timeout_minutes, 720);
+    assert_eq!(s.agent_timeout_secs(), 12 * 3600);
+    // The template's rule, twice the agent's time for Kubernetes.
+    assert_eq!(s.active_deadline_secs(), 24 * 3600);
     a.timeout_minutes = Some(30);
     assert_eq!(
         DevJobSpec::validate(a.clone(), Agent::Claude)
@@ -124,8 +128,8 @@ fn the_timeout_defaults_to_two_hours_and_is_capped_at_four() {
     );
     a.timeout_minutes = Some(10_000);
     let capped = DevJobSpec::validate(a.clone(), Agent::Claude).unwrap();
-    assert_eq!(capped.timeout_minutes, 240);
-    assert_eq!(capped.agent_timeout_secs(), 4 * 3600);
+    assert_eq!(capped.timeout_minutes, 720);
+    assert_eq!(capped.agent_timeout_secs(), 12 * 3600);
     a.timeout_minutes = Some(0);
     assert!(DevJobSpec::validate(a, Agent::Claude).is_err());
 }
@@ -355,7 +359,11 @@ fn the_job_matches_the_k3s_template_field_for_field() {
         "../../tests/fixtures/devjob/job-template.b8b6c00.json"
     ))
     .unwrap();
-    let s = spec();
+    // The template's own pair (7200 for the agent, 14400 for Kubernetes) is two hours; since
+    // DJ68 the bridge's default is the cluster's whole cap, so the run names the template's.
+    let mut a = args("jeremyandrews/k3s", "read-readme");
+    a.timeout_minutes = Some(120);
+    let s = DevJobSpec::validate(a, Agent::Claude).unwrap();
     let (job_name, cm_name) = object_names(&s.branch_slug, "abcde");
     fn fill(v: &mut Value, f: &dyn Fn(&str) -> String) {
         match v {
@@ -392,8 +400,18 @@ fn the_job_matches_the_k3s_template_field_for_field() {
             &s,
             suspend,
             "turn",
+            DEFAULT_AGENT_IDLE_MINUTES,
         ))
         .unwrap();
+        // DJ68's IDLE_WATCHDOG_SECONDS, the bridge's own addition to the template's env.
+        let env = got["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array_mut()
+            .unwrap();
+        let idle = env
+            .iter()
+            .position(|e| e["name"] == "IDLE_WATCHDOG_SECONDS")
+            .expect("the cluster Job carries the idle watchdog");
+        assert_eq!(env.remove(idle)["value"], "2700");
         // The bridge's own additions, checked here and then set aside.
         let labels = json!({ LABEL_DEVJOB: "true", LABEL_SLUG: s.branch_slug });
         assert_eq!(got["metadata"]["labels"], labels);
@@ -437,6 +455,7 @@ fn the_job_adds_no_scheduling_of_its_own() {
         &s,
         false,
         "turn",
+        DEFAULT_AGENT_IDLE_MINUTES,
     ))
     .unwrap();
     let pod = &job["spec"]["template"]["spec"];
@@ -467,6 +486,7 @@ fn the_run_values_reach_the_env() {
         &s,
         false,
         "turn",
+        DEFAULT_AGENT_IDLE_MINUTES,
     ))
     .unwrap();
     let env: BTreeMap<String, String> = job["spec"]["template"]["spec"]["containers"][0]["env"]
@@ -487,6 +507,51 @@ fn the_run_values_reach_the_env() {
     assert_eq!(env["TEST_COMMAND"], "cargo test");
     assert_eq!(env["AGENT_TIMEOUT_SECONDS"], "1800");
     assert_eq!(job["spec"]["activeDeadlineSeconds"], 3600);
+}
+
+/// DJ68: a cluster Job gets the entrypoint's idle watchdog from `[devjob] agent_idle_minutes`
+/// (default 45, 0 off), as a cloud Job gets it from `[devjob.cloud]`.
+#[test]
+fn the_cluster_job_carries_the_idle_watchdog_from_config() {
+    assert_eq!(DEFAULT_AGENT_IDLE_MINUTES, 45);
+    assert_eq!(DevJobSettings::default().agent_idle_minutes, 45);
+    let t: DevJobToml = toml::from_str("agent_idle_minutes = 0\n").unwrap();
+    assert_eq!(
+        DevJobSettings::from_toml(Some(t), "/home/u").agent_idle_minutes,
+        0
+    );
+    let t: DevJobToml = toml::from_str("agent_idle_minutes = 30\n").unwrap();
+    let settings = DevJobSettings::from_toml(Some(t), "/home/u");
+    assert_eq!(settings.agent_idle_minutes, 30);
+    // The cloud's own key is its own: the home table's does not set it.
+    assert_eq!(settings.cloud.agent_idle_minutes, 45);
+    let env_of = |minutes: u64| -> BTreeMap<String, String> {
+        let job = serde_json::to_value(build_job(
+            "ns",
+            "agent-x",
+            "prompt-x",
+            DEFAULT_IMAGE,
+            &spec(),
+            false,
+            "turn",
+            minutes,
+        ))
+        .unwrap();
+        job["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["name"].as_str().unwrap().to_string(),
+                    e["value"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(env_of(45)["IDLE_WATCHDOG_SECONDS"], "2700");
+    assert_eq!(env_of(30)["IDLE_WATCHDOG_SECONDS"], "1800");
+    assert_eq!(env_of(0)["IDLE_WATCHDOG_SECONDS"], "0");
 }
 
 #[test]

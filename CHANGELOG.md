@@ -16,7 +16,7 @@ CI both run it). See the "Versioning" section of `bridge/README.md`.
 
 ## [bridge 0.256.0] - 2026-12-15
 
-**Merge instructions build the squash message from the pull request** (#PRNUM). On
+**Merge instructions build the squash message from the pull request** ([#408](https://github.com/jeremyandrews/jesse-app/pull/408)). On
 2026-12-15 `jeremyandrews/trovato` PR 471 merged as `e534df0f` and `main` ran no CI at all, as
 PR 335 (2026-11-27) and PR 442 (2026-12-05) had before it. Root cause: `gh pr merge --squash`
 with no `--subject` or `--body` takes GitHub's default squash message, which joins every commit

@@ -1083,7 +1083,12 @@ pub fn repair_prompt(cfg: &ChannelConfig, image: &ImageRef, evidence: &str) -> S
          - One pull request from current `main` of `{repo}`, its title starting with \
          `dev-agent:`, its body naming the root cause, the fix and the regression test.\n\
          - Get CI green on the pull request's head commit.\n\
-         - Then merge it with `gh pr merge <n> --squash --delete-branch --admin`.\n\
+         - Then merge it with `gh pr merge <n> --squash --delete-branch --admin --subject \
+         \"<title> (#<n>)\" --body \"<pull request body>\"`: the squash message is the pull \
+         request's own title and body, never its branch's commit messages, so no `[skip ci]` \
+         from a commit reaches `main`.\n\
+         - Confirm `main` CI started on the merge commit, and start any workflow that runs on a \
+         push to `main` and did not with `gh workflow run <workflow> --ref main`.\n\
          - The merge builds a new image. The bridge smoke tests it before any cloud run uses \
          it; you do not need to deploy, pin or restart anything.\n\n\
          ## Evidence\n\n\

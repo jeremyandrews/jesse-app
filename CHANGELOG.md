@@ -14,6 +14,27 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.256.0] - 2026-12-15
+
+**Merge instructions build the squash message from the pull request** (#PRNUM). On
+2026-12-15 `jeremyandrews/trovato` PR 471 merged as `e534df0f` and `main` ran no CI at all, as
+PR 335 (2026-11-27) and PR 442 (2026-12-05) had before it. Root cause: `gh pr merge --squash`
+with no `--subject` or `--body` takes GitHub's default squash message, which joins every commit
+message on the branch, and a run's checkpoint commit (`checkpoint of jesse/<slug> at <UTC time>
+[skip ci]`) can sit in a branch's history after an older run restored it. The squash commit then
+carries `[skip ci]`, and GitHub skips every push workflow on `main`. Companion: k3s, the same fix
+for the dev-agent's own merges.
+
+- Every merge instruction the bridge gives an agent, the Studio standing paragraph's
+  `WHO_MERGES_STUDIO`, the review hand off's `HANDOFF_FINISH_MERGE`, the land round
+  (`land_text`) and the dev-agent image repair prompt (`repair_prompt`), now says
+  `gh pr merge <n> --squash --delete-branch --admin --subject "<title> (#<n>)" --body "<pull
+  request body>"`: the pull request's own title and body, never the branch's commit messages.
+- Each also tells the agent to confirm that `main` CI started on the merge commit, and to start
+  any workflow that runs on a push to `main` and did not with `gh workflow run <workflow> --ref
+  main`.
+- The checkpoint subject is unchanged: the restore path matches on it.
+
 ## [bridge 0.255.0] - 2026-12-15
 
 **Time limits catch hangs, not long work** ([#407](https://github.com/jeremyandrews/jesse-app/pull/407)). Between 2026-12-10 and

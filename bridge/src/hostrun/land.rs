@@ -375,9 +375,14 @@ pub fn land_text(need: LandNeed, url: &str, base: &str, cloud: bool) -> String {
     } else {
         format!(
             "Push, and once every check is green on the head commit merge it yourself: \
-             `gh pr merge {number} --squash --delete-branch --admin` (mark it ready first with \
-             `gh pr ready {number}` if it is a draft). If CI is still red when you stop, say so \
-             in your report."
+             `gh pr merge {number} --squash --delete-branch --admin --subject \"<title> \
+             (#{number})\" --body \"<pull request body>\"` (mark it ready first with \
+             `gh pr ready {number}` if it is a draft). The squash message is the pull \
+             request's own title and body, never its branch's commit messages, so no \
+             `[skip ci]` from a commit reaches `main`. Then confirm `main` CI started on the \
+             merge commit, and start any workflow that runs on a push to `main` and did not \
+             with `gh workflow run <workflow> --ref main`. If CI is still red when you stop, \
+             say so in your report."
         )
     };
     format!(

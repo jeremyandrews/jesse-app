@@ -179,7 +179,11 @@ stop and report.";
 
 /// Who merges, after [`WORKFLOW_PARAGRAPH`], on a Studio run, exactly.
 pub const WHO_MERGES_STUDIO: &str = "**Who merges:** you, with `gh pr merge <n> --squash \
---delete-branch --admin`, after the review round.";
+--delete-branch --admin --subject \"<title> (#<n>)\" --body \"<pull request body>\"`, after the \
+review round: the squash message is the pull request's own title and body, never its branch's \
+commit messages, so no `[skip ci]` from a commit reaches `main`. Then confirm `main` CI started \
+on the merge commit, and start any workflow that runs on a push to `main` and did not with \
+`gh workflow run <workflow> --ref main`.";
 
 /// Who merges, after [`WORKFLOW_PARAGRAPH`], on a Studio run that does not merge
 /// ([`super::RunRecord::merges`]), exactly.
@@ -336,7 +340,11 @@ to report, and the table.";
 pub const HANDOFF_FINISH_MERGE: &str = "The hold from your first prompt is lifted now: this run \
 merges its own pull request. Once CI is green on the new head, merge `origin/main` into the \
 branch if it moved and get CI green again, mark the pull request ready, run `gh pr merge <n> \
---squash --delete-branch --admin`, and confirm CI on `main` is green on the merge commit.";
+--squash --delete-branch --admin --subject \"<title> (#<n>)\" --body \"<pull request body>\"` \
+(the pull request's own title and body, never its branch's commit messages, so no `[skip ci]` \
+from a commit reaches `main`), confirm CI on `main` started on the merge commit, starting any \
+workflow that runs on a push to `main` and did not with `gh workflow run <workflow> --ref main`, \
+and confirm it is green.";
 
 /// What a REVIEWED Studio run's hand off ends with when the run does not merge, exactly.
 pub const HANDOFF_FINISH_NO_MERGE: &str = "The hold from your first prompt ends here, but this \

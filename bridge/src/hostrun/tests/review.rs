@@ -261,7 +261,11 @@ fn the_fixed_texts_are_exactly_these() {
         "The hold from your first prompt is lifted now: this run merges its own pull request. \
          Once CI is green on the new head, merge `origin/main` into the branch if it moved and \
          get CI green again, mark the pull request ready, run `gh pr merge <n> --squash \
-         --delete-branch --admin`, and confirm CI on `main` is green on the merge commit."
+         --delete-branch --admin --subject \"<title> (#<n>)\" --body \"<pull request body>\"` \
+         (the pull request's own title and body, never its branch's commit messages, so no \
+         `[skip ci]` from a commit reaches `main`), confirm CI on `main` started on the merge \
+         commit, starting any workflow that runs on a push to `main` and did not with `gh \
+         workflow run <workflow> --ref main`, and confirm it is green."
     );
     assert_eq!(
         HANDOFF_FINISH_NO_MERGE,
@@ -2103,8 +2107,12 @@ fn the_workflow_texts_and_the_default_list_are_exactly_these() {
     );
     assert_eq!(
         WHO_MERGES_STUDIO,
-        "**Who merges:** you, with `gh pr merge <n> --squash --delete-branch --admin`, after \
-         the review round."
+        "**Who merges:** you, with `gh pr merge <n> --squash --delete-branch --admin --subject \
+         \"<title> (#<n>)\" --body \"<pull request body>\"`, after the review round: the squash \
+         message is the pull request's own title and body, never its branch's commit messages, \
+         so no `[skip ci]` from a commit reaches `main`. Then confirm `main` CI started on the \
+         merge commit, and start any workflow that runs on a push to `main` and did not with \
+         `gh workflow run <workflow> --ref main`."
     );
     assert_eq!(
         WHO_MERGES_CLOUD,
@@ -2603,7 +2611,11 @@ async fn the_review_round_of_a_merging_run_says_merge_now() {
     let text = rec.round().unwrap().text.clone().unwrap();
     assert_eq!(text, handoff_reply(&findings(), Some(HANDOFF_FINISH_MERGE)));
     assert!(text.contains("The hold from your first prompt is lifted now"));
-    assert!(text.contains("gh pr merge <n> --squash --delete-branch --admin"));
+    assert!(text.contains(
+        "gh pr merge <n> --squash --delete-branch --admin --subject \"<title> (#<n>)\" --body \
+         \"<pull request body>\""
+    ));
+    assert!(text.contains("confirm CI on `main` started on the merge commit"));
     for asks_to_interpret in ["if and only if", "original prompt said"] {
         assert!(!text.contains(asks_to_interpret), "{asks_to_interpret}");
     }

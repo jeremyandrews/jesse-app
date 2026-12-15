@@ -16,12 +16,12 @@ CI both run it). See the "Versioning" section of `bridge/README.md`.
 
 ## [bridge 0.255.0] - 2026-12-15
 
-**Time limits catch hangs, not long work** ([#PRNUM](https://github.com/jeremyandrews/jesse-app/pull/PRNUM)). Between 2026-12-10 and
+**Time limits catch hangs, not long work** ([#407](https://github.com/jeremyandrews/jesse-app/pull/407)). Between 2026-12-10 and
 2026-12-14 four cloud rounds on Trovato reported `cargo check`, `cargo clippy` or the pre-commit
 check "timed out after 10 minutes" and shipped with no local verification: Claude Code stops any
 one shell command at 10 minutes unless `BASH_MAX_TIMEOUT_MS` raises it, and nothing set it. Each
 limit is now the most its host can really support, and a run that has stopped working is ended by
-the dev-agent entrypoint's idle watchdog instead.
+the dev-agent entrypoint's idle watchdog instead. Companion: [k3s #306](https://github.com/jeremyandrews/k3s/pull/306).
 
 - **Studio runs.** A Claude or Kimi round gets `BASH_MAX_TIMEOUT_MS` = 24 hours and
   `BASH_DEFAULT_TIMEOUT_MS` = 60 minutes (`runner::round_env`), unless the repository's env file

@@ -422,9 +422,9 @@ fn a_smoke_fail_starts_exactly_one_repair_with_a_self_contained_prompt() {
         "regression test",
         "One pull request from current `main` of `jeremyandrews/k3s`",
         "CI green",
-        "gh pr merge <n> --squash --delete-branch --admin --subject \"<title> (#<n>)\" --body \
-         \"<pull request body>\"",
-        "never its branch's commit messages",
+        "gh pr merge <n> --squash --delete-branch --admin --subject \"$title (#<n>)\" --body \
+         \"$body\"",
+        crate::hostrun::review::SQUASH_MESSAGE_RULE,
         "Confirm `main` CI started on the merge commit",
         "gh workflow run <workflow> --ref main",
         "smoke failed: rustc: rustc broke",

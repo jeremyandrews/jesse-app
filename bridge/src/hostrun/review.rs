@@ -177,13 +177,33 @@ right (a wrong fixture, a query against the wrong rows, cleanup that leaks into 
 with each change and its reason in the report; a change that weakens what a test proves is a \
 stop and report.";
 
+/// How every merge instruction says the squash message is built, as a literal so the constants
+/// below can [`concat!`] it ([`SQUASH_MESSAGE_RULE`]).
+macro_rules! squash_message_rule {
+    () => {
+        "The squash message is the pull request's own title and body, never its branch's \
+commit messages: GitHub's default squash message carries every commit message on the branch, \
+and a `[skip ci]` in one skips CI on `main`. Read them with `gh pr view <n> --json title,body`, \
+take out any CI skip marker (`[skip ci]`, `[ci skip]`, `[no ci]`, `[skip actions]`, \
+`[actions skip]`, `***NO_CI***`, in any case), and pass them to `gh pr merge` as the shell \
+variables `title` and `body`, never pasted into the command, where a backtick or `$(` in the \
+body would run."
+    };
+}
+
+/// The rule [`WHO_MERGES_STUDIO`], [`HANDOFF_FINISH_MERGE`], the land round
+/// ([`super::land::land_text`]) and the image repair prompt
+/// ([`crate::devjob::cloud::channel`]) each carry with their `gh pr merge`, exactly.
+pub const SQUASH_MESSAGE_RULE: &str = squash_message_rule!();
+
 /// Who merges, after [`WORKFLOW_PARAGRAPH`], on a Studio run, exactly.
-pub const WHO_MERGES_STUDIO: &str = "**Who merges:** you, with `gh pr merge <n> --squash \
---delete-branch --admin --subject \"<title> (#<n>)\" --body \"<pull request body>\"`, after the \
-review round: the squash message is the pull request's own title and body, never its branch's \
-commit messages, so no `[skip ci]` from a commit reaches `main`. Then confirm `main` CI started \
-on the merge commit, and start any workflow that runs on a push to `main` and did not with \
-`gh workflow run <workflow> --ref main`.";
+pub const WHO_MERGES_STUDIO: &str = concat!(
+    "**Who merges:** you, with `gh pr merge <n> --squash --delete-branch --admin --subject \
+\"$title (#<n>)\" --body \"$body\"`, after the review round. ",
+    squash_message_rule!(),
+    " Then confirm `main` CI started on the merge commit, and start any workflow that runs on a \
+push to `main` and did not with `gh workflow run <workflow> --ref main`."
+);
 
 /// Who merges, after [`WORKFLOW_PARAGRAPH`], on a Studio run that does not merge
 /// ([`super::RunRecord::merges`]), exactly.
@@ -337,14 +357,15 @@ to report, and the table.";
 
 /// What a REVIEWED Studio run's hand off ends with when the run merges its own pull request
 /// ([`super::RunRecord::merges`]), exactly: the round 1 hold is lifted, and how to merge.
-pub const HANDOFF_FINISH_MERGE: &str = "The hold from your first prompt is lifted now: this run \
-merges its own pull request. Once CI is green on the new head, merge `origin/main` into the \
-branch if it moved and get CI green again, mark the pull request ready, run `gh pr merge <n> \
---squash --delete-branch --admin --subject \"<title> (#<n>)\" --body \"<pull request body>\"` \
-(the pull request's own title and body, never its branch's commit messages, so no `[skip ci]` \
-from a commit reaches `main`), confirm CI on `main` started on the merge commit, starting any \
-workflow that runs on a push to `main` and did not with `gh workflow run <workflow> --ref main`, \
-and confirm it is green.";
+pub const HANDOFF_FINISH_MERGE: &str = concat!(
+    "The hold from your first prompt is lifted now: this run merges its own pull request. Once \
+CI is green on the new head, merge `origin/main` into the branch if it moved and get CI green \
+again, mark the pull request ready, run `gh pr merge <n> --squash --delete-branch --admin \
+--subject \"$title (#<n>)\" --body \"$body\"`, confirm CI on `main` started on the merge commit, \
+starting any workflow that runs on a push to `main` and did not with `gh workflow run <workflow> \
+--ref main`, and confirm it is green. ",
+    squash_message_rule!()
+);
 
 /// What a REVIEWED Studio run's hand off ends with when the run does not merge, exactly.
 pub const HANDOFF_FINISH_NO_MERGE: &str = "The hold from your first prompt ends here, but this \

@@ -261,11 +261,16 @@ fn the_fixed_texts_are_exactly_these() {
         "The hold from your first prompt is lifted now: this run merges its own pull request. \
          Once CI is green on the new head, merge `origin/main` into the branch if it moved and \
          get CI green again, mark the pull request ready, run `gh pr merge <n> --squash \
-         --delete-branch --admin --subject \"<title> (#<n>)\" --body \"<pull request body>\"` \
-         (the pull request's own title and body, never its branch's commit messages, so no \
-         `[skip ci]` from a commit reaches `main`), confirm CI on `main` started on the merge \
-         commit, starting any workflow that runs on a push to `main` and did not with `gh \
-         workflow run <workflow> --ref main`, and confirm it is green."
+         --delete-branch --admin --subject \"$title (#<n>)\" --body \"$body\"`, confirm CI on \
+         `main` started on the merge commit, starting any workflow that runs on a push to `main` \
+         and did not with `gh workflow run <workflow> --ref main`, and confirm it is green. \
+         The squash message is the pull request's own title and body, never its branch's commit \
+         messages: GitHub's default squash message carries every commit message on the branch, \
+         and a `[skip ci]` in one skips CI on `main`. Read them with `gh pr view <n> --json \
+         title,body`, take out any CI skip marker (`[skip ci]`, `[ci skip]`, `[no ci]`, \
+         `[skip actions]`, `[actions skip]`, `***NO_CI***`, in any case), and pass them to `gh \
+         pr merge` as the shell variables `title` and `body`, never pasted into the command, \
+         where a backtick or `$(` in the body would run."
     );
     assert_eq!(
         HANDOFF_FINISH_NO_MERGE,
@@ -2108,11 +2113,15 @@ fn the_workflow_texts_and_the_default_list_are_exactly_these() {
     assert_eq!(
         WHO_MERGES_STUDIO,
         "**Who merges:** you, with `gh pr merge <n> --squash --delete-branch --admin --subject \
-         \"<title> (#<n>)\" --body \"<pull request body>\"`, after the review round: the squash \
-         message is the pull request's own title and body, never its branch's commit messages, \
-         so no `[skip ci]` from a commit reaches `main`. Then confirm `main` CI started on the \
-         merge commit, and start any workflow that runs on a push to `main` and did not with \
-         `gh workflow run <workflow> --ref main`."
+         \"$title (#<n>)\" --body \"$body\"`, after the review round. The squash message is the pull request's own title and body, never its branch's commit \
+         messages: GitHub's default squash message carries every commit message on the branch, \
+         and a `[skip ci]` in one skips CI on `main`. Read them with `gh pr view <n> --json \
+         title,body`, take out any CI skip marker (`[skip ci]`, `[ci skip]`, `[no ci]`, \
+         `[skip actions]`, `[actions skip]`, `***NO_CI***`, in any case), and pass them to `gh \
+         pr merge` as the shell variables `title` and `body`, never pasted into the command, \
+         where a backtick or `$(` in the body would run. Then confirm `main` CI \
+         started on the merge commit, and start any workflow that runs on a push to `main` and \
+         did not with `gh workflow run <workflow> --ref main`."
     );
     assert_eq!(
         WHO_MERGES_CLOUD,
@@ -2612,9 +2621,10 @@ async fn the_review_round_of_a_merging_run_says_merge_now() {
     assert_eq!(text, handoff_reply(&findings(), Some(HANDOFF_FINISH_MERGE)));
     assert!(text.contains("The hold from your first prompt is lifted now"));
     assert!(text.contains(
-        "gh pr merge <n> --squash --delete-branch --admin --subject \"<title> (#<n>)\" --body \
-         \"<pull request body>\""
+        "gh pr merge <n> --squash --delete-branch --admin --subject \"$title (#<n>)\" --body \
+         \"$body\""
     ));
+    assert!(text.contains(SQUASH_MESSAGE_RULE));
     assert!(text.contains("confirm CI on `main` started on the merge commit"));
     for asks_to_interpret in ["if and only if", "original prompt said"] {
         assert!(!text.contains(asks_to_interpret), "{asks_to_interpret}");
@@ -2933,4 +2943,31 @@ async fn an_old_record_is_decided_once_from_its_repository_and_prompt() {
     r.svc.set_workflow_repos(vec![]);
     assert_eq!(r.svc.decide_old_merges(), vec![]);
     assert!(merges("GD40"));
+}
+
+#[test]
+fn every_merge_instruction_carries_the_squash_message_rule() {
+    for marker in [
+        "[skip ci]",
+        "[ci skip]",
+        "[no ci]",
+        "[skip actions]",
+        "[actions skip]",
+        "***NO_CI***",
+    ] {
+        assert!(SQUASH_MESSAGE_RULE.contains(marker), "{marker}");
+    }
+    assert!(SQUASH_MESSAGE_RULE.contains("in any case"));
+    assert!(SQUASH_MESSAGE_RULE.contains("never pasted into the command"));
+    for text in [WHO_MERGES_STUDIO, HANDOFF_FINISH_MERGE] {
+        assert!(text.contains(SQUASH_MESSAGE_RULE), "{text}");
+        assert!(
+            text.contains("--subject \"$title (#<n>)\" --body \"$body\""),
+            "{text}"
+        );
+        assert!(!text.contains("<pull request body>"), "{text}");
+    }
+    // The standing paragraph's who merges line stays one line: `section_who_merges` reads it.
+    assert_eq!(WHO_MERGES_STUDIO.lines().count(), 1);
+    assert_eq!(section_who_merges(WHO_MERGES_STUDIO), Some(true));
 }

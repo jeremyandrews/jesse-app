@@ -55,6 +55,8 @@ enum Behave {
     Ok(Value),
     Status(u16),
     Hang,
+    /// A 307 to this URL.
+    Redirect(String),
 }
 
 #[derive(Default)]
@@ -113,6 +115,11 @@ async fn reply(b: &Behave) -> axum::response::Response {
         Behave::Status(code) => (
             axum::http::StatusCode::from_u16(*code).unwrap(),
             format!(r#"{{"error":"{RAW_BODY_MARKER} key={EXA_KEY}"}}"#),
+        )
+            .into_response(),
+        Behave::Redirect(to) => (
+            axum::http::StatusCode::TEMPORARY_REDIRECT,
+            [(axum::http::header::LOCATION, to.clone())],
         )
             .into_response(),
         Behave::Hang => {
@@ -330,6 +337,9 @@ async fn exa_and_parallel_both_failing_reaches_brave() {
     .await;
     let out = r.client.search(&q("news")).await.unwrap();
     assert_eq!(out["provider"], "brave");
+    assert_eq!(r.hits(SearchProvider::Exa), 1);
+    assert_eq!(r.hits(SearchProvider::Parallel), 1);
+    assert_eq!(r.hits(SearchProvider::Brave), 1);
     let fb = out["fallbacks"].as_array().unwrap();
     assert_eq!(fb[0]["provider"], "exa");
     assert_eq!(fb[1]["provider"], "parallel");
@@ -533,7 +543,7 @@ fn judge_falls_through_on_every_provider_failure_and_stops_on_our_own_4xx() {
     assert!(fall(SearchAttempt::Unreachable));
     assert!(fall(SearchAttempt::Unreadable));
     assert!(fall(SearchAttempt::Results(vec![])));
-    for s in [401, 403, 429, 500, 502, 503, 504] {
+    for s in [401, 403, 429, 408, 500, 502, 503, 504] {
         assert!(fall(SearchAttempt::Status(s)), "{s}");
     }
     for s in [400, 404, 405, 413, 422] {
@@ -932,4 +942,167 @@ fn a_turn_loads_search_exactly_when_its_main_config_carries_the_entry() {
     let mut without = crate::testutil::test_config();
     without.main_mcp_config = Some(r#"{"mcpServers":{}}"#.to_string());
     assert!(!main_turn_loads_search(&without, &ClaudeCode));
+}
+
+/// A key no header can carry (a control character inside it) is skipped at startup, named as
+/// malformed without its value, and never sent or counted.
+#[test]
+fn a_key_that_cannot_be_a_header_is_skipped_and_reported_without_its_value() {
+    let cfg = SearchConfig::from_sources(
+        &env_of(&[("JESSE_SEARCH_EXA_API_KEY", "BAD\u{7}KEY-SECRET")]),
+        &FakeKeys(HashMap::new()),
+    );
+    assert_eq!(cfg.providers[0].origin, SearchKeyOrigin::Malformed);
+    assert!(cfg.providers[0].key.is_none());
+    let report = cfg.key_report();
+    assert!(report.contains("exa key malformed"), "{report}");
+    assert!(!report.contains("KEY-SECRET"), "{report}");
+}
+
+// ---- review round: redirects, 408, unreachable, damaged ledger, Brave error bodies --------
+
+/// A redirect is never followed: a 307 would replay the key header to another host. Exa's
+/// 307 is judged unreadable and Parallel answers; the redirect target hears nothing.
+#[tokio::test]
+async fn a_redirect_is_not_followed_so_no_key_reaches_its_target_and_parallel_answers() {
+    let (sink, sink_seen) = start(SearchProvider::Exa, Behave::Ok(exa_ok())).await;
+    let r = rig(
+        "redirect",
+        Behave::Redirect(format!("{sink}/search")),
+        Behave::Ok(parallel_ok()),
+        Behave::Ok(brave_ok()),
+    )
+    .await;
+    let out = r.client.search(&q("x")).await.unwrap();
+    assert_eq!(out["provider"], "parallel", "{out}");
+    assert!(out["fallbacks"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("could not be read"));
+    assert_eq!(
+        sink_seen.lock().unwrap().hits,
+        0,
+        "the redirect was followed"
+    );
+    assert_eq!(r.hits(SearchProvider::Brave), 0);
+}
+
+/// A 408 is the provider timing out on its side, so it falls through rather than stopping.
+#[tokio::test]
+async fn a_408_from_exa_falls_through_to_parallel() {
+    let r = rig(
+        "408",
+        Behave::Status(408),
+        Behave::Ok(parallel_ok()),
+        Behave::Ok(brave_ok()),
+    )
+    .await;
+    let out = r.client.search(&q("x")).await.unwrap();
+    assert_eq!(out["provider"], "parallel");
+    assert!(out["fallbacks"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("408"));
+}
+
+/// Nothing listening at Exa's address: a connection error, and Parallel answers.
+#[tokio::test]
+async fn an_unreachable_exa_falls_through_to_parallel() {
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let mut r = rig(
+        "unreachable",
+        Behave::Ok(exa_ok()),
+        Behave::Ok(parallel_ok()),
+        Behave::Ok(brave_ok()),
+    )
+    .await;
+    r.client.cfg.providers[0].base_url = format!("http://{closed}");
+    let out = r.client.search(&q("x")).await.unwrap();
+    assert_eq!(out["provider"], "parallel");
+    assert!(out["fallbacks"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("could not be reached"));
+    assert_eq!(r.hits(SearchProvider::Brave), 0);
+}
+
+/// A damaged line counts against every provider today (fail closed) and is re-dated, so it
+/// stops counting tomorrow rather than holding every provider at its cap forever.
+#[test]
+fn a_damaged_ledger_line_counts_today_and_ages_out_tomorrow() {
+    let scratch = Scratch::new("damaged");
+    std::fs::write(scratch.ledger(), "2026-1\ngarbage\u{fffd}\n").unwrap();
+    let ledger = SearchLedger::new(Some(scratch.ledger()), 2);
+    let d = day("2026-12-16");
+    assert_eq!(
+        ledger.reserve(SearchProvider::Exa, d),
+        Err(SearchSkip::Capped { cap: 2 }),
+        "two damaged lines count against the cap of 2"
+    );
+    assert_eq!(
+        ledger.reserve(SearchProvider::Brave, d),
+        Err(SearchSkip::Capped { cap: 2 }),
+        "and against every provider"
+    );
+    assert_eq!(
+        ledger.reserve(SearchProvider::Exa, day("2026-12-17")),
+        Ok(1)
+    );
+    assert_eq!(
+        ledger.reserve(SearchProvider::Exa, day("2026-12-17")),
+        Ok(2)
+    );
+}
+
+/// An unusable ledger skips every provider, and the tool says so by name.
+#[tokio::test]
+async fn an_unusable_ledger_is_reported_for_each_provider_and_nothing_is_called() {
+    let mut r = rig(
+        "no-ledger",
+        Behave::Ok(exa_ok()),
+        Behave::Ok(parallel_ok()),
+        Behave::Ok(brave_ok()),
+    )
+    .await;
+    r.client.ledger = SearchLedger::new(None, 500);
+    let e = r.client.search(&q("x")).await.unwrap_err();
+    for p in ["exa", "parallel", "brave"] {
+        assert!(
+            e.contains(&format!("{p} skipped because the call ledger")),
+            "{e}"
+        );
+    }
+    for p in SearchProvider::ORDER {
+        assert_eq!(r.hits(p), 0);
+    }
+}
+
+/// A 200 from Brave that is not a search response is unreadable, not "no results", and a list
+/// whose every result lacks a URL is unreadable too.
+#[test]
+fn a_non_search_body_and_a_url_less_list_are_unreadable() {
+    let brave = SearchProvider::Brave;
+    assert_eq!(
+        parse_search_results(brave, &json!({"type": "ErrorResponse"}), 5),
+        None
+    );
+    assert_eq!(
+        parse_search_results(brave, &json!({"type": "search"}), 5),
+        Some(vec![])
+    );
+    assert_eq!(
+        parse_search_results(
+            SearchProvider::Exa,
+            &json!({"results": [{"title": "t"}]}),
+            5
+        ),
+        None
+    );
+    assert_eq!(
+        parse_search_results(SearchProvider::Exa, &json!({"results": []}), 5),
+        Some(vec![])
+    );
 }

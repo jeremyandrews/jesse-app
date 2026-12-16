@@ -192,6 +192,9 @@ pub enum SearchKeyOrigin {
     Environment,
     Keychain,
     Missing,
+    /// Found, but not usable as a request header (a stray control character, say), so the
+    /// provider is skipped as if it had none rather than failing every call as unreachable.
+    Malformed,
 }
 
 /// One provider's setup.
@@ -240,6 +243,14 @@ impl SearchConfig {
                         None => (None, SearchKeyOrigin::Missing),
                     },
                 };
+                // A key no header can carry is dropped here, before any call: otherwise it would
+                // spend a ledger slot and read as "could not be reached" on every call.
+                let (key, origin) = match key {
+                    Some(k) if reqwest::header::HeaderValue::from_str(k.expose()).is_err() => {
+                        (None, SearchKeyOrigin::Malformed)
+                    }
+                    other => (other, origin),
+                };
                 SearchProviderConfig {
                     provider: p,
                     key,
@@ -281,6 +292,10 @@ impl SearchConfig {
                     format!("{} key from the keychain", p.provider.label())
                 }
                 SearchKeyOrigin::Missing => format!("{} key missing", p.provider.label()),
+                SearchKeyOrigin::Malformed => format!(
+                    "{} key malformed (it cannot be sent as a header), so it is skipped",
+                    p.provider.label()
+                ),
             })
             .collect();
         format!("jesse-search-mcp: {}", parts.join(", "))
@@ -321,7 +336,9 @@ impl SearchLedger {
     ///
     /// The line is written BEFORE the request goes out: a request that reaches a provider may be
     /// billed whatever comes back. A line whose day does not parse counts against every
-    /// provider today, so a damaged ledger never reads as "nothing spent".
+    /// provider today, so a damaged ledger never reads as "nothing spent"; it is rewritten as a
+    /// dated `*` line, which counts against every provider on that day only, so it ages out
+    /// tomorrow instead of counting forever.
     pub fn reserve(&self, provider: SearchProvider, day: NaiveDate) -> Result<u32, SearchSkip> {
         let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.path.as_ref().ok_or(SearchSkip::LedgerUnusable)?;
@@ -334,19 +351,28 @@ impl SearchLedger {
         let mut used = 0u32;
         let mut total = 0usize;
         let mut kept = String::new();
+        let mut damaged = false;
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             total += 1;
             let mut cols = line.split('\t');
             let d = cols.next().unwrap_or("");
             let who = cols.next().unwrap_or("");
-            let parses = NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok();
-            if !parses || d == today {
+            if NaiveDate::parse_from_str(d, "%Y-%m-%d").is_err() {
+                damaged = true;
+                used += 1;
+                kept.push_str(&format!("{today}\t*\tdamaged line\n"));
+            } else if d == today {
                 kept.push_str(line);
                 kept.push('\n');
-                if !parses || who == provider.label() {
+                if who == provider.label() || who == "*" {
                     used += 1;
                 }
             }
+        }
+        // The re-dating is written even when the cap then refuses the call, so a damaged line can
+        // never hold every provider at its cap past today.
+        if damaged {
+            crate::write_atomic(path, kept.as_bytes()).map_err(|_| SearchSkip::LedgerUnusable)?;
         }
         if used >= self.cap {
             return Err(SearchSkip::Capped { cap: self.cap });
@@ -396,6 +422,7 @@ pub enum SearchSkip {
     RateLimited,
     KeyRejected { status: u16 },
     ServerError { status: u16 },
+    ProviderTimedOut,
     NoResults,
     Unreadable,
 }
@@ -423,6 +450,7 @@ impl SearchSkip {
                 format!("rejected the key (HTTP {status}), so the key is probably wrong or expired")
             }
             SearchSkip::ServerError { status } => format!("had a server error (HTTP {status})"),
+            SearchSkip::ProviderTimedOut => "timed out on its side (HTTP 408)".to_string(),
             SearchSkip::NoResults => "returned no results".to_string(),
             SearchSkip::Unreadable => "returned a response that could not be read".to_string(),
         }
@@ -498,9 +526,14 @@ pub fn judge_attempt(a: &SearchAttempt, timeout_secs: u64) -> SearchVerdict {
             cool_now: true,
         },
         SearchAttempt::Status(s @ (401 | 403)) => fail(SearchSkip::KeyRejected { status: *s }),
+        // 408 is the provider giving up waiting: a timeout on its side, not a request this side
+        // got wrong, so it falls through like one.
+        SearchAttempt::Status(408) => fail(SearchSkip::ProviderTimedOut),
         SearchAttempt::Status(s) if *s >= 500 => fail(SearchSkip::ServerError { status: *s }),
         SearchAttempt::Status(s) if (400..500).contains(s) => SearchVerdict::Stop { status: *s },
-        // A 1xx or 3xx the client did not follow: as unreadable as a body that does not parse.
+        // A 1xx or 3xx. Redirects are never followed (the client is built with no redirect policy,
+        // so a key header is never replayed to another host); one is as unreadable as a body that
+        // does not parse.
         SearchAttempt::Status(_) => fail(SearchSkip::Unreadable),
     }
 }
@@ -763,8 +796,11 @@ pub fn parse_search_results(
     let list = match p {
         SearchProvider::Exa | SearchProvider::Parallel => body.get("results")?.as_array()?,
         SearchProvider::Brave => match body.get("web") {
-            // Brave omits `web` entirely when nothing matched.
-            None => return body.is_object().then(Vec::new),
+            // Brave omits `web` entirely when nothing matched, in a response still typed `search`.
+            // Any other object (an error response sent with a 200, say) is unreadable.
+            None => {
+                return (body.get("type").and_then(Value::as_str) == Some("search")).then(Vec::new)
+            }
             Some(web) => web.get("results")?.as_array()?,
         },
     };
@@ -812,9 +848,12 @@ pub fn parse_search_results(
                 published,
             })
         })
-        .take(count)
-        .collect();
-    Some(out)
+        .collect::<Vec<_>>();
+    // Results with no URL among them are not an empty answer: the body is not what this reads.
+    if out.is_empty() && !list.is_empty() {
+        return None;
+    }
+    Some(out.into_iter().take(count).collect())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -843,6 +882,10 @@ impl HttpSearchTransport {
         let http = reqwest::Client::builder()
             .timeout(timeout)
             .user_agent(concat!("jesse-search-mcp/", env!("CARGO_PKG_VERSION")))
+            // NEVER follow a redirect. reqwest strips only `Authorization` and cookies on a cross
+            // host hop, so a 307 would replay `x-api-key` to wherever it pointed, and a 301 would
+            // turn the POST into a GET whose 405 stopped the chain. A 3xx is judged unreadable.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             // The builder's error names no key: none has been set on anything yet.
             .map_err(|e| format!("http client: {e}"))?;

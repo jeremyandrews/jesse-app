@@ -144,6 +144,7 @@ mod patterns;
 mod persona;
 mod places;
 mod places_google;
+mod websearch;
 /// The bridge's launch environment, read from its launchd plist (`containment-probe`,
 /// `jesse-transcribe`). Addressed through the module, `crate::plistenv::…`.
 pub mod plistenv;
@@ -281,6 +282,7 @@ pub use patterns::*;
 pub use persona::*;
 pub use places::*;
 pub use places_google::*;
+pub use websearch::*;
 #[cfg(feature = "containment-probe")]
 pub use probe::*;
 pub use profile::*;

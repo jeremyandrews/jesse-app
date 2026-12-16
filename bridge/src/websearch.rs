@@ -1061,6 +1061,29 @@ impl SearchClient {
 }
 
 // ---------------------------------------------------------------------------------------
+// Is it loaded on this turn
+// ---------------------------------------------------------------------------------------
+
+/// Does the harness serving a main turn load the `search` server? The turn is told about
+/// `web_search` ([`crate::WEBSEARCH_CAPABILITY`]) exactly when this is true: a turn that cannot
+/// reach the server must not be told to call it.
+///
+/// A spawned harness loads it when its main MCP config carries the `search` entry. `direct`
+/// takes MCP tools only from a deployment's grants and the gateway, and the shipped posture
+/// grants it none, so it is `false` there.
+pub fn main_turn_loads_search(cfg: &crate::Config, harness: &dyn crate::Harness) -> bool {
+    match harness.runner() {
+        crate::Runner::Spawned(h) => {
+            let Some(row) = crate::mcpservers::row(SEARCH_SERVER) else {
+                return false;
+            };
+            crate::main_mcp_config(cfg, h).contains(&crate::mcpservers::render_entry(row))
+        }
+        crate::Runner::InProcess(_) => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // MCP over stdio
 // ---------------------------------------------------------------------------------------
 

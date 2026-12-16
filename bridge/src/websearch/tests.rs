@@ -910,3 +910,26 @@ async fn no_key_and_no_raw_body_reaches_any_output_error_or_log_line() {
         );
     }
 }
+
+// ---- is it loaded on this turn --------------------------------------------------------
+
+/// The turn is told about `web_search` exactly when its harness's main config carries the
+/// `search` entry, and never on `direct`, whose shipped posture grants it nothing.
+#[test]
+fn a_turn_loads_search_exactly_when_its_main_config_carries_the_entry() {
+    use crate::{ClaudeCode, Codex, Direct};
+    let shipped = crate::testutil::test_config();
+    let entry = crate::mcpservers::render_entry(crate::mcpservers::row(SEARCH_SERVER).unwrap());
+    let carries = crate::MAIN_CHILD_MCP_CONFIG.contains(&entry);
+    assert_eq!(main_turn_loads_search(&shipped, &ClaudeCode), carries);
+    assert_eq!(main_turn_loads_search(&shipped, &Codex), carries);
+
+    let mut with = crate::testutil::test_config();
+    with.main_mcp_config = Some(format!(r#"{{"mcpServers":{{{entry}}}}}"#));
+    assert!(main_turn_loads_search(&with, &ClaudeCode));
+    assert!(!main_turn_loads_search(&with, &Direct));
+
+    let mut without = crate::testutil::test_config();
+    without.main_mcp_config = Some(r#"{"mcpServers":{}}"#.to_string());
+    assert!(!main_turn_loads_search(&without, &ClaudeCode));
+}

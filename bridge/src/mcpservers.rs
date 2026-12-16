@@ -359,6 +359,11 @@ use crate::house::HOUSE_URL_PLACEHOLDER;
 // `places` without `JESSE_PLACES_GOOGLE_API_KEY` still registers its two tools and answers
 // from OpenStreetMap alone, so a missing key here would be a silent downgrade rather than
 // a missing server. `JESSE_STATE_DIR` locates the Google spend ledger.
+// `search` without any key still registers `web_search` and answers that no provider is
+// configured. Its three keys are normally read from the login Keychain by the server itself
+// (service `jesse-search-bakeoff`, never through the plist); a `JESSE_SEARCH_*_API_KEY`, when
+// set, wins for that provider, which is why each is named here. `JESSE_STATE_DIR` locates its
+// daily call ledger, as it does the places one.
 // `inbound` fetches attachments with the SAME mail credentials `google` and `fastmail`
 // read, and stages them under the vault. Without `JESSE_VAULT` it would stage into its own
 // cwd; without the mail names it would list attachments it could not fetch.
@@ -639,6 +644,31 @@ pub const MCP_SERVERS: &[McpServerRow] = &[
                 "JESSE_PLACES_GOOGLE_MAX_RICH_CALLS",
                 "JESSE_PLACES_GOOGLE_WINDOW_SECS",
                 "JESSE_PLACES_GOOGLE_LEDGER",
+                "JESSE_STATE_DIR",
+            ],
+        ),
+        ToolClass::Egress,
+    ),
+    // WEB SEARCH (0.258.0): this repository's own `jesse-search-mcp`, a BARE NAME on the
+    // child's `PATH` like `jesse-places-mcp`, and in `deploy-bins.toml`. One tool,
+    // `web_search`, answered by Exa, then Parallel, then Brave (see `websearch.rs`). It is
+    // `egress`: the query is caller authored text sent to a third party, which is the channel
+    // the class names, and `egress` is exposed at `read` and `write` alike.
+    class(
+        stdio(
+            "search",
+            "jesse-search-mcp",
+            &[],
+            &[
+                "JESSE_SEARCH_EXA_API_KEY",
+                "JESSE_SEARCH_PARALLEL_API_KEY",
+                "JESSE_SEARCH_BRAVE_API_KEY",
+                "JESSE_SEARCH_EXA_BASE_URL",
+                "JESSE_SEARCH_PARALLEL_BASE_URL",
+                "JESSE_SEARCH_BRAVE_BASE_URL",
+                "JESSE_SEARCH_KEYCHAIN_SERVICE",
+                "JESSE_SEARCH_HTTP_TIMEOUT_SECS",
+                "JESSE_SEARCH_MAX_CALLS_PER_DAY",
                 "JESSE_STATE_DIR",
             ],
         ),
@@ -1413,6 +1443,21 @@ mod tests {
         }
     }
 
+    /// EVERY NAME THE SEARCH SERVER READS IS PASSED TO A CODEX CHILD, and its ledger's state
+    /// directory with them. A key set in the environment that did not reach Codex would leave
+    /// the same server answering from a different provider on the two harnesses.
+    #[test]
+    fn the_search_passthrough_lists_every_jesse_search_name() {
+        let pass = codex_env_passthrough("search").expect("search forwards its names");
+        for name in crate::SEARCH_ENV_NAMES {
+            assert!(pass.contains(name), "{name} is not passed through");
+        }
+        assert!(pass.contains(&"JESSE_STATE_DIR"));
+        let row = row("search").expect("the search row");
+        assert_eq!(row.command, "jesse-search-mcp");
+        assert_eq!(row.class_of("web_search"), ToolClass::Egress);
+    }
+
     #[test]
     fn the_seeded_egress_tools_are_egress() {
         for (server, tool) in [
@@ -1541,6 +1586,7 @@ mod tests {
             assert_eq!(codex_env_passthrough(name), Some(*vars), "{name}");
         }
         assert_eq!(codex_env_passthrough("places").map(<[_]>::len), Some(15));
+        assert_eq!(codex_env_passthrough("search").map(<[_]>::len), Some(10));
         assert_eq!(codex_env_passthrough("inbound").map(<[_]>::len), Some(18));
         for absent in [
             "qmd",

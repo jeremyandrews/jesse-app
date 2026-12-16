@@ -1315,3 +1315,5 @@ fn a_forge_command_past_its_limit_is_stopped() {
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\n");
 }
+
+mod attention;

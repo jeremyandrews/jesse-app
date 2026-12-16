@@ -14,6 +14,15 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.257.0] - 2026-12-16
+
+**Stuck runs share an hourly reminder.** On 2026-12-15 theme regions and item kinds
+each sent one push after four automatic land rounds. Theme regions then went silent
+for about 20 hours. The bridge kept no attention state and had no way to repeat the
+alert. It now remembers each unresolved run across restarts, sends one hourly digest
+and exposes the same list in `devjob_list`. A reply keeps a capped pull request visible
+until it merges, closes or Jeremy settles the run.
+
 ## [bridge 0.256.0] - 2026-12-15
 
 **Merge instructions build the squash message from the pull request** ([#408](https://github.com/jeremyandrews/jesse-app/pull/408)). On

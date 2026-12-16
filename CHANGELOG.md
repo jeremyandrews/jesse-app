@@ -60,6 +60,9 @@ Italian, 16 English) put Exa first on relevance (2.27 of 3), then Brave (2.16) a
   unchanged. The battery ran with `JESSE_SEARCH_KEYCHAIN_SERVICE` naming a service that holds no
   key, so no probe could spend on a real search. `golden/capability-args.json` and the argv
   fixture are re-blessed for the new server.
+- **Changed: `TURN_PEAK_FDS` is 158 (was 152).** The `search` stdio upstream adds six
+  descriptors to a gateway-on turn on Linux (12 to 170, measured by `tests/gateway_fds.rs` in CI)
+  and five on macOS (10 to 142). Eight turns still fit under the bridge's own 8,192 cap.
 - **The containment battery names a row's scratch directory within the file name limit.** With
   `search` the `write/` label reached 258 bytes, past macOS's 255, and every probe in the row came
   back inconclusive with "File name too long". A label longer than 120 bytes is now cut and given

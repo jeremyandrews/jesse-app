@@ -1,13 +1,10 @@
-//! `search`: one `web_search` tool for every bridge turn, answered by the first of three paid
-//! search APIs that can answer.
+//! `search`: the `web_search` tool, answered by the first of three paid search APIs that can
+//! answer.
 //!
-//! # Why this exists
-//!
-//! Bridge turns relied on the harness's built in web search, and on some days it returned a
-//! model's "unable to search" text instead of results. A blind test on 2026-12-16 compared three
-//! search APIs on 40 real queries (24 Italian, 16 English): mean relevance out of 3 was Exa 2.27,
-//! Brave 2.16, Parallel 2.10, at list prices per 1,000 calls of $7, $5 and $1. The owner kept all
-//! three, in a fixed order.
+//! It is in the main MCP set, so every main turn on Claude Code and Codex loads the server, and
+//! `direct` reaches it through the gateway. The tool is granted at the `write` level only, like
+//! `places`; a `read` turn loads the server with no tool enabled. Why these three providers, and
+//! the prices, are in `SECURITY.md` and the 0.258.0 changelog entry.
 //!
 //! # The order, and when Brave is reached
 //!
@@ -73,6 +70,10 @@ pub const MAX_SEARCH_COUNT: usize = 10;
 pub const SEARCH_LEDGER_FILE: &str = "search-calls.log";
 /// Rewrite the ledger, keeping only today's lines, once it holds this many.
 const SEARCH_LEDGER_REWRITE_LINES: usize = 5_000;
+/// The largest response body read from a provider. A bigger one is judged unreadable.
+pub const SEARCH_RESPONSE_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// The longest query accepted, in characters.
+pub const MAX_SEARCH_QUERY_CHARS: usize = 1_000;
 /// What the tool answers when no provider has a key.
 pub const NO_SEARCH_PROVIDER: &str = "no search provider is configured";
 
@@ -342,6 +343,12 @@ impl SearchLedger {
     pub fn reserve(&self, provider: SearchProvider, day: NaiveDate) -> Result<u32, SearchSkip> {
         let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.path.as_ref().ok_or(SearchSkip::LedgerUnusable)?;
+        // Every turn runs its own server process, and two turns can search at once. The read,
+        // the cap check and the write happen under an exclusive lock on a sibling file, so two
+        // processes can neither both take the last slot nor drop each other's lines when one
+        // rewrites the ledger. The lock is on a separate file because a rewrite replaces the
+        // ledger's inode. It is released when `_lock` is dropped.
+        let _lock = lock_ledger(path).map_err(|_| SearchSkip::LedgerUnusable)?;
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -392,6 +399,23 @@ impl SearchLedger {
     }
 }
 
+fn lock_ledger(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(PathBuf::from(name))?;
+    f.lock()?;
+    Ok(f)
+}
+
 fn append_line(path: &std::path::Path, line: &str) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
@@ -436,7 +460,10 @@ impl SearchSkip {
                 "skipped while cooling down after a rate limit or repeated failures".to_string()
             }
             SearchSkip::Capped { cap } => {
-                format!("skipped because its daily cap of {cap} calls is reached")
+                format!(
+                    "skipped because its daily cap of {cap} {} is reached",
+                    if *cap == 1 { "call" } else { "calls" }
+                )
             }
             SearchSkip::LedgerUnusable => {
                 "skipped because the call ledger could not be read or written, so the call \
@@ -612,6 +639,11 @@ impl SearchRequest {
             .filter(|q| !q.is_empty())
             .ok_or_else(|| "`query` is required and must be a non empty string".to_string())?
             .to_string();
+        if query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+            return Err(format!(
+                "`query` is too long: at most {MAX_SEARCH_QUERY_CHARS} characters"
+            ));
+        }
         let count = match args.get("count") {
             None | Some(Value::Null) => DEFAULT_SEARCH_COUNT,
             Some(v) => {
@@ -682,28 +714,40 @@ impl SearchResult {
 
 /// Tags removed, the common entities decoded, whitespace collapsed, at most
 /// [`SNIPPET_MAX_CHARS`] characters (the last of them an ellipsis when cut).
+///
+/// A `<` opens a tag only when a letter, `/`, `!` or `?` follows it, and only once a `>` closes
+/// it: "price < 50" and "a <b" keep their text. Entities are decoded after the tags are gone, so
+/// an encoded `&lt;` is text and stays.
 pub fn clean_snippet(raw: &str) -> String {
     let mut text = String::with_capacity(raw.len());
-    let mut in_tag = false;
-    for ch in raw.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' if in_tag => {
-                in_tag = false;
+    let mut rest = raw;
+    while let Some(at) = rest.find('<') {
+        text.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let opens = after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'));
+        match after.find('>').filter(|_| opens) {
+            Some(close) => {
                 text.push(' ');
+                rest = &after[close + 1..];
             }
-            _ if !in_tag => text.push(ch),
-            _ => {}
+            None => {
+                text.push('<');
+                rest = after;
+            }
         }
     }
+    text.push_str(rest);
     let decoded = text
         .replace("&nbsp;", " ")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&#x27;", "'")
         .replace("&apos;", "'")
-        .replace("&lt;", "")
-        .replace("&gt;", "")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
         .replace("&amp;", "&");
     let words: Vec<&str> = decoded.split_whitespace().collect();
     let joined = words.join(" ");
@@ -935,16 +979,35 @@ impl HttpSearchTransport {
             // The body is never read: a provider's error text can echo what it was sent.
             return SearchAttempt::Status(resp.status().as_u16());
         }
-        match resp.bytes().await {
-            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .and_then(|body| parse_search_results(p.provider, &body, req.count))
-            {
-                Some(r) => SearchAttempt::Results(r),
-                None => SearchAttempt::Unreadable,
-            },
-            Err(e) if e.is_timeout() => SearchAttempt::TimedOut,
-            Err(_) => SearchAttempt::Unreadable,
+        // Read in chunks and given up on past SEARCH_RESPONSE_MAX_BYTES, whether or not the
+        // response declared a length: ten results with capped highlights are a few tens of KB.
+        if resp
+            .content_length()
+            .is_some_and(|n| n > SEARCH_RESPONSE_MAX_BYTES as u64)
+        {
+            return SearchAttempt::Unreadable;
+        }
+        let mut resp = resp;
+        let mut bytes: Vec<u8> = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len() + chunk.len() > SEARCH_RESPONSE_MAX_BYTES {
+                        return SearchAttempt::Unreadable;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) if e.is_timeout() => return SearchAttempt::TimedOut,
+                Err(_) => return SearchAttempt::Unreadable,
+            }
+        }
+        match serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|body| parse_search_results(p.provider, &body, req.count))
+        {
+            Some(r) => SearchAttempt::Results(r),
+            None => SearchAttempt::Unreadable,
         }
     }
 }
@@ -1010,6 +1073,23 @@ impl SearchClient {
         (self.log)(&self.cfg.key_report());
     }
 
+    /// A result with every configured key cut out of it. A provider that echoed the key it was sent
+    /// into a title, URL or snippet would otherwise hand it to the turn.
+    fn redact(&self, mut r: SearchResult) -> SearchResult {
+        for key in self.cfg.providers.iter().filter_map(|p| p.key.as_ref()) {
+            let k = key.expose();
+            if k.is_empty() {
+                continue;
+            }
+            for field in [&mut r.title, &mut r.url, &mut r.snippet] {
+                if field.contains(k) {
+                    *field = field.replace(k, "[redacted]");
+                }
+            }
+        }
+        r
+    }
+
     /// One `web_search` call: the envelope, or one plain error.
     ///
     /// The providers are walked in [`SearchProvider::ORDER`]. Each is asked [`decide_provider`]
@@ -1021,7 +1101,6 @@ impl SearchClient {
         if !self.cfg.has_any_key() {
             return Err(NO_SEARCH_PROVIDER.to_string());
         }
-        let today = (self.today)();
         let timeout_secs = self.cfg.http_timeout.as_secs().max(1);
         let mut fallbacks: Vec<(SearchProvider, SearchSkip)> = Vec::new();
         for p in &self.cfg.providers {
@@ -1039,6 +1118,9 @@ impl SearchClient {
                 fallbacks.push((p.provider, skip));
                 continue;
             }
+            // Read per attempt, not once per call: a fallback made after UTC midnight is counted
+            // on the day it is made.
+            let today = (self.today)();
             if let Err(skip) = self.ledger.reserve(p.provider, today) {
                 (self.log)(&format!("jesse-search-mcp: {label} {}", skip.describe()));
                 fallbacks.push((p.provider, skip));
@@ -1052,8 +1134,10 @@ impl SearchClient {
                 .record(p.provider, &verdict, Instant::now());
             match verdict {
                 SearchVerdict::Answer => {
-                    let results = match attempt {
-                        SearchAttempt::Results(r) => r,
+                    let results: Vec<SearchResult> = match attempt {
+                        SearchAttempt::Results(r) => {
+                            r.into_iter().map(|r| self.redact(r)).collect()
+                        }
                         _ => Vec::new(),
                     };
                     (self.log)(&format!(
@@ -1085,10 +1169,22 @@ impl SearchClient {
                     (self.log)(&format!(
                         "jesse-search-mcp: {label} refused the request (HTTP {status})"
                     ));
+                    let before = if fallbacks.is_empty() {
+                        "No other provider was tried".to_string()
+                    } else {
+                        format!(
+                            "Before it, {}. No provider after it was tried",
+                            fallbacks
+                                .iter()
+                                .map(|(fp, why)| format!("{} {}", fp.label(), why.describe()))
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        )
+                    };
                     return Err(format!(
                         "web search failed: {label} refused the request (HTTP {status}), so the \
-                         query or its options were not accepted. No other provider was tried, \
-                         because each would be sent the same request."
+                         query or its options were not accepted. {before}, because each would be \
+                         sent the same request."
                     ));
                 }
             }
@@ -1112,19 +1208,30 @@ impl SearchClient {
 /// `web_search` ([`crate::WEBSEARCH_CAPABILITY`]) exactly when this is true: a turn that cannot
 /// reach the server must not be told to call it.
 ///
-/// A spawned harness loads it when its main MCP config carries the `search` entry. `direct`
-/// takes MCP tools only from a deployment's grants and the gateway, and the shipped posture
-/// grants it none, so it is `false` there.
+/// A spawned harness loads it when its main MCP config, read as JSON, has a `search` server:
+/// `JESSE_MAIN_MCP_CONFIG` may spell the same entry with other spacing or key order. `direct`
+/// reaches it through the gateway, which runs the main set.
 pub fn main_turn_loads_search(cfg: &crate::Config, harness: &dyn crate::Harness) -> bool {
     match harness.runner() {
         crate::Runner::Spawned(h) => {
-            let Some(row) = crate::mcpservers::row(SEARCH_SERVER) else {
-                return false;
-            };
-            crate::main_mcp_config(cfg, h).contains(&crate::mcpservers::render_entry(row))
+            mcp_config_has_server(crate::main_mcp_config(cfg, h), SEARCH_SERVER)
         }
-        crate::Runner::InProcess(_) => false,
+        crate::Runner::InProcess(_) => {
+            harness.id() == crate::DIRECT_ID && crate::mcpservers::MAIN_SET.contains(&SEARCH_SERVER)
+        }
     }
+}
+
+/// Does this `--mcp-config` value (inline JSON) name `server`? A path or unparseable text says no.
+fn mcp_config_has_server(config: &str, server: &str) -> bool {
+    serde_json::from_str::<Value>(config)
+        .ok()
+        .and_then(|v| {
+            v.get("mcpServers")
+                .and_then(Value::as_object)
+                .map(|m| m.contains_key(server))
+        })
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------------------

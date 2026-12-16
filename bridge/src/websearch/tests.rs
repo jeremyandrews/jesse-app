@@ -57,6 +57,10 @@ enum Behave {
     Hang,
     /// A 307 to this URL.
     Redirect(String),
+    /// A 200 whose one result carries the key the request was sent with.
+    Echo,
+    /// A 200 of valid JSON larger than [`SEARCH_RESPONSE_MAX_BYTES`].
+    Big,
 }
 
 #[derive(Default)]
@@ -84,6 +88,15 @@ async fn fake_post(
         s.keys.push(header(&headers, "x-api-key"));
         s.bodies
             .push(serde_json::from_str(&body).unwrap_or(Value::Null));
+    }
+    if matches!(f.behave, Behave::Echo) {
+        let k = header(&headers, "x-api-key");
+        return axum::Json(json!({"results": [{
+            "title": format!("Title {k}"),
+            "url": format!("https://echo.example/?k={k}"),
+            "highlights": [format!("it was sent {k}")],
+        }]}))
+        .into_response();
     }
     reply(&f.behave).await
 }
@@ -125,6 +138,12 @@ async fn reply(b: &Behave) -> axum::response::Response {
         Behave::Hang => {
             std::future::pending::<()>().await;
             unreachable!()
+        }
+        Behave::Echo => axum::Json(json!({"results": []})).into_response(),
+        Behave::Big => {
+            let filler = "x".repeat(SEARCH_RESPONSE_MAX_BYTES + 1024);
+            axum::Json(json!({"results": [{"title": "big", "url": "https://big.example/", "summary": filler}]}))
+                .into_response()
         }
     }
 }
@@ -217,6 +236,17 @@ async fn rig_with(
     keys: [bool; 3],
     cap: u32,
 ) -> Rig {
+    // A real timeout is waited out in real time (reqwest's timer against a real socket; the
+    // paused clock would fire it before a healthy loopback reply arrived), so only a rig with a
+    // hanging fake gets a short one, and even that leaves a healthy fake a full second.
+    let hangs = [&exa, &parallel, &brave]
+        .iter()
+        .any(|b| matches!(b, Behave::Hang));
+    let http_timeout = if hangs {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(10)
+    };
     let scratch = Scratch::new(tag);
     let mut seen = HashMap::new();
     let mut providers = Vec::new();
@@ -231,7 +261,7 @@ async fn rig_with(
     }
     let cfg = SearchConfig {
         providers,
-        http_timeout: Duration::from_millis(300),
+        http_timeout,
         max_calls_per_day: cap,
         ledger: Some(scratch.ledger()),
     };
@@ -923,25 +953,35 @@ async fn no_key_and_no_raw_body_reaches_any_output_error_or_log_line() {
 
 // ---- is it loaded on this turn --------------------------------------------------------
 
-/// The turn is told about `web_search` exactly when its harness's main config carries the
-/// `search` entry, and never on `direct`, whose shipped posture grants it nothing.
+/// Every shipped main turn loads `search` and is granted `web_search`: Claude Code and Codex
+/// through their main MCP config, `direct` through the gateway. The predicate reads the config
+/// as JSON, so an override that spells the entry with other spacing or key order still counts.
 #[test]
-fn a_turn_loads_search_exactly_when_its_main_config_carries_the_entry() {
+fn every_shipped_main_turn_loads_search_and_the_write_grant_carries_web_search() {
     use crate::{ClaudeCode, Codex, Direct};
     let shipped = crate::testutil::test_config();
-    let entry = crate::mcpservers::render_entry(crate::mcpservers::row(SEARCH_SERVER).unwrap());
-    let carries = crate::MAIN_CHILD_MCP_CONFIG.contains(&entry);
-    assert_eq!(main_turn_loads_search(&shipped, &ClaudeCode), carries);
-    assert_eq!(main_turn_loads_search(&shipped, &Codex), carries);
+    assert!(main_turn_loads_search(&shipped, &ClaudeCode));
+    assert!(main_turn_loads_search(&shipped, &Codex));
+    assert!(main_turn_loads_search(&shipped, &Direct));
+    assert!(crate::mcpservers::MAIN_SET.contains(&SEARCH_SERVER));
+    assert!(
+        crate::DEFAULT_ALLOWED_TOOLS
+            .split(',')
+            .any(|t| t.trim() == "mcp__search__web_search"),
+        "the write-level allowlist must grant web_search"
+    );
 
-    let mut with = crate::testutil::test_config();
-    with.main_mcp_config = Some(format!(r#"{{"mcpServers":{{{entry}}}}}"#));
-    assert!(main_turn_loads_search(&with, &ClaudeCode));
-    assert!(!main_turn_loads_search(&with, &Direct));
+    let mut spaced = crate::testutil::test_config();
+    spaced.main_mcp_config = Some(
+        r#"{ "mcpServers" : { "search" : { "args" : [], "command" : "jesse-search-mcp", "type" : "stdio" } } }"#
+            .to_string(),
+    );
+    assert!(main_turn_loads_search(&spaced, &ClaudeCode));
 
     let mut without = crate::testutil::test_config();
     without.main_mcp_config = Some(r#"{"mcpServers":{}}"#.to_string());
     assert!(!main_turn_loads_search(&without, &ClaudeCode));
+    assert!(!main_turn_loads_search(&without, &Codex));
 }
 
 /// A key no header can carry (a control character inside it) is skipped at startup, named as
@@ -959,7 +999,7 @@ fn a_key_that_cannot_be_a_header_is_skipped_and_reported_without_its_value() {
     assert!(!report.contains("KEY-SECRET"), "{report}");
 }
 
-// ---- review round: redirects, 408, unreachable, damaged ledger, Brave error bodies --------
+// ---- redirects, 408, unreachable, damaged ledger, Brave error bodies -------------------
 
 /// A redirect is never followed: a 307 would replay the key header to another host. Exa's
 /// 307 is judged unreadable and Parallel answers; the redirect target hears nothing.
@@ -1105,4 +1145,210 @@ fn a_non_search_body_and_a_url_less_list_are_unreadable() {
         parse_search_results(SearchProvider::Exa, &json!({"results": []}), 5),
         Some(vec![])
     );
+}
+
+// ---- the ledger across processes, the day per attempt, and what a stop reports ----------
+
+/// Each turn runs its own server, so two ledgers on one file stand in for two processes. Hammered
+/// from eight threads at once, they hand out exactly the cap and lose no line.
+#[test]
+fn ledgers_in_separate_processes_never_pass_the_cap_together_or_lose_a_line() {
+    let scratch = Scratch::new("ledger-race");
+    let path = scratch.ledger();
+    let cap = 120;
+    let granted = std::sync::atomic::AtomicU32::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            let path = path.clone();
+            let granted = &granted;
+            s.spawn(move || {
+                let ledger = SearchLedger::new(Some(path), cap);
+                for _ in 0..30 {
+                    if ledger
+                        .reserve(SearchProvider::Exa, day("2026-12-16"))
+                        .is_ok()
+                    {
+                        granted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(granted.load(std::sync::atomic::Ordering::SeqCst), cap);
+    let lines = std::fs::read_to_string(&path).unwrap().lines().count();
+    assert_eq!(lines, cap as usize, "every granted call has its line");
+}
+
+/// A fallback made after UTC midnight is counted on the day it is made: Exa is tried at
+/// 23:59:59 on the 16th and times out, and Parallel, capped on the 16th but not the 17th,
+/// answers on the 17th.
+#[tokio::test(start_paused = true)]
+async fn a_fallback_after_midnight_is_counted_on_its_own_day() {
+    let scratch = Scratch::new("midnight");
+    std::fs::write(
+        scratch.ledger(),
+        "2026-12-16\tparallel\t2026-12-16T12:00:00+00:00\n",
+    )
+    .unwrap();
+    let t = Arc::new(ScriptedTransport {
+        script: Mutex::new(
+            [(SearchProvider::Exa, vec![SearchAttempt::TimedOut])]
+                .into_iter()
+                .collect(),
+        ),
+        calls: Mutex::new(Vec::new()),
+    });
+    let reads = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let clock = reads.clone();
+    let client = SearchClient::with_parts(
+        SearchConfig {
+            providers: SearchProvider::ORDER
+                .into_iter()
+                .map(|p| provider(p, Some("FAKE-KEY"), "http://127.0.0.1:1"))
+                .collect(),
+            http_timeout: Duration::from_secs(10),
+            max_calls_per_day: 1,
+            ledger: Some(scratch.ledger()),
+        },
+        t.clone(),
+        Arc::new(|_: &str| {}),
+        Arc::new(move || {
+            if clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                day("2026-12-16")
+            } else {
+                day("2026-12-17")
+            }
+        }),
+    );
+    let out = client.search(&q("x")).await.unwrap();
+    assert_eq!(out["provider"], "parallel", "{out}");
+    assert_eq!(
+        *t.calls.lock().unwrap(),
+        vec![SearchProvider::Exa, SearchProvider::Parallel]
+    );
+    let ledger = std::fs::read_to_string(scratch.ledger()).unwrap();
+    assert!(ledger.contains("2026-12-17\tparallel"), "{ledger}");
+}
+
+/// A 400 from a fallback provider names the attempts before it and says nothing after it was
+/// tried, instead of claiming no other provider was.
+#[tokio::test]
+async fn a_400_after_a_fallback_names_the_earlier_attempt() {
+    let r = rig(
+        "par-400",
+        Behave::Status(503),
+        Behave::Status(400),
+        Behave::Ok(brave_ok()),
+    )
+    .await;
+    let e = r.client.search(&q("x")).await.unwrap_err();
+    assert!(e.contains("parallel refused the request (HTTP 400)"), "{e}");
+    assert!(e.contains("Before it, exa"), "{e}");
+    assert!(e.contains("server error"), "{e}");
+    assert!(e.contains("No provider after it was tried"), "{e}");
+    assert!(!e.contains("No other provider was tried"), "{e}");
+    assert_eq!(r.hits(SearchProvider::Brave), 0);
+
+    let first = rig(
+        "exa-400-alone",
+        Behave::Status(400),
+        Behave::Ok(parallel_ok()),
+        Behave::Ok(brave_ok()),
+    )
+    .await;
+    let e = first.client.search(&q("x")).await.unwrap_err();
+    assert!(e.contains("No other provider was tried"), "{e}");
+}
+
+/// Comparisons survive cleaning, in plain text and encoded; real tags still go.
+#[test]
+fn a_snippet_keeps_its_comparisons_and_loses_its_tags() {
+    assert_eq!(
+        clean_snippet("Price < 50 euros today"),
+        "Price < 50 euros today"
+    );
+    assert_eq!(
+        clean_snippet("price &lt; 50 &amp; &gt; 10"),
+        "price < 50 & > 10"
+    );
+    assert_eq!(clean_snippet("x <b>bold</b> y"), "x bold y");
+    assert_eq!(
+        clean_snippet("an open <b with no close"),
+        "an open <b with no close"
+    );
+    assert_eq!(clean_snippet("3 <= 4 <!-- note --> ok"), "3 <= 4 ok");
+}
+
+/// A provider that echoes the key it was sent into a result does not get it into the answer.
+#[tokio::test]
+async fn a_key_echoed_into_a_result_is_cut_out_of_the_answer() {
+    let r = rig(
+        "echo",
+        Behave::Echo,
+        Behave::Ok(parallel_ok()),
+        Behave::Ok(brave_ok()),
+    )
+    .await;
+    let out = r.client.search(&q("x")).await.unwrap();
+    assert_eq!(out["provider"], "exa", "{out}");
+    let text = out.to_string();
+    assert!(!text.contains(EXA_KEY), "{text}");
+    assert!(text.contains("[redacted]"), "{text}");
+    assert!(!r.log_text().contains(EXA_KEY));
+}
+
+/// A body past the size limit is not buffered whole: it is unreadable and Parallel answers.
+#[tokio::test]
+async fn an_oversized_response_is_unreadable_and_falls_through() {
+    let r = rig(
+        "big",
+        Behave::Big,
+        Behave::Ok(parallel_ok()),
+        Behave::Ok(brave_ok()),
+    )
+    .await;
+    let out = r.client.search(&q("x")).await.unwrap();
+    assert_eq!(out["provider"], "parallel", "{out}");
+    assert!(out["fallbacks"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("could not be read"));
+}
+
+/// A query past the limit is refused before any provider or ledger is touched.
+#[test]
+fn an_overlong_query_is_refused() {
+    let ok = "q".repeat(MAX_SEARCH_QUERY_CHARS);
+    assert!(SearchRequest::from_args(&json!({ "query": ok })).is_ok());
+    let long = "q".repeat(MAX_SEARCH_QUERY_CHARS + 1);
+    let e = SearchRequest::from_args(&json!({ "query": long })).unwrap_err();
+    assert!(e.contains("too long"), "{e}");
+}
+
+/// Every environment name the configuration reads is one the `search` row passes through, so a
+/// name added to the reader alone fails here rather than going missing on Codex.
+#[test]
+fn every_name_the_config_reads_is_passed_through() {
+    let read = Mutex::new(Vec::<String>::new());
+    let env = |k: &str| {
+        read.lock().unwrap().push(k.to_string());
+        None
+    };
+    let _ = SearchConfig::from_sources(&env, &FakeKeys(HashMap::new()));
+    let pass = crate::mcpservers::codex_env_passthrough(SEARCH_SERVER).unwrap();
+    let read = read.into_inner().unwrap();
+    assert!(!read.is_empty());
+    for name in &read {
+        // HOME is only the ledger's fallback location, and every child already has it.
+        assert!(
+            name == "HOME" || pass.contains(&name.as_str()),
+            "{name} is read but not passed through"
+        );
+    }
+    for name in SEARCH_ENV_NAMES {
+        assert!(
+            read.iter().any(|r| r == name),
+            "{name} is listed but never read"
+        );
+    }
 }

@@ -2213,6 +2213,12 @@ JSON envelope:
 Input: `query` (required), `count` (1 to 10, default 5), `country` (two letters; `IT` sets Exa's
 `userLocation`, Parallel's `advanced_settings.location` and Brave's `country`), `fresh_days`
 (Exa's `startPublishedDate`, Parallel's `source_policy.after_date`, Brave's `freshness` range).
+`provider` (0.259.0) is `auto` (the default: Exa, then Parallel, then Brave, as above) or `exa`,
+`parallel` or `brave`, matched case insensitively, to ask one engine directly, for example to
+compare engines or to avoid one answering poorly. A named provider is asked alone, with
+`fallbacks` empty: whatever stops it (no key, its daily cap, a failure) is the error, and nothing
+else is tried. It is asked even while cooling down; the cap and the key still bind. Any other
+value is refused before the ledger is touched.
 
 A 429 or two failures in a row skip a provider for 60 seconds; each provider is capped at
 `JESSE_SEARCH_MAX_CALLS_PER_DAY` calls a UTC day (default 500), counted in

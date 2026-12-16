@@ -15,6 +15,10 @@
 //! returned as the error and nothing further is tried. There is no fan out, no round robin and no
 //! merging: one provider answers, and the answer says which one and why any before it did not.
 //!
+//! A call may set `provider` to `exa`, `parallel` or `brave` to ask that one alone (`auto`, the
+//! default, is the order above). A named provider is tried through its cooldown but not past a
+//! missing key or its daily cap, and whatever stops it is the error: nothing falls through.
+//!
 //! The order is decided by [`decide_provider`] (may this provider be tried at all) and [`judge_attempt`] (what
 //! does this attempt's outcome mean), both pure. [`SearchClient::search`] is the thin loop over
 //! them.
@@ -74,6 +78,8 @@ const SEARCH_LEDGER_REWRITE_LINES: usize = 5_000;
 pub const SEARCH_RESPONSE_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// The longest query accepted, in characters.
 pub const MAX_SEARCH_QUERY_CHARS: usize = 1_000;
+/// The values `provider` takes, in the order the schema lists them.
+pub const SEARCH_PROVIDER_CHOICES: [&str; 4] = ["auto", "exa", "parallel", "brave"];
 /// What the tool answers when no provider has a key.
 pub const NO_SEARCH_PROVIDER: &str = "no search provider is configured";
 
@@ -144,6 +150,25 @@ impl SearchProvider {
             SearchProvider::Exa => "https://api.exa.ai",
             SearchProvider::Parallel => "https://api.parallel.ai",
             SearchProvider::Brave => "https://api.search.brave.com",
+        }
+    }
+
+    /// The provider a `web_search` call names, or `None` for `auto`. Case insensitive; anything
+    /// else is refused with the four values.
+    pub fn from_choice(s: &str) -> Result<Option<SearchProvider>, String> {
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("auto") {
+            return Ok(None);
+        }
+        match SearchProvider::ORDER
+            .into_iter()
+            .find(|p| s.eq_ignore_ascii_case(p.label()))
+        {
+            Some(p) => Ok(Some(p)),
+            None => Err(format!(
+                "`provider` must be one of {}",
+                SEARCH_PROVIDER_CHOICES.map(|c| format!("`{c}`")).join(", ")
+            )),
         }
     }
 
@@ -490,14 +515,18 @@ impl SearchSkip {
 pub struct SearchCandidate {
     pub has_key: bool,
     pub cooling_down: bool,
+    /// The call named this provider, so a cooldown does not hold it back. A missing key and
+    /// the daily cap still do.
+    pub named: bool,
 }
 
 /// May this provider be tried? `None` means yes. The cap is checked after this, when the call
-/// is counted, so a provider that is skipped here is never counted.
+/// is counted, so a provider that is skipped here is never counted. A named provider is tried
+/// through its cooldown, because the caller asked for it.
 pub fn decide_provider(c: SearchCandidate) -> Option<SearchSkip> {
     if !c.has_key {
         Some(SearchSkip::NoKey)
-    } else if c.cooling_down {
+    } else if c.cooling_down && !c.named {
         Some(SearchSkip::CoolingDown)
     } else {
         None
@@ -626,11 +655,14 @@ pub struct SearchRequest {
     /// Two uppercase ASCII letters.
     pub country: Option<String>,
     pub fresh_days: Option<u32>,
+    /// The one provider to ask, or `None` for the fixed order with fall through.
+    pub provider: Option<SearchProvider>,
 }
 
 impl SearchRequest {
     /// `query` is required and non blank; `count` is clamped to 1..=10; `country` must be two
-    /// ASCII letters; `fresh_days` must be a positive whole number.
+    /// ASCII letters; `fresh_days` must be a positive whole number; `provider`, when set, must be
+    /// one of [`SEARCH_PROVIDER_CHOICES`].
     pub fn from_args(args: &Value) -> Result<Self, String> {
         let query = args
             .get("query")
@@ -676,11 +708,17 @@ impl SearchRequest {
                 }
             },
         };
+        let provider = match args.get("provider") {
+            None | Some(Value::Null) => None,
+            // A number or any other non string is refused like an unknown name.
+            Some(v) => SearchProvider::from_choice(v.as_str().unwrap_or(""))?,
+        };
         Ok(Self {
             query,
             count,
             country,
             fresh_days,
+            provider,
         })
     }
 
@@ -1096,14 +1134,24 @@ impl SearchClient {
     /// first, then counted against the daily cap, then sent the request, and its outcome is
     /// [`judge_attempt`]ed. The first answer wins; every provider before it is in `fallbacks`
     /// with the reason it did not answer.
+    ///
+    /// A call that names a `provider` asks that one alone: it is tried through a cooldown, but
+    /// still needs a key and a place under its daily cap, and whatever stops it is the error,
+    /// with no fall through. Its outcome still updates the cooldown state for later calls.
     pub async fn search(&self, args: &Value) -> Result<Value, String> {
         let req = SearchRequest::from_args(args)?;
-        if !self.cfg.has_any_key() {
+        let named = req.provider;
+        if named.is_none() && !self.cfg.has_any_key() {
             return Err(NO_SEARCH_PROVIDER.to_string());
         }
         let timeout_secs = self.cfg.http_timeout.as_secs().max(1);
         let mut fallbacks: Vec<(SearchProvider, SearchSkip)> = Vec::new();
-        for p in &self.cfg.providers {
+        for p in self
+            .cfg
+            .providers
+            .iter()
+            .filter(|p| named.is_none_or(|n| n == p.provider))
+        {
             let label = p.provider.label();
             let cooling = self
                 .health
@@ -1113,8 +1161,12 @@ impl SearchClient {
             let candidate = SearchCandidate {
                 has_key: p.key.is_some(),
                 cooling_down: cooling,
+                named: named.is_some(),
             };
             if let Some(skip) = decide_provider(candidate) {
+                if named.is_some() {
+                    return Err(named_failure(p.provider, &skip));
+                }
                 fallbacks.push((p.provider, skip));
                 continue;
             }
@@ -1123,6 +1175,9 @@ impl SearchClient {
             let today = (self.today)();
             if let Err(skip) = self.ledger.reserve(p.provider, today) {
                 (self.log)(&format!("jesse-search-mcp: {label} {}", skip.describe()));
+                if named.is_some() {
+                    return Err(named_failure(p.provider, &skip));
+                }
                 fallbacks.push((p.provider, skip));
                 continue;
             }
@@ -1163,6 +1218,9 @@ impl SearchClient {
                     } else {
                         (self.log)(&format!("jesse-search-mcp: {label} {}", reason.describe()));
                     }
+                    if named.is_some() {
+                        return Err(named_failure(p.provider, &reason));
+                    }
                     fallbacks.push((p.provider, reason));
                 }
                 SearchVerdict::Stop { status } => {
@@ -1181,10 +1239,14 @@ impl SearchClient {
                                 .join("; ")
                         )
                     };
+                    let tail = if named.is_some() {
+                        format!("No other provider was tried, because the call named {label}.")
+                    } else {
+                        format!("{before}, because each would be sent the same request.")
+                    };
                     return Err(format!(
                         "web search failed: {label} refused the request (HTTP {status}), so the \
-                         query or its options were not accepted. {before}, because each would be \
-                         sent the same request."
+                         query or its options were not accepted. {tail}"
                     ));
                 }
             }
@@ -1198,6 +1260,23 @@ impl SearchClient {
             each.join("; ")
         ))
     }
+}
+
+/// The error for a call that named `p` when `p` did not answer, in the chain's own words.
+fn named_failure(p: SearchProvider, why: &SearchSkip) -> String {
+    let label = p.label();
+    let what = match why {
+        SearchSkip::NoKey => format!("no key is configured for {label}, so the call was not sent"),
+        SearchSkip::Capped { cap } => format!(
+            "{label} is capped for this UTC day: its daily cap of {cap} {} is reached, so the \
+             call was not sent",
+            if *cap == 1 { "call" } else { "calls" }
+        ),
+        other => format!("{label} {}", other.describe()),
+    };
+    format!(
+        "web search failed: {what}. No other provider was tried, because the call named {label}."
+    )
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1247,7 +1326,9 @@ pub fn web_search_description() -> &'static str {
      each with a title, URL, a short snippet and a publication date when known, plus which \
      search provider answered. Cite the URLs you use, and fetch a page before quoting it: a \
      snippet is a hint, not a source. Set `country` to a two letter code (`IT` for Italy) for \
-     local results, and `fresh_days` to prefer recent pages."
+     local results, and `fresh_days` to prefer recent pages. You may set `provider` to ask one \
+     search engine directly, for example to compare engines or to avoid one returning poor \
+     results; the default, `auto`, asks the best one first and falls back to the others."
 }
 
 pub fn web_search_input_schema() -> Value {
@@ -1257,7 +1338,8 @@ pub fn web_search_input_schema() -> Value {
             "query": {"type": "string", "description": "What to search for, in the language the results should be in."},
             "count": {"type": "integer", "minimum": 1, "maximum": MAX_SEARCH_COUNT, "default": DEFAULT_SEARCH_COUNT, "description": "How many results, 1 to 10."},
             "country": {"type": "string", "description": "Optional two letter country code, for example IT."},
-            "fresh_days": {"type": "integer", "minimum": 1, "description": "Optional: only pages published in the last this many days, where the provider supports it."}
+            "fresh_days": {"type": "integer", "minimum": 1, "description": "Optional: only pages published in the last this many days, where the provider supports it."},
+            "provider": {"type": "string", "enum": SEARCH_PROVIDER_CHOICES, "default": "auto", "description": "Optional: which search engine to ask. `auto` (the default) asks Exa, then Parallel, then Brave; a named one is asked alone, with no fallback."}
         },
         "required": ["query"],
         "additionalProperties": false

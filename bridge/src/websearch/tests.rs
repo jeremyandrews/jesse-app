@@ -547,6 +547,7 @@ fn decide_skips_a_provider_with_no_key_or_in_cooldown() {
     let ok = SearchCandidate {
         has_key: true,
         cooling_down: false,
+        named: false,
     };
     assert_eq!(decide_provider(ok), None);
     assert_eq!(
@@ -1351,4 +1352,275 @@ fn every_name_the_config_reads_is_passed_through() {
             "{name} is listed but never read"
         );
     }
+}
+
+// ---- a named provider ------------------------------------------------------------------
+
+fn named(query: &str, provider: &str) -> Value {
+    json!({"query": query, "provider": provider})
+}
+
+/// `provider: "parallel"` with every key set goes to Parallel alone.
+#[tokio::test]
+async fn a_named_parallel_is_the_only_provider_called() {
+    let r = rig(
+        "named-parallel",
+        Behave::Ok(exa_ok()),
+        Behave::Ok(parallel_ok()),
+        Behave::Ok(brave_ok()),
+    )
+    .await;
+    let out = r.client.search(&named("x", "parallel")).await.unwrap();
+    assert_eq!(out["provider"], "parallel", "{out}");
+    assert_eq!(out["fallbacks"], json!([]));
+    assert_eq!(out["results"][0]["url"], "https://parallel.example/1");
+    assert_eq!(r.hits(SearchProvider::Exa), 0);
+    assert_eq!(r.hits(SearchProvider::Parallel), 1);
+    assert_eq!(r.hits(SearchProvider::Brave), 0);
+}
+
+/// `provider: "brave"` reaches Brave while Exa and Parallel are healthy, and matching is case
+/// insensitive.
+#[tokio::test]
+async fn a_named_brave_is_called_while_exa_and_parallel_are_healthy() {
+    let r = rig(
+        "named-brave",
+        Behave::Ok(exa_ok()),
+        Behave::Ok(parallel_ok()),
+        Behave::Ok(brave_ok()),
+    )
+    .await;
+    let out = r.client.search(&named("x", "Brave")).await.unwrap();
+    assert_eq!(out["provider"], "brave", "{out}");
+    assert_eq!(out["fallbacks"], json!([]));
+    assert_eq!(r.hits(SearchProvider::Exa), 0);
+    assert_eq!(r.hits(SearchProvider::Parallel), 0);
+    assert_eq!(r.hits(SearchProvider::Brave), 1);
+}
+
+/// A named provider's failure is the tool's error: nothing falls through.
+#[tokio::test]
+async fn a_named_exa_that_fails_is_the_error_and_nothing_else_is_called() {
+    let r = rig(
+        "named-exa-503",
+        Behave::Status(503),
+        Behave::Ok(parallel_ok()),
+        Behave::Ok(brave_ok()),
+    )
+    .await;
+    let e = r.client.search(&named("x", "exa")).await.unwrap_err();
+    assert!(e.contains("exa"), "{e}");
+    assert!(e.contains("server error (HTTP 503)"), "{e}");
+    assert!(!e.contains("parallel") && !e.contains("brave"), "{e}");
+    assert_eq!(r.hits(SearchProvider::Exa), 1);
+    assert_eq!(r.hits(SearchProvider::Parallel), 0);
+    assert_eq!(r.hits(SearchProvider::Brave), 0);
+    assert!(!e.contains(RAW_BODY_MARKER) && !e.contains(EXA_KEY), "{e}");
+}
+
+/// A provider in cooldown is still called when named, while an `auto` call in the same window
+/// skips it; the named call's outcome still feeds the cooldown state.
+#[tokio::test(start_paused = true)]
+async fn a_named_provider_in_cooldown_is_called_and_auto_still_skips_it() {
+    let (client, t, _s) = scripted(
+        "named-cool",
+        vec![(
+            SearchProvider::Exa,
+            vec![
+                SearchAttempt::Status(429),
+                SearchAttempt::Status(429),
+                SearchAttempt::Results(vec![result("exa")]),
+                SearchAttempt::Status(429),
+            ],
+        )],
+    );
+    assert_eq!(
+        client.search(&q("a")).await.unwrap()["provider"],
+        "parallel"
+    );
+    // Exa is cooling down. Named, it is called anyway, and its second 429 is the error.
+    let e = client.search(&named("b", "exa")).await.unwrap_err();
+    assert!(e.contains("exa") && e.contains("rate limited"), "{e}");
+    // Named again inside the window, it answers from the script's default.
+    let out = client.search(&named("c", "exa")).await.unwrap();
+    assert_eq!(out["provider"], "exa");
+    // An `auto` call in the same window: the answer above cleared the failure count but not the
+    // cooldown the 429 started, so Exa is skipped.
+    let auto = client.search(&named("d", "auto")).await.unwrap();
+    assert_eq!(auto["provider"], "parallel", "{auto}");
+    assert!(auto["fallbacks"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("cooling down"));
+    // Once the cooldown is over, a named 429 from a healthy Exa starts a new one by itself,
+    // and the next `auto` call skips Exa because of it.
+    tokio::time::advance(SEARCH_COOLDOWN + Duration::from_secs(1)).await;
+    let e = client.search(&named("e", "exa")).await.unwrap_err();
+    assert!(e.contains("rate limited"), "{e}");
+    let after = client.search(&q("f")).await.unwrap();
+    assert_eq!(after["provider"], "parallel", "{after}");
+    assert!(after["fallbacks"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("cooling down"));
+    assert_eq!(
+        *t.calls.lock().unwrap(),
+        vec![
+            SearchProvider::Exa,
+            SearchProvider::Parallel,
+            SearchProvider::Exa,
+            SearchProvider::Exa,
+            SearchProvider::Parallel,
+            SearchProvider::Exa,
+            SearchProvider::Parallel,
+        ]
+    );
+}
+
+/// A named provider at its daily cap is refused for the UTC day; no request and no fallback.
+#[tokio::test]
+async fn a_named_provider_at_its_cap_is_refused_and_nothing_is_sent() {
+    let r = rig_with(
+        "named-cap",
+        Behave::Ok(exa_ok()),
+        Behave::Ok(parallel_ok()),
+        Behave::Ok(brave_ok()),
+        [true; 3],
+        1,
+    )
+    .await;
+    assert_eq!(
+        r.client.search(&named("a", "parallel")).await.unwrap()["provider"],
+        "parallel"
+    );
+    let e = r.client.search(&named("b", "parallel")).await.unwrap_err();
+    assert!(e.contains("parallel"), "{e}");
+    assert!(e.contains("daily cap") && e.contains("UTC day"), "{e}");
+    assert_eq!(
+        r.hits(SearchProvider::Parallel),
+        1,
+        "the capped call is not sent"
+    );
+    assert_eq!(r.hits(SearchProvider::Exa), 0);
+    assert_eq!(r.hits(SearchProvider::Brave), 0);
+    let ledger = std::fs::read_to_string(r._scratch.ledger()).unwrap();
+    assert_eq!(ledger.lines().count(), 1, "{ledger}");
+}
+
+/// A named provider with no key says so; nothing is sent, nothing else is tried.
+#[tokio::test]
+async fn a_named_provider_with_no_key_says_so_and_nothing_is_sent() {
+    let r = rig_with(
+        "named-nokey",
+        Behave::Ok(exa_ok()),
+        Behave::Ok(parallel_ok()),
+        Behave::Ok(brave_ok()),
+        [true, true, false],
+        500,
+    )
+    .await;
+    let e = r.client.search(&named("x", "brave")).await.unwrap_err();
+    assert!(
+        e.contains("brave") && e.contains("no key is configured"),
+        "{e}"
+    );
+    for p in SearchProvider::ORDER {
+        assert_eq!(r.hits(p), 0, "{p:?}");
+    }
+    // And with no key anywhere, the named provider is still the one named.
+    let cfg = SearchConfig::from_sources(&env_of(&[]), &FakeKeys(HashMap::new()));
+    let client = SearchClient::new(cfg).unwrap();
+    let e = client.search(&named("x", "exa")).await.unwrap_err();
+    assert!(
+        e.contains("exa") && e.contains("no key is configured"),
+        "{e}"
+    );
+}
+
+/// An unknown provider is refused before any ledger line or request, naming the four values.
+#[tokio::test]
+async fn an_unknown_provider_is_refused_before_any_ledger_or_provider_work() {
+    let r = rig(
+        "named-google",
+        Behave::Ok(exa_ok()),
+        Behave::Ok(parallel_ok()),
+        Behave::Ok(brave_ok()),
+    )
+    .await;
+    for bad in [json!("google"), json!(""), json!(3)] {
+        let e = r
+            .client
+            .search(&json!({"query": "x", "provider": bad}))
+            .await
+            .unwrap_err();
+        for v in ["auto", "exa", "parallel", "brave"] {
+            assert!(e.contains(v), "{bad}: {e}");
+        }
+    }
+    for p in SearchProvider::ORDER {
+        assert_eq!(r.hits(p), 0, "{p:?}");
+    }
+    assert!(
+        !r._scratch.ledger().exists(),
+        "no ledger line is written for a refused provider"
+    );
+}
+
+/// `auto` is the same as leaving `provider` out: the fixed order with fall through.
+#[tokio::test]
+async fn auto_gives_the_same_answer_as_no_provider() {
+    let absent = rig(
+        "auto-absent",
+        Behave::Status(503),
+        Behave::Ok(parallel_ok()),
+        Behave::Ok(brave_ok()),
+    )
+    .await;
+    let auto = rig(
+        "auto-auto",
+        Behave::Status(503),
+        Behave::Ok(parallel_ok()),
+        Behave::Ok(brave_ok()),
+    )
+    .await;
+    let a = absent.client.search(&q("x")).await.unwrap();
+    let b = auto.client.search(&named("x", "AUTO")).await.unwrap();
+    assert_eq!(a, b);
+    assert_eq!(b["provider"], "parallel");
+    assert_eq!(b["fallbacks"][0]["provider"], "exa");
+    assert_eq!(
+        SearchRequest::from_args(&q("x")).unwrap(),
+        SearchRequest::from_args(&named("x", "auto")).unwrap()
+    );
+}
+
+/// The schema advertises `provider` with its four values, and it stays optional.
+#[test]
+fn the_schema_advertises_an_optional_provider_with_four_values() {
+    let schema = web_search_input_schema();
+    assert_eq!(
+        schema["properties"]["provider"]["enum"],
+        json!(["auto", "exa", "parallel", "brave"])
+    );
+    assert_eq!(schema["properties"]["provider"]["type"], "string");
+    assert_eq!(schema["required"], json!(["query"]));
+    assert!(web_search_description().contains("`provider`"));
+}
+
+/// The pure decision ignores a cooldown for a named provider, never a missing key.
+#[test]
+fn decide_lets_a_named_provider_through_its_cooldown_but_not_past_a_missing_key() {
+    let named_cooling = SearchCandidate {
+        has_key: true,
+        cooling_down: true,
+        named: true,
+    };
+    assert_eq!(decide_provider(named_cooling), None);
+    assert_eq!(
+        decide_provider(SearchCandidate {
+            has_key: false,
+            ..named_cooling
+        }),
+        Some(SearchSkip::NoKey)
+    );
 }

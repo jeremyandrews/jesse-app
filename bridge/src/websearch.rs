@@ -223,13 +223,67 @@ impl SearchConfig {
     }
 
     /// The same, from an injected environment and key source.
+    ///
+    /// For each provider an environment variable, when set, wins and the Keychain is not asked.
+    /// A key found in neither place leaves that provider out of every call.
     pub fn from_sources(env: &dyn Fn(&str) -> Option<String>, keys: &dyn SearchKeySource) -> Self {
-        todo!()
+        let env = |k: &str| env(k).filter(|v| !v.trim().is_empty());
+        let service = env("JESSE_SEARCH_KEYCHAIN_SERVICE")
+            .unwrap_or_else(|| DEFAULT_SEARCH_KEYCHAIN_SERVICE.to_string());
+        let providers = SearchProvider::ORDER
+            .into_iter()
+            .map(|p| {
+                let (key, origin) = match env(p.key_env()) {
+                    Some(k) => (Some(ApiKey::new(k.trim())), SearchKeyOrigin::Environment),
+                    None => match keys.find(&service, p.label()) {
+                        Some(k) => (Some(ApiKey::new(k.trim())), SearchKeyOrigin::Keychain),
+                        None => (None, SearchKeyOrigin::Missing),
+                    },
+                };
+                SearchProviderConfig {
+                    provider: p,
+                    key,
+                    origin,
+                    base_url: env(p.base_url_env())
+                        .map(|s| s.trim_end_matches('/').to_string())
+                        .unwrap_or_else(|| p.default_base_url().to_string()),
+                }
+            })
+            .collect();
+        let ledger = env("JESSE_STATE_DIR")
+            .or_else(|| env("HOME").map(|h| format!("{h}/.jesse-bridge")))
+            .map(|d| PathBuf::from(d).join(SEARCH_LEDGER_FILE));
+        Self {
+            providers,
+            http_timeout: Duration::from_secs(
+                env("JESSE_SEARCH_HTTP_TIMEOUT_SECS")
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|n| *n > 0)
+                    .unwrap_or(DEFAULT_SEARCH_HTTP_TIMEOUT_SECS),
+            ),
+            max_calls_per_day: env("JESSE_SEARCH_MAX_CALLS_PER_DAY")
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(DEFAULT_SEARCH_MAX_CALLS_PER_DAY),
+            ledger,
+        }
     }
 
     /// One line naming where each provider's key came from, never the key.
     pub fn key_report(&self) -> String {
-        todo!()
+        let parts: Vec<String> = self
+            .providers
+            .iter()
+            .map(|p| match p.origin {
+                SearchKeyOrigin::Environment => {
+                    format!("{} key from the environment", p.provider.label())
+                }
+                SearchKeyOrigin::Keychain => {
+                    format!("{} key from the keychain", p.provider.label())
+                }
+                SearchKeyOrigin::Missing => format!("{} key missing", p.provider.label()),
+            })
+            .collect();
+        format!("jesse-search-mcp: {}", parts.join(", "))
     }
 
     pub fn has_any_key(&self) -> bool {
@@ -264,9 +318,66 @@ impl SearchLedger {
     }
 
     /// Count this call against `provider` on `day`, or say why it may not be made.
+    ///
+    /// The line is written BEFORE the request goes out: a request that reaches a provider may be
+    /// billed whatever comes back. A line whose day does not parse counts against every
+    /// provider today, so a damaged ledger never reads as "nothing spent".
     pub fn reserve(&self, provider: SearchProvider, day: NaiveDate) -> Result<u32, SearchSkip> {
-        todo!()
+        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.path.as_ref().ok_or(SearchSkip::LedgerUnusable)?;
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => return Err(SearchSkip::LedgerUnusable),
+        };
+        let today = day.format("%Y-%m-%d").to_string();
+        let mut used = 0u32;
+        let mut total = 0usize;
+        let mut kept = String::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            total += 1;
+            let mut cols = line.split('\t');
+            let d = cols.next().unwrap_or("");
+            let who = cols.next().unwrap_or("");
+            let parses = NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok();
+            if !parses || d == today {
+                kept.push_str(line);
+                kept.push('\n');
+                if !parses || who == provider.label() {
+                    used += 1;
+                }
+            }
+        }
+        if used >= self.cap {
+            return Err(SearchSkip::Capped { cap: self.cap });
+        }
+        let line = format!(
+            "{today}\t{}\t{}\n",
+            provider.label(),
+            chrono::Utc::now().to_rfc3339()
+        );
+        let written = if total > SEARCH_LEDGER_REWRITE_LINES {
+            crate::write_atomic(path, format!("{kept}{line}").as_bytes())
+        } else {
+            append_line(path, &line)
+        };
+        written.map_err(|_| SearchSkip::LedgerUnusable)?;
+        Ok(used + 1)
     }
+}
+
+fn append_line(path: &std::path::Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    f.write_all(line.as_bytes())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -292,7 +403,29 @@ pub enum SearchSkip {
 impl SearchSkip {
     /// Plain words, never a body and never a key.
     pub fn describe(&self) -> String {
-        todo!()
+        match self {
+            SearchSkip::NoKey => "no key is configured".to_string(),
+            SearchSkip::CoolingDown => {
+                "skipped while cooling down after a rate limit or repeated failures".to_string()
+            }
+            SearchSkip::Capped { cap } => {
+                format!("skipped because its daily cap of {cap} calls is reached")
+            }
+            SearchSkip::LedgerUnusable => {
+                "skipped because the call ledger could not be read or written, so the call \
+                 could not be counted"
+                    .to_string()
+            }
+            SearchSkip::TimedOut { secs } => format!("timed out after {secs} seconds"),
+            SearchSkip::Unreachable => "could not be reached".to_string(),
+            SearchSkip::RateLimited => "rate limited the call (HTTP 429)".to_string(),
+            SearchSkip::KeyRejected { status } => {
+                format!("rejected the key (HTTP {status}), so the key is probably wrong or expired")
+            }
+            SearchSkip::ServerError { status } => format!("had a server error (HTTP {status})"),
+            SearchSkip::NoResults => "returned no results".to_string(),
+            SearchSkip::Unreadable => "returned a response that could not be read".to_string(),
+        }
     }
 }
 
@@ -306,7 +439,13 @@ pub struct SearchCandidate {
 /// May this provider be tried? `None` means yes. The cap is checked after this, when the call
 /// is counted, so a provider that is skipped here is never counted.
 pub fn decide_provider(c: SearchCandidate) -> Option<SearchSkip> {
-    todo!()
+    if !c.has_key {
+        Some(SearchSkip::NoKey)
+    } else if c.cooling_down {
+        Some(SearchSkip::CoolingDown)
+    } else {
+        None
+    }
 }
 
 /// What one attempt came back as.
@@ -336,7 +475,34 @@ pub enum SearchVerdict {
 
 /// Judge one attempt. `timeout_secs` only fills in the words of a timeout.
 pub fn judge_attempt(a: &SearchAttempt, timeout_secs: u64) -> SearchVerdict {
-    todo!()
+    let fail = |reason| SearchVerdict::FallThrough {
+        reason,
+        failure: true,
+        cool_now: false,
+    };
+    match a {
+        SearchAttempt::Results(r) if !r.is_empty() => SearchVerdict::Answer,
+        // The provider worked and found nothing. Not a failure, so it does not count toward a
+        // cooldown, but another provider may find something.
+        SearchAttempt::Results(_) => SearchVerdict::FallThrough {
+            reason: SearchSkip::NoResults,
+            failure: false,
+            cool_now: false,
+        },
+        SearchAttempt::TimedOut => fail(SearchSkip::TimedOut { secs: timeout_secs }),
+        SearchAttempt::Unreachable => fail(SearchSkip::Unreachable),
+        SearchAttempt::Unreadable => fail(SearchSkip::Unreadable),
+        SearchAttempt::Status(429) => SearchVerdict::FallThrough {
+            reason: SearchSkip::RateLimited,
+            failure: true,
+            cool_now: true,
+        },
+        SearchAttempt::Status(s @ (401 | 403)) => fail(SearchSkip::KeyRejected { status: *s }),
+        SearchAttempt::Status(s) if *s >= 500 => fail(SearchSkip::ServerError { status: *s }),
+        SearchAttempt::Status(s) if (400..500).contains(s) => SearchVerdict::Stop { status: *s },
+        // A 1xx or 3xx the client did not follow: as unreadable as a body that does not parse.
+        SearchAttempt::Status(_) => fail(SearchSkip::Unreadable),
+    }
 }
 
 /// Failures in a row and the end of any cooldown, per provider, in memory only.
@@ -346,12 +512,44 @@ pub struct SearchHealth {
 }
 
 impl SearchHealth {
+    /// Is `p` inside a cooldown at `now`? An expired cooldown is cleared here.
     pub fn cooling_down(&mut self, p: SearchProvider, now: Instant) -> bool {
-        todo!()
+        let entry = self.per.entry(p).or_default();
+        match entry.1 {
+            Some(until) if now < until => true,
+            Some(_) => {
+                entry.1 = None;
+                false
+            }
+            None => false,
+        }
     }
 
+    /// Fold one verdict in. A 429 cools at once; a second failure in a row cools; anything the
+    /// provider answered, results or none, clears the count. A `Stop` is this side's mistake
+    /// and leaves the count alone.
     pub fn record(&mut self, p: SearchProvider, v: &SearchVerdict, now: Instant) {
-        todo!()
+        let entry = self.per.entry(p).or_default();
+        match v {
+            SearchVerdict::Answer
+            | SearchVerdict::FallThrough {
+                failure: false,
+                cool_now: false,
+                ..
+            } => entry.0 = 0,
+            SearchVerdict::FallThrough {
+                failure, cool_now, ..
+            } => {
+                if *failure {
+                    entry.0 += 1;
+                }
+                if *cool_now || entry.0 >= SEARCH_FAILURES_BEFORE_COOLDOWN {
+                    entry.1 = Some(now + SEARCH_COOLDOWN);
+                    entry.0 = 0;
+                }
+            }
+            SearchVerdict::Stop { .. } => {}
+        }
     }
 }
 
@@ -370,8 +568,60 @@ pub struct SearchRequest {
 }
 
 impl SearchRequest {
+    /// `query` is required and non blank; `count` is clamped to 1..=10; `country` must be two
+    /// ASCII letters; `fresh_days` must be a positive whole number.
     pub fn from_args(args: &Value) -> Result<Self, String> {
-        todo!()
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .ok_or_else(|| "`query` is required and must be a non empty string".to_string())?
+            .to_string();
+        let count = match args.get("count") {
+            None | Some(Value::Null) => DEFAULT_SEARCH_COUNT,
+            Some(v) => {
+                let n = v
+                    .as_i64()
+                    .or_else(|| v.as_f64().map(|f| f as i64))
+                    .ok_or_else(|| "`count` must be a number from 1 to 10".to_string())?;
+                n.clamp(1, MAX_SEARCH_COUNT as i64) as usize
+            }
+        };
+        let country = match args.get("country") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let c = v.as_str().map(str::trim).unwrap_or("");
+                if c.is_empty() {
+                    None
+                } else if c.len() == 2 && c.chars().all(|ch| ch.is_ascii_alphabetic()) {
+                    Some(c.to_ascii_uppercase())
+                } else {
+                    return Err("`country` must be a two letter country code, like IT".to_string());
+                }
+            }
+        };
+        let fresh_days = match args.get("fresh_days") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(n) if n >= 1 => Some(n.min(36_500) as u32),
+                _ => {
+                    return Err("`fresh_days` must be a whole number of days, 1 or more".to_string())
+                }
+            },
+        };
+        Ok(Self {
+            query,
+            count,
+            country,
+            fresh_days,
+        })
+    }
+
+    /// The first day a `fresh_days` filter admits.
+    fn since(&self, today: NaiveDate) -> Option<NaiveDate> {
+        self.fresh_days
+            .map(|d| today - chrono::Duration::days(i64::from(d)))
     }
 }
 
@@ -397,34 +647,174 @@ impl SearchResult {
 }
 
 /// Tags removed, the common entities decoded, whitespace collapsed, at most
-/// [`SNIPPET_MAX_CHARS`] characters.
+/// [`SNIPPET_MAX_CHARS`] characters (the last of them an ellipsis when cut).
 pub fn clean_snippet(raw: &str) -> String {
-    todo!()
+    let mut text = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => {
+                in_tag = false;
+                text.push(' ');
+            }
+            _ if !in_tag => text.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = text
+        .replace("&nbsp;", " ")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "")
+        .replace("&gt;", "")
+        .replace("&amp;", "&");
+    let words: Vec<&str> = decoded.split_whitespace().collect();
+    let joined = words.join(" ");
+    // A tag that closed against punctuation leaves "bold ," behind; close the gap.
+    let joined = [" ,", " .", " ;", " :", " !", " ?"]
+        .iter()
+        .fold(joined, |s, p| s.replace(p, &p[1..]));
+    if joined.chars().count() <= SNIPPET_MAX_CHARS {
+        return joined;
+    }
+    let mut cut: String = joined.chars().take(SNIPPET_MAX_CHARS - 1).collect();
+    cut = cut.trim_end().to_string();
+    cut.push('\u{2026}');
+    cut
 }
 
 /// The `YYYY-MM-DD` at the front of a provider's date, or `None`.
 pub fn published_day(raw: Option<&str>) -> Option<String> {
-    todo!()
+    let s = raw?.trim();
+    let head = s.get(..10)?;
+    NaiveDate::parse_from_str(head, "%Y-%m-%d").ok()?;
+    Some(head.to_string())
 }
 
-/// Exa's request body.
+/// Exa's request body: `type: "auto"`, highlights capped at [`HIGHLIGHT_MAX_CHARS`], no full
+/// page text, `userLocation` for a country, `startPublishedDate` for `fresh_days`.
 pub fn exa_body(req: &SearchRequest, today: NaiveDate) -> Value {
-    todo!()
+    let mut body = json!({
+        "query": req.query,
+        "type": "auto",
+        "numResults": req.count,
+        "contents": {
+            "text": false,
+            "highlights": {"maxCharacters": HIGHLIGHT_MAX_CHARS},
+        },
+    });
+    if let Some(c) = &req.country {
+        body["userLocation"] = json!(c);
+    }
+    if let Some(since) = req.since(today) {
+        body["startPublishedDate"] = json!(format!("{}T00:00:00.000Z", since.format("%Y-%m-%d")));
+    }
+    body
 }
 
-/// Parallel's request body.
+/// Parallel's request body: mode `fast`, the query as both the objective and the one search
+/// query, and the count, location and date under `advanced_settings`, where the API takes them.
 pub fn parallel_body(req: &SearchRequest, today: NaiveDate) -> Value {
-    todo!()
+    let mut advanced = json!({"max_results": req.count});
+    if let Some(c) = &req.country {
+        advanced["location"] = json!(c.to_ascii_lowercase());
+    }
+    if let Some(since) = req.since(today) {
+        advanced["source_policy"] = json!({"after_date": since.format("%Y-%m-%d").to_string()});
+    }
+    json!({
+        "objective": req.query,
+        "search_queries": [req.query],
+        "mode": "fast",
+        "max_chars_total": req.count * HIGHLIGHT_MAX_CHARS,
+        "advanced_settings": advanced,
+    })
 }
 
-/// Brave's query string.
+/// Brave's query string: plan defaults, plus `country` when one is named and a `freshness`
+/// date range for `fresh_days`.
 pub fn brave_query(req: &SearchRequest, today: NaiveDate) -> Vec<(String, String)> {
-    todo!()
+    let mut q = vec![
+        ("q".to_string(), req.query.clone()),
+        ("count".to_string(), req.count.to_string()),
+    ];
+    if let Some(c) = &req.country {
+        q.push(("country".to_string(), c.clone()));
+    }
+    if let Some(since) = req.since(today) {
+        q.push((
+            "freshness".to_string(),
+            format!("{}to{}", since.format("%Y-%m-%d"), today.format("%Y-%m-%d")),
+        ));
+    }
+    q
 }
 
 /// A provider's response body in the common shape, or `None` when it does not read as one.
-pub fn parse_search_results(p: SearchProvider, body: &Value, count: usize) -> Option<Vec<SearchResult>> {
-    todo!()
+/// A result with no URL is dropped; the list is cut to `count`.
+pub fn parse_search_results(
+    p: SearchProvider,
+    body: &Value,
+    count: usize,
+) -> Option<Vec<SearchResult>> {
+    let list = match p {
+        SearchProvider::Exa | SearchProvider::Parallel => body.get("results")?.as_array()?,
+        SearchProvider::Brave => match body.get("web") {
+            // Brave omits `web` entirely when nothing matched.
+            None => return body.is_object().then(Vec::new),
+            Some(web) => web.get("results")?.as_array()?,
+        },
+    };
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let joined = |v: &Value, k: &str| {
+        v.get(k)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ... ")
+            })
+            .unwrap_or_default()
+    };
+    let out = list
+        .iter()
+        .filter_map(|r| {
+            let url = text(r, "url");
+            if url.is_empty() {
+                return None;
+            }
+            let (snippet, published) = match p {
+                SearchProvider::Exa => {
+                    let h = joined(r, "highlights");
+                    let s = if h.is_empty() { text(r, "summary") } else { h };
+                    (
+                        s,
+                        published_day(r.get("publishedDate").and_then(Value::as_str)),
+                    )
+                }
+                SearchProvider::Parallel => (
+                    joined(r, "excerpts"),
+                    published_day(r.get("publish_date").and_then(Value::as_str)),
+                ),
+                SearchProvider::Brave => (
+                    text(r, "description"),
+                    published_day(r.get("page_age").and_then(Value::as_str)),
+                ),
+            };
+            Some(SearchResult {
+                title: clean_snippet(&text(r, "title")),
+                url,
+                snippet: clean_snippet(&snippet),
+                published,
+            })
+        })
+        .take(count)
+        .collect();
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -450,7 +840,68 @@ pub struct HttpSearchTransport {
 
 impl HttpSearchTransport {
     pub fn new(timeout: Duration) -> Result<Self, String> {
-        todo!()
+        let http = reqwest::Client::builder()
+            .timeout(timeout)
+            .user_agent(concat!("jesse-search-mcp/", env!("CARGO_PKG_VERSION")))
+            .build()
+            // The builder's error names no key: none has been set on anything yet.
+            .map_err(|e| format!("http client: {e}"))?;
+        Ok(Self { http })
+    }
+
+    async fn send_inner(
+        &self,
+        p: &SearchProviderConfig,
+        req: &SearchRequest,
+        today: NaiveDate,
+    ) -> SearchAttempt {
+        let Some(key) = p.key.as_ref() else {
+            return SearchAttempt::Unreachable;
+        };
+        let url = format!("{}{}", p.base_url, p.provider.path());
+        // The key is read back here and nowhere else, into one request header.
+        let builder = match p.provider {
+            SearchProvider::Exa => self
+                .http
+                .post(&url)
+                .header("x-api-key", key.expose())
+                .header("content-type", "application/json")
+                .body(exa_body(req, today).to_string()),
+            SearchProvider::Parallel => self
+                .http
+                .post(&url)
+                .header("x-api-key", key.expose())
+                .header("content-type", "application/json")
+                .body(parallel_body(req, today).to_string()),
+            SearchProvider::Brave => self
+                .http
+                .get(&url)
+                .header("X-Subscription-Token", key.expose())
+                .header("Accept", "application/json")
+                .query(&brave_query(req, today)),
+        };
+        let resp = match builder.send().await {
+            Ok(r) => r,
+            // reqwest's error text can carry the URL, and Brave's URL carries the query, so only
+            // the kind of failure travels on.
+            Err(e) if e.is_timeout() => return SearchAttempt::TimedOut,
+            Err(_) => return SearchAttempt::Unreachable,
+        };
+        if !resp.status().is_success() {
+            // The body is never read: a provider's error text can echo what it was sent.
+            return SearchAttempt::Status(resp.status().as_u16());
+        }
+        match resp.bytes().await {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|body| parse_search_results(p.provider, &body, req.count))
+            {
+                Some(r) => SearchAttempt::Results(r),
+                None => SearchAttempt::Unreadable,
+            },
+            Err(e) if e.is_timeout() => SearchAttempt::TimedOut,
+            Err(_) => SearchAttempt::Unreadable,
+        }
     }
 }
 
@@ -461,7 +912,7 @@ impl SearchTransport for HttpSearchTransport {
         req: &'a SearchRequest,
         today: NaiveDate,
     ) -> SearchFuture<'a, SearchAttempt> {
-        todo!()
+        Box::pin(self.send_inner(provider, req, today))
     }
 }
 
@@ -516,8 +967,96 @@ impl SearchClient {
     }
 
     /// One `web_search` call: the envelope, or one plain error.
+    ///
+    /// The providers are walked in [`SearchProvider::ORDER`]. Each is asked [`decide_provider`]
+    /// first, then counted against the daily cap, then sent the request, and its outcome is
+    /// [`judge_attempt`]ed. The first answer wins; every provider before it is in `fallbacks`
+    /// with the reason it did not answer.
     pub async fn search(&self, args: &Value) -> Result<Value, String> {
-        todo!()
+        let req = SearchRequest::from_args(args)?;
+        if !self.cfg.has_any_key() {
+            return Err(NO_SEARCH_PROVIDER.to_string());
+        }
+        let today = (self.today)();
+        let timeout_secs = self.cfg.http_timeout.as_secs().max(1);
+        let mut fallbacks: Vec<(SearchProvider, SearchSkip)> = Vec::new();
+        for p in &self.cfg.providers {
+            let label = p.provider.label();
+            let cooling = self
+                .health
+                .lock()
+                .await
+                .cooling_down(p.provider, Instant::now());
+            let candidate = SearchCandidate {
+                has_key: p.key.is_some(),
+                cooling_down: cooling,
+            };
+            if let Some(skip) = decide_provider(candidate) {
+                fallbacks.push((p.provider, skip));
+                continue;
+            }
+            if let Err(skip) = self.ledger.reserve(p.provider, today) {
+                (self.log)(&format!("jesse-search-mcp: {label} {}", skip.describe()));
+                fallbacks.push((p.provider, skip));
+                continue;
+            }
+            let attempt = self.transport.send(p, &req, today).await;
+            let verdict = judge_attempt(&attempt, timeout_secs);
+            self.health
+                .lock()
+                .await
+                .record(p.provider, &verdict, Instant::now());
+            match verdict {
+                SearchVerdict::Answer => {
+                    let results = match attempt {
+                        SearchAttempt::Results(r) => r,
+                        _ => Vec::new(),
+                    };
+                    (self.log)(&format!(
+                        "jesse-search-mcp: {label} answered with {} results after {} fallbacks",
+                        results.len(),
+                        fallbacks.len()
+                    ));
+                    return Ok(json!({
+                        "provider": label,
+                        "fallbacks": fallbacks
+                            .iter()
+                            .map(|(fp, why)| json!({"provider": fp.label(), "reason": why.describe()}))
+                            .collect::<Vec<_>>(),
+                        "results": results.iter().map(SearchResult::to_json).collect::<Vec<_>>(),
+                    }));
+                }
+                SearchVerdict::FallThrough { reason, .. } => {
+                    if matches!(reason, SearchSkip::KeyRejected { .. }) {
+                        (self.log)(&format!(
+                            "jesse-search-mcp: {label} is misconfigured: it {}",
+                            reason.describe()
+                        ));
+                    } else {
+                        (self.log)(&format!("jesse-search-mcp: {label} {}", reason.describe()));
+                    }
+                    fallbacks.push((p.provider, reason));
+                }
+                SearchVerdict::Stop { status } => {
+                    (self.log)(&format!(
+                        "jesse-search-mcp: {label} refused the request (HTTP {status})"
+                    ));
+                    return Err(format!(
+                        "web search failed: {label} refused the request (HTTP {status}), so the \
+                         query or its options were not accepted. No other provider was tried, \
+                         because each would be sent the same request."
+                    ));
+                }
+            }
+        }
+        let each: Vec<String> = fallbacks
+            .iter()
+            .map(|(p, why)| format!("{} {}", p.label(), why.describe()))
+            .collect();
+        Err(format!(
+            "web search failed: no provider answered. {}.",
+            each.join("; ")
+        ))
     }
 }
 
@@ -562,7 +1101,73 @@ pub fn search_tool_list() -> Vec<Value> {
 
 /// One JSON RPC line in, at most one line out. `None` for a notification.
 pub async fn handle_search_mcp_line(client: &SearchClient, line: &str) -> Option<Value> {
-    todo!()
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let req: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        // Answered and survived, as `jesse-places-mcp` does: dropping the connection would take
+        // the tool away for the rest of the turn.
+        Err(e) => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {"code": -32700, "message": format!("parse error: {e}")}
+            }))
+        }
+    };
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    // A notification (no `id`) is never answered.
+    let id = req.get("id").cloned()?;
+    let ok = |result: Value| json!({"jsonrpc": "2.0", "id": id, "result": result});
+    let err = |code: i64, message: String| json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}});
+    Some(match method {
+        "initialize" => {
+            let version = req
+                .get("params")
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(Value::as_str)
+                .unwrap_or(FALLBACK_PROTOCOL_VERSION);
+            ok(json!({
+                "protocolVersion": version,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "jesse-search-mcp", "version": env!("CARGO_PKG_VERSION")},
+            }))
+        }
+        "ping" => ok(json!({})),
+        "tools/list" => ok(json!({"tools": search_tool_list()})),
+        "tools/call" => {
+            let params = req.get("params");
+            let name = params
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if name != WEB_SEARCH_TOOL {
+                return Some(err(-32602, format!("unknown tool: {name}")));
+            }
+            let args = params
+                .and_then(|p| p.get("arguments"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match client.search(&args).await {
+                Ok(v) => ok(json!({
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()),
+                    }],
+                    "isError": false,
+                })),
+                // A failure is reported as one, never as an empty result list, which would read
+                // as "the web has nothing on this".
+                Err(e) => ok(json!({
+                    "content": [{"type": "text", "text": e}],
+                    "isError": true,
+                })),
+            }
+        }
+        other => err(-32601, format!("unknown method: {other}")),
+    })
 }
 
 /// Serve MCP until the reader closes.

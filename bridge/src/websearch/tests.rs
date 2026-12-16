@@ -71,17 +71,26 @@ struct Fake {
     behave: Behave,
 }
 
-async fn fake_post(State(f): State<Fake>, headers: HeaderMap, body: String) -> axum::response::Response {
+async fn fake_post(
+    State(f): State<Fake>,
+    headers: HeaderMap,
+    body: String,
+) -> axum::response::Response {
     {
         let mut s = f.seen.lock().unwrap();
         s.hits += 1;
         s.keys.push(header(&headers, "x-api-key"));
-        s.bodies.push(serde_json::from_str(&body).unwrap_or(Value::Null));
+        s.bodies
+            .push(serde_json::from_str(&body).unwrap_or(Value::Null));
     }
     reply(&f.behave).await
 }
 
-async fn fake_get(State(f): State<Fake>, headers: HeaderMap, RawQuery(q): RawQuery) -> axum::response::Response {
+async fn fake_get(
+    State(f): State<Fake>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> axum::response::Response {
     {
         let mut s = f.seen.lock().unwrap();
         s.hits += 1;
@@ -264,7 +273,10 @@ async fn with_all_three_keys_a_query_goes_to_exa_only() {
     assert_eq!(r.hits(SearchProvider::Exa), 1);
     assert_eq!(r.hits(SearchProvider::Parallel), 0);
     assert_eq!(r.hits(SearchProvider::Brave), 0);
-    assert_eq!(r.seen[&SearchProvider::Exa].lock().unwrap().keys, vec![EXA_KEY]);
+    assert_eq!(
+        r.seen[&SearchProvider::Exa].lock().unwrap().keys,
+        vec![EXA_KEY]
+    );
 }
 
 #[tokio::test]
@@ -292,9 +304,17 @@ async fn each_exa_failure_falls_through_to_parallel_and_names_exa_and_why() {
         assert_eq!(fb[0]["provider"], "exa", "{tag}");
         let reason = fb[0]["reason"].as_str().unwrap();
         assert!(reason.contains(why), "{tag}: {reason}");
-        assert_eq!(r.hits(SearchProvider::Brave), 0, "{tag}: Brave must not be called");
+        assert_eq!(
+            r.hits(SearchProvider::Brave),
+            0,
+            "{tag}: Brave must not be called"
+        );
         if tag == "401" || tag == "403" {
-            assert!(r.log_text().contains("misconfigured"), "{tag}: {}", r.log_text());
+            assert!(
+                r.log_text().contains("misconfigured"),
+                "{tag}: {}",
+                r.log_text()
+            );
         }
     }
 }
@@ -454,11 +474,28 @@ async fn two_failures_in_a_row_start_a_cooldown_and_one_does_not() {
             vec![SearchAttempt::Status(503), SearchAttempt::TimedOut],
         )],
     );
-    assert_eq!(client.search(&q("a")).await.unwrap()["provider"], "parallel");
-    assert_eq!(client.search(&q("b")).await.unwrap()["provider"], "parallel");
+    assert_eq!(
+        client.search(&q("a")).await.unwrap()["provider"],
+        "parallel"
+    );
+    assert_eq!(
+        client.search(&q("b")).await.unwrap()["provider"],
+        "parallel"
+    );
     // Two failures: the third call skips Exa without calling it.
-    assert_eq!(client.search(&q("c")).await.unwrap()["provider"], "parallel");
-    assert_eq!(t.calls.lock().unwrap().iter().filter(|p| **p == SearchProvider::Exa).count(), 2);
+    assert_eq!(
+        client.search(&q("c")).await.unwrap()["provider"],
+        "parallel"
+    );
+    assert_eq!(
+        t.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| **p == SearchProvider::Exa)
+            .count(),
+        2
+    );
     tokio::time::advance(SEARCH_COOLDOWN + Duration::from_secs(1)).await;
     assert_eq!(client.search(&q("d")).await.unwrap()["provider"], "exa");
 }
@@ -490,7 +527,8 @@ fn decide_skips_a_provider_with_no_key_or_in_cooldown() {
 
 #[test]
 fn judge_falls_through_on_every_provider_failure_and_stops_on_our_own_4xx() {
-    let fall = |a: SearchAttempt| matches!(judge_attempt(&a, 10), SearchVerdict::FallThrough { .. });
+    let fall =
+        |a: SearchAttempt| matches!(judge_attempt(&a, 10), SearchVerdict::FallThrough { .. });
     assert!(fall(SearchAttempt::TimedOut));
     assert!(fall(SearchAttempt::Unreachable));
     assert!(fall(SearchAttempt::Unreadable));
@@ -499,7 +537,11 @@ fn judge_falls_through_on_every_provider_failure_and_stops_on_our_own_4xx() {
         assert!(fall(SearchAttempt::Status(s)), "{s}");
     }
     for s in [400, 404, 405, 413, 422] {
-        assert_eq!(judge_attempt(&SearchAttempt::Status(s), 10), SearchVerdict::Stop { status: s }, "{s}");
+        assert_eq!(
+            judge_attempt(&SearchAttempt::Status(s), 10),
+            SearchVerdict::Stop { status: s },
+            "{s}"
+        );
     }
     assert_eq!(
         judge_attempt(&SearchAttempt::Results(vec![result("x")]), 10),
@@ -531,15 +573,22 @@ fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
 
 #[tokio::test]
 async fn a_keychain_key_is_used_an_env_key_wins_and_a_missing_key_skips_the_provider() {
-    let (exa_base, exa_seen) = start(SearchProvider::Exa, Behave::Ok(empty(SearchProvider::Exa))).await;
+    let (exa_base, exa_seen) =
+        start(SearchProvider::Exa, Behave::Ok(empty(SearchProvider::Exa))).await;
     let (par_base, par_seen) = start(SearchProvider::Parallel, Behave::Status(503)).await;
     let (brave_base, brave_seen) = start(SearchProvider::Brave, Behave::Ok(brave_ok())).await;
     let scratch = Scratch::new("keys");
     let state = scratch.0.to_string_lossy().to_string();
     let keys = FakeKeys(
         [
-            ("jesse-search-test/exa".to_string(), "KEYCHAIN-EXA".to_string()),
-            ("jesse-search-test/parallel".to_string(), "KEYCHAIN-PARALLEL".to_string()),
+            (
+                "jesse-search-test/exa".to_string(),
+                "KEYCHAIN-EXA".to_string(),
+            ),
+            (
+                "jesse-search-test/parallel".to_string(),
+                "KEYCHAIN-PARALLEL".to_string(),
+            ),
         ]
         .into_iter()
         .collect(),
@@ -556,17 +605,31 @@ async fn a_keychain_key_is_used_an_env_key_wins_and_a_missing_key_skips_the_prov
     let origins: Vec<SearchKeyOrigin> = cfg.providers.iter().map(|p| p.origin).collect();
     assert_eq!(
         origins,
-        vec![SearchKeyOrigin::Keychain, SearchKeyOrigin::Environment, SearchKeyOrigin::Missing]
+        vec![
+            SearchKeyOrigin::Keychain,
+            SearchKeyOrigin::Environment,
+            SearchKeyOrigin::Missing
+        ]
     );
     let report = cfg.key_report();
-    for word in ["exa", "keychain", "parallel", "environment", "brave", "missing"] {
+    for word in [
+        "exa",
+        "keychain",
+        "parallel",
+        "environment",
+        "brave",
+        "missing",
+    ] {
         assert!(report.contains(word), "{report}");
     }
     for secret in ["KEYCHAIN-EXA", "KEYCHAIN-PARALLEL", "ENV-PARALLEL"] {
         assert!(!report.contains(secret), "{report}");
         assert!(!format!("{cfg:?}").contains(secret));
     }
-    assert_eq!(cfg.http_timeout, Duration::from_secs(DEFAULT_SEARCH_HTTP_TIMEOUT_SECS));
+    assert_eq!(
+        cfg.http_timeout,
+        Duration::from_secs(DEFAULT_SEARCH_HTTP_TIMEOUT_SECS)
+    );
     assert_eq!(cfg.max_calls_per_day, DEFAULT_SEARCH_MAX_CALLS_PER_DAY);
     assert_eq!(cfg.ledger, Some(scratch.ledger()));
 
@@ -584,11 +647,20 @@ async fn a_keychain_key_is_used_an_env_key_wins_and_a_missing_key_skips_the_prov
 
     // The service name defaults when the variable is unset.
     let seen = FakeKeys(
-        [(format!("{DEFAULT_SEARCH_KEYCHAIN_SERVICE}/brave"), "KC-BRAVE".to_string())]
-            .into_iter()
-            .collect(),
+        [(
+            format!("{DEFAULT_SEARCH_KEYCHAIN_SERVICE}/brave"),
+            "KC-BRAVE".to_string(),
+        )]
+        .into_iter()
+        .collect(),
     );
-    let cfg = SearchConfig::from_sources(&env_of(&[("JESSE_SEARCH_HTTP_TIMEOUT_SECS", "3"), ("JESSE_SEARCH_MAX_CALLS_PER_DAY", "7")]), &seen);
+    let cfg = SearchConfig::from_sources(
+        &env_of(&[
+            ("JESSE_SEARCH_HTTP_TIMEOUT_SECS", "3"),
+            ("JESSE_SEARCH_MAX_CALLS_PER_DAY", "7"),
+        ]),
+        &seen,
+    );
     assert_eq!(cfg.providers[2].origin, SearchKeyOrigin::Keychain);
     assert_eq!(cfg.http_timeout, Duration::from_secs(3));
     assert_eq!(cfg.max_calls_per_day, 7);
@@ -615,9 +687,12 @@ async fn with_no_key_at_all_the_tool_still_registers_and_says_no_provider_is_con
     assert_eq!(call["result"]["isError"], true);
     assert_eq!(call["result"]["content"][0]["text"], NO_SEARCH_PROVIDER);
     // A notification is never answered.
-    assert!(handle_search_mcp_line(&client, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
-        .await
-        .is_none());
+    assert!(handle_search_mcp_line(
+        &client,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    )
+    .await
+    .is_none());
 }
 
 // ---- the daily cap --------------------------------------------------------------------
@@ -712,17 +787,29 @@ async fn country_it_sets_each_providers_italian_location_and_count_is_honoured()
     assert_eq!(par["search_queries"], json!(["farmacie di turno Venezia"]));
     assert_eq!(par["advanced_settings"]["location"], "it");
     assert_eq!(par["advanced_settings"]["max_results"], 3);
-    assert_eq!(par["advanced_settings"]["source_policy"]["after_date"], "2026-12-09");
+    assert_eq!(
+        par["advanced_settings"]["source_policy"]["after_date"],
+        "2026-12-09"
+    );
     let brave = r.seen[&SearchProvider::Brave].lock().unwrap().queries[0].clone();
     assert!(brave.contains("country=IT"), "{brave}");
     assert!(brave.contains("count=3"), "{brave}");
-    assert!(brave.contains("freshness=2026-12-09to2026-12-16"), "{brave}");
+    assert!(
+        brave.contains("freshness=2026-12-09to2026-12-16"),
+        "{brave}"
+    );
 
     // Without a country, no location field is sent at all.
-    let plain = exa_body(&SearchRequest::from_args(&q("x")).unwrap(), day("2026-12-16"));
+    let plain = exa_body(
+        &SearchRequest::from_args(&q("x")).unwrap(),
+        day("2026-12-16"),
+    );
     assert!(plain.get("userLocation").is_none());
     assert_eq!(plain["numResults"], DEFAULT_SEARCH_COUNT);
-    let par_plain = parallel_body(&SearchRequest::from_args(&q("x")).unwrap(), day("2026-12-16"));
+    let par_plain = parallel_body(
+        &SearchRequest::from_args(&q("x")).unwrap(),
+        day("2026-12-16"),
+    );
     assert!(par_plain["advanced_settings"].get("location").is_none());
 }
 
@@ -757,16 +844,30 @@ async fn results_are_cut_to_count_and_snippets_to_500_characters_without_html() 
         Behave::Ok(brave_ok()),
     )
     .await;
-    let out = r.client.search(&json!({"query": "x", "count": 4})).await.unwrap();
+    let out = r
+        .client
+        .search(&json!({"query": "x", "count": 4}))
+        .await
+        .unwrap();
     let results = out["results"].as_array().unwrap();
     assert_eq!(results.len(), 4);
     for res in results {
         let s = res["snippet"].as_str().unwrap();
-        assert!(s.chars().count() <= SNIPPET_MAX_CHARS, "{}", s.chars().count());
+        assert!(
+            s.chars().count() <= SNIPPET_MAX_CHARS,
+            "{}",
+            s.chars().count()
+        );
         assert!(!s.contains('<') && !s.contains('>'), "{s}");
     }
-    assert_eq!(clean_snippet("A <strong>bold</strong>\n claim &amp; &quot;more&quot;"), "A bold claim & \"more\"");
-    assert_eq!(published_day(Some("2026-12-13T10:00:00")), Some("2026-12-13".to_string()));
+    assert_eq!(
+        clean_snippet("A <strong>bold</strong>\n claim &amp; &quot;more&quot;"),
+        "A bold claim & \"more\""
+    );
+    assert_eq!(
+        published_day(Some("2026-12-13T10:00:00")),
+        Some("2026-12-13".to_string())
+    );
     assert_eq!(published_day(Some("2 days ago")), None);
     assert_eq!(published_day(None), None);
 }
@@ -803,6 +904,9 @@ async fn no_key_and_no_raw_body_reaches_any_output_error_or_log_line() {
     let everything = [e, ok, call, r.log_text(), r2.log_text()].join("\n");
     assert!(!r.log_text().is_empty() && !r2.log_text().is_empty());
     for secret in [EXA_KEY, PARALLEL_KEY, BRAVE_KEY, RAW_BODY_MARKER] {
-        assert!(!everything.contains(secret), "{secret} leaked:\n{everything}");
+        assert!(
+            !everything.contains(secret),
+            "{secret} leaked:\n{everything}"
+        );
     }
 }

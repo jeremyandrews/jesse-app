@@ -144,10 +144,10 @@ mod patterns;
 mod persona;
 mod places;
 mod places_google;
-mod websearch;
 /// The bridge's launch environment, read from its launchd plist (`containment-probe`,
 /// `jesse-transcribe`). Addressed through the module, `crate::plistenv::…`.
 pub mod plistenv;
+mod websearch;
 // The LIVE battery only (`containment-probe` feature): probe prompts, the runner and its
 // loopback listener. The record it produces, and the rules for reading one, are in
 // `containment` and are always compiled — the startup gate reads them.
@@ -282,7 +282,6 @@ pub use patterns::*;
 pub use persona::*;
 pub use places::*;
 pub use places_google::*;
-pub use websearch::*;
 #[cfg(feature = "containment-probe")]
 pub use probe::*;
 pub use profile::*;
@@ -313,6 +312,7 @@ pub use vaultqa::*;
 pub use vaultqagate::*;
 pub use vision::*;
 pub use vitals::*;
+pub use websearch::*;
 pub use workoutdetail::*;
 pub use writelock::*;
 

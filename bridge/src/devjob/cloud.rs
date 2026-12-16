@@ -3410,22 +3410,7 @@ impl DevJobs {
                 Err(e) => {
                     let s = studio.clone();
                     let (i, why) = (id.clone(), e.clone());
-                    let after =
-                        tokio::task::spawn_blocking(move || s.refused_by_cloud(&i, &why)).await;
-                    let failed = after
-                        .ok()
-                        .flatten()
-                        .is_some_and(|r| r.status == crate::hostrun::RunStatus::Failed);
-                    if let (true, Some(n)) =
-                        (failed, self.sink.get().and_then(|s| s.notifier.clone()))
-                    {
-                        n.notify(
-                            "Failed".into(),
-                            format!("{id} in the cloud · {e}"),
-                            id.clone(),
-                        )
-                        .await;
-                    }
+                    let _ = tokio::task::spawn_blocking(move || s.refused_by_cloud(&i, &why)).await;
                     continue;
                 }
             };

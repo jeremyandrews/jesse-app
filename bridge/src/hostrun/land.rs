@@ -16,7 +16,7 @@
 //! 4. green and mergeable: a land round to merge.
 //! 5. red or no CI: a land round to fix and re-trigger; but when the last land round started
 //!    from the same `main` and still ended red, only after [`LAND_RED_WAIT_MS`].
-//! 6. [`LAND_ROUND_CAP`] land rounds in a row already: the run goes `needs_you`, with one push.
+//! 6. [`LAND_ROUND_CAP`] land rounds in a row already: the run goes `needs_you`, with hourly reminders.
 //!
 //! A land round is queued as a reply is ([`HostRuns::queue_round_prepared`]) with `auto` set to
 //! [`AUTO_LAND`], at the run's own priority, author rules and review mode (a cloud land round runs
@@ -443,8 +443,8 @@ enum LandOutcome {
     Done,
     /// A land round was queued: pump the queue.
     Queued,
-    /// The cap sent the run to Jeremy: the push to send.
-    Capped(String),
+    /// The cap sent the run to Jeremy; its alert goes out through the attention reconcile.
+    Capped,
 }
 
 impl HostRuns {
@@ -633,6 +633,10 @@ impl HostRuns {
     /// answered before they look.
     #[cfg(test)]
     pub async fn land_checks_settled(&self) {
+        let task = lock(&self.attention_check).take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
         loop {
             let handles: Vec<_> = lock(&self.land_checks)
                 .drain()
@@ -771,7 +775,6 @@ impl HostRuns {
             // decides again. A run closed or archived only for its report or its age shows as an
             // open question again.
             let to_jeremy = |line: String, failures: Option<u32>| {
-                let mut body = None;
                 let written = update_run(dir, |r| {
                     r.status = RunStatus::NeedsYou;
                     r.closed_reason = None;
@@ -787,21 +790,20 @@ impl HostRuns {
                             l.prepare_failures = f;
                         }
                     }
-                    body = Some(format!("{line}\n{}", run_and_item(r)));
+                    r.note_attention(now, &line, Some(url.clone()));
                 });
-                match (written, body) {
-                    (Ok(_), Some(body)) => {
+                match written {
+                    Ok(_) => {
                         eprintln!("jesse-bridge: hostrun {id} {line}");
-                        LandOutcome::Capped(body)
+                        LandOutcome::Capped
                     }
-                    (Err(e), _) => {
+                    Err(e) => {
                         eprintln!(
                             "jesse-bridge: hostrun {id}: could not record that it needs Jeremy \
                              (deciding again at the next check): {e}"
                         );
                         LandOutcome::Done
                     }
-                    _ => LandOutcome::Done,
                 }
             };
             match step {
@@ -903,14 +905,7 @@ impl HostRuns {
                 self.send_effects(effects).await;
                 self.wake();
             }
-            LandOutcome::Capped(body) => {
-                self.send_effects(vec![Effect::Push {
-                    title: format!("Run {run_id} {}", RunStatus::NeedsYou.outcome()),
-                    body,
-                    run_id: run_id.clone(),
-                }])
-                .await;
-            }
+            LandOutcome::Capped => self.alert_now(now).await,
         }
     }
 }

@@ -352,6 +352,12 @@ printf 'Pushed the change.\n' > "$JESSE_RUN_REPORT"
         "{inbox}"
     );
     let pushes = rec.0.lock().unwrap().join("\n");
-    assert!(pushes.contains("needs you | ATTRIBUTION:"), "{pushes}");
+    assert_eq!(
+        pushes,
+        format!(
+            "Run stuck | Work in o/n (s-attr) · {} · just now · no round running | s-attr",
+            hostrun::first_line(body)
+        )
+    );
     drop(scratch);
 }

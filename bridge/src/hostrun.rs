@@ -50,6 +50,7 @@
 //! worktree whose save fails is kept. A round that stops saves the same way, and a reply to a run
 //! whose worktree is gone restores it from that saved work ([`git::restore_worktree`]).
 
+pub mod attention;
 pub mod author;
 pub mod cloud;
 pub mod disk;
@@ -1259,6 +1260,8 @@ pub struct RunRecord {
     /// serialize unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<Landing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<attention::Attention>,
 }
 
 /// One message to a running run ([`RunRecord::messages`]).
@@ -3899,6 +3902,7 @@ fn close_run(
                 w.end(&format!("closed ({reason})"), &rfc(now));
             }
         }
+        r.attention = None;
         r.status = RunStatus::Closed;
         r.closed_reason = Some(reason.to_string());
         r.closed_at = Some(rfc(now));
@@ -4149,6 +4153,7 @@ fn archive_run(
             return;
         }
         if r.archived_at.is_none() {
+            r.attention = None;
             r.archived_at = Some(rfc(now));
             r.archived_reason = Some(reason.to_string());
         }
@@ -4430,6 +4435,8 @@ pub struct HostRuns {
     /// Each `awaiting_merge` run's check in flight ([`HostRuns::start_merge_checks`]). Not run
     /// state: a restart simply checks again.
     merge_checks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    /// At most one batch of attention reads can be in flight.
+    attention_check: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Each land check in flight ([`HostRuns::start_land_checks`]), with its repository. Not run
     /// state: a restart simply checks again.
     land_checks: Mutex<HashMap<String, (String, tokio::task::JoinHandle<()>)>>,
@@ -4718,6 +4725,7 @@ impl HostRuns {
             reviewer: OnceLock::new(),
             reviewing: Mutex::new(HashSet::new()),
             merge_checks: Mutex::new(HashMap::new()),
+            attention_check: Mutex::new(None),
             land_checks: Mutex::new(HashMap::new()),
             land_seen: Mutex::new(HashSet::new()),
             cloud_jobs: OnceLock::new(),
@@ -6632,6 +6640,7 @@ impl HostRuns {
         let again = !running;
         let now = rfc(now_ms());
         let record = update_run(&self.settings.run_dir(&rec.run_id), |r| {
+            r.clear_answered();
             r.pending_reply = Some(match r.pending_reply.take() {
                 Some(p) => format!("{}\n\n{text}", p.trim_end()),
                 None => text.to_string(),
@@ -6974,6 +6983,9 @@ impl HostRuns {
                     w.end(MERGE_WAIT_ANSWERED, &now);
                 }
             }
+            r.clear_answered();
+            r.archived_at = None;
+            r.archived_reason = None;
             r.status = RunStatus::Queued;
             r.queued_at = Some(now.clone());
             // A run on the cloud takes its next round there.
@@ -7283,17 +7295,12 @@ impl HostRuns {
                     x.last_check_at = Some(checked.clone());
                     x.end(&why, &checked);
                 }
-                changed = Some(format!("{}: {why}", run_and_item(r)));
+                r.note_attention(now, &why, Some(w.url.clone()));
+                changed = Some(());
             });
         }
-        if let Some(body) = changed {
-            eprintln!("jesse-bridge: hostrun {run_id} NEEDS YOU: {why}");
-            self.send_effects(vec![Effect::Push {
-                title: format!("Run {run_id} {}", RunStatus::NeedsYou.outcome()),
-                body,
-                run_id: run_id.clone(),
-            }])
-            .await;
+        if changed.is_some() {
+            self.alert_now(now).await;
         }
     }
 
@@ -7922,6 +7929,14 @@ impl HostRuns {
                     if end.error.is_some() {
                         x.error = end.error.clone();
                     }
+                    if settles_without_merge_wait(x.status) {
+                        let report = end
+                            .report_path
+                            .as_ref()
+                            .and_then(|p| std::fs::read_to_string(self.notes_root.join(p)).ok())
+                            .unwrap_or_default();
+                        x.note_attention(now_ms(), &report, end.pull_request.clone());
+                    }
                     // A run that merges, reported with its pull request named and not held for
                     // its review: the land sweep reads that pull request at its next pass
                     // ([`land`]). GitHub is not asked here.
@@ -7955,7 +7970,7 @@ impl HostRuns {
         if probe_past {
             self.lift_cloud_limit_locked(&rec.run_id, &probe_pool);
         }
-        if reviewing {
+        if reviewing || settles_without_merge_wait(rec.status) {
             self.wake();
         }
         Some(rec)
@@ -8787,6 +8802,17 @@ impl HostRuns {
         Ok(self.get(run_id).unwrap_or(rec))
     }
 
+    fn item_settlement(&self, runs: &[(PathBuf, RunRecord)], i: usize) -> Option<String> {
+        let step = runs[i].1.step()?;
+        if item_ticked(&self.notes_root, step.0, step.1) == Some(true) {
+            return Some(CLOSED_ITEM_TICKED.to_string());
+        }
+        runs[i + 1..]
+            .iter()
+            .rfind(|(_, n)| n.step() == Some(step))
+            .map(|(_, n)| superseded_reason(&n.run_id))
+    }
+
     /// The watcher's settling: close every `needs_you`, `interrupted` or `failed` run
     /// ([`settles_without_merge_wait`]) whose strand item's line is ticked
     /// ([`CLOSED_ITEM_TICKED`]), that a later run of the same item followed
@@ -8804,20 +8830,7 @@ impl HostRuns {
             if !settles_without_merge_wait(r.status) {
                 continue;
             }
-            let newer = || {
-                let step = r.step()?;
-                runs[i + 1..]
-                    .iter()
-                    .rfind(|(_, n)| n.step() == Some(step))
-                    .map(|(_, n)| superseded_reason(&n.run_id))
-            };
-            let reason = if r
-                .step()
-                .and_then(|(slug, id)| item_ticked(&self.notes_root, slug, id))
-                == Some(true)
-            {
-                CLOSED_ITEM_TICKED.to_string()
-            } else if let Some(reason) = newer() {
+            let reason = if let Some(reason) = self.item_settlement(&runs, i) {
                 reason
             } else if reports_archived(&self.notes_root, r) {
                 CLOSED_REPORT_ARCHIVED.to_string()
@@ -8935,6 +8948,9 @@ impl HostRuns {
         }
         if reports_archived(&self.notes_root, r) {
             return Some(ARCHIVED_REPORT_ARCHIVED);
+        }
+        if r.attention.as_ref().is_some_and(|a| a.land_cap) {
+            return None;
         }
         let age = now.saturating_sub(r.settled_at()?);
         (age > AUTO_ARCHIVE_AFTER_DAYS * DAY_MS).then_some(ARCHIVED_AGED)
@@ -9602,6 +9618,9 @@ impl HostRuns {
                 moved = true;
                 r.status = RunStatus::NeedsYou;
                 r.finished_at.get_or_insert_with(|| now.clone());
+                if r.attention.is_none() {
+                    r.note_attention(now_ms(), &line, None);
+                }
                 if let Some(x) = r.reviews.iter_mut().find(|x| x.n == lead.n) {
                     x.path = Some(rel.clone());
                 }
@@ -9624,16 +9643,8 @@ impl HostRuns {
             }
         }
         eprintln!("jesse-bridge: hostrun {run_id} REVIEW BLOCKED: {line}");
-        if let Some(sink) = sink {
-            if let Some(n) = &sink.notifier {
-                let body: String = line.chars().take(180).collect();
-                n.notify(
-                    format!("Run {run_id} {}", RunStatus::NeedsYou.outcome()),
-                    body,
-                    run_id.clone(),
-                )
-                .await;
-            }
+        if sink.is_some() {
+            self.alert_now(now_ms()).await;
             if let Some(note) = &rec.strand {
                 self.send_turn(report_turn_text(&run_id, note, &rel)).await;
             }
@@ -10543,6 +10554,8 @@ impl HostRuns {
     pub fn scan(&self, now: u64) -> (Vec<Effect>, Vec<String>) {
         let mut effects = Vec::new();
         let mut finished = Vec::new();
+        // Every run this scan interrupts or finds stalled shares one attention reconcile.
+        let mut stuck = false;
         for (dir, r) in self.runs() {
             // A run on the cloud has no runner here: the cloud's watcher follows its Job.
             if r.status != RunStatus::Running || r.on_cloud() {
@@ -10609,6 +10622,7 @@ impl HostRuns {
                 let at = rfc(now);
                 let _ = update_run(&dir, |x| {
                     x.status = RunStatus::Interrupted;
+                    x.stalled_since = None;
                     x.finished_at = Some(at.clone());
                     x.pgid = None;
                     if let Some(cur) = x.round_mut() {
@@ -10638,48 +10652,47 @@ impl HostRuns {
                         }
                     }
                 };
-                effects.push(Effect::Push {
-                    title: "Run interrupted".into(),
-                    body: if resumed {
-                        format!(
+                if resumed {
+                    effects.push(Effect::Push {
+                        title: "Run interrupted".into(),
+                        body: format!(
                             "{} stopped with no exit (a reboot or a crash). Resuming it once.",
                             r.run_id
-                        )
-                    } else {
-                        format!(
-                            "{} stopped with no exit (a reboot or a crash). Reply to resume it.",
-                            r.run_id
-                        )
-                    },
-                    run_id: r.run_id.clone(),
-                });
+                        ),
+                        run_id: r.run_id.clone(),
+                    });
+                } else {
+                    stuck = true;
+                }
                 continue;
             }
             // Quiet: one push, never a kill. A new event clears it.
             let last = ms_opt(&r.last_event_at).or(ms_opt(&round.started_at));
             match (&r.stalled_since, last) {
                 (Some(since), Some(l)) if ms_of(since).is_some_and(|s| l > s) => {
-                    let _ = update_run(&dir, |x| x.stalled_since = None);
+                    let _ = update_run(&dir, |x| {
+                        x.stalled_since = None;
+                        x.clear_answered();
+                    });
                 }
                 (None, Some(l))
                     if now.saturating_sub(l) >= self.settings.stall_minutes * 60_000 =>
                 {
                     let at = rfc(now);
                     let _ = update_run(&dir, |x| x.stalled_since = Some(at.clone()));
-                    effects.push(Effect::Push {
-                        title: "Run quiet".into(),
-                        body: format!("{} quiet for {} min", r.run_id, self.settings.stall_minutes),
-                        run_id: r.run_id.clone(),
-                    });
+                    stuck = true;
                 }
                 _ => {}
             }
+        }
+        if stuck {
+            effects.extend(self.reconcile_attention(now, &HashMap::new(), false));
         }
         (effects, finished)
     }
 
     /// Report one finished round: the Inbox file (once), the record, the push and the turn.
-    pub async fn finalize(&self, run_id: &str) -> Result<(), String> {
+    async fn finalize(&self, run_id: &str, now: u64) -> Result<(), String> {
         let Some(sink) = self.sink.get().cloned() else {
             return Ok(());
         };
@@ -10863,6 +10876,9 @@ impl HostRuns {
                 cur.exit_code = exit.code;
                 cur.signal = exit.signal;
             }
+            if settles_without_merge_wait(status) {
+                r.note_attention(now, &report, None);
+            }
             r.mark_answered_at(&answering, &at, &leaks);
             if review_meanwhile && !r.reviews.iter().any(|v| v.origin == review::ORIGIN_START) {
                 apply_stand_down(r, &head_subs);
@@ -10905,7 +10921,9 @@ impl HostRuns {
         }
         // An `awaiting_merge` round's push is the watch's first check's to send.
         let waiting = rec.status == RunStatus::AwaitingMerge && rec.merge_wait.is_some();
-        if let Some(n) = sink.notifier.as_ref().filter(|_| !waiting) {
+        if settles_without_merge_wait(status) {
+            self.alert_now(now).await;
+        } else if let Some(n) = sink.notifier.as_ref().filter(|_| !waiting) {
             let title = format!("Run {run_id} {}", status.outcome());
             let body: String = first_line(&report).chars().take(180).collect();
             n.notify(title, body, run_id.to_string()).await;
@@ -11364,7 +11382,7 @@ impl HostRuns {
             .unwrap_or_default();
         self.send_effects(effects).await;
         for id in finished {
-            if let Err(e) = self.finalize(&id).await {
+            if let Err(e) = self.finalize(&id, now).await {
                 eprintln!("jesse-bridge: hostrun {id}: report not written yet: {e}");
             }
         }
@@ -11382,6 +11400,7 @@ impl HostRuns {
         // The land sweep, beside the merge watch: a run that merges and ended with its pull
         // request open gets its check on its own task ([`land`]).
         self.start_land_checks(now).await;
+        self.start_attention(now).await;
         let this = self.clone();
         let _ = tokio::task::spawn_blocking(move || this.resume_due(now)).await;
         let effects = self.pump_blocking().await;
@@ -12273,6 +12292,8 @@ pub fn run_json(r: &RunRecord) -> Value {
     if let Some(o) = v.as_object_mut() {
         // The bridge's own bookkeeping (DJ58): the app has no use for it.
         o.remove("start_turn");
+        // Attention is served by devjob_status and devjob_list only.
+        o.remove("attention");
         // The land sweep's state (DJ64), as the app and the tools read it: rounds used of the
         // cap, the last verdict and the next check. Absent on a run the sweep never looked at.
         o.remove("landing");

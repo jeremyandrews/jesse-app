@@ -504,7 +504,7 @@ async fn a_default_reviewer_that_is_down_at_the_start_stays_the_reviewer_and_the
     assert_eq!(p.len(), 1);
     assert!(
         p[0].1.starts_with(
-            "NEEDS YOU: the review of this run could not run (sick: reviewer \"sick\" is \
+            "Run the thing on the Studio. (GD5) · NEEDS YOU: the review of this run could not run (sick: reviewer \"sick\" is \
              unhealthy right now; no retry: [hostrun] fallback_reviewers is empty)"
         ),
         "{p:?}"
@@ -798,12 +798,9 @@ async fn two_reviewers_that_both_fail_ask_jeremy_once_and_hand_nothing_off() {
     assert_eq!(
         p[0].1,
         format!(
-            "NEEDS YOU: the review of this run could not run ({why}). Nothing was merged. \
-             Reply to run the review again."
+            "Run the thing on the Studio. (GD5) · NEEDS YOU: the review of this run could not run ({why}). Nothing was merged. \
+             Reply to run the review again. · just now · no round running"
         )
-        .chars()
-        .take(180)
-        .collect::<String>()
     );
 }
 

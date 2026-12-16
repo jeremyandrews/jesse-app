@@ -694,8 +694,8 @@ async fn a_cloud_review_that_cannot_run_asks_jeremy_and_makes_no_job() {
     assert_eq!(p.len(), 1, "{p:?}");
     assert_eq!(
         p[0].1,
-        "NEEDS YOU: the review of this run could not run (glm: E1; kimi: E2). Nothing was \
-         merged. Reply to run the review again."
+        "Work in o/n (s-blk) · NEEDS YOU: the review of this run could not run (glm: E1; kimi: E2). Nothing was \
+         merged. Reply to run the review again. · just now · no round running · cloud"
     );
 }
 

@@ -4730,7 +4730,14 @@ impl DevJobs {
         // A scheduled run is pushed by the scheduler, under its `notify`; only a turn's run pushes
         // here, so a scheduled run never pushes twice.
         if let (Some(report), Some(outcome), Some(n)) = (&report, outcome, &sink.notifier) {
-            if !v.origin.starts_with("schedule:") && attribution.is_none() && !held {
+            let attention = cloud_run.is_some()
+                && continued_as.is_none()
+                && crate::hostrun::settles_without_merge_wait(capped_end_status(
+                    v,
+                    Some(outcome),
+                    needs_reply.is_some(),
+                ));
+            if !v.origin.starts_with("schedule:") && attribution.is_none() && !held && !attention {
                 if let Some(continued_as) = &continued_as {
                     let run_id = v.run_id.as_deref().unwrap_or(&v.name);
                     n.notify(
@@ -5154,7 +5161,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": TOOL_LIST,
-            "description": "The dev jobs running, queued, and the last 20 finished.",
+            "description": "The dev jobs running, queued, the last 20 finished and all stuck runs. Use stuck for the bridge alert list.",
             "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} },
         }),
     ]
@@ -5460,6 +5467,9 @@ fn studio_status(svc: &crate::hostrun::HostRuns, r: &crate::hostrun::RunRecord) 
     let synced = svc.sync_messages(&r.run_id);
     let r = synced.as_ref().unwrap_or(r);
     let mut v = crate::hostrun::run_json_located(r, svc.notes_root());
+    if let Some(a) = &r.attention {
+        v["attention"] = json!(a);
+    }
     v["log_tail"] = json!(svc
         .log_lines(&r.run_id, STATUS_LOG_LINES)
         .unwrap_or_default());
@@ -5988,6 +5998,7 @@ impl crate::gateway::InProcessServer for DevJobs {
                     let Some(svc) = self.studio.get() else {
                         return match self.list().await {
                             Ok(mut v) => {
+                                v["stuck"] = json!([]);
                                 self.list_cloud(&mut v).await;
                                 Ok(text_result(&v, false))
                             }
@@ -6020,6 +6031,7 @@ impl crate::gateway::InProcessServer for DevJobs {
                         .take(LIST_FINISHED)
                         .map(studio_brief)
                         .collect();
+                    v["stuck"] = crate::hostrun::attention::stuck(&runs, crate::hostrun::now_ms());
                     v["studio"] = json!({
                         "active": studio_active(&runs),
                         "finished": finished,

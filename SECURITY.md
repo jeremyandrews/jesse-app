@@ -959,6 +959,13 @@ got wrong, so it is returned as the error and no other provider is sent it. Brav
 when both others failed or were skipped. There is no fan out and no merging: every answer says
 which provider gave it (`provider`) and why each one before it did not (`fallbacks`).
 
+* **A named provider (bridge 0.259.0):** the optional `provider` input is `auto` (the default,
+  the order above) or one of `exa`, `parallel`, `brave`, matched case insensitively. A named
+  provider is asked alone: no other provider is tried whatever it returns, and its failure is the
+  error. It is tried through its cooldown, because the caller asked for it, and its outcome still
+  feeds the cooldown. The daily cap and the key still bind: a named provider at its cap or with no
+  key is not sent the call. Any other value is refused before the ledger is touched.
+
 * **Cooldown:** after a 429, or two failures in a row, a provider is skipped for 60 seconds. In
   memory only, so it lasts at most one turn's server process.
 * **Daily cap:** at most `JESSE_SEARCH_MAX_CALLS_PER_DAY` calls (default 500) per provider per
@@ -1090,7 +1097,7 @@ and read-only). Only the servers named in that config load:
 | `runn-rs` | Tag1's own Runn server, **read only**, added 2026-10-16 (bridge 0.180.0): all thirteen `mcp__runn-rs__*` tools, every one a read, GET only. Staff schedules, leave and skills reach the turn; money follows the owner's Runn financial permission and notes are never read. See [Runn, Tag1's own server](#runn-tag1s-own-server-staffing-and-schedules-read-only-2026-10-16) |
 | `reminders` | Timed reminders, added 2026-11-10 (bridge 0.208.0): this repository's own `jesse-reminders-mcp`, all five `mcp__reminders__*` tools (`create_reminder`, `list_reminders`, `cancel_reminder`, `snooze_reminder`, and `add_reminder_note` since bridge 0.249.0). One file in the state dir, no credential, no host. A reminder becomes a push, never a turn. See [Timed reminders](#timed-reminders-reminders-0208)
 | `housedb` | The house's history, **read only**, added 2026-11-20 (bridge 0.215.0): this repository's own `jesse-housedb-mcp`, the same server as `healthdb` over Home Assistant's recorder, both `mcp__housedb__*` tools (`housedb_schema`, `housedb_query`). Registered only when the `[housedb]` table is ready. See [House history](#house-history-read-only-sql-2026-11-20) |
-| `search` | Web search, added 2026-12-16 (bridge 0.258.0): this repository's own `jesse-search-mcp`, its one tool `mcp__search__web_search`, answered by Exa, then Parallel, then Brave, with a per provider daily cap. Keys from the login Keychain, never in a config. See [Web search](#web-search-search-2026-12-16-bridge-02580) |
+| `search` | Web search, added 2026-12-16 (bridge 0.258.0): this repository's own `jesse-search-mcp`, its one tool `mcp__search__web_search`, answered by Exa, then Parallel, then Brave, with a per provider daily cap. A call may name one provider with `provider` (bridge 0.259.0), which then answers alone. Keys from the login Keychain, never in a config. See [Web search](#web-search-search-2026-12-16-bridge-02580) |
 
 **All five servers load on BOTH harnesses.** Until 0.66.0 Claude Code had
 qmd+slack and Codex had qmd alone; a capability now lands on every harness in the

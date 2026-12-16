@@ -1429,7 +1429,10 @@ async fn a_named_provider_in_cooldown_is_called_and_auto_still_skips_it() {
             vec![SearchAttempt::Status(429), SearchAttempt::Status(429)],
         )],
     );
-    assert_eq!(client.search(&q("a")).await.unwrap()["provider"], "parallel");
+    assert_eq!(
+        client.search(&q("a")).await.unwrap()["provider"],
+        "parallel"
+    );
     // Exa is cooling down. Named, it is called anyway, and its second 429 is the error.
     let e = client.search(&named("b", "exa")).await.unwrap_err();
     assert!(e.contains("exa") && e.contains("rate limited"), "{e}");
@@ -1475,7 +1478,11 @@ async fn a_named_provider_at_its_cap_is_refused_and_nothing_is_sent() {
     let e = r.client.search(&named("b", "parallel")).await.unwrap_err();
     assert!(e.contains("parallel"), "{e}");
     assert!(e.contains("daily cap") && e.contains("UTC day"), "{e}");
-    assert_eq!(r.hits(SearchProvider::Parallel), 1, "the capped call is not sent");
+    assert_eq!(
+        r.hits(SearchProvider::Parallel),
+        1,
+        "the capped call is not sent"
+    );
     assert_eq!(r.hits(SearchProvider::Exa), 0);
     assert_eq!(r.hits(SearchProvider::Brave), 0);
     let ledger = std::fs::read_to_string(r._scratch.ledger()).unwrap();
@@ -1495,7 +1502,10 @@ async fn a_named_provider_with_no_key_says_so_and_nothing_is_sent() {
     )
     .await;
     let e = r.client.search(&named("x", "brave")).await.unwrap_err();
-    assert!(e.contains("brave") && e.contains("no key is configured"), "{e}");
+    assert!(
+        e.contains("brave") && e.contains("no key is configured"),
+        "{e}"
+    );
     for p in SearchProvider::ORDER {
         assert_eq!(r.hits(p), 0, "{p:?}");
     }
@@ -1503,7 +1513,10 @@ async fn a_named_provider_with_no_key_says_so_and_nothing_is_sent() {
     let cfg = SearchConfig::from_sources(&env_of(&[]), &FakeKeys(HashMap::new()));
     let client = SearchClient::new(cfg).unwrap();
     let e = client.search(&named("x", "exa")).await.unwrap_err();
-    assert!(e.contains("exa") && e.contains("no key is configured"), "{e}");
+    assert!(
+        e.contains("exa") && e.contains("no key is configured"),
+        "{e}"
+    );
 }
 
 /// An unknown provider is refused before any ledger line or request, naming the four values.

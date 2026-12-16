@@ -14,6 +14,26 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.259.0] - 2026-12-16
+
+**`web_search` takes an optional `provider`**
+([#411](https://github.com/jeremyandrews/jesse-app/pull/411)). The fixed Exa, Parallel, Brave
+order was a default, not a safety rule, and a turn had no way to ask one engine directly to
+compare engines, test one, or route around one that answers poorly.
+
+- New optional input `provider`: `auto`, `exa`, `parallel` or `brave`, matched case
+  insensitively. Absent or `auto` keeps the 0.258.0 behaviour exactly.
+- A named provider is asked alone. Whatever it returns, no other provider is tried, and its
+  failure is the tool's error, naming the provider and the reason in the chain's words. The
+  envelope is unchanged: `provider` names who answered and `fallbacks` is empty.
+- A named provider is tried through its cooldown, because the caller asked for it; its outcome
+  still updates the cooldown, so `auto` calls keep skipping a provider that is cooling down.
+- The daily cap and the key still bind: a named provider at its cap is refused for the UTC day
+  and one with no key says so, and neither sends the call. Any other value is refused before the
+  ledger is touched, with the four valid values listed.
+- The tool description gains one sentence on `provider`. No change to the cap, the ledger lock,
+  key reading, key redaction, the response size limit or any containment record.
+
 ## [bridge 0.258.0] - 2026-12-16
 
 **A `web_search` tool of the bridge's own, answered by Exa, then Parallel, then Brave**

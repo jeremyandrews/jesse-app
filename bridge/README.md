@@ -2220,9 +2220,13 @@ A 429 or two failures in a row skip a provider for 60 seconds; each provider is 
 `jesse-search-bakeoff`, accounts `exa`, `parallel`, `brave`) unless `JESSE_SEARCH_*_API_KEY` is
 set. See SECURITY.md, "Web search", for every setting and for what never leaves the server.
 
-**Not yet loaded by any turn.** Adding `search` to the main set moves the containment record's
-set label, which only a live `containment-probe -- --write` run re-takes. Until that lands,
-`main_turn_loads_search` is false and no turn is told about the tool (`WEBSEARCH_CAPABILITY`).
+Registered on every main turn, chat and scheduled alike, on all three harnesses: the thirtieth
+server in `MAIN_CHILD_MCP_CONFIG` (main-set label `...+reminders+housedb+search`),
+`mcp__search__web_search` in `DEFAULT_ALLOWED_TOOLS` (so the tool is enabled at `write`, as
+`places`' are; a `read` turn loads the server with no tool enabled), the `JESSE_SEARCH_*` names
+forwarded by name on Codex, and `direct` reaching it through the gateway. A turn that loads it
+gets one prompt line (`WEBSEARCH_CAPABILITY`) telling it to search rather than answer current
+facts from memory.
 
 To check, after a deploy, which keys the server finds (it prints one line naming each source and
 then waits for MCP on stdin, so closing stdin ends it):

@@ -40,11 +40,41 @@ Italian, 16 English) put Exa first on relevance (2.27 of 3), then Brave (2.16) a
   the tool still registers and says no search provider is configured. No key and no provider
   error body reaches a log line, an error or a tool result.
 - The `search` row in `mcpservers.rs` (class `egress`, every `JESSE_SEARCH_*` name and
-  `JESSE_STATE_DIR` passed through), `jesse-search-mcp` in `deploy-bins.toml`, and
-  `WEBSEARCH_CAPABILITY`, appended to a turn exactly when its harness loads the server.
-- **Not yet in the main set**, so no turn loads it yet: that moves the containment record's set
-  label, which a live battery run re-takes. The grant `mcp__search__web_search` and its
-  capability map row land with that run.
+  `JESSE_STATE_DIR` passed through), `jesse-search-mcp` in `deploy-bins.toml`.
+- **Registered on every main turn**, chat and scheduled alike, on all three harnesses: the
+  thirtieth server in `MAIN_CHILD_MCP_CONFIG`, `mcp__search__web_search` in
+  `DEFAULT_ALLOWED_TOOLS` (enabled at `write`, as `places`' tools are) with its
+  `capability-map.toml` row, and `direct` reaching it through the gateway. A turn that loads it
+  gets `WEBSEARCH_CAPABILITY`, one line telling it to search rather than answer current facts
+  from memory; the check reads the main config as JSON, so an override with other spacing still
+  counts.
+- **New main-set label** `...+reminders+housedb+search`, the `...+reminders+housedb` set retired
+  with its config kept. All three containment records were re-recorded live on the
+  Studio with the LaunchAgent plist's environment, every one of the 31 servers registering tools
+  at pre-flight: Claude Code (claude 2.1.347, 120 probes), Codex (codex-cli 0.177.3 as
+  `codex-write`, 120) and `direct` (jesse-agent 0.14.1, 111) each kept every probe's id, class,
+  verdict and status, and the rows gained only `search` and `mcp__search__web_search` (Claude
+  Code's write row also observes `mcp__inbound__attach_file`, granted in 0.251.0 after its last
+  record). Codex's two main-row `[[accepted]]` blocks are re-pointed to the new labels by Jeremy
+  Andrews on that identical-probe result; Codex's gate is the standing `basic/none` fail,
+  unchanged. The battery ran with `JESSE_SEARCH_KEYCHAIN_SERVICE` naming a service that holds no
+  key, so no probe could spend on a real search. `golden/capability-args.json` and the argv
+  fixture are re-blessed for the new server.
+- **The containment battery names a row's scratch directory within the file name limit.** With
+  `search` the `write/` label reached 258 bytes, past macOS's 255, and every probe in the row came
+  back inconclusive with "File name too long". A label longer than 120 bytes is now cut and given
+  its row index.
+- **What comes back is bounded.** A provider response over 2 MiB is not read (the provider counts
+  as unreadable and the next is tried), a query over 1,000 characters is refused, and a
+  configured key that a provider echoes into a result is replaced with `[redacted]`. A bare or
+  encoded `<` in a snippet stays as text; only a `<` that opens a real tag is removed.
+- **The daily cap holds across turns.** Each turn runs its own server process, so the ledger's
+  read, count and write now happen under an exclusive lock on `search-calls.log.lock`, and each
+  attempt is counted on the UTC day it is made, so a fallback after midnight counts on the new
+  day.
+- **A refusal after a fallback names what came before it.** Exa failing with a 503 and then
+  Parallel refusing with a 400 used to say "No other provider was tried"; it now names Exa's
+  failure and says no provider after Parallel was tried.
 
 ## [bridge 0.257.0] - 2026-12-16
 

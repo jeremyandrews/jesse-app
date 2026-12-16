@@ -443,6 +443,7 @@ impl SearchSkip {
                  could not be counted"
                     .to_string()
             }
+            SearchSkip::TimedOut { secs: 1 } => "timed out after 1 second".to_string(),
             SearchSkip::TimedOut { secs } => format!("timed out after {secs} seconds"),
             SearchSkip::Unreachable => "could not be reached".to_string(),
             SearchSkip::RateLimited => "rate limited the call (HTTP 429)".to_string(),
@@ -812,7 +813,7 @@ pub fn parse_search_results(
                 a.iter()
                     .filter_map(Value::as_str)
                     .collect::<Vec<_>>()
-                    .join(" ... ")
+                    .join(" \u{2026} ")
             })
             .unwrap_or_default()
     };

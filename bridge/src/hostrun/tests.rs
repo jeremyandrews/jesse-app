@@ -826,8 +826,8 @@ async fn needs_you_then_a_reply_round_resumes_and_reports_as_round_two() {
     r.svc.pass(now_ms()).await;
     let rec = r.svc.get("GD5").unwrap();
     assert_eq!(rec.status, RunStatus::NeedsYou);
-    assert_eq!(lock(&r.rec.pushes)[0].0, "Run GD5 needs you");
-    assert_eq!(lock(&r.rec.pushes)[0].1, "NEEDS YOU: main or release?");
+    assert_eq!(lock(&r.rec.pushes)[0].0, "Run stuck");
+    assert_eq!(lock(&r.rec.pushes)[0].1, "Run the thing on the Studio. (GD5) · NEEDS YOU: main or release? · just now · no round running");
     // A needs_you run is still live for a second start.
     assert!(matches!(
         r.svc.start(item("GD5")).await,
@@ -885,8 +885,10 @@ async fn a_quiet_run_is_marked_stalled_once_and_never_killed() {
     assert_eq!(
         fx,
         vec![Effect::Push {
-            title: "Run quiet".into(),
-            body: "GD5 quiet for 60 min".into(),
+            title: "Run stuck".into(),
+            body:
+                "Run the thing on the Studio. (GD5) · No recent activity · just now · round running"
+                    .into(),
             run_id: "GD5".into()
         }]
     );

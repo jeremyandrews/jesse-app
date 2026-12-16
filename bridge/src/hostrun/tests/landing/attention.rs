@@ -233,7 +233,7 @@ async fn sweep_contract() {
     assert!(v["age_ms"].is_number());
     assert_eq!(v["last_push_at"], rfc(t));
     let status = tool_text(
-        &dj.call(devjob::TOOL_STATUS, json!({"run_id":id}))
+        &dj.call(devjob::TOOL_STATUS, json!({"job_name":id}))
             .await
             .unwrap(),
     );

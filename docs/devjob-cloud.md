@@ -652,7 +652,7 @@ stopped after 120 seconds, so a hung call never holds a check), and decides in t
 | Conflicting | A land round: merge `origin/main` and resolve |
 | Green and mergeable | A land round: merge |
 | Red, or no CI | A land round: fix and re-trigger. When the last land round started from the same `main` and still ended red, only once 6 hours have passed |
-| 4 land rounds in a row already | `needs_you`, first line `NEEDS YOU: <url> is still open (<verdict>) after 4 automatic land rounds.`, one push, nothing queued |
+| 4 land rounds in a row already | `needs_you`, first line `NEEDS YOU: <url> is still open (<verdict>) after 4 automatic land rounds.`, hourly reminders, nothing queued |
 
 A land round is a round like a reply, `auto: "land"`, at the run's own priority, with its author
 rules and review mode: a cloud land round runs as `ReviewMode::Answer`, so its Job merges at green.
@@ -671,6 +671,33 @@ as a question. At most
 Jeremy closed or archived, one superseded by a newer run of its item, one whose item is ticked, one
 held for its review, and one queued, running, reviewing or awaiting a merge are never swept; a run
 closed only because its report was archived, or archived only for its age, still is.
+
+### Stuck runs
+
+The first unresolved run sends **Run stuck**. Every hour after that the bridge sends
+one **Stuck runs** notification covering all unresolved runs. Urgent runs come first,
+then high priority runs, then the rest, oldest first within each group. Each line gives
+the plain item description, run id, reason, age, live work and full pull request URL
+when available. The clock lives in the records and survives a restart. A second run
+joins the next digest without moving its deadline.
+
+After the land cap, a reply can queue more work. The reminder keeps naming the pull
+request while that work is queued or running. A merge or close on GitHub clears it,
+as does closing, archiving or superseding the run or ticking its item. A regular
+`needs_you` question clears on a reply or close. Failed and interrupted runs show
+the failure and whether work was saved until continued or closed. The existing
+stall detector adds a quiet run until activity resumes. Waiting for capacity alone
+never qualifies. Usage limit notifications and the daily merge reminder are unchanged.
+
+`devjob_list.stuck` covers the whole run store, including runs outside the recent
+finished list. Each entry contains `run_id`, nullable strand `item_id`, plain `title`
+(first sentence, at most 180 characters), `status`, `reason`, `since` (RFC 3339),
+`age_ms`, `host`, `priority`, nullable `pull_request_url`, `round_live` (queued,
+running or reviewing), and `last_push_at` (RFC 3339, null until included).
+`devjob_status` includes the run's `attention` while unresolved. Sweeps can report
+this list directly. The bridge sends the notifications.
+
+### Landing after a fix
 
 How a fix on `main` reaches the waiting pull requests, now and later:
 

@@ -897,7 +897,7 @@ async fn a_review_that_cannot_run_is_retried_then_asks_jeremy_and_never_hands_of
     assert_eq!(p.len(), 1);
     assert!(
         p[0].1
-            .starts_with("NEEDS YOU: the review of this run could not run (glm: the reviewer"),
+            .starts_with("Run the thing on the Studio. (GD5) · NEEDS YOU: the review of this run could not run (glm: the reviewer"),
         "{p:?}"
     );
     assert_eq!(lock(&reviewer.calls).len(), 2, "never a third review");
@@ -1590,8 +1590,8 @@ async fn b426_a_question_with_work_is_reported_at_once_and_one_round_carries_rep
     assert_eq!(rec.reviews[0].origin, ORIGIN_START);
     let p = pushes(&r);
     assert_eq!(p.len(), 1, "{p:?}");
-    assert_eq!(p[0].0, "Run GD5 needs you");
-    assert_eq!(p[0].1, "NEEDS YOU: main or a release branch?");
+    assert_eq!(p[0].0, "Run stuck");
+    assert_eq!(p[0].1, "Run the thing on the Studio. (GD5) · NEEDS YOU: main or a release branch? · just now · no round running");
 
     // He replies before the review lands: held, and no round.
     let reply = "Use main. Mark ready and merge on green.";
@@ -1922,8 +1922,11 @@ async fn blocked_then_rerun(name: &str, fallbacks: Vec<String>, kimi_down: bool,
     assert!(report.contains("Implemented. Draft PR open."), "{name}");
     let p = pushes(&r);
     assert_eq!(p.len(), 1, "{name}: {p:?}");
-    assert_eq!(p[0].0, "Run GD5 needs you");
-    assert_eq!(p[0].1, line.chars().take(180).collect::<String>());
+    assert_eq!(p[0].0, "Run stuck");
+    assert_eq!(
+        p[0].1,
+        format!("Run the thing on the Studio. (GD5) · {line} · just now · no round running")
+    );
     for f in inbox_files(&s) {
         let t = std::fs::read_to_string(s.notes().join("Inbox").join(&f)).unwrap();
         assert!(!t.contains("UNREVIEWED"), "{name}: {f}");

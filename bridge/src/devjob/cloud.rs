@@ -3416,15 +3416,8 @@ impl DevJobs {
                         .ok()
                         .flatten()
                         .is_some_and(|r| r.status == crate::hostrun::RunStatus::Failed);
-                    if let (true, Some(n)) =
-                        (failed, self.sink.get().and_then(|s| s.notifier.clone()))
-                    {
-                        n.notify(
-                            "Failed".into(),
-                            format!("{id} in the cloud · {e}"),
-                            id.clone(),
-                        )
-                        .await;
+                    if failed {
+                        studio.wake();
                     }
                     continue;
                 }

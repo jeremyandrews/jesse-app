@@ -272,10 +272,10 @@ async fn a_pull_request_closed_without_merging_makes_the_run_need_jeremy() {
     );
     let p = pushes(&r);
     assert_eq!(p.len(), 2, "{p:?}");
-    assert_eq!(p[1].0, "Run GD5 needs you");
+    assert_eq!(p[1].0, "Run stuck");
     assert_eq!(
         p[1].1,
-        "GD5 (GD5): https://github.com/jeremyandrews/k3s/pull/412 was closed without merging"
+        "Run the thing on the Studio. (GD5) · the pull request was closed without merging · just now · no round running · https://github.com/jeremyandrews/k3s/pull/412"
     );
     // The watch is over: later passes ask nothing and send nothing.
     let asked = pull_asks(&r);
@@ -537,8 +537,11 @@ async fn an_awaiting_merge_line_with_no_pull_request_url_is_needs_you() {
     assert_eq!(rec.merge_wait, None);
     let p = pushes(&r);
     assert_eq!(p.len(), 1, "{p:?}");
-    assert_eq!(p[0].0, "Run GD5 needs you");
-    assert_eq!(p[0].1, line);
+    assert_eq!(p[0].0, "Run stuck");
+    assert_eq!(
+        p[0].1,
+        format!("Run the thing on the Studio. (GD5) · {line} · just now · no round running")
+    );
     assert_eq!(pull_asks(&r), 0);
 }
 
@@ -838,7 +841,7 @@ async fn a_pull_request_already_closed_gets_only_the_closing_push() {
     assert_eq!(r.svc.get("GD5").unwrap().status, RunStatus::NeedsYou);
     let p = pushes(&r);
     assert_eq!(p.len(), 1, "{p:?}");
-    assert_eq!(p[0].0, "Run GD5 needs you");
+    assert_eq!(p[0].0, "Run stuck");
 }
 
 /// Merged after the round ended but before the watch first read it: still Jeremy's merge, news

@@ -351,13 +351,26 @@ async fn four_land_rounds_then_needs_you_with_one_push_and_a_reply_resets_the_co
     assert!(line.contains("4 automatic land rounds"), "{line}");
     let p = pushes(&r);
     assert_eq!(p.len(), before + 1, "{p:?}");
-    assert_eq!(p[before].0, format!("Run {id} needs you"));
-    assert_eq!(p[before].1.lines().next(), Some(line.as_str()));
-    // Later passes queue nothing and push nothing more.
+    assert_eq!(p[before].0, "Run stuck");
+    assert_eq!(
+        p[before].1,
+        format!(
+            "Work in o/n ({id}) · {} · just now · no round running · cloud · {}",
+            line.replace(&url(7), "the pull request"),
+            url(7)
+        )
+    );
+    // No second cap alert. Only the hourly digest can follow.
     step(&r, t + LAND_CHECK_EVERY_MS).await;
+    assert_eq!(pushes(&r).len(), before + 1);
     step(&r, t + LAND_RED_WAIT_MS * 2).await;
     assert_eq!(rounds(&r, &id) as u32, 1 + LAND_ROUND_CAP);
-    assert_eq!(pushes(&r).len(), before + 1);
+    assert_eq!(pushes(&r).len(), before + 2);
+    assert_eq!(pushes(&r)[before + 1].0, "Stuck runs");
+    assert_eq!(
+        pushes(&r)[before + 1].1,
+        p[before].1.replace("just now", "12h")
+    );
     // Jeremy replies: a round that is not `land`, which resets the count.
     r.svc
         .reply(&id, "Merge main by hand and look again.")
@@ -1215,7 +1228,10 @@ async fn a_land_round_that_cannot_be_prepared_four_checks_in_a_row_needs_jeremy(
     assert!(line.contains("could not be prepared"), "{line}");
     assert_eq!(pushes(&r).len(), 1);
     step(&r, t + 10 * LAND_CHECK_EVERY_MS).await;
-    assert_eq!(pushes(&r).len(), 1);
+    assert_eq!(pushes(&r).len(), 2);
+    assert_eq!(pushes(&r)[0].0, "Run stuck");
+    assert_eq!(pushes(&r)[1].0, "Stuck runs");
+    assert_eq!(pushes(&r)[1].1, pushes(&r)[0].1.replace("just now", "1h"));
 }
 
 /// A merging cloud run past [`LAND_ROUND_CAP`] land rounds, conflicting, its report archived:

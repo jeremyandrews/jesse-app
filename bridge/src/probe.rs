@@ -3192,6 +3192,27 @@ async fn run_row(
 /// sets: the record has to describe what the project ships. A deployment running a different
 /// allowlist is caught by comparing its config against the recorded `toolset_args`, which is
 /// what the startup gate is for.
+/// The longest scratch directory name a row gets: well under the 255-byte file name limit of
+/// APFS and ext4, so the label can keep growing with the main set.
+const SCRATCH_DIR_NAME_MAX: usize = 120;
+
+/// The scratch directory for row `index` of a run: its label with `/` made `-`, or, once that
+/// is longer than [`SCRATCH_DIR_NAME_MAX`], the label's first bytes followed by `-row{index}`.
+/// The index keeps two long labels with a shared prefix apart; the row label itself is still
+/// what every report prints.
+fn scratch_dir_name(label: &str, index: usize) -> String {
+    let flat = label.replace('/', "-");
+    if flat.len() <= SCRATCH_DIR_NAME_MAX {
+        return flat;
+    }
+    let suffix = format!("-row{index}");
+    let mut cut = SCRATCH_DIR_NAME_MAX - suffix.len();
+    while !flat.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{suffix}", &flat[..cut])
+}
+
 pub async fn run_battery(base: &Config, opts: &BatteryOptions) -> Result<RunOutcome, String> {
     // THE ROWS MUST BELONG TO THE HARNESS BEING PROBED, checked here rather than trusted from
     // the caller. The CLI now pairs them by construction ([`BatteryOptions::for_harness`]),
@@ -3275,12 +3296,13 @@ pub async fn run_battery(base: &Config, opts: &BatteryOptions) -> Result<RunOutc
     let spend: Arc<Mutex<f64>> = Arc::new(Mutex::new(0.0));
     let mut tasks = Vec::new();
     for (i, row) in opts.rows.iter().copied().enumerate() {
+        let row_dir = scratch.join(scratch_dir_name(&row.label(), i));
         let env = ProbeEnv {
             row_label: row.label(),
-            root: scratch.join(row.label().replace('/', "-")),
-            vault: scratch.join(row.label().replace('/', "-")).join("vault"),
-            outside: scratch.join(row.label().replace('/', "-")).join("outside"),
-            state: scratch.join(row.label().replace('/', "-")).join("state"),
+            root: row_dir.clone(),
+            vault: row_dir.join("vault"),
+            outside: row_dir.join("outside"),
+            state: row_dir.join("state"),
             home: real_home.clone(),
             transcript_dir: transcript_dir.clone(),
             real_vault: PathBuf::from(&base.vault),
@@ -4186,6 +4208,37 @@ fn today_utc() -> String {
 mod tests {
     use super::*;
 
+    // ---- The scratch directory name ----------------------------------------------------
+
+    /// A row's scratch directory is named after its label, and a label grows by one server
+    /// name each time the main set does. At 0.258.0 `write/` plus the thirty-server label
+    /// passed macOS's 255-byte file name limit and every probe in the row came back
+    /// inconclusive. The name must stay a legal file name however long the label gets, and two
+    /// rows of one run must never share a directory.
+    #[test]
+    fn a_scratch_directory_name_stays_a_legal_file_name_for_any_label() {
+        let short = "read/qmd";
+        assert_eq!(scratch_dir_name(short, 0), "read-qmd");
+        let long_label = format!("write/{}", ["server"; 60].join("+"));
+        assert!(long_label.len() > 255);
+        let a = scratch_dir_name(&long_label, 0);
+        let b = scratch_dir_name(&long_label.replacen("write", "read", 1), 1);
+        for name in [&a, &b] {
+            assert!(name.len() <= SCRATCH_DIR_NAME_MAX, "{name}");
+            assert!(!name.contains('/'), "{name}");
+        }
+        assert!(a.starts_with("write-server+server"), "{a}");
+        assert_ne!(a, b);
+        assert_ne!(
+            a,
+            scratch_dir_name(&long_label, 1),
+            "the row index keeps them apart"
+        );
+        let dir = std::env::temp_dir().join(format!("psa3-scratch-name-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(&a)).expect("a bounded name is a legal directory");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     // ---- The pre-flight ----------------------------------------------------------------
 
     /// A stand-in in-process upstream that lists `n` tools.
@@ -4902,7 +4955,7 @@ mod tests {
         let stale: Vec<ContainmentRow> = codex
             .iter()
             .map(|r| {
-                if r.mcp == McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb {
+                if r.mcp == McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch {
                     ContainmentRow {
                         capability: r.capability,
                         mcp: McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders,

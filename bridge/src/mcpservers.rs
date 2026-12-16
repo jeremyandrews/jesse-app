@@ -359,6 +359,11 @@ use crate::house::HOUSE_URL_PLACEHOLDER;
 // `places` without `JESSE_PLACES_GOOGLE_API_KEY` still registers its two tools and answers
 // from OpenStreetMap alone, so a missing key here would be a silent downgrade rather than
 // a missing server. `JESSE_STATE_DIR` locates the Google spend ledger.
+// `search` without any key still registers `web_search` and answers that no provider is
+// configured. Its three keys are normally read from the login Keychain by the server itself
+// (service `jesse-search-bakeoff`, never through the plist); a `JESSE_SEARCH_*_API_KEY`, when
+// set, wins for that provider, which is why each is named here. `JESSE_STATE_DIR` locates its
+// daily call ledger, as it does the places one.
 // `inbound` fetches attachments with the SAME mail credentials `google` and `fastmail`
 // read, and stages them under the vault. Without `JESSE_VAULT` it would stage into its own
 // cwd; without the mail names it would list attachments it could not fetch.
@@ -639,6 +644,31 @@ pub const MCP_SERVERS: &[McpServerRow] = &[
                 "JESSE_PLACES_GOOGLE_MAX_RICH_CALLS",
                 "JESSE_PLACES_GOOGLE_WINDOW_SECS",
                 "JESSE_PLACES_GOOGLE_LEDGER",
+                "JESSE_STATE_DIR",
+            ],
+        ),
+        ToolClass::Egress,
+    ),
+    // WEB SEARCH (0.258.0): this repository's own `jesse-search-mcp`, a BARE NAME on the
+    // child's `PATH` like `jesse-places-mcp`, and in `deploy-bins.toml`. One tool,
+    // `web_search`, answered by Exa, then Parallel, then Brave (see `websearch.rs`). It is
+    // `egress`: the query is caller authored text sent to a third party, which is the channel
+    // the class names, and `egress` is exposed at `read` and `write` alike.
+    class(
+        stdio(
+            "search",
+            "jesse-search-mcp",
+            &[],
+            &[
+                "JESSE_SEARCH_EXA_API_KEY",
+                "JESSE_SEARCH_PARALLEL_API_KEY",
+                "JESSE_SEARCH_BRAVE_API_KEY",
+                "JESSE_SEARCH_EXA_BASE_URL",
+                "JESSE_SEARCH_PARALLEL_BASE_URL",
+                "JESSE_SEARCH_BRAVE_BASE_URL",
+                "JESSE_SEARCH_KEYCHAIN_SERVICE",
+                "JESSE_SEARCH_HTTP_TIMEOUT_SECS",
+                "JESSE_SEARCH_MAX_CALLS_PER_DAY",
                 "JESSE_STATE_DIR",
             ],
         ),
@@ -1120,6 +1150,7 @@ pub const MAIN_SET: &[&str] = &[
     "kubernetes-cloud",
     "reminders",
     "housedb",
+    "search",
     // `in_process`: absent from the rendered string with the gateway off, so
     // `MAIN_CHILD_MCP_CONFIG` is byte for byte the twenty-nine-server golden. With the gateway on
     // and `[devjob] enabled`, [`crate::render_child_mcp`] adds its entry and the gateway serves it.
@@ -1318,7 +1349,7 @@ pub(crate) fn golden_main_config() -> String {
     [
         r#"{"mcpServers":{"qmd":{"type":"stdio","command":"qmd","args":["mcp"]},"slack":{"type":"stdio","command":"npx","args":["-y","slack-mcp-server@latest","--transport","stdio"]},"browser":{"type":"stdio","command":"npx","args":["-y","@playwright/mcp@latest","--headless","--isolated","--output-dir","/tmp/jesse-browser","--output-max-size","104857600"]},"homeassistant":{"type":"http","url":""#,
         HOME_ASSISTANT_MCP_URL,
-        r#"","headers":{"Authorization":"Bearer ${HA_MCP_TOKEN}"}},"roon":{"type":"http","url":"http://10.40.0.2:8088/mcp"},"google":{"type":"stdio","command":"workspace-mcp","args":["--single-user","--read-only","--tools","calendar","gmail","drive"]},"github":{"type":"stdio","command":"github-mcp-server","args":["stdio","--read-only","--toolsets","repos,actions,issues,pull_requests"]},"fastmail":{"type":"stdio","command":"npx","args":["-y","github:jeremyandrews/jmap-mcp-server"]},"unifi":{"type":"stdio","command":"unifi-network-mcp","args":[]},"routeros":{"type":"stdio","command":"routeros-mcp","args":[]},"proxmox":{"type":"stdio","command":"mcp-proxmox","args":[]},"whatsapp":{"type":"stdio","command":"whatsapp-mcp","args":[]},"imcp":{"type":"stdio","command":"/Applications/iMCP.app/Contents/MacOS/imcp-server","args":[]},"google-perseido":{"type":"stdio","command":"workspace-mcp-perseido","args":["--single-user","--read-only","--tools","calendar","gmail","drive"]},"build":{"type":"stdio","command":"jesse-build-mcp","args":[]},"places":{"type":"stdio","command":"jesse-places-mcp","args":[]},"inbound":{"type":"stdio","command":"jesse-inbound-mcp","args":[]},"kubernetes":{"type":"stdio","command":"jesse-k8s-mcp","args":["--toolsets","core,config"]},"rybbit":{"type":"http","url":"https://app.rybbit.io/api/mcp","headers":{"Authorization":"Bearer ${RYBBIT_API_KEY}"}},"tag1":{"type":"http","url":"https://www.tag1.com/mcp"},"plex":{"type":"stdio","command":"plex-mcp","args":[]},"house":{"type":"http","url":"${JESSE_HOUSE_URL}","headers":{"Authorization":"Bearer ${JESSE_HOUSE_TOKEN}"}},"healthdb":{"type":"stdio","command":"jesse-healthdb-mcp","args":[]},"clockify-rs":{"type":"stdio","command":"clockify-rs-mcp","args":[]},"runn-rs":{"type":"stdio","command":"runn-rs-mcp","args":[]},"google-sheets":{"type":"stdio","command":"workspace-mcp-sheets","args":["--single-user","--tools","sheets","docs","drive","--tool-tier","complete"]},"kubernetes-cloud":{"type":"stdio","command":"jesse-k8s-cloud-mcp","args":["--toolsets","core,config"]},"reminders":{"type":"stdio","command":"jesse-reminders-mcp","args":[]},"housedb":{"type":"stdio","command":"jesse-housedb-mcp","args":[]}}}"#,
+        r#"","headers":{"Authorization":"Bearer ${HA_MCP_TOKEN}"}},"roon":{"type":"http","url":"http://10.40.0.2:8088/mcp"},"google":{"type":"stdio","command":"workspace-mcp","args":["--single-user","--read-only","--tools","calendar","gmail","drive"]},"github":{"type":"stdio","command":"github-mcp-server","args":["stdio","--read-only","--toolsets","repos,actions,issues,pull_requests"]},"fastmail":{"type":"stdio","command":"npx","args":["-y","github:jeremyandrews/jmap-mcp-server"]},"unifi":{"type":"stdio","command":"unifi-network-mcp","args":[]},"routeros":{"type":"stdio","command":"routeros-mcp","args":[]},"proxmox":{"type":"stdio","command":"mcp-proxmox","args":[]},"whatsapp":{"type":"stdio","command":"whatsapp-mcp","args":[]},"imcp":{"type":"stdio","command":"/Applications/iMCP.app/Contents/MacOS/imcp-server","args":[]},"google-perseido":{"type":"stdio","command":"workspace-mcp-perseido","args":["--single-user","--read-only","--tools","calendar","gmail","drive"]},"build":{"type":"stdio","command":"jesse-build-mcp","args":[]},"places":{"type":"stdio","command":"jesse-places-mcp","args":[]},"inbound":{"type":"stdio","command":"jesse-inbound-mcp","args":[]},"kubernetes":{"type":"stdio","command":"jesse-k8s-mcp","args":["--toolsets","core,config"]},"rybbit":{"type":"http","url":"https://app.rybbit.io/api/mcp","headers":{"Authorization":"Bearer ${RYBBIT_API_KEY}"}},"tag1":{"type":"http","url":"https://www.tag1.com/mcp"},"plex":{"type":"stdio","command":"plex-mcp","args":[]},"house":{"type":"http","url":"${JESSE_HOUSE_URL}","headers":{"Authorization":"Bearer ${JESSE_HOUSE_TOKEN}"}},"healthdb":{"type":"stdio","command":"jesse-healthdb-mcp","args":[]},"clockify-rs":{"type":"stdio","command":"clockify-rs-mcp","args":[]},"runn-rs":{"type":"stdio","command":"runn-rs-mcp","args":[]},"google-sheets":{"type":"stdio","command":"workspace-mcp-sheets","args":["--single-user","--tools","sheets","docs","drive","--tool-tier","complete"]},"kubernetes-cloud":{"type":"stdio","command":"jesse-k8s-cloud-mcp","args":["--toolsets","core,config"]},"reminders":{"type":"stdio","command":"jesse-reminders-mcp","args":[]},"housedb":{"type":"stdio","command":"jesse-housedb-mcp","args":[]},"search":{"type":"stdio","command":"jesse-search-mcp","args":[]}}}"#,
     ]
     .concat()
 }
@@ -1411,6 +1442,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// EVERY NAME THE SEARCH SERVER READS IS PASSED TO A CODEX CHILD, and its ledger's state
+    /// directory with them. A key set in the environment that did not reach Codex would leave
+    /// the same server answering from a different provider on the two harnesses.
+    #[test]
+    fn the_search_passthrough_lists_every_jesse_search_name() {
+        let pass = codex_env_passthrough("search").expect("search forwards its names");
+        for name in crate::SEARCH_ENV_NAMES {
+            assert!(pass.contains(name), "{name} is not passed through");
+        }
+        assert!(pass.contains(&"JESSE_STATE_DIR"));
+        let row = row("search").expect("the search row");
+        assert_eq!(row.command, "jesse-search-mcp");
+        assert_eq!(row.class_of("web_search"), ToolClass::Egress);
     }
 
     #[test]
@@ -1541,6 +1587,7 @@ mod tests {
             assert_eq!(codex_env_passthrough(name), Some(*vars), "{name}");
         }
         assert_eq!(codex_env_passthrough("places").map(<[_]>::len), Some(15));
+        assert_eq!(codex_env_passthrough("search").map(<[_]>::len), Some(10));
         assert_eq!(codex_env_passthrough("inbound").map(<[_]>::len), Some(18));
         for absent in [
             "qmd",

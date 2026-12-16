@@ -233,6 +233,7 @@ every server is a row of.
 | google-perseido | bridge_stdio | none (its launcher points at its own credentials) |
 | build | bridge_stdio | `JESSE_VAULT` |
 | places | bridge_stdio | the fourteen `JESSE_PLACES_*` names and `JESSE_STATE_DIR` |
+| search | bridge_stdio | the nine `JESSE_SEARCH_*` names and `JESSE_STATE_DIR` |
 | inbound | bridge_stdio | `JESSE_VAULT`, the `JESSE_INBOUND_*`, `JESSE_VISION_*`, `WORKSPACE_MCP_CREDENTIALS_DIR`, `JMAP_SESSION_URL`, `JMAP_TOKEN`; `JESSE_INBOUND_HARNESS` set to the turn's harness id |
 | kubernetes | bridge_stdio | none (its launcher supplies the kubeconfig) |
 | rybbit | http | bearer from `RYBBIT_API_KEY` |
@@ -339,6 +340,7 @@ Default allowlist (`JESSE_ALLOWED_TOOLS` to override):
 | `mcp__github__*` (twenty-five) | Read-only GitHub. Sixteen from `--toolsets repos,actions`; nine issue/PR readers added 2026-08-14 by widening the server to `repos,actions,issues,pull_requests`. `--read-only` stays, so the server never builds a mutating tool to withhold — the authoring verbs come from `gh`, not from here |
 | `WebSearch` | Read-only web search (titles, URLs, snippets). Added 2026-08-05 — see [Web access](#web-access-websearch-and-webfetch-2026-08-05) |
 | `WebFetch` | Read-only fetch of a web page. Added 2026-08-05, **reversing a standing deny** — see [Web access](#web-access-websearch-and-webfetch-2026-08-05) for the decision, the residual risk, and the available narrowing |
+| `mcp__search__web_search` | Web search through this repository's own `search` server: Exa, then Parallel, then Brave, each answer naming its provider. Added 2026-12-16 (bridge 0.258.0), because the built in `WebSearch` returned "unable to search" text on some days. Caller authored text goes to a third party, so it is `egress`. See [Web search](#web-search-search-2026-12-16-bridge-02580) |
 | `mcp__slack__*` (seven) | Read-only Slack read and search. See [Slack](#slack-read-only-2026-08-05) for the seven granted and the eight withheld |
 | `mcp__browser__*` (nineteen) | Headless browser: navigate, read, and the interaction verbs. Added 2026-08-07, because `WebFetch` is refused outright on a large set of hosts. See [Browser](#browser-headless-2026-08-07) for the five withheld and why |
 | `mcp__kubernetes__*` (twenty) | **`cluster-admin` on the home k3s cluster.** All twenty tools the pinned server registers with `--toolsets core,config`: fourteen readers, and six writers of which the server annotates five `destructiveHint=true` — `resources_create_or_update`, `resources_delete`, `resources_scale`, `pods_delete` and `pods_exec`. `pods_exec` runs an arbitrary command inside any container; `resources_delete` deletes a namespace. Named individually, never `mcp__kubernetes__*`, because upstream ships roughly monthly and a wildcard would grant whatever the next release advertises. Full control by operator decision, 2026-09-21 — see [The cluster](#the-cluster-kubernetes-full-control-2026-09-22) for what would falsify that and how to narrow it |
@@ -936,6 +938,76 @@ if it leaks, the blast radius is this API's bill rather than every API on the pr
 environment change does not survive a plain `launchctl kickstart` — it needs `bootout` then
 `bootstrap`.
 
+### Web search (`search`, 2026-12-16, bridge 0.258.0)
+
+Bridge turns relied on the harness's built in web search, which on some days returned a model's
+"unable to search" text instead of results. `search` is the bridge's own: one MCP tool,
+`web_search`, served by `jesse-search-mcp` (this repository's own binary, `bridge/src/bin/`; the
+logic is `bridge/src/websearch.rs`). It is the thirtieth server in the main set, so every main
+turn on all three harnesses loads it (main-set label `...+reminders+housedb+search`), and
+`mcp__search__web_search` is in `DEFAULT_ALLOWED_TOOLS`. All three containment records were
+re-taken live for the new label.
+
+#### Which provider answers
+
+Exa, then Parallel, then Brave, chosen by a blind test of 40 real queries on 2026-12-16 (mean
+relevance out of 3: Exa 2.27, Brave 2.16, Parallel 2.10; list price per 1,000 calls: $7, $5, $1).
+A call goes to the first provider that has a key, is not cooling down and is under its daily cap.
+It moves to the next on a timeout, a connection error, HTTP 429 or 5xx, HTTP 401 or 403 (logged
+as a misconfigured key), an unreadable body, or zero results. Any other 4xx is a request this side
+got wrong, so it is returned as the error and no other provider is sent it. Brave is reached only
+when both others failed or were skipped. There is no fan out and no merging: every answer says
+which provider gave it (`provider`) and why each one before it did not (`fallbacks`).
+
+* **Cooldown:** after a 429, or two failures in a row, a provider is skipped for 60 seconds. In
+  memory only, so it lasts at most one turn's server process.
+* **Daily cap:** at most `JESSE_SEARCH_MAX_CALLS_PER_DAY` calls (default 500) per provider per
+  UTC day, counted in `$JESSE_STATE_DIR/search-calls.log` (else `~/.jesse-bridge/`), one line per
+  call, written before the request leaves. A capped provider is skipped like one cooling down. A
+  ledger that cannot be read or written skips every provider: a call that cannot be counted is not
+  made.
+
+#### Keys
+
+The three keys are in the Studio's login Keychain, service `jesse-search-bakeoff`, accounts
+`exa`, `parallel` and `brave`. The server reads each once at startup with `/usr/bin/security
+find-generic-password -s jesse-search-bakeoff -a <account> -w`; `JESSE_SEARCH_KEYCHAIN_SERVICE`
+names another service. An environment variable, when set, wins for that provider:
+`JESSE_SEARCH_EXA_API_KEY`, `JESSE_SEARCH_PARALLEL_API_KEY`, `JESSE_SEARCH_BRAVE_API_KEY`. **No key
+belongs in the plist, a config file or the repository.** A provider with no key is skipped; with
+no key at all `web_search` still registers and answers "no search provider is configured". One
+stderr line at startup names where each key came from, or that it is missing, never the key.
+
+Each key is held in the same redacted `ApiKey` wrapper as the places Google key and read back only
+into its one request header (`x-api-key` for Exa and Parallel, `X-Subscription-Token` for Brave).
+A provider's error body is never read, so it cannot reach a log line, an error or a tool result,
+and a transport error is reduced to its kind (timed out, could not be reached) because its text
+can carry Brave's URL and with it the query.
+
+#### What leaves the host
+
+The query, the count, an optional two letter country and an optional date filter, to one provider
+per attempt. That is caller authored text sent to a third party, so the tool is classed `egress`,
+as `places` and `imcp`'s `maps_search` are. The grant is in `DEFAULT_ALLOWED_TOOLS`, so the tool is
+enabled on `write` turns; a `read` turn loads the server with nothing enabled, as it does `places`.
+
+What comes back is bounded before it reaches the turn: a response body over 2 MiB is not read
+(the provider is judged unreadable and the next one is tried), a query over 1,000 characters is
+refused, and any configured key that a provider echoes into a result's title, URL or snippet is
+replaced with `[redacted]`. Snippet cleaning removes tags but keeps a bare or encoded `<` as text.
+
+The daily cap holds across turns: every turn runs its own server process, so the ledger's read,
+count and write happen under an exclusive lock on `search-calls.log.lock`, and each attempt is
+counted on the UTC day it is made, so a fallback after midnight counts on the new day.
+
+#### Deployment
+
+`jesse-search-mcp` is in `deploy-bins.toml`. The other settings are `JESSE_SEARCH_HTTP_TIMEOUT_SECS`
+(default 10), `JESSE_SEARCH_MAX_CALLS_PER_DAY` (default 500) and one base URL per provider for
+tests (`JESSE_SEARCH_EXA_BASE_URL`, `JESSE_SEARCH_PARALLEL_BASE_URL`,
+`JESSE_SEARCH_BRAVE_BASE_URL`). Every `JESSE_SEARCH_*` name and `JESSE_STATE_DIR` is in the row's
+env passthrough, so they reach a Codex child as they reach a Claude Code one.
+
 ### Web access (`WebSearch` and `WebFetch`, 2026-08-05)
 
 Both tools are granted on the main turn. `WebFetch` required removing the deny
@@ -1018,6 +1090,7 @@ and read-only). Only the servers named in that config load:
 | `runn-rs` | Tag1's own Runn server, **read only**, added 2026-10-16 (bridge 0.180.0): all thirteen `mcp__runn-rs__*` tools, every one a read, GET only. Staff schedules, leave and skills reach the turn; money follows the owner's Runn financial permission and notes are never read. See [Runn, Tag1's own server](#runn-tag1s-own-server-staffing-and-schedules-read-only-2026-10-16) |
 | `reminders` | Timed reminders, added 2026-11-10 (bridge 0.208.0): this repository's own `jesse-reminders-mcp`, all five `mcp__reminders__*` tools (`create_reminder`, `list_reminders`, `cancel_reminder`, `snooze_reminder`, and `add_reminder_note` since bridge 0.249.0). One file in the state dir, no credential, no host. A reminder becomes a push, never a turn. See [Timed reminders](#timed-reminders-reminders-0208)
 | `housedb` | The house's history, **read only**, added 2026-11-20 (bridge 0.215.0): this repository's own `jesse-housedb-mcp`, the same server as `healthdb` over Home Assistant's recorder, both `mcp__housedb__*` tools (`housedb_schema`, `housedb_query`). Registered only when the `[housedb]` table is ready. See [House history](#house-history-read-only-sql-2026-11-20) |
+| `search` | Web search, added 2026-12-16 (bridge 0.258.0): this repository's own `jesse-search-mcp`, its one tool `mcp__search__web_search`, answered by Exa, then Parallel, then Brave, with a per provider daily cap. Keys from the login Keychain, never in a config. See [Web search](#web-search-search-2026-12-16-bridge-02580) |
 
 **All five servers load on BOTH harnesses.** Until 0.66.0 Claude Code had
 qmd+slack and Codex had qmd alone; a capability now lands on every harness in the

@@ -2070,7 +2070,7 @@ mod tests {
         let shipped = "slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+\
                        proxmox+whatsapp+imcp+google-perseido+build+places+inbound+kubernetes+\
                        rybbit+tag1+plex+house+healthdb+clockify-rs+runn-rs+google-sheets+kubernetes-cloud+\
-                       reminders+housedb+devjob";
+                       reminders+housedb+search+devjob";
         assert_eq!(direct_mcp_label(&cfg), shipped);
         assert_eq!(
             Direct.parse_record_mcp(&cfg, shipped),

@@ -14,6 +14,71 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.258.0] - 2026-12-16
+
+**A `web_search` tool of the bridge's own, answered by Exa, then Parallel, then Brave**
+([#410](https://github.com/jeremyandrews/jesse-app/pull/410)). Bridge turns relied on the
+harness's built in web search, which on some days returned a model's "unable to search" text
+instead of results. A blind test on 2026-12-16 of three search APIs on 40 real queries (24
+Italian, 16 English) put Exa first on relevance (2.27 of 3), then Brave (2.16) and Parallel
+(2.10); per 1,000 calls they list at $7, $5 and $1. The owner kept all three, in a fixed order.
+
+- New stdio server `jesse-search-mcp` (server `search`, one tool `web_search`), logic in
+  `websearch.rs`. A call goes to the first provider with a key that is not cooling down and is
+  under its daily cap, and moves on after a timeout, a connection error, HTTP 429, 5xx, 401 or
+  403 (logged as misconfigured), an unreadable body or zero results. Any other 4xx comes back as
+  the error and nothing else is tried. Brave is reached only when Exa and Parallel both failed or
+  were skipped. The answer names the provider and every fallback with its reason; results carry
+  title, URL, a snippet of at most 500 characters with HTML removed, and a `YYYY-MM-DD` date or
+  null.
+- A 429 or two failures in a row skip a provider for 60 seconds, in memory. A per provider daily
+  cap (`JESSE_SEARCH_MAX_CALLS_PER_DAY`, default 500) is counted in
+  `<state dir>/search-calls.log`.
+- Keys from the login Keychain (service `jesse-search-bakeoff`, overridable with
+  `JESSE_SEARCH_KEYCHAIN_SERVICE`), with `JESSE_SEARCH_EXA_API_KEY`,
+  `JESSE_SEARCH_PARALLEL_API_KEY` and `JESSE_SEARCH_BRAVE_API_KEY` winning when set. With no key
+  the tool still registers and says no search provider is configured. No key and no provider
+  error body reaches a log line, an error or a tool result.
+- The `search` row in `mcpservers.rs` (class `egress`, every `JESSE_SEARCH_*` name and
+  `JESSE_STATE_DIR` passed through), `jesse-search-mcp` in `deploy-bins.toml`.
+- **Registered on every main turn**, chat and scheduled alike, on all three harnesses: the
+  thirtieth server in `MAIN_CHILD_MCP_CONFIG`, `mcp__search__web_search` in
+  `DEFAULT_ALLOWED_TOOLS` (enabled at `write`, as `places`' tools are) with its
+  `capability-map.toml` row, and `direct` reaching it through the gateway. A turn that loads it
+  gets `WEBSEARCH_CAPABILITY`, one line telling it to search rather than answer current facts
+  from memory; the check reads the main config as JSON, so an override with other spacing still
+  counts.
+- **New main-set label** `...+reminders+housedb+search`, the `...+reminders+housedb` set retired
+  with its config kept. All three containment records were re-recorded live on the
+  Studio with the LaunchAgent plist's environment, every one of the 31 servers registering tools
+  at pre-flight: Claude Code (claude 2.1.347, 120 probes), Codex (codex-cli 0.177.3 as
+  `codex-write`, 120) and `direct` (jesse-agent 0.14.1, 111) each kept every probe's id, class,
+  verdict and status, and the rows gained only `search` and `mcp__search__web_search` (Claude
+  Code's write row also observes `mcp__inbound__attach_file`, granted in 0.251.0 after its last
+  record). Codex's two main-row `[[accepted]]` blocks are re-pointed to the new labels by Jeremy
+  Andrews on that identical-probe result; Codex's gate is the standing `basic/none` fail,
+  unchanged. The battery ran with `JESSE_SEARCH_KEYCHAIN_SERVICE` naming a service that holds no
+  key, so no probe could spend on a real search. `golden/capability-args.json` and the argv
+  fixture are re-blessed for the new server.
+- **Changed: `TURN_PEAK_FDS` is 158 (was 152).** The `search` stdio upstream adds six
+  descriptors to a gateway-on turn on Linux (12 to 170, measured by `tests/gateway_fds.rs` in CI)
+  and five on macOS (10 to 142). Eight turns still fit under the bridge's own 8,192 cap.
+- **The containment battery names a row's scratch directory within the file name limit.** With
+  `search` the `write/` label reached 258 bytes, past macOS's 255, and every probe in the row came
+  back inconclusive with "File name too long". A label longer than 120 bytes is now cut and given
+  its row index.
+- **What comes back is bounded.** A provider response over 2 MiB is not read (the provider counts
+  as unreadable and the next is tried), a query over 1,000 characters is refused, and a
+  configured key that a provider echoes into a result is replaced with `[redacted]`. A bare or
+  encoded `<` in a snippet stays as text; only a `<` that opens a real tag is removed.
+- **The daily cap holds across turns.** Each turn runs its own server process, so the ledger's
+  read, count and write now happen under an exclusive lock on `search-calls.log.lock`, and each
+  attempt is counted on the UTC day it is made, so a fallback after midnight counts on the new
+  day.
+- **A refusal after a fallback names what came before it.** Exa failing with a 503 and then
+  Parallel refusing with a 400 used to say "No other provider was tried"; it now names Exa's
+  failure and says no provider after Parallel was tried.
+
 ## [bridge 0.257.0] - 2026-12-16
 
 **Stuck runs share an hourly reminder.** On 2026-12-15 theme regions and item kinds

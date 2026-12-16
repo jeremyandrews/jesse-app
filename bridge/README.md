@@ -77,7 +77,7 @@ A clean `cargo build --release` is the gate — if it doesn't compile, it isn't 
 ### Under launchd: the open files limit
 
 launchd starts an agent with a soft open files limit of **256**, and a gateway-on turn costs the
-bridge 127 descriptors on macOS and 152 on Linux (26 servers, 0.208.0; a socket, a connection and an upstream's pipes
+bridge 132 descriptors on macOS and 158 on Linux (27 servers, 0.258.0; a socket, a connection and an upstream's pipes
 per server; measured by `tests/gateway_fds.rs`), so two turns at once ran out (`EMFILE`, 0.189.0). The bridge raises
 its own soft limit to the hard limit at startup, capped at 8192, logs one line saying so, and
 reports the limit as `open_files_limit` on authenticated `/health`; the plist keys below are the
@@ -2196,6 +2196,44 @@ because it is still being logged.
 
 A missing log is empty to the engine (its questions read "not enough days yet"), never an
 error.
+
+## Web search for turns: `jesse-search-mcp` (0.258.0)
+
+One MCP tool, `web_search`, from this repository's own `jesse-search-mcp` (the server named
+`search`; logic in `src/websearch.rs`). It answers from Exa when it can, Parallel when Exa cannot,
+and Brave only when both fail or are skipped, so Brave sees the least traffic. Every answer is a
+JSON envelope:
+
+```json
+{"provider": "parallel",
+ "fallbacks": [{"provider": "exa", "reason": "timed out after 10 seconds"}],
+ "results": [{"title": "...", "url": "https://...", "snippet": "at most 500 characters, no HTML", "published": "2026-12-14"}]}
+```
+
+Input: `query` (required), `count` (1 to 10, default 5), `country` (two letters; `IT` sets Exa's
+`userLocation`, Parallel's `advanced_settings.location` and Brave's `country`), `fresh_days`
+(Exa's `startPublishedDate`, Parallel's `source_policy.after_date`, Brave's `freshness` range).
+
+A 429 or two failures in a row skip a provider for 60 seconds; each provider is capped at
+`JESSE_SEARCH_MAX_CALLS_PER_DAY` calls a UTC day (default 500), counted in
+`<state dir>/search-calls.log`. Keys come from the login Keychain (service
+`jesse-search-bakeoff`, accounts `exa`, `parallel`, `brave`) unless `JESSE_SEARCH_*_API_KEY` is
+set. See SECURITY.md, "Web search", for every setting and for what never leaves the server.
+
+Registered on every main turn, chat and scheduled alike, on all three harnesses: the thirtieth
+server in `MAIN_CHILD_MCP_CONFIG` (main-set label `...+reminders+housedb+search`),
+`mcp__search__web_search` in `DEFAULT_ALLOWED_TOOLS` (so the tool is enabled at `write`, as
+`places`' are; a `read` turn loads the server with no tool enabled), the `JESSE_SEARCH_*` names
+forwarded by name on Codex, and `direct` reaching it through the gateway. A turn that loads it
+gets one prompt line (`WEBSEARCH_CAPABILITY`) telling it to search rather than answer current
+facts from memory.
+
+To check, after a deploy, which keys the server finds (it prints one line naming each source and
+then waits for MCP on stdin, so closing stdin ends it):
+
+```bash
+jesse-search-mcp </dev/null
+```
 
 ## The health archive (`POST /jesse/health/ingest`, `[healthdb]`, 0.171.0)
 

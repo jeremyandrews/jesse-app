@@ -1122,6 +1122,8 @@ pub async fn start_turn(
             healthdb: main_turn_loads_healthdb(&st.cfg, st.cfg.harnesses.serving(&active)),
             // …and about the house history only when it registers that server.
             housedb: main_turn_loads_housedb(&st.cfg, st.cfg.harnesses.serving(&active)),
+            // …and about web search only when it registers that server.
+            websearch: main_turn_loads_search(&st.cfg, st.cfg.harnesses.serving(&active)),
             ..req.turn_prompt(&mode, is_followup)
         },
         &device_contexts,

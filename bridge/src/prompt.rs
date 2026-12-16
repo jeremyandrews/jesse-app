@@ -254,6 +254,15 @@ ventilation, alarms, frozen or unavailable sensors), query Home Assistant's hist
 `housedb` server, `housedb_schema` first and then `housedb_query` on the `house_*` views, and \
 quote the numbers from the result.)";
 
+/// Appended after [`HOUSEDB_CAPABILITY`] on a turn whose harness registers the `search` server
+/// ([`crate::main_turn_loads_search`]), and on no other. One instruction: for anything current
+/// or past the model's training, call `web_search`, cite the URLs it returns, and fetch a page
+/// before quoting it.
+pub const WEBSEARCH_CAPABILITY: &str = "\n\n(Web search: for current facts, news, prices, \
+opening hours, or anything that may have changed since your training, call `web_search` on the \
+`search` server rather than answering from memory. Cite the URLs it returns, and fetch a page \
+before quoting it: a snippet is a pointer, not a source.)";
+
 // ---- Optional recent-workouts context (health_context) --------------------
 //
 // The phone may attach a compact "recent workouts" block from Apple Health so
@@ -1308,6 +1317,10 @@ pub struct TurnPrompt<'a> {
     /// told to query the house history for questions about how the house has been doing
     /// ([`HOUSEDB_CAPABILITY`]). `false` for every turn that cannot reach it.
     pub housedb: bool,
+    /// This turn's harness registers the `search` server on this deployment, so the turn is
+    /// told to call `web_search` for anything current ([`WEBSEARCH_CAPABILITY`]). `false` for
+    /// every turn that cannot reach it.
+    pub websearch: bool,
     /// The bridge started this turn because a Studio run or strand step changed state
     /// (see [`crate::handlers::JesseRequest::is_run_event`]). A `tell` so marked is wrapped
     /// in [`RUN_EVENT_PREAMBLE`], fresh or followup, and `instructions` is ignored: the
@@ -1328,6 +1341,7 @@ impl<'a> TurnPrompt<'a> {
             house: false,
             healthdb: false,
             housedb: false,
+            websearch: false,
             run_event: false,
         }
     }
@@ -1428,6 +1442,7 @@ pub fn build_prompt_at(
         house,
         healthdb,
         housedb,
+        websearch,
         run_event,
     } = turn;
     // Validate the mode and pick both the built-in wrapper and the default floor —
@@ -1525,6 +1540,10 @@ pub fn build_prompt_at(
     if housedb {
         p.push_str(HOUSEDB_CAPABILITY);
     }
+    // …and the web search note, only when this turn can reach that server.
+    if websearch {
+        p.push_str(WEBSEARCH_CAPABILITY);
+    }
     // Device-channel notes, ONE per channel. Within a channel exactly one of three
     // states applies, checked in priority order so the agent is never told two
     // contradictory things about it:
@@ -1598,6 +1617,7 @@ mod tests {
                 house: false,
                 healthdb: false,
                 housedb: false,
+                websearch: false,
                 run_event: false,
             },
             &DeviceContexts::default(),
@@ -1920,6 +1940,7 @@ day, scanners, currency, or cheatsheets, and do not rebuild Today.md."
                 house: false,
                 healthdb: false,
                 housedb: false,
+                websearch: false,
                 run_event: false,
             },
             &DeviceContexts::default(),
@@ -1972,6 +1993,60 @@ day, scanners, currency, or cheatsheets, and do not rebuild Today.md."
             assert!(!HEALTHDB_CAPABILITY.contains(dash));
         }
         assert!(!HEALTHDB_CAPABILITY.contains("--"));
+    }
+
+    /// THE WEB SEARCH NOTE RIDES ONLY A TURN THAT CAN REACH THE SERVER, after the house history
+    /// note, and says the job: call `web_search` for anything current, cite the URLs, and fetch
+    /// a page before quoting it.
+    #[test]
+    fn the_websearch_note_is_present_exactly_when_the_turn_loads_the_server() {
+        let persona = named("Alex Example", "her");
+        let ask = || TurnPrompt::new("ask", "is the pharmacy in Mestre open on Sunday");
+        let without =
+            build_prompt_at(TEST_CLOCK, &ask(), &DeviceContexts::default(), &persona).unwrap();
+        assert!(!without.contains(WEBSEARCH_CAPABILITY));
+        let with = build_prompt_at(
+            TEST_CLOCK,
+            &TurnPrompt {
+                house: true,
+                healthdb: true,
+                housedb: true,
+                websearch: true,
+                ..ask()
+            },
+            &DeviceContexts::default(),
+            &persona,
+        )
+        .unwrap();
+        let at = with.find(WEBSEARCH_CAPABILITY).expect("the note is there");
+        assert!(at > with.find(HOUSEDB_CAPABILITY).unwrap());
+        for phrase in [
+            "`web_search`",
+            "current facts",
+            "news",
+            "prices",
+            "opening hours",
+            "Cite the URLs",
+            "fetch a page before quoting it",
+        ] {
+            assert!(WEBSEARCH_CAPABILITY.contains(phrase), "{phrase}");
+        }
+        for dash in ['\u{2014}', '\u{2013}'] {
+            assert!(!WEBSEARCH_CAPABILITY.contains(dash));
+        }
+        assert!(!WEBSEARCH_CAPABILITY.contains("--"));
+        // Alone, without the other notes, it is still appended.
+        let alone = build_prompt_at(
+            TEST_CLOCK,
+            &TurnPrompt {
+                websearch: true,
+                ..ask()
+            },
+            &DeviceContexts::default(),
+            &persona,
+        )
+        .unwrap();
+        assert!(alone.contains(WEBSEARCH_CAPABILITY));
     }
 
     #[test]
@@ -2222,6 +2297,7 @@ day, scanners, currency, or cheatsheets, and do not rebuild Today.md."
                 house: false,
                 healthdb: false,
                 housedb: false,
+                websearch: false,
                 run_event: false,
                 ..TurnPrompt::new("shout", "hey")
             },
@@ -2316,6 +2392,7 @@ day, scanners, currency, or cheatsheets, and do not rebuild Today.md."
                     house: false,
                     healthdb: false,
                     housedb: false,
+                    websearch: false,
                     run_event: false,
                 },
                 &DeviceContexts::default(),

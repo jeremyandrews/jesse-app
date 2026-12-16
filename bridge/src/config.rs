@@ -1297,6 +1297,7 @@ mcp__reminders__create_reminder,mcp__reminders__list_reminders,\
 mcp__reminders__cancel_reminder,mcp__reminders__snooze_reminder,\
 mcp__reminders__add_reminder_note,\
 mcp__housedb__housedb_query,mcp__housedb__housedb_schema,\
+mcp__search__web_search,\
 mcp__devjob__devjob_start,mcp__devjob__devjob_status,mcp__devjob__devjob_list,\
 mcp__devjob__devjob_reply,mcp__devjob__devjob_cancel,mcp__devjob__devjob_close,\
 mcp__devjob__devjob_review,mcp__devjob__devjob_review_reply,\

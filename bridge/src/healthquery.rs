@@ -1722,6 +1722,7 @@ mod registration_tests {
                 "google-sheets",
                 "kubernetes-cloud",
                 "reminders",
+                "search",
             ]
             .map(|n| {
                 format!(

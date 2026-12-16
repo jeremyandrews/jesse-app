@@ -3455,6 +3455,15 @@ dependency = "jesse-housedb-mcp (this repository, in deploy-bins.toml); the [hou
 workflows = "the morning house update: finding which house_* views and recorder tables exist before querying"
 reason = "Describes the house history's analytics.house_* views first, then the recorder tables, with a fixed guide to reading them; reads only."
 
+[grant."mcp__search__web_search"]
+kind = "mcp"
+server = "search"
+harnesses = ["claude-code", "codex"]
+placement = "core"
+dependency = "jesse-search-mcp (this repository, in deploy-bins.toml); JESSE_SEARCH_EXA_API_KEY, JESSE_SEARCH_PARALLEL_API_KEY, JESSE_SEARCH_BRAVE_API_KEY, else the login Keychain service jesse-search-bakeoff (macOS security); api.exa.ai, api.parallel.ai, api.search.brave.com"
+workflows = "any turn asking about current facts, news, prices, opening hours or anything past the model's training"
+reason = "Searches the web through Exa, then Parallel, then Brave, and returns titles, URLs, short snippets and dates with the provider that answered."
+
 [grant."mcp__clockify-rs__list_users"]
 kind = "mcp"
 server = "clockify-rs"

@@ -662,16 +662,16 @@ mod tests {
         assert_eq!(env_of(&cmd), None);
     }
 
-    /// CLAUDE CODE, THE WHOLE ARGV: with a ready table the main turn declares twenty-seven
+    /// CLAUDE CODE, THE WHOLE ARGV: with a ready table the main turn declares twenty-eight
     /// servers and `house` carries the configured URL and the token BY NAME; without one it
     /// declares twenty-six (the hosted `clockify` server left in 0.176.0, `runn-rs` came in
     /// 0.180.0, `google-sheets` in 0.182.0, `kubernetes-cloud` in 0.188.0, `reminders` in
-    /// 0.208.0). The placeholder and
+    /// 0.208.0, `search` in 0.258.0). The placeholder and
     /// the token value are on no argv either way.
     #[test]
     fn a_claude_code_main_turn_carries_house_exactly_when_the_table_is_ready() {
         let mut cfg = test_config();
-        for (house, count) in [(ready(), 27), (HouseConfig::Absent, 26)] {
+        for (house, count) in [(ready(), 28), (HouseConfig::Absent, 27)] {
             let loads = house.ready().is_some();
             cfg.house = house;
             let args = build_claude_args(
@@ -886,8 +886,9 @@ mod tests {
             crate::mcpservers::render_entry(crate::mcpservers::row("kubernetes-cloud").unwrap());
         let reminders =
             crate::mcpservers::render_entry(crate::mcpservers::row("reminders").unwrap());
+        let search = crate::mcpservers::render_entry(crate::mcpservers::row("search").unwrap());
         assert!(MAIN_CHILD_MCP_CONFIG.ends_with(&format!(
-            "{}{},{clockify_rs},{runn_rs},{sheets},{k8s_cloud},{reminders}{}}}}}",
+            "{}{},{clockify_rs},{runn_rs},{sheets},{k8s_cloud},{reminders}{},{search}}}}}",
             HOUSE_MCP_ENTRY.as_str(),
             HEALTHDB_MCP_ENTRY.as_str(),
             HOUSEDB_MCP_ENTRY.as_str()

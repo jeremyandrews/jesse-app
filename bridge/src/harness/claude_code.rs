@@ -1585,6 +1585,12 @@ pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALT
 pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_MCP_CONFIG: LazyLock<String> =
     LazyLock::new(|| mcp_config_json(&messages_plus(&["build", "places", "inbound", "kubernetes", "rybbit", "tag1", "plex", "house", "healthdb", "clockify-rs", "runn-rs", "google-sheets", "kubernetes-cloud", "reminders"])));
 
+/// The twenty-eight-server set PLUS **`housedb`**, every main turn on BOTH harnesses from bridge
+/// 0.215.0 until 0.258.0. Twenty-nine servers. **RETIRED AS THE MAIN SET IN 0.258.0**, kept
+/// because [`crate::McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb`] still names it.
+pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| mcp_config_json(&messages_plus(&["build", "places", "inbound", "kubernetes", "rybbit", "tag1", "plex", "house", "healthdb", "clockify-rs", "runn-rs", "google-sheets", "kubernetes-cloud", "reminders", "housedb"])));
+
 /// The twenty-eight-server set PLUS **`housedb`**: every main turn on BOTH harnesses from
 /// bridge 0.215.0. Twenty-nine servers.
 ///
@@ -1942,7 +1948,7 @@ pub fn read_allowed_tools(mcp: McpSet) -> &'static str {
         | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets
         | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud
         | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders
-        | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb => {
+        | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
             READ_ALLOWED_TOOLS
         }
         // THE ONE SET WHOSE READ GRANT IS NOT THE QMD-ONLY ONE. This is the line the whole
@@ -3300,12 +3306,12 @@ mod tests {
             // loads the new set.
             assert_eq!(
                 servers.len(),
-                26,
+                27,
                 "{label}: the main path must declare qmd, slack, browser, homeassistant, roon, \
                  google, github, fastmail, unifi, routeros, proxmox, whatsapp, imessage, \
                  google-perseido, build, places, inbound, kubernetes, rybbit, tag1, plex, \
-                 clockify-rs, runn-rs, google-sheets, kubernetes-cloud and reminders and \
-                 nothing else: {mcp:?}"
+                 clockify-rs, runn-rs, google-sheets, kubernetes-cloud, reminders and search \
+                 and nothing else: {mcp:?}"
             );
             // `reminders` is this repository's own server, a BARE NAME on the child's `PATH`
             // with no argument, like `places`.
@@ -3661,12 +3667,12 @@ mod tests {
         let servers = parsed["mcpServers"].as_object().unwrap();
         assert_eq!(
             servers.len(),
-            27,
+            28,
             "with the gateway on, the main path must declare qmd, slack, browser, homeassistant, \
              roon, google, github, fastmail, unifi, routeros, proxmox, whatsapp, imessage, \
              google-perseido, build, places, inbound, kubernetes, rybbit, tag1, plex, \
-             clockify-rs, runn-rs, google-sheets, kubernetes-cloud, reminders and devjob and \
-             nothing else: {mcp:?}"
+             clockify-rs, runn-rs, google-sheets, kubernetes-cloud, reminders, search and \
+             devjob and nothing else: {mcp:?}"
         );
         assert_eq!(
             servers["devjob"],
@@ -3674,7 +3680,7 @@ mod tests {
         );
         // Unregistered (`[devjob]` off), the gateway-on config is the gateway-off one.
         let off_parsed: serde_json::Value = serde_json::from_str(&off).unwrap();
-        assert_eq!(off_parsed["mcpServers"].as_object().unwrap().len(), 26);
+        assert_eq!(off_parsed["mcpServers"].as_object().unwrap().len(), 27);
         assert!(!off.contains("devjob"));
     }
 
@@ -4560,6 +4566,7 @@ mod tests {
             "google-sheets",
             "kubernetes-cloud",
             "reminders",
+            "search",
         ]))
     });
 
@@ -4606,111 +4613,117 @@ mod tests {
         let retired_clockify = servers(&mcp_config_json(&["clockify"]));
         for (label, older, added, removed) in [
             (
+                "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_MCP_CONFIG",
+                &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_MCP_CONFIG,
+                vec!["search"],
+                vec![],
+            ),
+            (
                 "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_MCP_CONFIG",
                 &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_MCP_CONFIG,
-                vec!["housedb"],
+                vec!["search", "housedb"],
                 vec![],
             ),
             (
                 "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_MCP_CONFIG",
                 &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_MCP_CONFIG,
-                vec!["housedb", "reminders"],
+                vec!["search", "housedb", "reminders"],
                 vec![],
             ),
             (
                 "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_MCP_CONFIG",
                 &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_MCP_CONFIG,
-                vec!["housedb", "reminders", "kubernetes-cloud"],
+                vec!["search", "housedb", "reminders", "kubernetes-cloud"],
                 vec![],
             ),
             (
                 "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_MCP_CONFIG",
                 &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_MCP_CONFIG,
-                vec!["housedb", "reminders", "kubernetes-cloud", "google-sheets"],
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets"],
                 vec![],
             ),
             (
                 "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_MCP_CONFIG",
                 &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_MCP_CONFIG,
-                vec!["housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs"],
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs"],
                 vec![],
             ),
             (
                 "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_CLOCKIFY_RS_MCP_CONFIG",
                 &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_CLOCKIFY_RS_MCP_CONFIG,
-                vec!["housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs"],
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs"],
                 vec!["clockify"],
             ),
             (
                 "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_MCP_CONFIG",
                 &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_MCP_CONFIG,
-                vec!["housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs"],
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs"],
                 vec!["clockify"],
             ),
             (
                 "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_MCP_CONFIG",
                 &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_MCP_CONFIG,
-                vec!["housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb"],
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb"],
                 vec!["clockify"],
             ),
             (
                 "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_MCP_CONFIG",
                 &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_MCP_CONFIG,
-                vec!["housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house"],
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house"],
                 vec!["clockify"],
             ),
             (
                 "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_MCP_CONFIG",
                 &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_MCP_CONFIG,
-                vec!["housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house"],
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house"],
                 vec![],
             ),
             (
                 "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_MCP_CONFIG",
                 &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_MCP_CONFIG,
-                vec!["housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex"],
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex"],
                 vec![],
             ),
             (
                 "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_MCP_CONFIG",
                 &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_MCP_CONFIG,
-                vec!["housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1"],
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1"],
                 vec![],
             ),
             (
                 "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_MCP_CONFIG",
                 &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_MCP_CONFIG,
-                vec!["housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit"],
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit"],
                 vec![],
             ),
             (
                 "MESSAGES_BUILD_PLACES_INBOUND_MCP_CONFIG",
                 &MESSAGES_BUILD_PLACES_INBOUND_MCP_CONFIG,
-                vec!["housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit", "kubernetes"],
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit", "kubernetes"],
                 vec![],
             ),
             (
                 "MESSAGES_BUILD_PLACES_MCP_CONFIG",
                 &MESSAGES_BUILD_PLACES_MCP_CONFIG,
-                vec!["housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit", "kubernetes", "inbound"],
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit", "kubernetes", "inbound"],
                 vec![],
             ),
             (
                 "MESSAGES_BUILD_MCP_CONFIG",
                 &MESSAGES_BUILD_MCP_CONFIG,
-                vec!["housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit", "kubernetes", "inbound", "places"],
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit", "kubernetes", "inbound", "places"],
                 vec![],
             ),
             (
                 "MESSAGES_KUBERNETES_MCP_CONFIG",
                 &MESSAGES_KUBERNETES_MCP_CONFIG,
-                vec!["housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit", "inbound", "places", "build"],
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit", "inbound", "places", "build"],
                 vec![],
             ),
             (
                 "MESSAGES_MCP_CONFIG",
                 &MESSAGES_MCP_CONFIG,
-                vec!["housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit", "kubernetes", "inbound", "places", "build"],
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit", "kubernetes", "inbound", "places", "build"],
                 vec![],
             ),
         ] {

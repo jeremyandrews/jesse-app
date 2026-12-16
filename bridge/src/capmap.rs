@@ -510,8 +510,8 @@ mod tests {
             ),
             (4, 32, 6)
         );
-        assert_eq!((count(GrantKind::Web), count(GrantKind::Mcp)), (2, 423));
-        assert_eq!(servers.len(), 30);
+        assert_eq!((count(GrantKind::Web), count(GrantKind::Mcp)), (2, 424));
+        assert_eq!(servers.len(), 31);
     }
 
     /// **`capability_args` STAYS BYTE-IDENTICAL.** A committed golden of every harness's

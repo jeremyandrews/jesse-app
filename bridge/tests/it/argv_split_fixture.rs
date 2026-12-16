@@ -289,6 +289,16 @@
 //! moved, and no child gained an argument or a variable. Regenerated with no `GIT_CONFIG_*` in
 //! the environment.
 //!
+//! **AND AGAIN, in bridge 0.258.0, for `search`, on both harnesses' three main sites.** Claude
+//! Code's `main-read`, `main-write` and `main-write-resume` moved their `--mcp-config` digest
+//! for the new `search` entry, and the two write sites moved their `--allowedTools` digest for
+//! `mcp__search__web_search`. Codex's three main sites each grew by ten arguments (245 → 255,
+//! 253 → 263, 253 → 263): the `-c mcp_servers.search.*` lines for `command`, `args`,
+//! `env_vars` (hashed; it names the nine `JESSE_SEARCH_*` variables and `JESSE_STATE_DIR`,
+//! never a value), `enabled_tools` (`[]` on `main-read`, `["web_search"]` on the write sites)
+//! and `default_tools_approval_mode`. No other site moved. Regenerated with no `GIT_CONFIG_*`
+//! in the environment.
+//!
 //! To regenerate — which should only ever happen alongside a DELIBERATE argv change, in the
 //! same commit as its changelog entry: `JESSE_ARGV_FIXTURE_WRITE=1 cargo test --test
 //! argv_split_fixture`.

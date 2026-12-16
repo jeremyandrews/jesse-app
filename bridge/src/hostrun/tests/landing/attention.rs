@@ -74,10 +74,19 @@ async fn restart_and_shared_digest() {
         .unwrap();
         ids.push(other);
     }
+    // The new arrivals are alerted at once, together, without the run already alerted.
     step(&r, t + 2000).await;
-    step(&r, t + HOUR).await;
     let p = pushes(&r);
     assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].0, "Run stuck");
+    assert_eq!(p[0].1.lines().count(), 3, "{p:?}");
+    assert!(!p[0].1.contains(&format!("({id})")), "{p:?}");
+    step(&r, t + HOUR - 1).await;
+    assert_eq!(pushes(&r).len(), 1);
+    step(&r, t + HOUR).await;
+    let p = pushes(&r);
+    assert_eq!(p.len(), 2, "{p:?}");
+    let p = &p[1..];
     assert_eq!(p[0].0, "Stuck runs");
     let lines: Vec<_> = p[0].1.lines().collect();
     assert_eq!(lines.len(), 4);
@@ -412,4 +421,133 @@ async fn old_caps_are_checked_before_pushing_and_do_not_reappear() {
     step(&r, t + 2 * HOUR).await;
     assert_eq!(pushes(&r).len(), 1);
     assert!(attention(&r, "OLD7").is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newly_stuck_run_alerts_at_once_beside_an_older_one() {
+    let s = Scratch::new();
+    let r = rig(&s);
+    let t = now_ms();
+    fake_run(&r.svc.settings, "OLD", RunStatus::NeedsYou, Some(t), 1);
+    r.svc.alert_now(t).await;
+    assert_eq!(pushes(&r).len(), 1);
+    fake_run(&r.svc.settings, "NEW", RunStatus::NeedsYou, Some(t), 1);
+    r.svc.alert_now(t + 600_000).await;
+    let p = pushes(&r);
+    assert_eq!(p.len(), 2, "{p:?}");
+    assert_eq!(p[1].0, "Run stuck");
+    assert!(
+        p[1].1.contains("(NEW)") && !p[1].1.contains("(OLD)"),
+        "{p:?}"
+    );
+    // The shared hourly clock is the older run's, unchanged.
+    r.svc.alert_now(t + 1_200_000).await;
+    assert_eq!(pushes(&r).len(), 2);
+    assert_eq!(attention(&r, "NEW")["cadence_at"], rfc(t));
+    // Work going live again ends the episode; the next question is a new one, alerted at once.
+    update_run(&r.svc.settings.run_dir("NEW"), |x| {
+        x.status = RunStatus::Queued;
+    })
+    .unwrap();
+    r.svc.alert_now(t + 1_500_000).await;
+    assert!(attention(&r, "NEW").is_null());
+    assert_eq!(pushes(&r).len(), 2);
+    update_run(&r.svc.settings.run_dir("NEW"), |x| {
+        x.status = RunStatus::NeedsYou;
+    })
+    .unwrap();
+    r.svc.alert_now(t + 1_800_000).await;
+    let p = pushes(&r);
+    assert_eq!(p.len(), 3, "{p:?}");
+    assert_eq!(p[2].0, "Run stuck");
+    assert!(
+        p[2].1.contains("(NEW)") && !p[2].1.contains("(OLD)"),
+        "{p:?}"
+    );
+    r.svc.alert_now(t + HOUR - 1).await;
+    assert_eq!(pushes(&r).len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_question_after_the_cap_replaces_the_cap_line() {
+    let s = Scratch::new();
+    let (r, id, t) = capped(&s).await;
+    assert_eq!(pushes(&r).len(), 1);
+    r.svc.reply(&id, "rebase it by hand").unwrap();
+    let taken = r.svc.take_for_cloud(&s.notes()).unwrap();
+    assert_eq!(taken.run_id, id);
+    let job = format!("job-{id}-{}", taken.rounds.len());
+    r.svc.note_job(&id, &job, &taken.branch).unwrap();
+    let rel = format!("Inbox/2026-12-09-{id}-reply.md");
+    std::fs::create_dir_all(s.notes().join("Inbox")).unwrap();
+    std::fs::write(
+        s.notes().join(&rel),
+        "NEEDS YOU: which base branch should the rebase use?\n",
+    )
+    .unwrap();
+    let end = CloudEnd {
+        job,
+        status: RunStatus::NeedsYou,
+        report_path: Some(rel),
+        continued_as: None,
+        error: None,
+        leaks: Vec::new(),
+        no_work: false,
+        pull_request: Some(url(7)),
+    };
+    r.svc.cloud_ended(&end).unwrap();
+    step(&r, t + 600_000).await;
+    let p = pushes(&r);
+    assert_eq!(p.len(), 2, "{p:?}");
+    assert_eq!(p[1].0, "Run stuck");
+    assert!(
+        p[1].1.contains("which base branch") && p[1].1.contains(&url(7)),
+        "{p:?}"
+    );
+    let a = attention(&r, &id);
+    assert!(a["reason"].as_str().unwrap().contains("which base branch"));
+    step(&r, t + HOUR).await;
+    let p = pushes(&r);
+    assert_eq!(p.len(), 3, "{p:?}");
+    assert_eq!(p[2].0, "Stuck runs");
+    assert!(
+        p[2].1.contains("which base branch") && !p[2].1.contains("4 automatic land rounds"),
+        "{p:?}"
+    );
+    // Still the pull request's alert: it ends when the pull request merges.
+    set_pull(
+        &r,
+        7,
+        pull(PrState::Merged, CiVerdict::Green, Mergeable::Mergeable),
+    );
+    step(&r, t + 2 * HOUR).await;
+    assert!(attention(&r, &id).is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn runs_interrupted_in_one_scan_share_one_alert() {
+    let s = Scratch::new();
+    remote_fixture(&s);
+    vault_fixture(&s);
+    let mut st = no_auto_resume(&s);
+    st.max_concurrent = 2;
+    st.max_per_repo = 2;
+    let r = rig_with(&s, st);
+    r.svc.start(item("GD5")).await.unwrap();
+    let other = r.svc.start(free_in("o/n", "other")).await.unwrap().run_id;
+    let t = now_ms() + 1000;
+    step(&r, t).await;
+    for id in ["GD5", other.as_str()] {
+        assert_eq!(r.svc.get(id).unwrap().status, RunStatus::Running, "{id}");
+        r.launcher.gone(id);
+    }
+    lock(&r.rec.pushes).clear();
+    step(&r, t + INTERRUPT_SETTLE_MS).await;
+    let p = pushes(&r);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].0, "Run stuck");
+    assert!(
+        p[0].1.contains("(GD5)") && p[0].1.contains(&format!("({other})")),
+        "{p:?}"
+    );
 }

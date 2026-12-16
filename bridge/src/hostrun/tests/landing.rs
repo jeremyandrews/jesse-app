@@ -315,7 +315,8 @@ async fn red_again_from_the_same_main_waits_until_main_moves_or_the_red_wait_pas
 }
 
 #[tokio::test]
-async fn four_land_rounds_then_needs_you_with_one_push_and_a_reply_resets_the_count() {
+async fn four_land_rounds_then_needs_you_with_one_alert_then_hourly_digests_and_a_reply_resets_the_count(
+) {
     let s = Scratch::new();
     let (r, id) = red_cloud_run(&s, None).await;
     // Conflicting every time: no red wait in the way.

@@ -52,7 +52,10 @@ impl RunRecord {
     }
 
     pub(super) fn note_attention(&mut self, now: u64, report: &str, url: Option<String>) {
-        if self.attention.as_ref().is_some_and(|a| a.land_cap) {
+        // A capped pull request keeps its alert through later rounds. A later
+        // round that stops again replaces the cap line with its own question.
+        let held = self.attention.clone().filter(|a| a.land_cap);
+        if held.is_some() && (self.cap().is_some() || !settles_without_merge_wait(self.status)) {
             return;
         }
         let cap = self.cap();
@@ -119,15 +122,22 @@ impl RunRecord {
             })
             .unwrap_or_else(|| rfc(now));
         let previous = self.attention.as_ref();
+        let (pull_request_url, checked_at) = match &held {
+            Some(a) => (a.pull_request_url.clone(), a.checked_at.clone()),
+            None => (pull_request_url, cap.and_then(|l| l.checked_at.clone())),
+        };
         self.attention = Some(Attention {
             status: self.status,
             reason,
             since: previous.map_or(since, |a| a.since.clone()),
             pull_request_url,
-            last_push_at: previous.and_then(|a| a.last_push_at.clone()),
+            // A new question is alerted at once.
+            last_push_at: previous
+                .filter(|_| held.is_none())
+                .and_then(|a| a.last_push_at.clone()),
             cadence_at: previous.and_then(|a| a.cadence_at.clone()),
-            land_cap: cap.is_some(),
-            checked_at: cap.and_then(|l| l.checked_at.clone()),
+            land_cap: cap.is_some() || held.is_some(),
+            checked_at,
         });
     }
 }
@@ -189,11 +199,13 @@ fn clipped(text: &str, max: usize) -> String {
 enum Reminder {
     First,
     Digest,
+    /// Only the runs that became stuck since the last push.
+    Fresh(HashSet<String>),
 }
 
 fn push(rows: &[(&RunRecord, &Attention)], now: u64, kind: Reminder) -> Effect {
     let heading = match kind {
-        Reminder::First => "Run stuck",
+        Reminder::First | Reminder::Fresh(_) => "Run stuck",
         Reminder::Digest => "Stuck runs",
     };
     let run_id = rows[0].0.run_id.clone();
@@ -348,17 +360,26 @@ fn decide(
         .filter_map(|(_, r)| ms_opt(&r.attention.as_ref()?.cadence_at))
         .max();
     let due = last.is_none_or(|t| hourly && now.saturating_sub(t) >= ATTENTION_PUSH_EVERY_MS);
+    let mut fresh = HashSet::new();
     for (_, r) in runs.iter_mut() {
         if let Some(a) = &mut r.attention {
             if due {
                 a.last_push_at = Some(rfc(now));
                 a.cadence_at = a.last_push_at.clone();
             } else {
+                // A newly stuck run is alerted at once without moving the shared clock.
                 a.cadence_at = last.map(rfc);
+                if a.last_push_at.is_none() {
+                    a.last_push_at = Some(rfc(now));
+                    fresh.insert(r.run_id.clone());
+                }
             }
         }
     }
-    due.then_some(if last.is_none() {
+    if !due {
+        return (!fresh.is_empty()).then_some(Reminder::Fresh(fresh));
+    }
+    Some(if last.is_none() {
         Reminder::First
     } else {
         Reminder::Digest
@@ -430,7 +451,10 @@ impl HostRuns {
         }
         drop(_gate);
         let kind = reminder?;
-        let rows = ordered(written.iter());
+        let rows = ordered(written.iter().filter(|r| match &kind {
+            Reminder::Fresh(ids) => ids.contains(&r.run_id),
+            _ => true,
+        }));
         (!rows.is_empty()).then(|| push(&rows, now, kind))
     }
 

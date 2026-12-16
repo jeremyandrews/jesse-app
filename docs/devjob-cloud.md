@@ -678,11 +678,15 @@ The first unresolved run sends **Run stuck**. Every hour after that the bridge s
 one **Stuck runs** notification covering all unresolved runs. Urgent runs come first,
 then high priority runs, then the rest, oldest first within each group. Each line gives
 the plain item description, run id, reason, age, live work and full pull request URL
-when available. The clock lives in the records and survives a restart. A second run
-joins the next digest without moving its deadline.
+when available. The clock lives in the records and survives a restart. A run that
+becomes stuck while others already are gets its own **Run stuck** at once, then joins
+the hourly digest without moving its deadline. Runs that become stuck in the same
+watcher pass share one alert.
 
 After the land cap, a reply can queue more work. The reminder keeps naming the pull
-request while that work is queued or running. A merge or close on GitHub clears it,
+request while that work is queued or running. If that work stops again with a new
+question or failure, its reason replaces the cap line and is sent at once; the alert
+still belongs to the pull request. A merge or close on GitHub clears it,
 as does closing, archiving or superseding the run or ticking its item. A regular
 `needs_you` question clears on a reply or close. Failed and interrupted runs show
 the failure and whether work was saved until continued or closed. The existing

@@ -443,7 +443,7 @@ enum LandOutcome {
     Done,
     /// A land round was queued: pump the queue.
     Queued,
-    /// The cap sent the run to Jeremy: the push to send.
+    /// The cap sent the run to Jeremy; its alert goes out through the attention reconcile.
     Capped,
 }
 

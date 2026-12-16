@@ -10554,6 +10554,8 @@ impl HostRuns {
     pub fn scan(&self, now: u64) -> (Vec<Effect>, Vec<String>) {
         let mut effects = Vec::new();
         let mut finished = Vec::new();
+        // Every run this scan interrupts or finds stalled shares one attention reconcile.
+        let mut stuck = false;
         for (dir, r) in self.runs() {
             // A run on the cloud has no runner here: the cloud's watcher follows its Job.
             if r.status != RunStatus::Running || r.on_cloud() {
@@ -10659,8 +10661,8 @@ impl HostRuns {
                         ),
                         run_id: r.run_id.clone(),
                     });
-                } else if let Some(e) = self.reconcile_attention(now, &HashMap::new(), false) {
-                    effects.push(e);
+                } else {
+                    stuck = true;
                 }
                 continue;
             }
@@ -10678,12 +10680,13 @@ impl HostRuns {
                 {
                     let at = rfc(now);
                     let _ = update_run(&dir, |x| x.stalled_since = Some(at.clone()));
-                    if let Some(e) = self.reconcile_attention(now, &HashMap::new(), false) {
-                        effects.push(e);
-                    }
+                    stuck = true;
                 }
                 _ => {}
             }
+        }
+        if stuck {
+            effects.extend(self.reconcile_attention(now, &HashMap::new(), false));
         }
         (effects, finished)
     }

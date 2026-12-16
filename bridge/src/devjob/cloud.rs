@@ -3410,15 +3410,7 @@ impl DevJobs {
                 Err(e) => {
                     let s = studio.clone();
                     let (i, why) = (id.clone(), e.clone());
-                    let after =
-                        tokio::task::spawn_blocking(move || s.refused_by_cloud(&i, &why)).await;
-                    let failed = after
-                        .ok()
-                        .flatten()
-                        .is_some_and(|r| r.status == crate::hostrun::RunStatus::Failed);
-                    if failed {
-                        studio.wake();
-                    }
+                    let _ = tokio::task::spawn_blocking(move || s.refused_by_cloud(&i, &why)).await;
                     continue;
                 }
             };

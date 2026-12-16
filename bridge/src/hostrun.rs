@@ -6984,6 +6984,8 @@ impl HostRuns {
                 }
             }
             r.clear_answered();
+            r.archived_at = None;
+            r.archived_reason = None;
             r.status = RunStatus::Queued;
             r.queued_at = Some(now.clone());
             // A run on the cloud takes its next round there.
@@ -8947,6 +8949,9 @@ impl HostRuns {
         if reports_archived(&self.notes_root, r) {
             return Some(ARCHIVED_REPORT_ARCHIVED);
         }
+        if r.attention.as_ref().is_some_and(|a| a.land_cap) {
+            return None;
+        }
         let age = now.saturating_sub(r.settled_at()?);
         (age > AUTO_ARCHIVE_AFTER_DAYS * DAY_MS).then_some(ARCHIVED_AGED)
     }
@@ -10615,6 +10620,7 @@ impl HostRuns {
                 let at = rfc(now);
                 let _ = update_run(&dir, |x| {
                     x.status = RunStatus::Interrupted;
+                    x.stalled_since = None;
                     x.finished_at = Some(at.clone());
                     x.pgid = None;
                     if let Some(cur) = x.round_mut() {
@@ -10662,7 +10668,10 @@ impl HostRuns {
             let last = ms_opt(&r.last_event_at).or(ms_opt(&round.started_at));
             match (&r.stalled_since, last) {
                 (Some(since), Some(l)) if ms_of(since).is_some_and(|s| l > s) => {
-                    let _ = update_run(&dir, |x| x.stalled_since = None);
+                    let _ = update_run(&dir, |x| {
+                        x.stalled_since = None;
+                        x.clear_answered();
+                    });
                 }
                 (None, Some(l))
                     if now.saturating_sub(l) >= self.settings.stall_minutes * 60_000 =>

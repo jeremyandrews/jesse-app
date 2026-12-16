@@ -11,7 +11,8 @@ pub struct Attention {
     pub last_push_at: Option<String>,
     // A later arrival inherits the deadline even if the first run clears before it.
     cadence_at: Option<String>,
-    land_cap: bool,
+    pub(super) land_cap: bool,
+    status: RunStatus,
     checked_at: Option<String>,
 }
 
@@ -71,6 +72,14 @@ impl RunRecord {
                             &line
                         }
                     });
+                let detail = if detail.is_empty()
+                    || serde_json::from_str::<Value>(detail)
+                        .is_ok_and(|v| v.is_object() || v.is_array())
+                {
+                    "The worker stopped without a readable error"
+                } else {
+                    detail
+                };
                 let saved =
                     if self.saved_refs.is_empty() && !report.contains("Its work is saved on ") {
                         "no saved snapshot recorded"
@@ -83,9 +92,10 @@ impl RunRecord {
         };
         let pull_request_url = cap
             .map(|l| l.url.clone())
-            .or(url)
+            .or_else(|| url.and_then(|u| pull_request_url(&u)))
             .or_else(|| pull_request_url(report))
-            .or_else(|| self.landing.as_ref().map(|l| l.url.clone()));
+            .or_else(|| self.landing.as_ref().map(|l| l.url.clone()))
+            .and_then(|u| pull_request_url(&u));
         if let Some(u) = &pull_request_url {
             reason = reason.replace(u, "the pull request");
         }
@@ -93,7 +103,7 @@ impl RunRecord {
         if reason.starts_with(['{', '[']) && serde_json::from_str::<Value>(&reason).is_ok() {
             reason = self.status.outcome().to_string();
         }
-        if !self.branch.is_empty() {
+        if !self.branch.is_empty() && self.branch.contains(['/', '-']) {
             reason = reason.replace(&self.branch, "the run branch");
         }
         if reason.is_empty() {
@@ -108,12 +118,14 @@ impl RunRecord {
                     .flatten()
             })
             .unwrap_or_else(|| rfc(now));
+        let previous = self.attention.as_ref();
         self.attention = Some(Attention {
+            status: self.status,
             reason,
-            since,
+            since: previous.map_or(since, |a| a.since.clone()),
             pull_request_url,
-            last_push_at: None,
-            cadence_at: None,
+            last_push_at: previous.and_then(|a| a.last_push_at.clone()),
+            cadence_at: previous.and_then(|a| a.cadence_at.clone()),
             land_cap: cap.is_some(),
             checked_at: cap.and_then(|l| l.checked_at.clone()),
         });
@@ -142,52 +154,112 @@ fn live(r: &RunRecord) -> bool {
 }
 
 pub fn stuck(runs: &[RunRecord], now: u64) -> Value {
-    Value::Array(ordered(runs.iter()).into_iter().map(|(r,a)|json!({
-        "run_id":r.run_id,"item_id":r.item_id,"title":title(r),"status":r.status,
-        "reason":a.reason,"since":a.since,"age_ms":now.saturating_sub(ms_of(&a.since).unwrap_or(now)),
-        "host":r.served_host(),"priority":r.priority,"pull_request_url":a.pull_request_url,
-        "round_live":live(r),"last_push_at":a.last_push_at
-    })).collect())
+    let rows = ordered(runs.iter());
+    Value::Array(
+        rows.into_iter()
+            .map(|(r, a)| {
+                json!({
+                    "run_id": r.run_id,
+                    "item_id": r.item_id,
+                    "title": title(r),
+                    "status": r.status,
+                    "reason": a.reason,
+                    "since": a.since,
+                    "age_ms": now.saturating_sub(ms_of(&a.since).unwrap_or(now)),
+                    "host": r.served_host(),
+                    "priority": r.priority,
+                    "pull_request_url": a.pull_request_url,
+                    "round_live": live(r),
+                    "last_push_at": a.last_push_at
+                })
+            })
+            .collect(),
+    )
 }
 
-fn push(rows: &[(&RunRecord, &Attention)], now: u64, first: bool) -> Effect {
-    let body = rows
-        .iter()
-        .map(|(r, a)| {
-            let minutes = now.saturating_sub(ms_of(&a.since).unwrap_or(now)) / 60_000;
-            let age = match minutes {
-                0 => "just now".into(),
-                1..60 => format!("{minutes}m"),
-                _ => format!("{}h", minutes / 60),
-            };
-            let work = if live(r) {
-                format!("round {}", r.status.label())
-            } else {
-                "no round running".into()
-            };
-            let mut line = format!(
-                "{} ({}) · {} · {age} · {work}",
-                title(r),
-                r.run_id,
-                a.reason
+fn clipped(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+enum Reminder {
+    First,
+    Digest,
+}
+
+fn push(rows: &[(&RunRecord, &Attention)], now: u64, kind: Reminder) -> Effect {
+    let heading = match kind {
+        Reminder::First => "Run stuck",
+        Reminder::Digest => "Stuck runs",
+    };
+    let run_id = rows[0].0.run_id.clone();
+    // Reserve room for the badge. Measure the encoded payload, including escaping.
+    let fits = |body: &str| devjob::build_devjob_payload(heading, body, &run_id).len() <= 4050;
+    let render = |limit| {
+        rows.iter()
+            .map(|(r, a)| {
+                let minutes = now.saturating_sub(ms_of(&a.since).unwrap_or(now)) / 60_000;
+                let age = match minutes {
+                    0 => "just now".into(),
+                    1..60 => format!("{minutes}m"),
+                    _ => format!("{}h", minutes / 60),
+                };
+                let work = if live(r) {
+                    format!("round {}", r.status.label())
+                } else {
+                    "no round running".into()
+                };
+                let mut line = format!(
+                    "{} ({}) · {} · {age} · {work}",
+                    clipped(&title(r), limit),
+                    r.run_id,
+                    clipped(&a.reason, limit)
+                );
+                if r.priority != Priority::Normal {
+                    line.push_str(&format!(" · {}", r.priority.label()));
+                }
+                if r.is_cloud() || rows.len() > 1 {
+                    line.push_str(&format!(" · {}", r.served_host()));
+                }
+                if let Some(url) = &a.pull_request_url {
+                    line.push_str(&format!(" · {url}"));
+                }
+                line
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut body = render(500);
+    for limit in [180, 100, 60, 32, 16] {
+        if fits(&body) {
+            break;
+        }
+        body = render(limit);
+    }
+    // Even the ids and links alone can exceed the transport limit.
+    if !fits(&body) {
+        let mut lines: Vec<_> = body.lines().collect();
+        loop {
+            lines.pop();
+            let shorter = format!(
+                "{}\n{} more in devjob_list",
+                lines.join("\n"),
+                rows.len() - lines.len()
             );
-            if r.priority != Priority::Normal {
-                line.push_str(&format!(" · {}", r.priority.label()));
+            if fits(&shorter) || lines.is_empty() {
+                body = shorter;
+                break;
             }
-            if r.is_cloud() || rows.len() > 1 {
-                line.push_str(&format!(" · {}", r.served_host()));
-            }
-            if let Some(url) = &a.pull_request_url {
-                line.push_str(&format!(" · {url}"));
-            }
-            line
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+        }
+    }
     Effect::Push {
-        title: if first { "Run stuck" } else { "Stuck runs" }.into(),
+        title: heading.into(),
         body,
-        run_id: rows[0].0.run_id.clone(),
+        run_id,
     }
 }
 
@@ -202,13 +274,32 @@ fn decide(
     reports: &HashMap<String, String>,
     now: u64,
     hourly: bool,
-) -> Option<Effect> {
+) -> Option<Reminder> {
     for (_, r) in runs.iter_mut() {
         if r.status == RunStatus::Closed || r.is_archived() || settled.contains(&r.run_id) {
             r.attention = None;
             continue;
         }
-        if r.attention.is_none() {
+        // A requested review may restore the question unchanged. Only a
+        // reply or a hand off that queues a round clears it.
+        if r.status == RunStatus::Reviewing
+            && !r.attention.as_ref().is_some_and(|a| a.land_cap)
+            && r.reviews.last().is_some_and(|v| {
+                v.origin == review::ORIGIN_REQUEST
+                    && v.prior_status.is_some_and(settles_without_merge_wait)
+            })
+        {
+            continue;
+        }
+        // An older bridge may have capped this run before it had attention.
+        // Wait for the first forge read before including it in a push.
+        if r.attention.is_none()
+            && r.status == RunStatus::NeedsYou
+            && r.cap().is_some_and(|l| !states.contains_key(&l.url))
+        {
+            continue;
+        }
+        if r.attention.as_ref().is_none_or(|a| a.status != r.status) {
             let ended_cap = r.status == RunStatus::NeedsYou
                 && r.landing.as_ref().is_some_and(|l| {
                     l.capped_at_round == Some(r.rounds.len() as u32) && l.ended.is_some()
@@ -267,8 +358,11 @@ fn decide(
             }
         }
     }
-    let rows = ordered(runs.iter().map(|(_, r)| r));
-    (due && !rows.is_empty()).then(|| push(&rows, now, last.is_none()))
+    due.then_some(if last.is_none() {
+        Reminder::First
+    } else {
+        Reminder::Digest
+    })
 }
 
 impl HostRuns {
@@ -309,14 +403,14 @@ impl HostRuns {
                 reports.insert(r.run_id.clone(), report);
             }
         }
-        let effect = decide(&mut runs, states, &settled, &reports, now, hourly);
-        let mut written = false;
+        let reminder = decide(&mut runs, states, &settled, &reports, now, hourly);
+        let mut written = Vec::new();
         for ((dir, r), (old, landing)) in runs.into_iter().zip(previous) {
             if r.attention == old && r.landing == landing {
                 continue;
             }
             let mut applied = false;
-            if update_run(&dir, |cur| {
+            if let Ok(saved) = update_run(&dir, |cur| {
                 if cur.status == r.status
                     && cur.rounds.len() == r.rounds.len()
                     && cur.attention == old
@@ -326,13 +420,18 @@ impl HostRuns {
                     cur.landing = r.landing;
                     applied = cur.attention.is_some();
                 }
-            })
-            .is_ok()
-            {
-                written |= applied;
+            }) {
+                if applied {
+                    written.push(saved);
+                }
+            } else {
+                eprintln!("jesse-bridge: could not persist attention for {}", r.run_id);
             }
         }
-        effect.filter(|_| written)
+        drop(_gate);
+        let kind = reminder?;
+        let rows = ordered(written.iter());
+        (!rows.is_empty()).then(|| push(&rows, now, kind))
     }
 
     pub(super) async fn alert_now(&self, now: u64) {

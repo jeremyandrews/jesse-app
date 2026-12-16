@@ -243,3 +243,173 @@ async fn sweep_contract() {
         .unwrap()
         .contains("4 automatic land rounds"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn requested_review_preserves_question_and_clock() {
+    let s = Scratch::new();
+    let r = rig(&s);
+    let t = now_ms();
+    fake_run(&r.svc.settings, "ASK", RunStatus::NeedsYou, Some(t), 1);
+    r.svc.alert_now(t).await;
+    let before = attention(&r, "ASK");
+    let dir = r.svc.settings.run_dir("ASK");
+    update_run(&dir, |x| {
+        x.status = RunStatus::Reviewing;
+        x.reviews.push(Review {
+            origin: crate::hostrun::review::ORIGIN_REQUEST.into(),
+            prior_status: Some(RunStatus::NeedsYou),
+            ..Default::default()
+        });
+    })
+    .unwrap();
+    r.svc.alert_now(t + 1).await;
+    assert_eq!(attention(&r, "ASK"), before);
+    update_run(&dir, |x| x.status = RunStatus::NeedsYou).unwrap();
+    r.svc.alert_now(t + 2).await;
+    assert_eq!(pushes(&r).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_then_interrupted_keeps_clock_and_reports_the_save() {
+    let s = Scratch::new();
+    remote_fixture(&s);
+    vault_fixture(&s);
+    let r = rig_with(&s, no_auto_resume(&s));
+    r.svc.start(item("GD5")).await.unwrap();
+    let t = now_ms() + HOUR + 1000;
+    step(&r, t).await;
+    r.launcher.gone("GD5");
+    step(&r, t + 1000).await;
+    let a = attention(&r, "GD5");
+    assert_eq!(a["last_push_at"], rfc(t));
+    let reason = a["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("interrupted") && reason.contains("saved"),
+        "{reason}"
+    );
+    assert_eq!(pushes(&r).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_failure_after_an_archived_failure_is_visible() {
+    let s = Scratch::new();
+    remote_fixture(&s);
+    vault_fixture(&s);
+    let r = rig(&s);
+    r.svc.start(item("GD5")).await.unwrap();
+    for n in 1..=2 {
+        finish_round(&r, "GD5", 1, Some("Build failed.\n"), "");
+        step(&r, now_ms()).await;
+        assert_eq!(r.svc.get("GD5").unwrap().status, RunStatus::Failed);
+        assert!(attention(&r, "GD5").is_object());
+        assert_eq!(pushes(&r).len(), n);
+        if n == 1 {
+            r.svc.archive("GD5").unwrap();
+            r.svc.reply_and_pump("GD5", "retry").await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_errors_fit_one_push_and_keep_every_pull() {
+    let s = Scratch::new();
+    let r = rig(&s);
+    let t = now_ms();
+    for n in 1..=12 {
+        let id = format!("ERR{n}");
+        fake_run(&r.svc.settings, &id, RunStatus::Failed, Some(t), 1);
+        update_run(&r.svc.settings.run_dir(&id), |x| {
+            x.item_text = Some("Check the theme ".repeat(20));
+            x.error = Some("worker stopped 🦀 ".repeat(500));
+            x.landing = Some(Landing {
+                url: url(n),
+                ..Default::default()
+            });
+        })
+        .unwrap();
+    }
+    r.svc.alert_now(t).await;
+    let p = pushes(&r);
+    assert_eq!(p.len(), 1);
+    let (title, body, id) = &p[0];
+    assert!(devjob::build_devjob_payload(title, body, id).len() <= 4050);
+    for n in 1..=12 {
+        assert!(
+            body.contains(&format!("(ERR{n})")) && body.contains(&url(n)),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_successfully_stamped_records_are_pushed() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Scratch::new();
+    let r = rig(&s);
+    let t = now_ms();
+    for id in ["FIRST", "SECOND"] {
+        fake_run(&r.svc.settings, id, RunStatus::NeedsYou, Some(t), 1);
+    }
+    let dir = r.svc.settings.run_dir("SECOND");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    r.svc.alert_now(t).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(pushes(&r).len(), 1);
+    assert!(!pushes(&r)[0].1.contains("SECOND"));
+    r.svc.close("FIRST", None).unwrap();
+    let restarted = rig(&s);
+    restarted.svc.alert_now(t + 1).await;
+    assert_eq!(pushes(&restarted).len(), 1);
+    assert!(pushes(&restarted)[0].1.contains("SECOND"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_cap_does_not_age_out_after_a_reply_reports() {
+    let s = Scratch::new();
+    let (r, id, t) = capped(&s).await;
+    r.svc.reply(&id, "try again").unwrap();
+    run_round(&r, &s, &id, 7);
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.status, RunStatus::Reported);
+    assert_eq!(
+        r.svc
+            .auto_archive_reason(&rec, t + (AUTO_ARCHIVE_AFTER_DAYS + 1) * DAY_MS),
+        None
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_caps_are_checked_before_pushing_and_do_not_reappear() {
+    let s = Scratch::new();
+    let r = rig(&s);
+    let t = now_ms();
+    for (n, state) in [(7, PrState::Open), (8, PrState::Merged)] {
+        let id = format!("OLD{n}");
+        fake_run(&r.svc.settings, &id, RunStatus::NeedsYou, Some(t - HOUR), 1);
+        update_run(&r.svc.settings.run_dir(&id), |x| {
+            x.item_text = Some("**Check** the dashboard".into());
+            x.landing = Some(Landing {
+                url: url(n),
+                checked_at: Some(rfc(t - HOUR)),
+                capped_at_round: Some(0),
+                stopped: Some(land::land_cap_line(&url(n), "red")),
+                ..Default::default()
+            });
+        })
+        .unwrap();
+        set_pull(&r, n, pull(state, CiVerdict::Red, Mergeable::Mergeable));
+    }
+    step(&r, t).await;
+    assert_eq!(pushes(&r).len(), 1);
+    assert!(pushes(&r)[0].1.contains("OLD7"));
+    assert!(!pushes(&r)[0].1.contains("OLD8"));
+    set_pull(
+        &r,
+        7,
+        pull(PrState::Merged, CiVerdict::Green, Mergeable::Mergeable),
+    );
+    step(&r, t + HOUR).await;
+    step(&r, t + 2 * HOUR).await;
+    assert_eq!(pushes(&r).len(), 1);
+    assert!(attention(&r, "OLD7").is_null());
+}

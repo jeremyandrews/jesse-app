@@ -156,12 +156,16 @@ impl SearchProvider {
     /// The provider a `web_search` call names, or `None` for `auto`. Case insensitive; anything
     /// else is refused with the four values.
     pub fn from_choice(s: &str) -> Result<Option<SearchProvider>, String> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(None),
-            "exa" => Ok(Some(SearchProvider::Exa)),
-            "parallel" => Ok(Some(SearchProvider::Parallel)),
-            "brave" => Ok(Some(SearchProvider::Brave)),
-            _ => Err(format!(
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("auto") {
+            return Ok(None);
+        }
+        match SearchProvider::ORDER
+            .into_iter()
+            .find(|p| s.eq_ignore_ascii_case(p.label()))
+        {
+            Some(p) => Ok(Some(p)),
+            None => Err(format!(
                 "`provider` must be one of {}",
                 SEARCH_PROVIDER_CHOICES.map(|c| format!("`{c}`")).join(", ")
             )),

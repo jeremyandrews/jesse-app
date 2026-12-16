@@ -1426,7 +1426,12 @@ async fn a_named_provider_in_cooldown_is_called_and_auto_still_skips_it() {
         "named-cool",
         vec![(
             SearchProvider::Exa,
-            vec![SearchAttempt::Status(429), SearchAttempt::Status(429)],
+            vec![
+                SearchAttempt::Status(429),
+                SearchAttempt::Status(429),
+                SearchAttempt::Results(vec![result("exa")]),
+                SearchAttempt::Status(429),
+            ],
         )],
     );
     assert_eq!(
@@ -1447,12 +1452,25 @@ async fn a_named_provider_in_cooldown_is_called_and_auto_still_skips_it() {
         .as_str()
         .unwrap()
         .contains("cooling down"));
+    // Once the cooldown is over, a named 429 from a healthy Exa starts a new one by itself,
+    // and the next `auto` call skips Exa because of it.
+    tokio::time::advance(SEARCH_COOLDOWN + Duration::from_secs(1)).await;
+    let e = client.search(&named("e", "exa")).await.unwrap_err();
+    assert!(e.contains("rate limited"), "{e}");
+    let after = client.search(&q("f")).await.unwrap();
+    assert_eq!(after["provider"], "parallel", "{after}");
+    assert!(after["fallbacks"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("cooling down"));
     assert_eq!(
         *t.calls.lock().unwrap(),
         vec![
             SearchProvider::Exa,
             SearchProvider::Parallel,
             SearchProvider::Exa,
+            SearchProvider::Exa,
+            SearchProvider::Parallel,
             SearchProvider::Exa,
             SearchProvider::Parallel,
         ]

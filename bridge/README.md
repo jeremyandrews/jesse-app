@@ -2197,6 +2197,40 @@ because it is still being logged.
 A missing log is empty to the engine (its questions read "not enough days yet"), never an
 error.
 
+## Web search for turns: `jesse-search-mcp` (0.258.0)
+
+One MCP tool, `web_search`, from this repository's own `jesse-search-mcp` (the server named
+`search`; logic in `src/websearch.rs`). It answers from Exa when it can, Parallel when Exa cannot,
+and Brave only when both fail or are skipped, so Brave sees the least traffic. Every answer is a
+JSON envelope:
+
+```json
+{"provider": "parallel",
+ "fallbacks": [{"provider": "exa", "reason": "timed out after 10 seconds"}],
+ "results": [{"title": "...", "url": "https://...", "snippet": "at most 500 characters, no HTML", "published": "2026-12-14"}]}
+```
+
+Input: `query` (required), `count` (1 to 10, default 5), `country` (two letters; `IT` sets Exa's
+`userLocation`, Parallel's `advanced_settings.location` and Brave's `country`), `fresh_days`
+(Exa's `startPublishedDate`, Parallel's `source_policy.after_date`, Brave's `freshness` range).
+
+A 429 or two failures in a row skip a provider for 60 seconds; each provider is capped at
+`JESSE_SEARCH_MAX_CALLS_PER_DAY` calls a UTC day (default 500), counted in
+`<state dir>/search-calls.log`. Keys come from the login Keychain (service
+`jesse-search-bakeoff`, accounts `exa`, `parallel`, `brave`) unless `JESSE_SEARCH_*_API_KEY` is
+set. See SECURITY.md, "Web search", for every setting and for what never leaves the server.
+
+**Not yet loaded by any turn.** Adding `search` to the main set moves the containment record's
+set label, which only a live `containment-probe -- --write` run re-takes. Until that lands,
+`main_turn_loads_search` is false and no turn is told about the tool (`WEBSEARCH_CAPABILITY`).
+
+To check, after a deploy, which keys the server finds (it prints one line naming each source and
+then waits for MCP on stdin, so closing stdin ends it):
+
+```bash
+jesse-search-mcp </dev/null
+```
+
 ## The health archive (`POST /jesse/health/ingest`, `[healthdb]`, 0.171.0)
 
 Off unless `jesse.local.toml` has a `[healthdb]` table (see `jesse.example.toml`). With it,

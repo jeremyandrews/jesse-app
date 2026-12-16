@@ -14,6 +14,38 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.258.0] - 2026-12-16
+
+**A `web_search` tool of the bridge's own, answered by Exa, then Parallel, then Brave**
+([#410](https://github.com/jeremyandrews/jesse-app/pull/410)). Bridge turns relied on the
+harness's built in web search, which on some days returned a model's "unable to search" text
+instead of results. A blind test on 2026-12-16 of three search APIs on 40 real queries (24
+Italian, 16 English) put Exa first on relevance (2.27 of 3), then Brave (2.16) and Parallel
+(2.10); per 1,000 calls they list at $7, $5 and $1. The owner kept all three, in a fixed order.
+
+- New stdio server `jesse-search-mcp` (server `search`, one tool `web_search`), logic in
+  `websearch.rs`. A call goes to the first provider with a key that is not cooling down and is
+  under its daily cap, and moves on after a timeout, a connection error, HTTP 429, 5xx, 401 or
+  403 (logged as misconfigured), an unreadable body or zero results. Any other 4xx comes back as
+  the error and nothing else is tried. Brave is reached only when Exa and Parallel both failed or
+  were skipped. The answer names the provider and every fallback with its reason; results carry
+  title, URL, a snippet of at most 500 characters with HTML removed, and a `YYYY-MM-DD` date or
+  null.
+- A 429 or two failures in a row skip a provider for 60 seconds, in memory. A per provider daily
+  cap (`JESSE_SEARCH_MAX_CALLS_PER_DAY`, default 500) is counted in
+  `<state dir>/search-calls.log`.
+- Keys from the login Keychain (service `jesse-search-bakeoff`, overridable with
+  `JESSE_SEARCH_KEYCHAIN_SERVICE`), with `JESSE_SEARCH_EXA_API_KEY`,
+  `JESSE_SEARCH_PARALLEL_API_KEY` and `JESSE_SEARCH_BRAVE_API_KEY` winning when set. With no key
+  the tool still registers and says no search provider is configured. No key and no provider
+  error body reaches a log line, an error or a tool result.
+- The `search` row in `mcpservers.rs` (class `egress`, every `JESSE_SEARCH_*` name and
+  `JESSE_STATE_DIR` passed through), `jesse-search-mcp` in `deploy-bins.toml`, and
+  `WEBSEARCH_CAPABILITY`, appended to a turn exactly when its harness loads the server.
+- **Not yet in the main set**, so no turn loads it yet: that moves the containment record's set
+  label, which a live battery run re-takes. The grant `mcp__search__web_search` and its
+  capability map row land with that run.
+
 ## [bridge 0.257.0] - 2026-12-16
 
 **Stuck runs share an hourly reminder.** On 2026-12-15 theme regions and item kinds

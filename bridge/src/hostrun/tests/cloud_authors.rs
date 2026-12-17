@@ -426,7 +426,10 @@ async fn a_claude_cloud_run_never_overflows_and_a_held_any_run_stays_on_claude()
     assert_eq!(rec.author, None);
     let (_, env, _) = job_env(&r, &rec);
     assert_eq!(env["AGENT"], "claude", "a Claude Job is what it was");
-    assert_eq!(env["MODEL"], "opus", "the pool's model, never the account default");
+    assert_eq!(
+        env["MODEL"], "opus",
+        "the pool's model, never the account default"
+    );
     assert!(!env.contains_key("CODEX_MODEL") && !env.contains_key("KIMI_MODEL"));
     r.svc
         .cloud_held("job-a", Some(NOW + 3 * HOUR), NOW)

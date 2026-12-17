@@ -1400,6 +1400,12 @@ pub struct CloudPart {
     /// The dev-agent image each of the run's Jobs ran, by Job name (DJ61).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub job_images: BTreeMap<String, String>,
+    /// The model the run's newest Job was given as `MODEL` (DJ72,
+    /// [`crate::devjob::cloud::cloud_job_model`]): the run's own, or its pool's
+    /// `[devjob.cloud] model` for a Claude Job. `None` before its first Job, and for a Codex or
+    /// Kimi Job, whose model is its author's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_model: Option<String>,
 }
 
 /// One pool's state for `devjob_list` ([`HostRuns::cloud_pool_states`]).
@@ -1842,15 +1848,24 @@ impl RunRecord {
             .or_else(|| started.then_some(author::Author::Claude))
     }
 
-    /// The author's model as served: the recorded slug, else the run's `model`, else the
-    /// author's default.
+    /// The model a cloud run's newest Job was given (DJ72, [`CloudPart::job_model`]). `None` for
+    /// a Studio run, and before a cloud run's first Job.
+    pub fn cloud_job_model(&self) -> Option<String> {
+        self.cloud
+            .as_ref()
+            .filter(|_| self.is_cloud())
+            .and_then(|c| c.job_model.clone())
+    }
+
+    /// The author's model as served: the recorded slug, else the run's `model`, else, on the
+    /// cloud, the model its Job was given (DJ72), else the author's default.
     pub fn author_model(&self) -> Option<String> {
         self.author_launch
             .as_ref()
             .and_then(|l| l.model.clone())
             .or_else(|| {
                 (self.author() == author::Author::Claude)
-                    .then(|| self.model.clone())
+                    .then(|| self.model.clone().or_else(|| self.cloud_job_model()))
                     .flatten()
             })
     }
@@ -8409,6 +8424,19 @@ impl HostRuns {
         }
     }
 
+    /// Note the model the run's newest Job was given (DJ72), for `devjob_list` and
+    /// `devjob_status`.
+    pub fn note_job_model(&self, run_id: &str, model: &str) {
+        let _gate = lock(&self.gate);
+        if let Err(e) = update_run(&self.settings.run_dir(run_id), |x| {
+            if let Some(c) = x.cloud.as_mut() {
+                c.job_model = Some(model.to_string());
+            }
+        }) {
+            eprintln!("jesse-bridge: hostrun {run_id}: {e}");
+        }
+    }
+
     /// The dev-agent image the run's Job `job` runs, its newest (DJ61).
     pub fn note_job_image(&self, run_id: &str, job: &str, image: &str) {
         let _gate = lock(&self.gate);
@@ -12301,6 +12329,12 @@ pub fn run_json(r: &RunRecord) -> Value {
             o.insert("landing".into(), l);
         }
         o.insert("host".into(), json!(r.served_host()));
+        // A cloud run with no model of its own names the one its Job was given (DJ72).
+        if r.model.is_none() && !r.cloud_gemini() {
+            if let Some(m) = r.cloud_job_model() {
+                o.insert("model".into(), json!(m));
+            }
+        }
         // A cloud run names its Job, as a cloud row always has.
         if let Some(job) = r.cloud.as_ref().and_then(|c| c.job_name.as_deref()) {
             o.insert("job_name".into(), json!(job));

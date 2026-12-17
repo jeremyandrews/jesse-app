@@ -529,7 +529,11 @@ fn only_a_claude_job_without_its_own_model_gets_the_pool_s() {
     for agent in [Agent::Codex, Agent::Kimi, Agent::Gemini] {
         let mut other = spec();
         other.agent = agent;
-        assert_eq!(cloud_job_model(&other, "claude-opus-5-5"), None, "{agent:?}");
+        assert_eq!(
+            cloud_job_model(&other, "claude-opus-5-5"),
+            None,
+            "{agent:?}"
+        );
         other.model = Some("gemini-x".into());
         assert_eq!(
             cloud_job_model(&other, "claude-opus-5-5").as_deref(),

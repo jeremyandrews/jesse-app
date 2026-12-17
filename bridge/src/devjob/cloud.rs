@@ -36,6 +36,10 @@ use super::{
 
 // ---- DEFAULTS ------------------------------------------------------------------------
 
+/// The default `[devjob.cloud] model` (DJ72): what a Claude Job runs when its run names no model
+/// of its own. Claude Code takes the alias `opus` as the newest Opus.
+pub const DEFAULT_CLOUD_MODEL: &str = "opus";
+
 /// The default `[devjob.cloud] namespace` on kc1.
 pub const DEFAULT_NAMESPACE: &str = "jesse-dev";
 /// The default `[devjob.cloud] kubeconfig`: the `jesse:devjob` ServiceAccount's token.
@@ -400,6 +404,9 @@ pub struct CloudToml {
     /// The Kubernetes Secret, in [`Self::namespace`], the Job's agent reads its credentials
     /// from (DJ55): one Claude account per Secret. Default [`DEFAULT_SECRET`].
     pub secret: Option<String>,
+    /// The model a Claude Job of this pool runs when its run names none of its own (DJ72), as
+    /// the Job's `MODEL`. Default [`DEFAULT_CLOUD_MODEL`]; a pool table may set its own.
+    pub model: Option<String>,
     /// `[devjob.cloud.pools.<name>]`, in config order (DJ55): each a partial table overlaid on
     /// this one ([`CloudPools::from_toml`]). Empty: the one pool `main`, which is this table.
     #[serde(default, deserialize_with = "pools::ordered_pools")]
@@ -481,6 +488,9 @@ pub struct CloudSettings {
     pub credential_retry_minutes: u64,
     /// `secret`, resolved: the Secret the pool's Jobs read their credentials from.
     pub secret: String,
+    /// `model`, resolved (DJ72): the `MODEL` of every Claude Job of this pool whose run names
+    /// no model of its own ([`cloud_job_model`]). Never empty on a config that boots.
+    pub model: String,
     /// The pool these settings are (DJ55): [`MAIN_POOL`] for `[devjob.cloud]` itself.
     pub pool: String,
 }
@@ -589,6 +599,10 @@ impl CloudSettings {
                 .secret
                 .map(|s| s.trim().to_string())
                 .unwrap_or_else(|| DEFAULT_SECRET.to_string()),
+            model: t
+                .model
+                .map(|m| m.trim().to_string())
+                .unwrap_or_else(|| DEFAULT_CLOUD_MODEL.to_string()),
             pool: MAIN_POOL.to_string(),
         }
     }
@@ -671,6 +685,14 @@ impl CloudSettings {
                  at most 253, each dot separated part starting and ending with a letter or digit)",
                 self.secret
             ));
+        }
+        if self.model.is_empty() {
+            out.push(
+                "[devjob.cloud] model must name a model (opus, or a model id such as \
+                 claude-opus-5-5), not be empty: a Claude Job with no model runs the account's \
+                 default"
+                    .into(),
+            );
         }
         if let Some(raw) = &self.overflow_agents {
             if let Err(e) = crate::hostrun::author::parse_overflow_in("[devjob.cloud]", raw) {
@@ -2570,6 +2592,19 @@ pub fn next_link(rec: &crate::hostrun::RunRecord, last: Option<&ChainInfo>) -> C
     }
 }
 
+/// The model a cloud Job runs (DJ72), the one place it is resolved: the run's own when it
+/// names one, else, for a Claude Job, its pool's `[devjob.cloud] model` (`claude_model`), read
+/// when the Job is built, so a run queued before the setting changed, a continuation and every
+/// further round get the setting in force then. Codex, Kimi and Gemini keep what they always
+/// had: their own model, else none (Codex and Kimi name theirs in `CODEX_MODEL`, `KIMI_MODEL`).
+pub fn cloud_job_model(spec: &DevJobSpec, claude_model: &str) -> Option<String> {
+    match (&spec.model, spec.agent) {
+        (Some(m), _) => Some(m.clone()),
+        (None, super::Agent::Claude) => Some(claude_model.to_string()),
+        (None, _) => None,
+    }
+}
+
 /// The Job a run record executes as: its prompt (`section`, what the record was created with)
 /// wrapped for the cloud, its branch, its merge decision `merge` and its strand step. A reviewed
 /// run's first Job holds its merge ([`ReviewMode::Hold`]); a further round of a run (a review's
@@ -3422,6 +3457,12 @@ impl DevJobs {
                     let i = id.clone();
                     let after =
                         tokio::task::spawn_blocking(move || s.note_job(&i, &job, &branch)).await;
+                    // The model its Job was given (DJ72), for devjob_list and devjob_status.
+                    if let Some(model) = cloud_job_model(&run.spec, &rt.settings.model) {
+                        let (s, i) = (studio.clone(), id.clone());
+                        let _ =
+                            tokio::task::spawn_blocking(move || s.note_job_model(&i, &model)).await;
+                    }
                     // The image its Job runs (DJ61), for devjob_status.
                     if let Some(image) = started.image.clone() {
                         let (s, i, j) = (studio.clone(), id.clone(), started.job_name.clone());

@@ -1780,6 +1780,9 @@ pub struct CloudJobExtras {
     /// The pool's Secret ([`cloud::CloudSettings::secret`]): the agent's credentials, so the
     /// pool's Claude account (DJ55).
     pub secret: String,
+    /// The pool's `[devjob.cloud] model` (DJ72): a Claude Job's `MODEL` when its run names no
+    /// model of its own ([`cloud::cloud_job_model`]).
+    pub claude_model: String,
 }
 
 /// One earlier link of a continuation chain, as [`cloud::ANN_CHAIN`] keeps it (JSON).
@@ -1888,6 +1891,9 @@ pub fn build_cloud_job(
     let annotation = serde_json::to_string(&SpecAnnotation::from(spec)).expect("serialises");
     let mut labels = run_labels(&spec.branch_slug);
     labels[cloud::LABEL_RUN_ID] = json!(extras.run_id);
+    // A Claude Job always names its model (DJ72): its annotation keeps the run's own, so a
+    // continuation reads the pool's setting again when it is built.
+    let model = cloud::cloud_job_model(spec, &extras.claude_model).unwrap_or_default();
     let deadline = cloud::cloud_deadline_secs(spec);
     let agent = extras.resources.agent(extras.services);
     // A held Job never merges, even on an entrypoint that predates `REVIEW`: its `AUTO_MERGE`
@@ -1979,7 +1985,7 @@ pub fn build_cloud_job(
                         "env": [
                             { "name": "REPO", "value": spec.repo },
                             { "name": "AGENT", "value": spec.agent.label() },
-                            { "name": "MODEL", "value": spec.model.clone().unwrap_or_default() },
+                            { "name": "MODEL", "value": model },
                             { "name": "BRANCH_SLUG", "value": spec.branch_slug },
                             { "name": "PR_TITLE", "value": spec.branch_slug },
                             { "name": "TEST_COMMAND", "value": spec.test_command.clone().unwrap_or_default() },

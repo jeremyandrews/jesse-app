@@ -21,7 +21,13 @@ fn pool(model: &str) -> dc::CloudSettings {
 
 /// The env of the Job `spec` builds as on the pool `s`, by the cloud's own builder.
 fn env_of(s: &dc::CloudSettings, run: &dc::CloudRun) -> BTreeMap<String, String> {
-    let extras = dc::job_extras(s, &run.run_id, run.merge.clone(), run.chain.clone(), run.review);
+    let extras = dc::job_extras(
+        s,
+        &run.run_id,
+        run.merge.clone(),
+        run.chain.clone(),
+        run.review,
+    );
     let job = crate::devjob::build_cloud_job(
         &s.namespace,
         "job",
@@ -98,11 +104,17 @@ fn a_claude_cloud_run_with_no_model_gets_the_pool_s_model() {
     let rec = r.svc.get(&id).unwrap();
     assert_eq!(rec.model, None, "started from a line with no devjob-model");
     assert_eq!(model_on(&r, &rec, &dc::CloudSettings::default()), "opus");
-    assert_eq!(model_on(&r, &rec, &pool("claude-opus-5-5")), "claude-opus-5-5");
+    assert_eq!(
+        model_on(&r, &rec, &pool("claude-opus-5-5")),
+        "claude-opus-5-5"
+    );
     // An `any` run that starts on a cloud slot runs Claude: the same.
     let any = queued(&r, "any", None, 1);
     let rec = r.svc.get(&any).unwrap();
-    assert_eq!(model_on(&r, &rec, &pool("claude-opus-5-5")), "claude-opus-5-5");
+    assert_eq!(
+        model_on(&r, &rec, &pool("claude-opus-5-5")),
+        "claude-opus-5-5"
+    );
 }
 
 #[test]
@@ -112,8 +124,14 @@ fn a_run_s_own_model_wins_over_the_pool_s() {
     let id = queued_with_model(&r, "own", "claude-haiku-5-5");
     let rec = r.svc.get(&id).unwrap();
     assert_eq!(rec.model.as_deref(), Some("claude-haiku-5-5"));
-    assert_eq!(model_on(&r, &rec, &pool("claude-opus-5-5")), "claude-haiku-5-5");
-    assert_eq!(model_on(&r, &rec, &dc::CloudSettings::default()), "claude-haiku-5-5");
+    assert_eq!(
+        model_on(&r, &rec, &pool("claude-opus-5-5")),
+        "claude-haiku-5-5"
+    );
+    assert_eq!(
+        model_on(&r, &rec, &dc::CloudSettings::default()),
+        "claude-haiku-5-5"
+    );
 }
 
 #[test]
@@ -122,7 +140,10 @@ fn codex_kimi_and_gemini_jobs_get_the_model_they_always_did() {
     let r = cloud_rig(&s);
     let s1 = pool("claude-opus-5-5");
     // Codex and Kimi: no MODEL, their author's model in their own env.
-    for (agent, env, model) in [("codex", "CODEX_MODEL", "gpt-test"), ("kimi", "KIMI_MODEL", "kimi-test")] {
+    for (agent, env, model) in [
+        ("codex", "CODEX_MODEL", "gpt-test"),
+        ("kimi", "KIMI_MODEL", "kimi-test"),
+    ] {
         let id = queued(&r, agent, Some(agent), 0);
         let rec = r.svc.take_for_cloud_at(&s.notes(), NOW).unwrap();
         assert_eq!(rec.run_id, id);
@@ -155,7 +176,11 @@ fn every_job_of_a_run_gets_the_setting_in_force_when_it_is_built() {
     assert_eq!(model_on(&r, &rec, &before), "claude-sonnet-5-5");
     assert_eq!(model_on(&r, &rec, &after), "claude-opus-5-5");
     // A reply, an answer to a review and a land round: each a Job built now.
-    for auto in [None, Some(review::AUTO_REVIEW), Some(land::AUTO_LAND)] {
+    for auto in [
+        None,
+        Some(crate::hostrun::review::AUTO_REVIEW),
+        Some(crate::hostrun::land::AUTO_LAND),
+    ] {
         let round = with_round(&rec, auto);
         assert_eq!(model_on(&r, &round, &after), "claude-opus-5-5", "{auto:?}");
     }
@@ -180,7 +205,13 @@ fn every_job_of_a_run_gets_the_setting_in_force_when_it_is_built() {
     // reads the setting when it is built rather than freezing this one's.
     let extras = dc::job_extras(&after, &cont.run_id, cont.merge.clone(), None, None);
     let job = serde_json::to_value(crate::devjob::build_cloud_job(
-        "jesse-dev", "job", "cm", "img", &cont.spec, &extras, "turn",
+        "jesse-dev",
+        "job",
+        "cm",
+        "img",
+        &cont.spec,
+        &extras,
+        "turn",
     ))
     .unwrap();
     let ann: crate::devjob::SpecAnnotation = serde_json::from_str(

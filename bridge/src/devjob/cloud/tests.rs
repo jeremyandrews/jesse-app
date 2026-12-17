@@ -1943,7 +1943,8 @@ fn with_services_off_the_cloud_job_is_byte_for_byte_the_single_container_pod() {
     // Rendered by bridge 0.222.0's build_cloud_job for the same spec and extras, updated for
     // DJ28's and DJ29's JOB_DEADLINE_SECONDS, CONTINUATION and terminationGracePeriodSeconds,
     // DJ33's mailbox (the optional `steer` ConfigMap mount and JESSE_RUN_MAILBOX), and DJ40's
-    // IDLE_WATCHDOG_SECONDS, and DJ51's 300Gi `work` volume (CLOUD_WORK_DISK, was 60Gi).
+    // IDLE_WATCHDOG_SECONDS, and DJ51's 300Gi `work` volume (CLOUD_WORK_DISK, was 60Gi), and
+    // DJ72's MODEL, the pool's model for a Claude Job with none of its own (was empty).
     let today = include_str!("../../../golden/cloud-job-single-container.json");
     let now = serde_json::to_string_pretty(&trovato_job(false)).unwrap() + "\n";
     assert_eq!(now, today);

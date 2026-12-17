@@ -422,3 +422,119 @@ fn a_queued_run_goes_to_the_eligible_pool_with_the_most_free_slots_ties_in_confi
     // One pool: today's rule, a free slot.
     assert_eq!(placement_order(&[load(1, false, true)]), [0]);
 }
+
+// ---- THE CLAUDE MODEL (DJ72) ---------------------------------------------------------------
+
+fn env_of(job: &Value, name: &str) -> String {
+    job["spec"]["template"]["spec"]["containers"][0]["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == name)
+        .and_then(|e| e["value"].as_str())
+        .unwrap_or_else(|| panic!("no {name} env"))
+        .to_string()
+}
+
+#[test]
+fn a_claude_job_with_no_model_gets_opus_or_the_base_table_s_model() {
+    // No key at all: Opus, never the account's default.
+    let none = CloudPools::from_toml(None, HOME);
+    assert_eq!(none.main().model, "opus");
+    assert_eq!(env_of(&job_of(none.main()), "MODEL"), "opus");
+    let p = parse(BASE);
+    assert_eq!(env_of(&job_of(p.main()), "MODEL"), "opus");
+    // The base table names one: every Claude Job without its own model gets it.
+    let set = parse(&format!("{BASE}model = \"claude-opus-5-5\"\n"));
+    assert_eq!(set.main().model, "claude-opus-5-5");
+    assert_eq!(env_of(&job_of(set.main()), "MODEL"), "claude-opus-5-5");
+    // Kept as written, less its surrounding space.
+    let spaced = parse(&format!("{BASE}model = \" claude-opus-5-5 \"\n"));
+    assert_eq!(spaced.main().model, "claude-opus-5-5");
+}
+
+#[test]
+fn a_pool_table_s_model_overrides_the_base_for_that_pool_only() {
+    let p = parse(&format!(
+        "{BASE}model = \"claude-opus-5-5\"\n\n[cloud.pools.b]\nnamespace = \"jesse-dev-b\"\n\
+         secret = \"keys-b\"\nmodel = \"claude-sonnet-5-5\"\n\n[cloud.pools.c]\n\
+         namespace = \"jesse-dev-c\"\nsecret = \"keys-c\"\n"
+    ));
+    assert_eq!(names(&p), ["main", "b", "c"]);
+    let model = |i: usize| env_of(&job_of(&p.pools[i].settings), "MODEL");
+    assert_eq!(model(0), "claude-opus-5-5");
+    assert_eq!(model(1), "claude-sonnet-5-5", "pool b's own");
+    assert_eq!(model(2), "claude-opus-5-5", "pool c inherits the base's");
+    assert!(
+        p.structure_problems().is_empty(),
+        "a pool may name its own model: {:?}",
+        p.structure_problems()
+    );
+}
+
+#[test]
+fn an_empty_model_refuses_to_boot_naming_its_table() {
+    for empty in ["\"\"", "\"   \""] {
+        let base = parse(&format!("{BASE}model = {empty}\n"));
+        let all = base.problems(true);
+        assert!(
+            has(&all, "[devjob.cloud] model must name a model"),
+            "{empty}: {all:?}"
+        );
+        let pool = parse(&pool_b(&format!("model = {empty}\n")));
+        let all = pool.problems(true);
+        assert!(
+            has(&all, "[devjob.cloud.pools.b] model must name a model"),
+            "{empty}: {all:?}"
+        );
+        assert!(!has(&all, "[devjob.cloud] model"), "{empty}: {all:?}");
+    }
+    // A named model is no problem.
+    let ok = parse(&format!("{BASE}model = \"claude-opus-5-5\"\n"));
+    assert!(!has(&ok.problems(true), "model must name"));
+}
+
+#[test]
+fn devjob_cloud_model_parses_in_the_bridge_toml() {
+    let text = "[devjob]\nenabled = true\n\n[devjob.cloud]\nenabled = true\n\
+                model = \"claude-opus-5-5\"\n\n[devjob.cloud.pools.b]\nmodel = \"opus\"\n";
+    #[derive(serde::Deserialize)]
+    struct File {
+        devjob: DevJobToml,
+    }
+    let f: File = toml::from_str(text).expect("[devjob.cloud] model parses");
+    let p = CloudPools::from_toml(f.devjob.cloud, HOME);
+    assert_eq!(p.main().model, "claude-opus-5-5");
+    assert_eq!(p.pools[1].settings.model, "opus");
+}
+
+#[test]
+fn only_a_claude_job_without_its_own_model_gets_the_pool_s() {
+    let s = parse(&format!("{BASE}model = \"claude-opus-5-5\"\n"))
+        .main()
+        .clone();
+    let extras = job_extras(&s, "DJ72", MergeDecision::No, None, None);
+    assert_eq!(extras.claude_model, "claude-opus-5-5");
+    let mut own = spec();
+    own.model = Some("claude-haiku-5-5".into());
+    assert_eq!(
+        cloud_job_model(&own, &extras.claude_model).as_deref(),
+        Some("claude-haiku-5-5"),
+        "the run's own model wins"
+    );
+    assert_eq!(
+        cloud_job_model(&spec(), &extras.claude_model).as_deref(),
+        Some("claude-opus-5-5")
+    );
+    for agent in [Agent::Codex, Agent::Kimi, Agent::Gemini] {
+        let mut other = spec();
+        other.agent = agent;
+        assert_eq!(cloud_job_model(&other, "claude-opus-5-5"), None, "{agent:?}");
+        other.model = Some("gemini-x".into());
+        assert_eq!(
+            cloud_job_model(&other, "claude-opus-5-5").as_deref(),
+            Some("gemini-x"),
+            "{agent:?}: its own, as today"
+        );
+    }
+}

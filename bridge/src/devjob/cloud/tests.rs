@@ -805,6 +805,7 @@ fn the_cloud_job_carries_the_merge_guard_and_the_pool_and_nothing_of_the_home_cl
         chain: None,
         review: None,
         secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
+        claude_model: crate::devjob::cloud::DEFAULT_CLOUD_MODEL.into(),
     };
     let image = format!(
         "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:{}",
@@ -1392,6 +1393,7 @@ fn the_cloud_job_takes_its_resources_from_config_and_never_literals() {
         chain: None,
         review: None,
         secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
+        claude_model: crate::devjob::cloud::DEFAULT_CLOUD_MODEL.into(),
     };
     let job = build_cloud_job("jesse-dev", "a", "p", "img", &spec, &extras, "turn");
     let v = serde_json::to_value(&job).unwrap();
@@ -1769,6 +1771,7 @@ fn trovato_job(services: bool) -> Value {
         chain: None,
         review: None,
         secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
+        claude_model: crate::devjob::cloud::DEFAULT_CLOUD_MODEL.into(),
     };
     let job = build_cloud_job(
         "jesse-dev",
@@ -1970,6 +1973,7 @@ fn chain_spec(timeout_minutes: u64) -> (DevJobSpec, CloudJobExtras) {
         chain: None,
         review: None,
         secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
+        claude_model: crate::devjob::cloud::DEFAULT_CLOUD_MODEL.into(),
     };
     (spec, extras)
 }
@@ -2777,6 +2781,7 @@ fn job_deadline_seconds_always_equals_active_deadline_seconds() {
             chain: None,
             review: None,
             secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
+            claude_model: crate::devjob::cloud::DEFAULT_CLOUD_MODEL.into(),
         };
         let image = format!(
             "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:{}",
@@ -2960,6 +2965,7 @@ fn a_continuation_mounts_the_mailbox_of_the_chains_run() {
         }),
         review: None,
         secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
+        claude_model: crate::devjob::cloud::DEFAULT_CLOUD_MODEL.into(),
     };
     let job = build_cloud_job("jesse-dev", "a", "p", "img", &spec, &extras, "turn");
     let v = serde_json::to_value(&job).unwrap();

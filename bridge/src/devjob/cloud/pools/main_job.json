@@ -73,7 +73,7 @@
               },
               {
                 "name": "MODEL",
-                "value": ""
+                "value": "opus"
               },
               {
                 "name": "BRANCH_SLUG",

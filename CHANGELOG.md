@@ -14,6 +14,33 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.260.0] - 2026-12-17
+
+**Every Claude cloud run names its model**
+([#412](https://github.com/jeremyandrews/jesse-app/pull/412)). Every cloud Claude run since cloud
+runs began ran on Sonnet unless its draft named a model: run reports said `model: (agent
+default)` and `MODEL CHECK: Sonnet 5.5`, and review rounds piled up on work Opus would have
+finished.
+
+- Root cause: for a Claude run with no model of its own (every run started from a strand line or
+  a draft without `devjob-model:`) the bridge wrote an empty `MODEL` into the Job, the
+  dev-agent image passed no `--model`, and the account default decided. A newer image defaults
+  to `opus`, but the image channel can roll a pool back to an older image, so the result still
+  depended on the image.
+- Fix: a new `[devjob.cloud] model` key, default `opus`, overlaid per pool like every other key
+  (`[devjob.cloud.pools.<name>] model` overrides the base for that pool's Jobs). It is applied
+  when the Job is built, in `build_cloud_job` through `cloud::cloud_job_model`, the one place a
+  cloud Job's model is resolved, so a run queued before the deploy, a capped run's continuation,
+  an answer to a review and a land round all get the setting in force then. A run's own model
+  still wins. Codex, Kimi and Gemini Jobs get exactly the `MODEL` they did.
+- An empty or blank `model` refuses to boot, named under its own table. A config that names
+  `model` under `[devjob.cloud]` now parses (it was an unknown key).
+- The run record keeps the model its newest Job was given (`cloud.job_model`), and
+  `devjob_list`, `devjob_status` and the Runs JSON show it as `author_model`, and as `model`
+  for a run with none of its own.
+- Two golden Job files (`bridge/golden/cloud-job-single-container.json`,
+  `bridge/src/devjob/cloud/pools/main_job.json`) pinned the empty `MODEL`; they now say `opus`.
+
 ## [bridge 0.259.0] - 2026-12-16
 
 **`web_search` takes an optional `provider`**

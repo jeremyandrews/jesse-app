@@ -373,6 +373,11 @@ Answer the question I asked, not the one you wish I had asked.
 # image_auto = true             # false: never poll or smoke; pools without a pin stay on the
 #                               # channel's current image
 #
+# [devjob.cloud] model (bridge 0.260.0, DJ72): the model every Claude cloud Job runs when its
+# run names none of its own (a draft's devjob-model or a start's model wins). Default "opus";
+# a model id works too. A pool table may set its own. Empty refuses to boot.
+# model = "opus"
+#
 # [devjob]
 # enabled = true
 # workflow_repos = ["jeremyandrews/trovato", "jeremyandrews/jesse-app"]

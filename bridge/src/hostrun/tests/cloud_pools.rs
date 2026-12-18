@@ -388,9 +388,7 @@ fn answered(r: &Rig, s: &Scratch, slug: &str, at: u64, pull: Option<&str>) -> St
     let job = format!("job-{slug}");
     let rec = r.svc.take_for_cloud_in(&s.notes(), NOW, "main").unwrap();
     assert_eq!(rec.run_id, id);
-    r.svc
-        .note_job(&id, &job, &format!("jesse/{id}"))
-        .unwrap();
+    r.svc.note_job(&id, &job, &format!("jesse/{id}")).unwrap();
     let out = std::process::Command::new("git")
         .arg("--git-dir")
         .arg(s.base.join("remote/o/n.git"))
@@ -453,7 +451,10 @@ async fn a_run_without_an_open_pull_request_may_not_use_the_reserved_pool() {
     let r = rig_reserved(&s);
     // A reply to a run that never opened a pull request.
     let a = answered(&r, &s, "a", 1, None);
-    assert!(r.svc.take_for_cloud_in(&s.notes(), NOW + HOUR, "r").is_none());
+    assert!(r
+        .svc
+        .take_for_cloud_in(&s.notes(), NOW + HOUR, "r")
+        .is_none());
     // A run whose pull request merged or closed: it is open no more.
     let b = answered(&r, &s, "b", 2, Some(PR));
     update_run(&r.svc.settings.run_dir(&b), |x| {
@@ -464,12 +465,18 @@ async fn a_run_without_an_open_pull_request_may_not_use_the_reserved_pool() {
         });
     })
     .unwrap();
-    assert!(r.svc.take_for_cloud_in(&s.notes(), NOW + HOUR, "r").is_none());
+    assert!(r
+        .svc
+        .take_for_cloud_in(&s.notes(), NOW + HOUR, "r")
+        .is_none());
     // Main takes both, a as a reply.
     let rec = take(&r, &s, "main", NOW + HOUR, "job-a-2").unwrap();
     assert_eq!(rec.run_id, a);
     assert_eq!(rec.rounds[1].kind, Some(CloudJobKind::Reply));
-    assert_eq!(take(&r, &s, "main", NOW + HOUR, "job-b-2").unwrap().run_id, b);
+    assert_eq!(
+        take(&r, &s, "main", NOW + HOUR, "job-b-2").unwrap().run_id,
+        b
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -482,7 +489,10 @@ async fn a_land_round_takes_the_reserved_slot_ahead_of_an_older_higher_priority_
     let land = answered(&r, &s, "land", 2, Some(PR));
     // A new run queued before it, at a higher priority.
     let old = queued_cloud(&r, "old", 1, CloudPart::default());
-    update_run(&r.svc.settings.run_dir(&old), |x| x.priority = Priority::Urgent).unwrap();
+    update_run(&r.svc.settings.run_dir(&old), |x| {
+        x.priority = Priority::Urgent
+    })
+    .unwrap();
     update_run(&r.svc.settings.run_dir(&land), |x| {
         x.round_mut().unwrap().auto = Some(AUTO_LAND.into());
         x.landing = Some(Landing {
@@ -495,9 +505,15 @@ async fn a_land_round_takes_the_reserved_slot_ahead_of_an_older_higher_priority_
     assert_eq!(rec.run_id, land);
     assert_eq!(rec.round().unwrap().kind, Some(CloudJobKind::Round));
     // r's next slot is no more the older run's than its first was.
-    assert!(r.svc.take_for_cloud_in(&s.notes(), NOW + HOUR, "r").is_none());
+    assert!(r
+        .svc
+        .take_for_cloud_in(&s.notes(), NOW + HOUR, "r")
+        .is_none());
     assert_eq!(r.svc.get(&old).unwrap().status, RunStatus::Queued);
-    assert_eq!(take(&r, &s, "main", NOW + HOUR, "job-old").unwrap().run_id, old);
+    assert_eq!(
+        take(&r, &s, "main", NOW + HOUR, "job-old").unwrap().run_id,
+        old
+    );
 }
 
 /// A round of the trial: `kind` on `pool`, queued, started and finished at minutes after `t0`.
@@ -592,7 +608,10 @@ fn the_pool_trial_counts_round_waits_and_idle_minutes_on_a_scripted_clock() {
     assert_eq!(late.median_round_wait_secs, Some(600));
     assert_eq!(late.idle_minutes, Some(0));
     // Two slots: the second sat idle all 120 minutes.
-    assert_eq!(pool_trial(&runs, "r", 2, true, t0, now).idle_minutes, Some(147));
+    assert_eq!(
+        pool_trial(&runs, "r", 2, true, t0, now).idle_minutes,
+        Some(147)
+    );
     // An odd count's median is its middle wait; nothing started, no wait.
     let three = vec![
         trial_round(CloudJobKind::Round, "r", t0, (0, 1, Some(2))),

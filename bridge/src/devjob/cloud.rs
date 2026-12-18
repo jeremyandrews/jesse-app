@@ -2331,7 +2331,10 @@ impl CloudRuntime {
         match got {
             Ok(since) => since.or(on.then_some(now)),
             Err(e) => {
-                eprintln!("jesse-bridge: devjob cloud pool {}: {e}", self.settings.pool);
+                eprintln!(
+                    "jesse-bridge: devjob cloud pool {}: {e}",
+                    self.settings.pool
+                );
                 on.then_some(now)
             }
         }

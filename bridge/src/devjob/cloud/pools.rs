@@ -434,7 +434,10 @@ pub fn placement_order(pools: &[PoolLoad]) -> Vec<usize> {
         .collect();
     out.sort_by_key(|&i| {
         let p = pools[i];
-        (!p.reserved, std::cmp::Reverse(if p.reserved { 0 } else { p.free }))
+        (
+            !p.reserved,
+            std::cmp::Reverse(if p.reserved { 0 } else { p.free }),
+        )
     });
     out
 }

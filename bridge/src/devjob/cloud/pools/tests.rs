@@ -436,7 +436,10 @@ fn reserved(free: usize) -> PoolLoad {
 fn a_reserved_pool_with_a_free_slot_is_offered_first_so_a_round_lands_there() {
     // main has 2 free, r (reserved) 1: r first, though main has more free slots. A new run
     // passes r over ([`crate::hostrun::HostRuns::take_for_cloud_in`]) and goes to main.
-    assert_eq!(placement_order(&[load(2, false, true), reserved(1)]), [1, 0]);
+    assert_eq!(
+        placement_order(&[load(2, false, true), reserved(1)]),
+        [1, 0]
+    );
     // Several reserved pools: in config order, ahead of the rest by free slots.
     assert_eq!(
         placement_order(&[
@@ -473,14 +476,21 @@ fn land_rounds_only_is_a_pool_s_own_key_and_absent_changes_nothing() {
     let mut same = p.pools[1].settings.clone();
     same.land_rounds_only = false;
     assert_eq!(same, plain.pools[1].settings, "nothing else about b moves");
-    assert!(p.structure_problems().is_empty(), "{:?}", p.structure_problems());
+    assert!(
+        p.structure_problems().is_empty(),
+        "{:?}",
+        p.structure_problems()
+    );
     // `false` is the same as absent.
     let off = parse(&pool_b("land_rounds_only = false\n"));
     assert_eq!(off, plain);
     // On [devjob.cloud] itself it is refused: pool main takes every new run.
     let base = parse(&format!("{BASE}land_rounds_only = true\n"));
     assert!(
-        has(&base.structure_problems(), "[devjob.cloud] land_rounds_only"),
+        has(
+            &base.structure_problems(),
+            "[devjob.cloud] land_rounds_only"
+        ),
         "{:?}",
         base.structure_problems()
     );

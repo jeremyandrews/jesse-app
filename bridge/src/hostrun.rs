@@ -81,8 +81,8 @@ pub use self::land::{
 };
 use self::pace::{PaceAccount, PaceHold, PaceSettings, PaceState, UsageReader, WAITING_PACING};
 use self::review::{Finding, Review, ReviewStatus, AUTO_REVIEW};
-pub use self::trial::{pool_trial, PoolTrial};
 use self::sys::{Forge, Launcher, PrState, PullMerge};
+pub use self::trial::{pool_trial, PoolTrial};
 
 // ---- CONSTANTS -----------------------------------------------------------------------
 

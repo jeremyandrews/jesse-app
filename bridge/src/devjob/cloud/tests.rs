@@ -5321,13 +5321,7 @@ async fn a_job_whose_agent_never_started_sends_no_start_turn() {
 
 /// [`pool_rig`] with pool `b` set `land_rounds_only`.
 fn reserved_rig(main_slots: usize, b_slots: usize) -> PoolRig {
-    pool_rig_with(
-        main_slots,
-        b_slots,
-        two_pool_kube,
-        Arc::new(NoBurst),
-        true,
-    )
+    pool_rig_with(main_slots, b_slots, two_pool_kube, Arc::new(NoBurst), true)
 }
 
 const LAND_PR: &str = "https://github.com/o/n/pull/7";
@@ -5423,8 +5417,9 @@ async fn a_start_pinned_to_a_reserved_pool_is_refused_naming_why() {
     assert!(e.contains("open pull request"), "{e}");
     assert!(r.studio.run_ids().is_empty(), "nothing was queued");
     // Plain cloud, or main, still starts.
-    let req =
-        cloud_start(json!({ "host": "cloud:main", "repo": "o/n", "prompt": "x", "branch_slug": "a" }));
+    let req = cloud_start(
+        json!({ "host": "cloud:main", "repo": "o/n", "prompt": "x", "branch_slug": "a" }),
+    );
     r.main.start_cloud(&r.studio, req, "turn").await.unwrap();
 }
 

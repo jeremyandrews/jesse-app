@@ -66,6 +66,7 @@ fn job_of(
         chain: run.chain.clone(),
         review: run.review,
         secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
+        claude_model: crate::devjob::cloud::DEFAULT_CLOUD_MODEL.into(),
     };
     let job =
         crate::devjob::build_cloud_job("jesse-dev", "job", "cm", "img", &run.spec, &extras, "turn");

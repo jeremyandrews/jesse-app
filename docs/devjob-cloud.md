@@ -601,6 +601,30 @@ cluster Secret `jesse-dev-agent-keys`, never the bridge.
   started on Codex** (or Kimi) push is sent once the run's Job is made, saying `Claude is held
   in the cloud for the usage limit` or `Claude is paced in the cloud (…)` for an overflow.
 
+### Which Claude model a cloud run gets (0.260.0)
+
+Every Claude Job names its model in `MODEL`. A run's own model wins: a draft's `devjob-model:`
+or a start's `model`. A run that names none gets its pool's `[devjob.cloud] model`, default
+`opus` (Claude Code's alias for the newest Opus); a model id such as `claude-opus-5-5` works too.
+A pool table may set its own `model`, which applies to that pool's Jobs only.
+
+The setting is read when the Job is built, not when the run is queued, so a run queued before
+the setting changed, a capped run's continuation (`-c2`, `-c3`), an answer to a review and a land
+round all get the setting in force at that moment. Before 0.260.0 the bridge sent an empty
+`MODEL` for such a run and the result depended on the image and the account default (Sonnet).
+An empty or blank `model`, or one that is not a model id (at most 200 of `a-z`, `A-Z`, `0-9`
+and `. _ - : / @`, the bounds a start's own `model` has), refuses to boot, named under its own
+table. Codex, Kimi and Gemini Jobs are unchanged: Codex and Kimi take their author's model (`CODEX_MODEL`, `KIMI_MODEL`),
+Gemini its run's own or none.
+
+The record keeps the model its newest Job was given as `cloud.job_model`, written with the Job's
+name in one write, read back from the Job itself for an adopted Job and for a continuation, and
+cleared by a Job given none (a round that moves to Codex or Kimi). `devjob_list` and
+`devjob_status` show it as `author_model`; `devjob_status` and the Runs JSON also show it as
+`model` for a run with no model of its own. `devjob_status` asked for a cloud Job by its name
+shows the `model` that Job was given. Before its first Job a Claude run with no model shows
+none.
+
 ## On the app's Runs page
 
 `GET /jesse/runs` lists a cloud run as the run it is: its record's row, with `host: "cloud"`
@@ -872,6 +896,8 @@ Pools are on whenever `[devjob.cloud]` is. The bridge refuses to boot when:
   takes it), `overflow_agents` and `credential_retry_minutes` (read for the whole cloud);
 - `secret` is not a Kubernetes Secret name (a DNS subdomain: lowercase `a-z`, `0-9`, `-` and
   `.`, at most 253).
+- `model` is empty or only spaces, or not a model id, in `[devjob.cloud]` or a pool table
+  (named under its own table).
 
 **Placement.** `host: "cloud"` means any pool. Each pass, a queued cloud run goes to a pool with
 a free slot (its active and queued Jobs under its `max_concurrent`), not on a usage limit hold,
@@ -1063,6 +1089,8 @@ kubeconfig = "~/.kube/kc1-devjob.yaml"
 # kc_burst_config = "~/.config/kc-burst/config.toml"  # read once at boot for its live max_ttl
 # max_continuations = 3      # a capped run's chain length (<run_id>-c2, -c3, …); 0 turns it off
 # secret = "jesse-dev-agent-keys"  # the Secret, in namespace, the agent's credentials come from
+# model = "opus"            # a Claude Job's MODEL when its run names no model of its own;
+                            # a model id such as "claude-opus-5-5" works too. Never empty.
 
 # Further pools (0.242.0), each overlaid on the table above; see "Cloud pools".
 # [devjob.cloud.pools.b]

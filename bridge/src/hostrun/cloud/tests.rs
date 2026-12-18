@@ -362,6 +362,7 @@ pub(crate) fn status_run(log_tail: Vec<String>) -> DevJobRun {
         slug: "dj6".into(),
         repo: "jeremyandrews/jesse-app".into(),
         agent: "claude".into(),
+        model: None,
         queued_at: String::new(),
         started_at: None,
         finished_at: None,

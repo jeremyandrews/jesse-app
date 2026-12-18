@@ -167,6 +167,7 @@ fn job_env(r: &Rig, rec: &RunRecord) -> (DevJobSpec, BTreeMap<String, String>, V
         chain: run.chain.clone(),
         review: run.review,
         secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
+        claude_model: dc::CloudSettings::default().model,
     };
     let job =
         crate::devjob::build_cloud_job("jesse-dev", "job", "cm", "img", &run.spec, &extras, "turn");
@@ -425,6 +426,10 @@ async fn a_claude_cloud_run_never_overflows_and_a_held_any_run_stays_on_claude()
     assert_eq!(rec.author, None);
     let (_, env, _) = job_env(&r, &rec);
     assert_eq!(env["AGENT"], "claude", "a Claude Job is what it was");
+    assert_eq!(
+        env["MODEL"], "opus",
+        "the pool's model, never the account default"
+    );
     assert!(!env.contains_key("CODEX_MODEL") && !env.contains_key("KIMI_MODEL"));
     r.svc
         .cloud_held("job-a", Some(NOW + 3 * HOUR), NOW)
@@ -528,6 +533,7 @@ async fn a_started_cloud_run_keeps_its_agent_across_continuations() {
         chain: None,
         review: None,
         secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
+        claude_model: dc::CloudSettings::default().model,
     };
     let job = serde_json::to_value(crate::devjob::build_cloud_job(
         "jesse-dev",
@@ -1037,6 +1043,7 @@ async fn a_cloud_any_run_on_codex_goes_back_to_claude_once_claude_is_free() {
     assert_eq!(served_agent(&rec)["overflow"], Value::Null);
     let (_, env, _) = job_env(&r, &rec);
     assert_eq!(env["AGENT"], "claude");
+    assert_eq!(env["MODEL"], "opus");
     assert!(!env.contains_key("CODEX_MODEL"));
     // A fresh Job on a new author: the task, what Codex reported, and the reply.
     let prompt = cloud_round_prompt(&r, &s, &rec);

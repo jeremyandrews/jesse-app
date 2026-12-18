@@ -151,6 +151,7 @@ fn overlay(base: &CloudToml, p: CloudToml) -> CloudToml {
         overflow_agents: p.overflow_agents.or(b.overflow_agents),
         credential_retry_minutes: p.credential_retry_minutes.or(b.credential_retry_minutes),
         secret: p.secret.or(b.secret),
+        model: p.model.or(b.model),
         pools: Vec::new(),
     }
 }
@@ -387,6 +388,7 @@ pub fn job_extras(
         chain,
         review,
         secret: s.secret.clone(),
+        claude_model: s.model.clone(),
     }
 }
 

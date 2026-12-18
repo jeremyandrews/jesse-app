@@ -1327,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "jesse-bridge"
-version = "0.260.0"
+version = "0.261.0"
 dependencies = [
  "axum",
  "calamine",

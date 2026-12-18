@@ -1668,7 +1668,7 @@ to, and the session that did the work judges what that model said.
   failed review could not be retried). A run with no review serves no `reviews` key. A reply held
   for the review is `pending_reply` until its round is queued.
 
-### Alertmanager alerts start Studio runs (`[alerts]`, 0.260.0)
+### Alertmanager alerts start Studio runs (`[alerts]`, 0.261.0)
 
 `POST /alerts/alertmanager` takes Alertmanager's webhook (JSON, version 4) and starts one Studio
 fix run for each new firing alert (`src/alerts.rs`). It answers `200 {"accepted": <n>}` at once

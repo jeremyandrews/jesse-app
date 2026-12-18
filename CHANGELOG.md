@@ -14,7 +14,7 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
-## [bridge 0.260.0] - 2026-12-18
+## [bridge 0.261.0] - 2026-12-18
 
 **Every new Alertmanager alert starts a Studio fix run.** Alertmanager on the home and cloud
 clusters sent only to Pushover, so every alert waited for Jeremy to read it and ask. The bridge
@@ -50,6 +50,37 @@ push, through the existing Studio launcher.
 - **A resolved alert never starts a run**; when the key's run is still queued its resolution is
   appended to the run's prompt once (`HostRuns::add_to_queued_prompt`, under the queue's gate),
   and only a resolution of that run's own firing or a later one.
+
+## [bridge 0.260.0] - 2026-12-17
+
+**Every Claude cloud run names its model**
+([#412](https://github.com/jeremyandrews/jesse-app/pull/412)). Every cloud Claude run since cloud
+runs began ran on Sonnet unless its draft named a model: run reports said `model: (agent
+default)` and `MODEL CHECK: Sonnet 5.5`, and review rounds piled up.
+
+- Root cause: for a Claude run with no model of its own (every run started from a strand line or
+  a draft without `devjob-model:`) the bridge wrote an empty `MODEL` into the Job, the
+  dev-agent image passed no `--model`, and the account default decided. A newer image defaults
+  to `opus`, but the image channel can roll a pool back to an older image, so the result still
+  depended on the image.
+- Fix: a new `[devjob.cloud] model` key, default `opus`, overlaid per pool like every other key
+  (`[devjob.cloud.pools.<name>] model` overrides the base for that pool's Jobs). It is applied
+  when the Job is built, in `build_cloud_job` through `cloud::cloud_job_model`, the one place a
+  cloud Job's model is resolved, so a run queued before the deploy, a capped run's continuation,
+  an answer to a review and a land round all get the setting in force then. A run's own model
+  still wins. Codex, Kimi and Gemini Jobs get exactly the `MODEL` they did.
+- An empty or blank `model`, or one that is not a model id (the bounds a start's own `model`
+  has: at most 200 of `a-z`, `A-Z`, `0-9` and `. _ - : / @`), refuses to boot, named under its own
+  table. A config that names
+  `model` under `[devjob.cloud]` now parses (it was an unknown key).
+- The run record keeps the model its newest Job was given (`cloud.job_model`), written in the
+  same write as the Job's name, read back from the Job for an adopted Job and for a
+  continuation, and cleared by a Job given none. `devjob_list` and `devjob_status` show it as
+  `author_model`; `devjob_status` and the Runs JSON also show it as `model` for a run with none
+  of its own. `devjob_status` asked for a cloud Job by name shows the `model` that Job was
+  given.
+- Two golden Job files (`bridge/golden/cloud-job-single-container.json`,
+  `bridge/src/devjob/cloud/pools/main_job.json`) pinned the empty `MODEL`; they now say `opus`.
 
 ## [bridge 0.259.0] - 2026-12-16
 

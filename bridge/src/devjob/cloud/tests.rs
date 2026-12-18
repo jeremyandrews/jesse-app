@@ -805,6 +805,7 @@ fn the_cloud_job_carries_the_merge_guard_and_the_pool_and_nothing_of_the_home_cl
         chain: None,
         review: None,
         secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
+        claude_model: crate::devjob::cloud::DEFAULT_CLOUD_MODEL.into(),
     };
     let image = format!(
         "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:{}",
@@ -1392,6 +1393,7 @@ fn the_cloud_job_takes_its_resources_from_config_and_never_literals() {
         chain: None,
         review: None,
         secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
+        claude_model: crate::devjob::cloud::DEFAULT_CLOUD_MODEL.into(),
     };
     let job = build_cloud_job("jesse-dev", "a", "p", "img", &spec, &extras, "turn");
     let v = serde_json::to_value(&job).unwrap();
@@ -1769,6 +1771,7 @@ fn trovato_job(services: bool) -> Value {
         chain: None,
         review: None,
         secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
+        claude_model: crate::devjob::cloud::DEFAULT_CLOUD_MODEL.into(),
     };
     let job = build_cloud_job(
         "jesse-dev",
@@ -1940,7 +1943,8 @@ fn with_services_off_the_cloud_job_is_byte_for_byte_the_single_container_pod() {
     // Rendered by bridge 0.222.0's build_cloud_job for the same spec and extras, updated for
     // DJ28's and DJ29's JOB_DEADLINE_SECONDS, CONTINUATION and terminationGracePeriodSeconds,
     // DJ33's mailbox (the optional `steer` ConfigMap mount and JESSE_RUN_MAILBOX), and DJ40's
-    // IDLE_WATCHDOG_SECONDS, and DJ51's 300Gi `work` volume (CLOUD_WORK_DISK, was 60Gi).
+    // IDLE_WATCHDOG_SECONDS, and DJ51's 300Gi `work` volume (CLOUD_WORK_DISK, was 60Gi), and
+    // DJ72's MODEL, the pool's model for a Claude Job with none of its own (was empty).
     let today = include_str!("../../../golden/cloud-job-single-container.json");
     let now = serde_json::to_string_pretty(&trovato_job(false)).unwrap() + "\n";
     assert_eq!(now, today);
@@ -1970,6 +1974,7 @@ fn chain_spec(timeout_minutes: u64) -> (DevJobSpec, CloudJobExtras) {
         chain: None,
         review: None,
         secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
+        claude_model: crate::devjob::cloud::DEFAULT_CLOUD_MODEL.into(),
     };
     (spec, extras)
 }
@@ -2777,6 +2782,7 @@ fn job_deadline_seconds_always_equals_active_deadline_seconds() {
             chain: None,
             review: None,
             secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
+            claude_model: crate::devjob::cloud::DEFAULT_CLOUD_MODEL.into(),
         };
         let image = format!(
             "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:{}",
@@ -2960,6 +2966,7 @@ fn a_continuation_mounts_the_mailbox_of_the_chains_run() {
         }),
         review: None,
         secret: crate::devjob::cloud::DEFAULT_SECRET.into(),
+        claude_model: crate::devjob::cloud::DEFAULT_CLOUD_MODEL.into(),
     };
     let job = build_cloud_job("jesse-dev", "a", "p", "img", &spec, &extras, "turn");
     let v = serde_json::to_value(&job).unwrap();

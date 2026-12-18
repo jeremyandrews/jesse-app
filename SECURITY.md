@@ -3318,7 +3318,7 @@ launchd says its plist is under this root's `runs/` and its run directory is gon
 directory with no `run.json` without deleting it. The live checkout `~/devel/tag1/jesse-app` is
 never used: each repository has its own bare clone under `root`, sharing no object store with it.
 
-## Alertmanager starts Studio runs (`[alerts]`, 0.260.0; off by default)
+## Alertmanager starts Studio runs (`[alerts]`, 0.261.0; off by default)
 
 `POST /alerts/alertmanager` is the one route that lets something other than Jeremy's paired
 devices start a Studio run. It is off (404) unless `[alerts] enabled = true` names a `token_file`.

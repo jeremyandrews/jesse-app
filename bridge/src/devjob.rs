@@ -1780,6 +1780,30 @@ pub struct CloudJobExtras {
     /// The pool's Secret ([`cloud::CloudSettings::secret`]): the agent's credentials, so the
     /// pool's Claude account (DJ55).
     pub secret: String,
+    /// The pool's `[devjob.cloud] model` (DJ72): a Claude Job's `MODEL` when its run names no
+    /// model of its own ([`cloud::cloud_job_model`]).
+    pub claude_model: String,
+}
+
+/// The model a built Job was given (DJ72): its agent container's `MODEL`, `None` when empty or
+/// absent. What [`build_cloud_job`] wrote, read back from kc1 for a Job the bridge did not just
+/// make itself (an adopted Job, a continuation, a Job asked for by name).
+pub fn job_model_env(job: &Job) -> Option<String> {
+    job.spec
+        .as_ref()?
+        .template
+        .spec
+        .as_ref()?
+        .containers
+        .iter()
+        .find(|c| c.name == "agent")?
+        .env
+        .as_ref()?
+        .iter()
+        .find(|e| e.name == "MODEL")?
+        .value
+        .clone()
+        .filter(|m| !m.is_empty())
 }
 
 /// One earlier link of a continuation chain, as [`cloud::ANN_CHAIN`] keeps it (JSON).
@@ -1888,6 +1912,9 @@ pub fn build_cloud_job(
     let annotation = serde_json::to_string(&SpecAnnotation::from(spec)).expect("serialises");
     let mut labels = run_labels(&spec.branch_slug);
     labels[cloud::LABEL_RUN_ID] = json!(extras.run_id);
+    // A Claude Job always names its model (DJ72): its annotation keeps the run's own, so a
+    // continuation reads the pool's setting again when it is built.
+    let model = cloud::cloud_job_model(spec, &extras.claude_model).unwrap_or_default();
     let deadline = cloud::cloud_deadline_secs(spec);
     let agent = extras.resources.agent(extras.services);
     // A held Job never merges, even on an entrypoint that predates `REVIEW`: its `AUTO_MERGE`
@@ -1979,7 +2006,7 @@ pub fn build_cloud_job(
                         "env": [
                             { "name": "REPO", "value": spec.repo },
                             { "name": "AGENT", "value": spec.agent.label() },
-                            { "name": "MODEL", "value": spec.model.clone().unwrap_or_default() },
+                            { "name": "MODEL", "value": model },
                             { "name": "BRANCH_SLUG", "value": spec.branch_slug },
                             { "name": "PR_TITLE", "value": spec.branch_slug },
                             { "name": "TEST_COMMAND", "value": spec.test_command.clone().unwrap_or_default() },
@@ -3366,6 +3393,9 @@ pub struct DevJobRun {
     pub slug: String,
     pub repo: String,
     pub agent: String,
+    /// The model the Job was given ([`job_model_env`]): absent when it was given none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub queued_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
@@ -4032,7 +4062,10 @@ impl DevJobs {
         if !ours {
             return Ok(None);
         }
-        Ok(Some(self.describe(&JobView::of(&job), true).await))
+        let mut run = self.describe(&JobView::of(&job), true).await;
+        // What the Job was given, not only what its run asked for (DJ72).
+        run.model = job_model_env(&job);
+        Ok(Some(run))
     }
 
     /// A view, with its pod's state, waiting reason, log tail and (once finished) report.
@@ -4096,6 +4129,7 @@ impl DevJobs {
             slug: v.slug.clone(),
             repo: v.spec.repo.clone(),
             agent: v.spec.agent.clone(),
+            model: v.spec.model.clone(),
             queued_at: rfc3339(Some(v.created_ms)).unwrap_or_default(),
             started_at: rfc3339(v.started_ms),
             finished_at: rfc3339(v.finished_ms),
@@ -4804,8 +4838,17 @@ impl DevJobs {
             // which does not know `continued_as`). A lookup that fails, or misses the Job just
             // created, leaves the Job unannotated so the next pass ends the record rightly.
             let link = v.run_id.as_deref().unwrap_or(&v.name);
-            let continued_job = match self.views().await {
-                Ok(jobs) => cloud::continuation_job(&jobs, link),
+            // And the model it was given (DJ72), read from the Job itself: the record shows it.
+            let (continued_job, continued_model) = match self.views().await {
+                Ok(jobs) => {
+                    let next = cloud::continuation_job(&jobs, link);
+                    let model = next.as_ref().and_then(|n| {
+                        jobs.iter()
+                            .find(|(_, jv)| &jv.name == n)
+                            .and_then(|(j, _)| job_model_env(j))
+                    });
+                    (next, model)
+                }
                 Err(e) => return Err(format!("its continuation could not be looked up: {e}")),
             };
             if let (Some(id), None) = (&continued_as, &continued_job) {
@@ -4822,6 +4865,7 @@ impl DevJobs {
                 no_work: work.0,
                 pull_request: work.1,
             };
+            let next_job = end.continued_as.clone();
             let s = studio.clone();
             let continuing = end.continued_as.is_some();
             let rec = tokio::task::spawn_blocking(move || s.cloud_ended(&end))
@@ -4832,6 +4876,13 @@ impl DevJobs {
             // Job's pod delivered; it goes with the run's last Job.
             if let Some(rec) = rec {
                 if continuing {
+                    if let Some(next) = next_job {
+                        let (s, i) = (studio.clone(), rec.run_id.clone());
+                        let _ = tokio::task::spawn_blocking(move || {
+                            s.note_job_model(&i, &next, continued_model.as_deref())
+                        })
+                        .await;
+                    }
                     if let Err(e) = self
                         .drop_steer_keys(&rec.run_id, &cloud::settled_steer(&rec))
                         .await

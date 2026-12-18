@@ -941,6 +941,51 @@ written in no other pool's namespace.
 queue with no Job), `held`, and `resume_at` while held. `devjob_status` asked by a Job's name
 names its pool too.
 
+### A pool reserved for land rounds (0.262.0)
+
+A round that finishes work on an open pull request (a land round, or a reply to such a run) is
+queued like any other run, so with every slot busy it waits hours while the pull request meets a
+new conflict on each pass. `land_rounds_only = true` in one pool table reserves that pool for
+those rounds. It is a trial: the reserved slot sits empty when no round waits, and `devjob_list`
+shows whether the faster rounds are worth that.
+
+```toml
+[devjob.cloud.pools.b]
+# ... the pool's other keys ...
+land_rounds_only = true
+```
+
+- **What it takes.** Only a later round of a run with an open pull request: an automatic land
+  round (`auto: land`), a reply, a capped Job's continuation, or a limit hold's or credential's
+  retry of one of those. The run has an open pull request when the land sweep watches one that
+  has not merged or closed (`landing`), when it waits on one in `awaiting_merge` (`merge_wait`),
+  or when its newest cloud Job reported one (`cloud.pull_request`, recorded while the key is on).
+  Never a run's first Job, and never a round of a run with no open pull request.
+- **Rounds still go anywhere.** A round may take a free slot of any other pool as before; the
+  reserved pool only adds room. Each pass offers the reserved pools first (in config order), so a
+  queued round takes the reserved slot when it is free, ahead of any new run of any priority
+  waiting for the other pools. A new run passes the reserved pool over even when it is the only
+  pool with a free slot.
+- **Pinning.** `host: "cloud:<pool>"` naming a reserved pool is refused at start, naming the
+  reason: a start is always a run's first Job.
+- **Only a pool table.** `land_rounds_only` on `[devjob.cloud]` itself refuses to boot (pool
+  `main` takes every new run), and a pool table never inherits it.
+- **Absent or false changes nothing.** Placement, priority, caps, Jobs, records and
+  `devjob_list` are what they were. Nothing running is ever stopped or preempted.
+
+**The trial's numbers.** While any pool sets the key, each cloud Job a slot takes records its
+kind on its round (`rounds[].kind`: `new` for a run's first Job, `round` for a round as above,
+`reply` for any other later round) beside its `pool`, `queued_at` and `started_at`, and the
+reserved pool's ledger keeps when the key was first seen on (`land_rounds_since`; cleared when
+it is seen off, so turning it on again starts a new trial). Every line of `devjob_list`'s
+`cloud.pools` then has `trial`: `land_rounds_only`, `since`, and two windows, `last_24h` (from
+`since` while the trial is younger) and `since_on`, each with `jobs_started`, `rounds_started`,
+`median_round_wait_secs` and `longest_round_wait_secs` (from a round's queuing to a slot taking
+it), and on the reserved pool `idle_minutes`: the slot minutes no Job held in the window. Read
+it as: a round's wait on the reserved pool should be minutes where it was hours, and
+`idle_minutes` is what that costs. To end the trial, remove the key (or set it `false`) and
+restart; the pool takes every run again and the `trial` lines go.
+
 ### Adding pool `b`
 
 Pool `b`: namespace `jesse-dev-b`, its own Claude account in Secret `jesse-dev-agent-keys` in
@@ -1098,6 +1143,8 @@ kubeconfig = "~/.kube/kc1-devjob.yaml"
 # secret = "jesse-dev-agent-keys"
 # max_concurrent = 2
 # daily_cost_cap_eur = 4.0
+# land_rounds_only = false   # true: only rounds finishing work on an open pull request
+                             # (0.262.0); a pool table's own key, see "A pool reserved for land rounds"
 ```
 
 `[devjob.cloud]` needs `[devjob] enabled` (the server it is part of). A strand schedule entry (`kind = "devjob"`) still takes `devjob-host` `studio` or the cluster only: scheduling cloud runs is not part of this change.

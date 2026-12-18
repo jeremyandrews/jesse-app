@@ -14,6 +14,39 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.262.0] - 2026-12-18
+
+**One cloud pool can be reserved for land rounds.** A round that finishes work on an open pull
+request (a land round, or a reply to such a run) was placed like any queued run: with every cloud
+slot busy it waited hours behind new work, and its pull request met a new conflict each time it
+finally ran. A pool may now keep its slots for those rounds alone, as a trial whose cost and gain
+`devjob_list` reports.
+
+- **New key `land_rounds_only`** (bool, default false) in a `[devjob.cloud.pools.<name>]` table.
+  Absent or false changes nothing: placement, priority, caps, Jobs, run records and
+  `devjob_list` are what they were. On `[devjob.cloud]` itself it refuses to boot (pool `main`
+  takes every new run), and a pool table never inherits it.
+- **What a reserved pool takes.** Only a later round of a run with an open pull request: an
+  automatic land round, a reply, a capped Job's continuation, or a retry of one of those. The
+  pull request is open when the land sweep watches it unmerged and unclosed, when the run waits
+  on it in `awaiting_merge`, or when the run's newest cloud Job reported it (new
+  `cloud.pull_request`, recorded while a pool sets the key). Never a run's first Job, never a
+  run without an open pull request, even when the reserved pool is the only one with a free slot.
+- **Rounds go there first.** Each pass offers the reserved pools first, in config order, so a
+  queued round takes a free reserved slot ahead of new runs of any priority waiting for the
+  other pools. A round may still take any other pool's free slot as before. Nothing running is
+  stopped or preempted, and `LAND_PER_REPO`, the land round cap and round priorities are
+  unchanged.
+- **Pinning refused.** `host: "cloud:<pool>"` naming a reserved pool is refused at start with
+  the reason: a start is always a run's first Job.
+- **The trial's numbers.** While a pool sets the key, each cloud Job taken records its kind on
+  its round (`rounds[].kind`: `new`, `round` or `reply`), and the reserved pool's ledger keeps
+  when the key was first seen on (`land_rounds_since`). Every `cloud.pools` line of `devjob_list`
+  then has `trial`, over the last 24 hours and since the key went on: `jobs_started`,
+  `rounds_started`, `median_round_wait_secs`, `longest_round_wait_secs`, and on the reserved
+  pool `idle_minutes` (slot minutes no Job held). No new store: run records and the pool's
+  ledger hold it all.
+
 ## [bridge 0.261.0] - 2026-12-18
 
 **Every new Alertmanager alert starts a Studio fix run.** Alertmanager on the home and cloud

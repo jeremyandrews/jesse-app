@@ -1472,8 +1472,9 @@ pub struct CloudPart {
     /// Kimi Job, whose model is its author's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_model: Option<String>,
-    /// The pull request the run's newest Job reported (DJ74): with [`RunRecord::landing`], what
-    /// says the run has an open pull request ([`RunRecord::open_pull`]).
+    /// The pull request the last Job to end a round reported, or none (DJ74): with
+    /// [`RunRecord::landing`], what says the run has an open pull request
+    /// ([`RunRecord::open_pull`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<String>,
 }
@@ -2024,9 +2025,9 @@ impl RunRecord {
 
     /// The run's open pull request, as far as its record knows (DJ74): the one the land sweep
     /// watches until it ends ([`Landing::ended`]), the one an `awaiting_merge` run waits on until
-    /// that wait ends, or
-    /// the one its newest cloud Job reported ([`CloudPart::pull_request`]) while no landing
-    /// says it merged or closed. GitHub is not asked.
+    /// that wait ends, or the one the last cloud Job to end a round reported
+    /// ([`CloudPart::pull_request`]) while no landing says it merged or closed. GitHub is not
+    /// asked.
     pub fn open_pull(&self) -> Option<&str> {
         if let Some(l) = &self.landing {
             return l.ended.is_none().then_some(l.url.as_str());

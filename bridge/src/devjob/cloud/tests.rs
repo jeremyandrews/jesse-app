@@ -5457,3 +5457,22 @@ async fn devjob_list_shows_the_trial_per_pool_only_while_a_pool_is_reserved() {
     assert_eq!(main["last_24h"]["jobs_started"], 0, "{main}");
     assert!(main["last_24h"].get("idle_minutes").is_none(), "{main}");
 }
+
+#[tokio::test]
+async fn a_pool_reads_its_trial_start_from_the_ledger_once() {
+    let r = reserved_rig(1, 1);
+    let rt = r.b().rt.as_ref().unwrap();
+    let path = r.base.join("ledger-b.json");
+    let since = rt.land_rounds_since(1_000).expect("on");
+    assert_eq!(since, 1_000);
+    assert_eq!(
+        Ledger::load(&path).land_rounds_since,
+        Some(crate::hostrun::rfc(1_000))
+    );
+    // Later passes and listings do not go back to the file.
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(rt.land_rounds_since(2_000), Some(1_000));
+    assert!(!path.exists(), "nothing was written again");
+    // Pool main, without the key, has no trial.
+    assert_eq!(r.main.rt.as_ref().unwrap().land_rounds_since(2_000), None);
+}

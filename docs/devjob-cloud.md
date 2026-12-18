@@ -959,26 +959,42 @@ land_rounds_only = true
   round (`auto: land`), a reply, a capped Job's continuation, or a limit hold's or credential's
   retry of one of those. The run has an open pull request when the land sweep watches one that
   has not merged or closed (`landing`), when it waits on one in `awaiting_merge` (`merge_wait`),
-  or when its newest cloud Job reported one (`cloud.pull_request`, recorded while the key is on).
-  Never a run's first Job, and never a round of a run with no open pull request.
+  or when the last cloud Job to end a round reported one (`cloud.pull_request`: each such Job's
+  report replaces it, and one naming none clears it; recorded whether or not the key is on, so a
+  run that reported before the key went on qualifies). GitHub is not asked: a pull request
+  merged or closed by hand on a run the land sweep does not watch still counts as open until a
+  later Job reports otherwise. Never a run's first Job, and never a round of a run with no open
+  pull request.
 - **Rounds still go anywhere.** A round may take a free slot of any other pool as before; the
   reserved pool only adds room. Each pass offers the reserved pools first (in config order), so a
   queued round takes the reserved slot when it is free, ahead of any new run of any priority
   waiting for the other pools. A new run passes the reserved pool over even when it is the only
   pool with a free slot.
 - **Pinning.** `host: "cloud:<pool>"` naming a reserved pool is refused at start, naming the
-  reason: a start is always a run's first Job.
+  reason: a start is always a run's first Job. A run pinned there before the key went on, still
+  queued and not a round as above, loses its pin (the log says so) and goes to any other pool.
+- **Waiting.** A new run waits for the usage limit (`cloud limit`) once every pool it may use is
+  held; a reserved pool does not count.
+- **Continuations.** A capped Job's continuation is the same round going on as the next Job of
+  its chain, in its own pool's namespace: it is never queued, so it stays on its pool whichever
+  pool is reserved.
 - **Only a pool table.** `land_rounds_only` on `[devjob.cloud]` itself refuses to boot (pool
   `main` takes every new run), and a pool table never inherits it.
-- **Absent or false changes nothing.** Placement, priority, caps, Jobs, records and
-  `devjob_list` are what they were. Nothing running is ever stopped or preempted.
+- **Absent or false changes nothing.** Placement, priority, caps, Jobs and `devjob_list` are
+  what they were; a run record gains only `cloud.pull_request` when a Job reports one. Nothing
+  running is ever stopped or preempted.
 
 **The trial's numbers.** While any pool sets the key, each cloud Job a slot takes records its
 kind on its round (`rounds[].kind`: `new` for a run's first Job, `round` for a round as above,
-`reply` for any other later round) beside its `pool`, `queued_at` and `started_at`, and the
-reserved pool's ledger keeps when the key was first seen on (`land_rounds_since`; cleared when
-it is seen off, so turning it on again starts a new trial). Every line of `devjob_list`'s
-`cloud.pools` then has `trial`: `land_rounds_only`, `since`, and two windows, `last_24h` (from
+`reply` for any other later round, `continuation` for a capped Job's next Job) beside its
+`pool`, `queued_at` and `started_at`. A round a hold, a failed credential or a struck image sent
+back to the queue keeps each earlier Job (`rounds[].attempts`: pool, kind, queued, started,
+ended), so every Job counts on the pool it ran on, and a retry's wait runs from when it was
+queued again. A run the cloud refuses before its Job is made counts no Job. Each reserved pool's
+ledger keeps when its key was first seen on (`land_rounds_since`; read once per bridge start,
+and cleared when the key is seen off, so turning it on again starts a new trial). Every line of
+`devjob_list`'s `cloud.pools` then has `trial`: `land_rounds_only`, `since` (a reserved pool's
+own; any other pool's is the earliest reserved pool's), and two windows, `last_24h` (from
 `since` while the trial is younger) and `since_on`, each with `jobs_started`, `rounds_started`,
 `median_round_wait_secs` and `longest_round_wait_secs` (from a round's queuing to a slot taking
 it), and on the reserved pool `idle_minutes`: the slot minutes no Job held in the window. Read

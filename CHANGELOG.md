@@ -29,20 +29,27 @@ finally ran. A pool may now keep its slots for those rounds alone, as a trial wh
 - **What a reserved pool takes.** Only a later round of a run with an open pull request: an
   automatic land round, a reply, a capped Job's continuation, or a retry of one of those. The
   pull request is open when the land sweep watches it unmerged and unclosed, when the run waits
-  on it in `awaiting_merge`, or when the run's newest cloud Job reported it (new
-  `cloud.pull_request`, recorded while a pool sets the key). Never a run's first Job, never a
-  run without an open pull request, even when the reserved pool is the only one with a free slot.
+  on it in `awaiting_merge`, or when the last cloud Job to end a round reported it (new
+  `cloud.pull_request`, replaced by each such Job's report and cleared by one naming none; kept
+  with or without the key, so a run that reported before the key went on qualifies). Never a
+  run's first Job, never a run without an open pull request, even when the reserved pool is the
+  only one with a free slot.
 - **Rounds go there first.** Each pass offers the reserved pools first, in config order, so a
   queued round takes a free reserved slot ahead of new runs of any priority waiting for the
   other pools. A round may still take any other pool's free slot as before. Nothing running is
   stopped or preempted, and `LAND_PER_REPO`, the land round cap and round priorities are
   unchanged.
 - **Pinning refused.** `host: "cloud:<pool>"` naming a reserved pool is refused at start with
-  the reason: a start is always a run's first Job.
+  the reason: a start is always a run's first Job. A run pinned there before the key went on,
+  still queued and not such a round, loses its pin and goes to another pool. A new run waits
+  for the usage limit once every pool it may use is held.
 - **The trial's numbers.** While a pool sets the key, each cloud Job taken records its kind on
-  its round (`rounds[].kind`: `new`, `round` or `reply`), and the reserved pool's ledger keeps
-  when the key was first seen on (`land_rounds_since`). Every `cloud.pools` line of `devjob_list`
-  then has `trial`, over the last 24 hours and since the key went on: `jobs_started`,
+  its round (`rounds[].kind`: `new`, `round`, `reply` or `continuation`), a round sent back to
+  the queue and taken again keeps each earlier Job (`rounds[].attempts`), and each reserved
+  pool's ledger keeps when its key was first seen on (`land_rounds_since`, read once per start).
+  A run the cloud refuses before its Job is made counts no Job. Every `cloud.pools` line of
+  `devjob_list` then has `trial`, over the last 24 hours and since the key went on (a reserved
+  pool's own start, any other pool's the earliest): `jobs_started`,
   `rounds_started`, `median_round_wait_secs`, `longest_round_wait_secs`, and on the reserved
   pool `idle_minutes` (slot minutes no Job held). No new store: run records and the pool's
   ledger hold it all.

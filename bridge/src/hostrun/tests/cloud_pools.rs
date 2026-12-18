@@ -654,7 +654,9 @@ async fn a_later_job_that_reports_no_pull_request_takes_the_run_off_the_reserved
         .take_for_cloud_in(&s.notes(), NOW + 2 * HOUR, "r")
         .is_none());
     assert_eq!(
-        take(&r, &s, "main", NOW + 2 * HOUR, "job-a-3").unwrap().run_id,
+        take(&r, &s, "main", NOW + 2 * HOUR, "job-a-3")
+            .unwrap()
+            .run_id,
         a
     );
 }
@@ -781,7 +783,11 @@ async fn a_capped_job_s_continuation_counts_as_a_job_on_its_pool_and_not_a_round
     let cont = rec.round().unwrap();
     assert_eq!(cont.kind, Some(CloudJobKind::Continuation));
     assert_eq!(cont.pool.as_deref(), Some("r"));
-    assert_eq!(rec.open_pull(), Some(PR), "a continuation reports nothing yet");
+    assert_eq!(
+        rec.open_pull(),
+        Some(PR),
+        "a continuation reports nothing yet"
+    );
     let t = pool_trial(&[rec], "r", 1, true, NOW, now_ms().max(NOW + 2 * HOUR));
     assert_eq!(t.jobs_started, 2);
     assert_eq!(t.rounds_started, 1);

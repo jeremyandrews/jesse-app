@@ -14,9 +14,10 @@ const NOW: u64 = 1_797_508_800_000;
 
 /// A pool's settings with `model` as its Claude model.
 fn pool(model: &str) -> dc::CloudSettings {
-    let mut s = dc::CloudSettings::default();
-    s.model = model.to_string();
-    s
+    dc::CloudSettings {
+        model: model.to_string(),
+        ..dc::CloudSettings::default()
+    }
 }
 
 /// The env of the Job `spec` builds as on the pool `s`, by the cloud's own builder.

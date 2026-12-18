@@ -542,3 +542,36 @@ fn only_a_claude_job_without_its_own_model_gets_the_pool_s() {
         );
     }
 }
+
+#[test]
+fn a_model_is_held_to_the_bounds_a_start_s_own_model_is() {
+    let long = "a".repeat(201);
+    for bad in ["claude opus", "op\\tus", "opus;rm", long.as_str()] {
+        let p = parse(&format!("{BASE}model = \"{bad}\"\n"));
+        assert!(
+            has(&p.problems(true), "[devjob.cloud] model")
+                && has(&p.problems(true), "is not a model id"),
+            "{bad}: {:?}",
+            p.problems(true)
+        );
+        let pool = parse(&pool_b(&format!("model = \"{bad}\"\n")));
+        assert!(
+            has(&pool.problems(true), "[devjob.cloud.pools.b] model"),
+            "{bad}: {:?}",
+            pool.problems(true)
+        );
+    }
+    for good in [
+        "opus",
+        "claude-opus-5-5",
+        "anthropic/claude-opus-5-5@x:1",
+        &"a".repeat(200),
+    ] {
+        let p = parse(&format!("{BASE}model = \"{good}\"\n"));
+        assert!(
+            !has(&p.problems(true), "model"),
+            "{good}: {:?}",
+            p.problems(true)
+        );
+    }
+}

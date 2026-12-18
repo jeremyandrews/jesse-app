@@ -693,6 +693,13 @@ impl CloudSettings {
                  default"
                     .into(),
             );
+        } else if !super::valid_model(&self.model) {
+            // The same bounds a start's own `model` is held to.
+            out.push(format!(
+                "[devjob.cloud] model {:?} is not a model id: at most 200 of a-z, A-Z, 0-9 and \
+                 . _ - : / @",
+                self.model
+            ));
         }
         if let Some(raw) = &self.overflow_agents {
             if let Err(e) = crate::hostrun::author::parse_overflow_in("[devjob.cloud]", raw) {
@@ -3304,9 +3311,14 @@ impl DevJobs {
             return;
         };
         let mut views: Vec<JobView> = Vec::new();
+        // The model each Job was given (DJ72), for a run that adopts its Job.
+        let mut models: HashMap<String, Option<String>> = HashMap::new();
         for (srv, _) in servers {
             match srv.views().await {
-                Ok(all) => views.extend(all.into_iter().map(|(_, v)| v)),
+                Ok(all) => views.extend(all.into_iter().map(|(j, v)| {
+                    models.insert(v.name.clone(), super::job_model_env(&j));
+                    v
+                })),
                 Err(_) => return,
             }
         }
@@ -3331,9 +3343,12 @@ impl DevJobs {
             match adopted_job(&views, &rec) {
                 Some(v) => {
                     let (job, branch) = (v.name.clone(), format!("jesse/{}", v.slug));
+                    let model = models.get(&job).cloned().flatten();
                     eprintln!("jesse-bridge: devjob cloud: run {id} adopts its Job {job}");
-                    let _ =
-                        tokio::task::spawn_blocking(move || s.note_job(&id, &job, &branch)).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        s.note_cloud_job(&id, &job, &branch, model.as_deref())
+                    })
+                    .await;
                 }
                 None => {
                     let _ = tokio::task::spawn_blocking(move || {
@@ -3455,14 +3470,12 @@ impl DevJobs {
                     let job = started.job_name.clone();
                     let branch = format!("jesse/{}", started.branch_slug);
                     let i = id.clone();
-                    let after =
-                        tokio::task::spawn_blocking(move || s.note_job(&i, &job, &branch)).await;
-                    // The model its Job was given (DJ72), for devjob_list and devjob_status.
-                    if let Some(model) = cloud_job_model(&run.spec, &rt.settings.model) {
-                        let (s, i) = (studio.clone(), id.clone());
-                        let _ =
-                            tokio::task::spawn_blocking(move || s.note_job_model(&i, &model)).await;
-                    }
+                    // With the model its Job was given (DJ72), in the same write.
+                    let model = cloud_job_model(&run.spec, &rt.settings.model);
+                    let after = tokio::task::spawn_blocking(move || {
+                        s.note_cloud_job(&i, &job, &branch, model.as_deref())
+                    })
+                    .await;
                     // The image its Job runs (DJ61), for devjob_status.
                     if let Some(image) = started.image.clone() {
                         let (s, i, j) = (studio.clone(), id.clone(), started.job_name.clone());

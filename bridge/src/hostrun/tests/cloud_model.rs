@@ -7,6 +7,7 @@
 use super::cloud_authors::{cloud_rig, queued};
 use super::*;
 use crate::devjob::cloud as dc;
+use crate::hostrun::author::Author;
 use std::collections::BTreeMap;
 
 /// A fixed "now": 2026-12-17 12:00 UTC.
@@ -109,9 +110,12 @@ fn a_claude_cloud_run_with_no_model_gets_the_pool_s_model() {
         model_on(&r, &rec, &pool("claude-opus-5-5")),
         "claude-opus-5-5"
     );
-    // An `any` run that starts on a cloud slot runs Claude: the same.
+    // An `any` run, taken by a cloud slot while Claude is free, runs Claude: the same.
     let any = queued(&r, "any", None, 1);
-    let rec = r.svc.get(&any).unwrap();
+    r.svc.cancel(&id).unwrap();
+    let rec = r.svc.take_for_cloud_at(&s.notes(), NOW).unwrap();
+    assert_eq!(rec.run_id, any);
+    assert_eq!(rec.fixed_author(), Some(Author::Claude));
     assert_eq!(
         model_on(&r, &rec, &pool("claude-opus-5-5")),
         "claude-opus-5-5"
@@ -225,24 +229,40 @@ fn every_job_of_a_run_gets_the_setting_in_force_when_it_is_built() {
     assert_eq!(env_of(&before, &cont)["MODEL"], "claude-sonnet-5-5");
 }
 
+/// The Job `run` builds as on the pool `s`, by the cloud's own builder.
+fn built(s: &dc::CloudSettings, run: &dc::CloudRun) -> k8s_openapi::api::batch::v1::Job {
+    let extras = dc::job_extras(
+        s,
+        &run.run_id,
+        run.merge.clone(),
+        run.chain.clone(),
+        run.review,
+    );
+    crate::devjob::build_cloud_job(&s.namespace, "job", "cm", "img", &run.spec, &extras, "turn")
+}
+
+/// A cloud run taken by a slot whose Job `job` was made on the pool `s`: named and given its
+/// model in the one write the drain makes, the model read back from the Job as built.
+async fn taken_on(r: &Rig, s: &Scratch, pool_s: &dc::CloudSettings, id: &str, job: &str) {
+    let rec = r.svc.take_for_cloud_at(&s.notes(), NOW).unwrap();
+    assert_eq!(rec.run_id, id);
+    let given = crate::devjob::job_model_env(&built(pool_s, &run_of(r, &rec)));
+    r.svc
+        .note_cloud_job(id, job, &format!("jesse/{id}"), given.as_deref())
+        .unwrap();
+    r.svc.cloud_job_started(id).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_run_record_list_and_status_show_the_model_its_job_was_given() {
     let s = Scratch::new();
     let r = cloud_rig(&s);
     let id = queued(&r, "shown", Some("claude"), 0);
-    let rec = r.svc.take_for_cloud_at(&s.notes(), NOW).unwrap();
-    assert_eq!(rec.run_id, id);
-    r.svc.note_job(&id, "job-shown", "jesse/shown").unwrap();
-    r.svc.cloud_job_started(&id).await;
-    // What the drain notes once the Job is made: the model the Job was given.
-    let run = run_of(&r, &rec);
-    let given = dc::cloud_job_model(&run.spec, &pool("claude-opus-5-5").model).unwrap();
-    r.svc.note_job_model(&id, &given);
+    taken_on(&r, &s, &pool("claude-opus-5-5"), &id, "job-shown").await;
     let rec = r.svc.get(&id).unwrap();
-    assert_eq!(
-        rec.cloud.as_ref().unwrap().job_model.as_deref(),
-        Some("claude-opus-5-5")
-    );
+    let c = rec.cloud.as_ref().unwrap();
+    assert_eq!(c.job_name.as_deref(), Some("job-shown"));
+    assert_eq!(c.job_model.as_deref(), Some("claude-opus-5-5"));
     assert_eq!(rec.author_model().as_deref(), Some("claude-opus-5-5"));
     // devjob_list's and devjob_status's author line.
     assert_eq!(
@@ -263,8 +283,84 @@ async fn the_run_record_list_and_status_show_the_model_its_job_was_given() {
     assert_eq!(row["model"], "claude-opus-5-5");
     // A run with its own model shows its own, which is what its Job was given.
     let own = queued_with_model(&r, "own-shown", "claude-haiku-5-5");
-    r.svc.note_job_model(&own, "claude-haiku-5-5");
+    taken_on(&r, &s, &pool("claude-opus-5-5"), &own, "job-own").await;
     let rec = r.svc.get(&own).unwrap();
     assert_eq!(run_json(&rec)["model"], "claude-haiku-5-5");
     assert_eq!(rec.served_author().2, json!("claude-haiku-5-5"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_job_given_no_model_clears_the_earlier_claude_one() {
+    let s = Scratch::new();
+    let r = cloud_rig(&s);
+    let id = queued(&r, "switch", Some("claude"), 0);
+    taken_on(&r, &s, &pool("claude-opus-5-5"), &id, "job-1").await;
+    assert_eq!(
+        run_json(&r.svc.get(&id).unwrap())["model"],
+        "claude-opus-5-5"
+    );
+    // Its next Job runs Codex, whose MODEL is empty: the Claude model is no longer served.
+    r.svc
+        .note_cloud_job(&id, "job-2", "jesse/switch", None)
+        .unwrap();
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.cloud.as_ref().unwrap().job_model, None);
+    assert_eq!(run_json(&rec)["model"], Value::Null);
+    assert_eq!(rec.cloud_job_model(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_continuation_s_model_replaces_the_capped_job_s() {
+    let s = Scratch::new();
+    let r = cloud_rig(&s);
+    let id = queued(&r, "capped", Some("claude"), 0);
+    taken_on(&r, &s, &pool("claude-sonnet-5-5"), &id, "job-1").await;
+    // The capped Job continues as `job-1-c2`, built after the setting changed.
+    r.svc.cloud_ended(&CloudEnd {
+        job: "job-1".into(),
+        status: RunStatus::Failed,
+        report_path: None,
+        continued_as: Some("job-1-c2".into()),
+        error: None,
+        leaks: Vec::new(),
+        no_work: false,
+        pull_request: None,
+    });
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(
+        rec.cloud.as_ref().unwrap().job_name.as_deref(),
+        Some("job-1-c2")
+    );
+    let cont = built(&pool("claude-opus-5-5"), &run_of(&r, &rec));
+    let given = crate::devjob::job_model_env(&cont);
+    assert_eq!(given.as_deref(), Some("claude-opus-5-5"));
+    r.svc.note_job_model(&id, "job-1-c2", given.as_deref());
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(run_json(&rec)["model"], "claude-opus-5-5");
+    assert_eq!(rec.served_author().2, json!("claude-opus-5-5"));
+    // A late note for a Job that is no longer the newest changes nothing.
+    r.svc
+        .note_job_model(&id, "job-1", Some("claude-sonnet-5-5"));
+    assert_eq!(
+        r.svc.get(&id).unwrap().cloud_job_model().as_deref(),
+        Some("claude-opus-5-5")
+    );
+}
+
+#[test]
+fn the_model_a_job_was_given_reads_back_from_the_job() {
+    let s = Scratch::new();
+    let r = cloud_rig(&s);
+    let claude = queued(&r, "back", Some("claude"), 0);
+    let rec = r.svc.get(&claude).unwrap();
+    let job = built(&pool("claude-opus-5-5"), &run_of(&r, &rec));
+    assert_eq!(
+        crate::devjob::job_model_env(&job).as_deref(),
+        Some("claude-opus-5-5")
+    );
+    // A Job given no MODEL (Codex, Kimi, Gemini with none) reads back as none, not "".
+    let gem = queued(&r, "back-gem", Some("gemini"), 1);
+    let rec = r.svc.get(&gem).unwrap();
+    let job = built(&pool("claude-opus-5-5"), &run_of(&r, &rec));
+    assert_eq!(crate::devjob::job_model_env(&job), None);
 }

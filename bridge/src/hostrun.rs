@@ -7760,6 +7760,30 @@ impl HostRuns {
     /// Answers the record: when a cancel came in meanwhile (`cancel_requested_at`), the caller
     /// stops the Job it just made.
     pub fn note_job(&self, run_id: &str, job: &str, branch: &str) -> Option<RunRecord> {
+        self.note_job_given(run_id, job, branch, None)
+    }
+
+    /// [`HostRuns::note_job`], and in the same write the model the Job was given (DJ72,
+    /// [`CloudPart::job_model`]; `None` clears an earlier Job's), so a bridge that stops in
+    /// between never leaves a named Job without its model.
+    pub fn note_cloud_job(
+        &self,
+        run_id: &str,
+        job: &str,
+        branch: &str,
+        model: Option<&str>,
+    ) -> Option<RunRecord> {
+        self.note_job_given(run_id, job, branch, Some(model))
+    }
+
+    /// [`HostRuns::note_job`]; `model` `Some` also sets [`CloudPart::job_model`].
+    fn note_job_given(
+        &self,
+        run_id: &str,
+        job: &str,
+        branch: &str,
+        model: Option<Option<&str>>,
+    ) -> Option<RunRecord> {
         let _gate = lock(&self.gate);
         update_run(&self.settings.run_dir(run_id), |x| {
             if !x.on_cloud() {
@@ -7772,6 +7796,9 @@ impl HostRuns {
                 c.job_name = Some(job.to_string());
                 if !c.jobs.iter().any(|j| j == job) {
                     c.jobs.push(job.to_string());
+                }
+                if let Some(m) = model {
+                    c.job_model = m.map(str::to_string);
                 }
             }
         })
@@ -8424,13 +8451,19 @@ impl HostRuns {
         }
     }
 
-    /// Note the model the run's newest Job was given (DJ72), for `devjob_list` and
-    /// `devjob_status`.
-    pub fn note_job_model(&self, run_id: &str, model: &str) {
+    /// Note the model the run's Job `job` was given (DJ72), for `devjob_list` and
+    /// `devjob_status`, while `job` is still its newest: a capped run's continuation, which the
+    /// cloud makes itself and may build under a changed setting. `None` (a Codex or Kimi Job,
+    /// or a Gemini Job with no model) clears an earlier Job's.
+    pub fn note_job_model(&self, run_id: &str, job: &str, model: Option<&str>) {
         let _gate = lock(&self.gate);
         if let Err(e) = update_run(&self.settings.run_dir(run_id), |x| {
-            if let Some(c) = x.cloud.as_mut() {
-                c.job_model = Some(model.to_string());
+            if let Some(c) = x
+                .cloud
+                .as_mut()
+                .filter(|c| c.job_name.as_deref() == Some(job))
+            {
+                c.job_model = model.map(str::to_string);
             }
         }) {
             eprintln!("jesse-bridge: hostrun {run_id}: {e}");

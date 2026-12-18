@@ -612,13 +612,18 @@ The setting is read when the Job is built, not when the run is queued, so a run 
 the setting changed, a capped run's continuation (`-c2`, `-c3`), an answer to a review and a land
 round all get the setting in force at that moment. Before 0.260.0 the bridge sent an empty
 `MODEL` for such a run and the result depended on the image and the account default (Sonnet).
-An empty or blank `model` refuses to boot, named under its own table. Codex, Kimi and Gemini
-Jobs are unchanged: Codex and Kimi take their author's model (`CODEX_MODEL`, `KIMI_MODEL`),
+An empty or blank `model`, or one that is not a model id (at most 200 of `a-z`, `A-Z`, `0-9`
+and `. _ - : / @`, the bounds a start's own `model` has), refuses to boot, named under its own
+table. Codex, Kimi and Gemini Jobs are unchanged: Codex and Kimi take their author's model (`CODEX_MODEL`, `KIMI_MODEL`),
 Gemini its run's own or none.
 
-`devjob_list`, `devjob_status` and the Runs JSON show the model the newest Job was given as
-`author_model` and, for a run with no model of its own, as `model` (the record keeps it as
-`cloud.job_model`). Before its first Job a Claude run with no model shows none.
+The record keeps the model its newest Job was given as `cloud.job_model`, written with the Job's
+name in one write, read back from the Job itself for an adopted Job and for a continuation, and
+cleared by a Job given none (a round that moves to Codex or Kimi). `devjob_list` and
+`devjob_status` show it as `author_model`; `devjob_status` and the Runs JSON also show it as
+`model` for a run with no model of its own. `devjob_status` asked for a cloud Job by its name
+shows the `model` that Job was given. Before its first Job a Claude run with no model shows
+none.
 
 ## On the app's Runs page
 
@@ -891,8 +896,8 @@ Pools are on whenever `[devjob.cloud]` is. The bridge refuses to boot when:
   takes it), `overflow_agents` and `credential_retry_minutes` (read for the whole cloud);
 - `secret` is not a Kubernetes Secret name (a DNS subdomain: lowercase `a-z`, `0-9`, `-` and
   `.`, at most 253).
-- `model` is empty or only spaces, in `[devjob.cloud]` or a pool table (named under its own
-  table).
+- `model` is empty or only spaces, or not a model id, in `[devjob.cloud]` or a pool table
+  (named under its own table).
 
 **Placement.** `host: "cloud"` means any pool. Each pass, a queued cloud run goes to a pool with
 a free slot (its active and queued Jobs under its `max_concurrent`), not on a usage limit hold,

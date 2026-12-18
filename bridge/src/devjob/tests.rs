@@ -1575,3 +1575,30 @@ fn a_job_with_a_pull_request_in_either_field_left_work_to_review() {
     assert!(!job_left_work(Some(&DevJobReport::default())));
     assert!(!job_left_work(None));
 }
+
+#[test]
+fn devjob_list_names_the_model_a_claude_cloud_run_s_job_was_given() {
+    let mut rec = crate::hostrun::RunRecord {
+        run_id: "DJ72".into(),
+        repo: "o/n".into(),
+        host: crate::hostrun::RunHost::Cloud,
+        ..Default::default()
+    };
+    rec.cloud = Some(crate::hostrun::CloudPart {
+        job_name: Some("job-1".into()),
+        jobs: vec!["job-1".into()],
+        job_model: Some("claude-opus-5-5".into()),
+        ..Default::default()
+    });
+    let v = studio_brief(&rec);
+    assert_eq!(v["host"], "cloud");
+    assert_eq!(v["author"], "claude");
+    assert_eq!(v["author_model"], "claude-opus-5-5");
+    // Its own model is what its Job was given, and what the list says.
+    rec.model = Some("claude-haiku-5-5".into());
+    assert_eq!(studio_brief(&rec)["author_model"], "claude-haiku-5-5");
+    // No Job yet, nothing given: none.
+    rec.model = None;
+    rec.cloud.as_mut().unwrap().job_model = None;
+    assert_eq!(studio_brief(&rec)["author_model"], Value::Null);
+}

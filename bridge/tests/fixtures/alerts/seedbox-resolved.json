@@ -1,0 +1,46 @@
+{
+  "receiver": "jesse",
+  "status": "resolved",
+  "alerts": [
+    {
+      "status": "resolved",
+      "labels": {
+        "alertname": "SeedboxSyncFailed",
+        "instance": "kw3.pozza",
+        "job": "node-exporter",
+        "name": "seedbox-movies.service",
+        "namespace": "monitoring",
+        "prometheus": "monitoring/kube-prometheus-stack-prometheus",
+        "severity": "warning"
+      },
+      "annotations": {
+        "description": "seedbox-movies.service has been in the failed state for more than half of the last 30 minutes, so its rsync from the seedbox is failing run after run. Read the reason first: `ssh jandrews@10.20.100.6 journalctl -u seedbox-movies.service -n 30`.",
+        "summary": "seedbox-movies.service on kw3.pozza keeps failing"
+      },
+      "startsAt": "2026-12-16T07:42:10.123Z",
+      "endsAt": "2026-12-16T08:57:40.456Z",
+      "generatorURL": "http://prometheus.home.pozza/graph?g0.expr=avg_over_time%28node_systemd_unit_state%7Bname%3D~%22seedbox-.%2A%22%2Cstate%3D%22failed%22%7D%5B30m%5D%29+%3E+0.5&g0.tab=1",
+      "fingerprint": "6f1c2b9e8a7d4c35"
+    }
+  ],
+  "groupLabels": {
+    "alertname": "SeedboxSyncFailed"
+  },
+  "commonLabels": {
+    "alertname": "SeedboxSyncFailed",
+    "instance": "kw3.pozza",
+    "job": "node-exporter",
+    "name": "seedbox-movies.service",
+    "namespace": "monitoring",
+    "prometheus": "monitoring/kube-prometheus-stack-prometheus",
+    "severity": "warning"
+  },
+  "commonAnnotations": {
+    "description": "seedbox-movies.service has been in the failed state for more than half of the last 30 minutes, so its rsync from the seedbox is failing run after run. Read the reason first: `ssh jandrews@10.20.100.6 journalctl -u seedbox-movies.service -n 30`.",
+    "summary": "seedbox-movies.service on kw3.pozza keeps failing"
+  },
+  "externalURL": "http://alertmanager.home.pozza",
+  "version": "4",
+  "groupKey": "{}:{alertname=\"SeedboxSyncFailed\"}",
+  "truncatedAlerts": 0
+}

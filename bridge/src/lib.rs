@@ -81,7 +81,9 @@ pub(crate) use tokio_util::sync::CancellationToken;
 
 /// The activity ledger. Addressed through the module (`crate::activity::…`).
 pub mod activity;
+// Alertmanager's webhook, one Studio fix run per new firing alert. Namespaced (`crate::alerts::…`).
 mod agentmap;
+pub mod alerts;
 mod apns;
 mod artifacts;
 mod atomicfile;

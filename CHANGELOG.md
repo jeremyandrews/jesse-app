@@ -14,6 +14,35 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.260.0] - 2026-12-18
+
+**Every new Alertmanager alert starts a Studio fix run.** Alertmanager on the home and cloud
+clusters sent only to Pushover, so every alert waited for Jeremy to read it and ask. The bridge
+now takes the webhook itself and starts one run per new firing alert that diagnoses it, fixes
+what is reversible, opens a pull request for a configuration fix, and reports to the Inbox with a
+push, through the existing Studio launcher.
+
+- **New route `POST /alerts/alertmanager`** for Alertmanager's webhook (version 4). Bearer token
+  from `[alerts] token_file` (mode `0600`, the bridge's user), never `JESSE_TOKEN`; never logged
+  or put in a prompt. Answers `200` at once and handles the alerts after answering. `404` while
+  `[alerts]` is off, the default: nothing changes for a bridge without the table.
+- **New `[alerts]` table**: `enabled`, `token_file`, `cooldown_minutes` (360),
+  `max_runs_per_day` (12), `min_severity` (`warning`; `info` and `none` never start a run),
+  `repo` (`jeremyandrews/k3s`), `ignore` (alert names) and `dry_run` (write each prompt to
+  `<state dir>/alert-dry-runs/` instead of starting a run). Needs `[hostrun]` unless `dry_run`.
+- **One run per new firing** of a key (alertname plus `instance`, `name`, `namespace`, `pod`,
+  `cluster` where present): none while the key's run is live, none within the cooldown, and a
+  repeat notification of a handled firing (same `startsAt`) is not new. A key that fired 3 times
+  in 7 days gets a run marked `recurring` even inside the cooldown, once a day at most. Past the
+  daily cap an alert is recorded and one push a day says so. The ledger is
+  `<state dir>/alert-ledger.json` and survives a restart.
+- **The run**: a free prompt rendered from `src/alerts/run-prompt.md` (Mandate through Report)
+  with the alert's labels, annotations, status, times, generator URL and cluster; `branch_slug`
+  `alert-<alertname>-<hash>`, priority `high` for critical, no strand. Its report starts with
+  `FIXED`, `FIX PR <url>`, `NO ACTION NEEDED` or `NEEDS YOU:`.
+- **A resolved alert never starts a run**; when the key's run is still queued its resolution is
+  appended to the run's prompt (`HostRuns::add_to_queued_prompt`, under the queue's gate).
+
 ## [bridge 0.259.0] - 2026-12-16
 
 **`web_search` takes an optional `provider`**

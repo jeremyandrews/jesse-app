@@ -414,6 +414,28 @@ Answer the question I asked, not the one you wish I had asked.
 # enabled = true
 # local_checkout_root = "~/jesse/Code/local"
 
+# -----------------------------------------------------------------------------
+# [alerts]: Alertmanager's webhook starts Studio fix runs (optional, OFF by default)
+# -----------------------------------------------------------------------------
+#
+# POST /alerts/alertmanager takes Alertmanager's webhook (version 4) and starts one Studio run per
+# new firing alert. Needs [hostrun] enabled unless dry_run = true. See bridge/README.md
+# ("Alertmanager alerts start Studio runs").
+#
+# enabled (default false) and token_file (none) both needed: without either the route answers 404.
+#   token_file: one line, mode 0600, owned by the bridge's user. Not JESSE_TOKEN.
+# cooldown_minutes (optional): default 360. No new run for an alert key within this long.
+# max_runs_per_day (optional): default 12, per UTC day. Past it: recorded, and one push.
+# min_severity (optional): "warning" (default) or "critical". info and none never start a run.
+# repo (optional): default "jeremyandrews/k3s". The run's repository, where config fixes go.
+# ignore (optional): alert names that never start a run.
+# dry_run (optional): default false. Write each prompt to <state dir>/alert-dry-runs/ instead.
+#
+# [alerts]
+# enabled = true
+# token_file = "/Users/you/.jesse-bridge/alert-token"   # absolute: ~ is not expanded
+# ignore = ["Watchdog", "InfoInhibitor"]
+
 # =============================================================================
 # [[models]] — the global model switch's registry (declarative, operator-configurable)
 # =============================================================================

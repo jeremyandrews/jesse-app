@@ -5131,6 +5131,33 @@ impl HostRuns {
             .rfind(|r| r.step() == Some((strand, item_id)) && r.status.is_live())
     }
 
+    /// Add `note` to the end of a queued run's prompt, before its first round renders
+    /// `prompt.md` from it: an alert that resolved while its run waited ([`crate::alerts`]).
+    /// `Ok(false)`, with nothing written, for a run that has started or is not queued. Under the
+    /// gate, which the pump holds while it starts runs, so the note is in or the run started.
+    pub fn add_to_queued_prompt(&self, run_id: &str, note: &str) -> Result<bool, String> {
+        if !valid_run_id(run_id) {
+            return Ok(false);
+        }
+        let dir = self.settings.run_dir(run_id);
+        let _gate = lock(&self.gate);
+        let Ok(rec) = read_run(&dir) else {
+            return Ok(false);
+        };
+        let first_round_waiting = rec.rounds.len() == 1
+            && rec.rounds[0].started_at.is_none()
+            && !dir.join(PROMPT_MD).exists();
+        if rec.status != RunStatus::Queued || !first_round_waiting {
+            return Ok(false);
+        }
+        let mut section = std::fs::read_to_string(dir.join(SECTION_MD))
+            .map_err(|e| format!("could not read section.md: {e}"))?;
+        section.push_str(note);
+        write_atomic(&dir.join(SECTION_MD), section.as_bytes())
+            .map_err(|e| format!("could not write section.md: {e}"))?;
+        Ok(true)
+    }
+
     /// Runs of a strand that are running, need Jeremy or are paused for the usage limit.
     pub fn active_count(&self, strand: &str) -> u32 {
         self.runs()

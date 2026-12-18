@@ -4207,6 +4207,7 @@ async fn a_blind_continue_to_a_question_is_refused() {
     assert!(r.svc.reply("GD5", "main").is_ok());
 }
 
+mod alerts;
 mod archive;
 mod authors;
 mod awaiting_merge;

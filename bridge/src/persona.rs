@@ -552,6 +552,10 @@ struct LocalConfig {
     /// [`crate::hostrun`].
     #[serde(default)]
     hostrun: Option<crate::hostrun::HostRunToml>,
+    /// The optional `[alerts]` table: Alertmanager's webhook starts Studio fix runs. See
+    /// [`crate::alerts`].
+    #[serde(default)]
+    alerts: Option<crate::alerts::AlertsToml>,
 }
 
 /// Resolve the local overlay file, first existing wins:
@@ -831,6 +835,12 @@ pub fn load_devjob_table(home: &str) -> Option<crate::devjob::DevJobToml> {
 /// is `None`: Studio runs are off.
 pub fn load_hostrun_table(home: &str) -> Option<crate::hostrun::HostRunToml> {
     load_local_config(home).and_then(|c| c.hostrun)
+}
+
+/// Read the `[alerts]` table from the same overlay file. Absent or malformed file, or no table,
+/// is `None`: the alert route answers 404.
+pub fn load_alerts_table(home: &str) -> Option<crate::alerts::AlertsToml> {
+    load_local_config(home).and_then(|c| c.alerts)
 }
 
 /// The overlay file the bridge actually loaded, or `None` when there is none.

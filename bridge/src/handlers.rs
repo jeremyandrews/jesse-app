@@ -3066,6 +3066,12 @@ pub fn app(state: AppState) -> Router {
             get(crate::hostrun::work::jesse_work_last_look)
                 .post(crate::hostrun::work::jesse_work_last_look_set),
         )
+        // ALERTMANAGER'S WEBHOOK: its own bearer token from `[alerts] token_file`, not the
+        // app's. 404 while `[alerts]` is off. See `alerts`.
+        .route(
+            crate::alerts::ROUTE,
+            post(crate::alerts::alerts_alertmanager),
+        )
         .route("/jesse/strands", get(crate::strands::jesse_strands))
         .route("/jesse/strands/:slug", get(crate::strands::jesse_strand))
         .route(

@@ -23,8 +23,9 @@ what is reversible, opens a pull request for a configuration fix, and reports to
 push, through the existing Studio launcher.
 
 - **New route `POST /alerts/alertmanager`** for Alertmanager's webhook (version 4). Bearer token
-  from `[alerts] token_file` (mode `0600`, the bridge's user), never `JESSE_TOKEN`; never logged
-  or put in a prompt. Answers `200` at once and handles the alerts after answering. `404` while
+  from `[alerts] token_file` (mode `0600`, the bridge's user), never `JESSE_TOKEN` (a token file
+  holding it stops the bridge at startup); never logged or put in a prompt. Bodies over 1 MiB
+  get `413`. Answers `200` at once and handles the alerts after answering. `404` while
   `[alerts]` is off, the default: nothing changes for a bridge without the table.
 - **New `[alerts]` table**: `enabled`, `token_file`, `cooldown_minutes` (360),
   `max_runs_per_day` (12), `min_severity` (`warning`; `info` and `none` never start a run),
@@ -35,13 +36,20 @@ push, through the existing Studio launcher.
   repeat notification of a handled firing (same `startsAt`) is not new. A key that fired 3 times
   in 7 days gets a run marked `recurring` even inside the cooldown, once a day at most. Past the
   daily cap an alert is recorded and one push a day says so. The ledger is
-  `<state dir>/alert-ledger.json` and survives a restart.
+  `<state dir>/alert-ledger.json` (a separate `alert-ledger-dry-run.json` with `dry_run`) and
+  survives a restart. A start is saved to it before it is made, so a ledger that cannot be read
+  or written starts nothing. Pruning keeps a key whose cooldown is running or whose run is live,
+  and the newest firing of every key, so an alert that never ends is never taken for a new one.
 - **The run**: a free prompt rendered from `src/alerts/run-prompt.md` (Mandate through Report)
   with the alert's labels, annotations, status, times, generator URL and cluster; `branch_slug`
-  `alert-<alertname>-<hash>`, priority `high` for critical, no strand. Its report starts with
-  `FIXED`, `FIX PR <url>`, `NO ACTION NEEDED` or `NEEDS YOU:`.
+  `alert-<alertname>-<hash>` (at most 50 characters, so every further run id stays valid),
+  priority `high` for critical, no strand. Its report starts with `FIXED`, `FIX PR <url>`,
+  `NO ACTION NEEDED` or `NEEDS YOU:`. Every webhook value is put on one line and cut to fit the
+  launcher's 64 KiB prompt limit, and the prompt treats it as evidence: a command it suggests is
+  run only when it only reads.
 - **A resolved alert never starts a run**; when the key's run is still queued its resolution is
-  appended to the run's prompt (`HostRuns::add_to_queued_prompt`, under the queue's gate).
+  appended to the run's prompt once (`HostRuns::add_to_queued_prompt`, under the queue's gate),
+  and only a resolution of that run's own firing or a later one.
 
 ## [bridge 0.259.0] - 2026-12-16
 

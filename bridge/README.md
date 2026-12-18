@@ -1677,15 +1677,20 @@ true, or with no `token_file`, the route answers `404` and nothing else changes.
 
 - **Auth**: `Authorization: Bearer <token>`, the token read once at startup from `token_file`
   (one line, mode `0600`, owned by the bridge's user; anything else stops the bridge at startup,
-  as `[house]` does). It is not the app's `JESSE_TOKEN`, which this route refuses. The token is
-  never logged and never reaches a prompt, the ledger or a report.
+  as `[house]` does, and so does a file that holds the app's `JESSE_TOKEN`). The app's token is
+  refused here. The token is never logged and never reaches a prompt, the ledger or a report. A
+  body over 1 MiB is refused with `413`.
 - **The run**: the same launcher `devjob_start` with `host: "studio"` uses, as a free prompt with
   no strand, on `repo`, `branch_slug` `alert-<alertname in kebab case>-<8 hex of the key>`,
-  priority `high` for `critical` and `normal` otherwise, `origin` `alert`. The prompt is
+  priority `high` for `critical` and `normal` otherwise, `origin` `alert` (the slug is at most
+  50 characters, so every further run id of a key stays a valid one). The prompt is
   rendered from `src/alerts/run-prompt.md` with the alert's labels, annotations (summary,
   description, runbook), status, start and end, generator URL, and the cluster that sent it (its
   `cluster` label, else the host of Alertmanager's `externalURL`). Its report starts with
-  `FIXED`, `FIX PR <url>`, `NO ACTION NEEDED` or `NEEDS YOU:`. The Inbox report and the push
+  `FIXED`, `FIX PR <url>`, `NO ACTION NEEDED` or `NEEDS YOU:`. Every value from the webhook is
+  put on one line and cut at 2,000 characters (300, with at most 40 labels and annotations
+  listed, when the prompt would otherwise pass the launcher's 64 KiB), and the prompt treats it
+  as evidence: a command it suggests is run only when it only reads. The Inbox report and the push
   (`Run s-alert-<alertname>-<hash> <outcome>`) are the launcher's own. `[hostrun]` must be on
   unless `dry_run` is set.
 - **Dedup**: the key is the alertname plus the `instance`, `name`, `namespace`, `pod` and
@@ -1697,10 +1702,15 @@ true, or with no `token_file`, the route answers `404` and nothing else changes.
 - **Cap**: past `max_runs_per_day` runs in a UTC day, an alert is recorded and not started, and
   one push a day (`Alert runs capped`) says so. A capped firing is looked at again on its next
   notification.
-- **Resolved** alerts never start a run. When the key's run is still queued, the resolution time
-  is appended to its prompt; a run that started is never cancelled.
-- **Ledger**: `<state dir>/alert-ledger.json`, so a restart resets nothing. One that cannot be
-  parsed is kept beside it as `alert-ledger.json.corrupt-<ms>`.
+- **Resolved** alerts never start a run. When the key's run is still queued and the resolution
+  is of the firing that run was started for (or a later one), the resolution time is appended to
+  its prompt, once per run; a run that started is never cancelled.
+- **Ledger**: `<state dir>/alert-ledger.json` (`alert-ledger-dry-run.json` with `dry_run`, so
+  simulated runs never hold back real ones), so a restart resets nothing. A start is recorded
+  and saved before it is made: a ledger that cannot be read or written starts nothing. One that
+  cannot be parsed is kept beside it as `alert-ledger.json.corrupt-<ms>` and an empty one is
+  used. A key not seen for 30 days is dropped unless its cooldown is still running or its last
+  run is live; a firing that never ends keeps its identity, so its resends stay repeats.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -1711,7 +1721,7 @@ true, or with no `token_file`, the route answers `404` and nothing else changes.
 | `min_severity` | `warning` | `warning` or `critical`. `info` and `none` never start a run; no `severity` label reads as `warning`. |
 | `repo` | `jeremyandrews/k3s` | The run's repository, where a configuration fix goes as a pull request. |
 | `ignore` | `[]` | Alert names that never start a run. |
-| `dry_run` | `false` | Write each prompt to `<state dir>/alert-dry-runs/<slug>.md` instead of starting a run. |
+| `dry_run` | `false` | Write each prompt to `<state dir>/alert-dry-runs/<slug>.md` instead of starting a run, with a ledger of its own. |
 
 ```bash
 curl -s -X POST http://127.0.0.1:8765/alerts/alertmanager \

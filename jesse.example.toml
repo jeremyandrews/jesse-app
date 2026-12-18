@@ -429,7 +429,8 @@ Answer the question I asked, not the one you wish I had asked.
 # min_severity (optional): "warning" (default) or "critical". info and none never start a run.
 # repo (optional): default "jeremyandrews/k3s". The run's repository, where config fixes go.
 # ignore (optional): alert names that never start a run.
-# dry_run (optional): default false. Write each prompt to <state dir>/alert-dry-runs/ instead.
+# dry_run (optional): default false. Write each prompt to <state dir>/alert-dry-runs/ instead,
+#   with its own ledger (alert-ledger-dry-run.json).
 #
 # [alerts]
 # enabled = true

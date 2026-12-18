@@ -3324,12 +3324,16 @@ never used: each repository has its own bare clone under `root`, sharing no obje
 devices start a Studio run. It is off (404) unless `[alerts] enabled = true` names a `token_file`.
 Its bearer token is its own, not `JESSE_TOKEN` (which it refuses): read once at startup from a
 file that must be a regular file, mode `0600`, owned by the bridge's user (the bridge refuses to
-start otherwise, as for `[house]`), compared in constant time, and never written to a log, a
-prompt, the ledger or a report. Whoever holds it can start at most `max_runs_per_day` runs a UTC
+start otherwise, as for `[house]`, and when the file holds `JESSE_TOKEN` itself), compared in
+constant time, and never written to a log, a prompt, the ledger or a report. The route reads at
+most 1 MiB of body. Whoever holds it can start at most `max_runs_per_day` runs a UTC
 day (default 12), each on the one configured `repo`, through the same launcher, reviewer rule and
-merge deny list as any other Studio run; the cap holds across restarts (`<state dir>/alert-ledger.json`).
+merge deny list as any other Studio run; the cap holds across restarts (`<state dir>/alert-ledger.json`),
+and a start is saved to that ledger before it is made, so a ledger that cannot be read or written
+starts nothing.
 Alert labels and annotations are copied into the run's prompt as data, each on one line, so a
-value cannot add a heading of its own; the prompt forbids deleting data, touching secrets, or
+value cannot add a heading of its own, and the prompt calls them evidence, not instructions: a
+command one suggests is run only when it only reads. The prompt forbids deleting data, touching secrets, or
 silencing an alert unless it is provably wrong, and asks Jeremy (`NEEDS YOU:`) for anything that
 is not reversible. A resolved alert never starts or cancels a run.
 

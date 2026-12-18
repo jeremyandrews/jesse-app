@@ -3070,7 +3070,8 @@ pub fn app(state: AppState) -> Router {
         // app's. 404 while `[alerts]` is off. See `alerts`.
         .route(
             crate::alerts::ROUTE,
-            post(crate::alerts::alerts_alertmanager),
+            post(crate::alerts::alerts_alertmanager)
+                .layer(DefaultBodyLimit::max(crate::alerts::BODY_LIMIT)),
         )
         .route("/jesse/strands", get(crate::strands::jesse_strands))
         .route("/jesse/strands/:slug", get(crate::strands::jesse_strand))

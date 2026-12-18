@@ -1381,6 +1381,9 @@ pub struct Config {
     /// Coding agents on the Studio (`[hostrun]`): off unless the table turns it on. See
     /// [`crate::hostrun`].
     pub hostrun: crate::hostrun::HostRunSettings,
+    /// Alertmanager's webhook (`[alerts]`): off unless the table turns it on and names a token
+    /// file. See [`crate::alerts`].
+    pub alerts: crate::alerts::AlertsConfig,
     /// The per-turn run limit in seconds (`JESSE_TIMEOUT`, default
     /// [`DEFAULT_TIMEOUT_SECS`], clamped to `[1, HARD_TIMEOUT_CEILING]`).
     pub timeout_secs: u64,
@@ -5276,6 +5279,13 @@ impl Config {
                     env_string("TMPDIR").map(PathBuf::from),
                 )
             },
+            // The `[alerts]` table, its token read and checked here, once. Off when absent, not
+            // enabled or naming no token file; refused stops the bridge at the startup gate.
+            alerts: crate::alerts::AlertsConfig::from_toml(
+                load_alerts_table(&home),
+                state_dir.as_deref(),
+                crate::alerts::current_euid(),
+            ),
             // 90m default; clamped to [1, HARD_TIMEOUT_CEILING].
             timeout_secs: clamp_timeout_secs(env_parse("JESSE_TIMEOUT", DEFAULT_TIMEOUT_SECS)),
             // The cut-off turn's partial-answer ring. Blocks are floored at 1 (a

@@ -83,6 +83,9 @@ async fn main() {
     // kubeconfig it can read and an image pinned by digest. Off is the default and checks nothing.
     errors.extend(jesse_bridge::devjob::validate_devjob(&cfg));
     errors.extend(jesse_bridge::hostrun::validate_hostrun(&cfg));
+    // …and `[alerts]`: enabled, its token file must be the bridge's own at 0600, and its runs
+    // need `[hostrun]` unless it is a dry run. Off is the default and checks nothing.
+    errors.extend(jesse_bridge::alerts::validate_alerts(&cfg));
     // The `[concurrency]` table joins the SAME gate. A misspelled model id there is refused by
     // name rather than silently ignored — a config surface that quietly does nothing is the
     // failure mode this project keeps designing against.
@@ -594,6 +597,29 @@ async fn main() {
         // rules as a start, before the watcher or the server reads it.
         h.decide_old_merges();
         h.spawn_watcher();
+    }
+    // ALERTMANAGER'S WEBHOOK: each new firing alert starts one Studio run through the launcher
+    // above, or with `dry_run` writes its prompt to the state directory instead.
+    if let Some(a) = state.cfg.alerts.ready() {
+        let notifier: std::sync::Arc<dyn jesse_bridge::devjob::Notifier> =
+            std::sync::Arc::new(jesse_bridge::devjob::AppNotifier::of(&state));
+        match jesse_bridge::alerts::AlertService::for_settings(a, hostruns.clone(), Some(notifier))
+        {
+            Some(svc) => {
+                let _ = a.service.0.set(std::sync::Arc::new(svc));
+                eprintln!(
+                    "jesse-bridge: alerts ON ({}{}, repo {}, cooldown {} min, at most {} runs a day, \
+                     min severity {})",
+                    jesse_bridge::alerts::ROUTE,
+                    if a.dry_run { ", DRY RUN" } else { "" },
+                    a.policy.repo,
+                    a.policy.cooldown_ms / 60_000,
+                    a.policy.max_runs_per_day,
+                    a.policy.min_severity.label()
+                );
+            }
+            None => eprintln!("jesse-bridge: alerts OFF: no Studio runs to start"),
+        }
     }
     // THE HEALTH ARCHIVE, only where `[healthdb]` is ready. The pool is LAZY, so a Postgres
     // that is down now costs nothing: the schema task retries in the background and the

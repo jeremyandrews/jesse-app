@@ -1668,6 +1668,69 @@ to, and the session that did the work judges what that model said.
   failed review could not be retried). A run with no review serves no `reviews` key. A reply held
   for the review is `pending_reply` until its round is queued.
 
+### Alertmanager alerts start Studio runs (`[alerts]`, 0.261.0)
+
+`POST /alerts/alertmanager` takes Alertmanager's webhook (JSON, version 4) and starts one Studio
+fix run for each new firing alert (`src/alerts.rs`). It answers `200 {"accepted": <n>}` at once
+and does the work after answering. Off by default: with no `[alerts]` table, with `enabled` not
+true, or with no `token_file`, the route answers `404` and nothing else changes.
+
+- **Auth**: `Authorization: Bearer <token>`, the token read once at startup from `token_file`
+  (one line, mode `0600`, owned by the bridge's user; anything else stops the bridge at startup,
+  as `[house]` does, and so does a file that holds the app's `JESSE_TOKEN`). The app's token is
+  refused here. The token is never logged and never reaches a prompt, the ledger or a report. A
+  body over 1 MiB is refused with `413`.
+- **The run**: the same launcher `devjob_start` with `host: "studio"` uses, as a free prompt with
+  no strand, on `repo`, `branch_slug` `alert-<alertname in kebab case>-<8 hex of the key>`,
+  priority `high` for `critical` and `normal` otherwise, `origin` `alert` (the slug is at most
+  50 characters, so every further run id of a key stays a valid one). The prompt is
+  rendered from `src/alerts/run-prompt.md` with the alert's labels, annotations (summary,
+  description, runbook), status, start and end, generator URL, and the cluster that sent it (its
+  `cluster` label, else the host of Alertmanager's `externalURL`). Its report starts with
+  `FIXED`, `FIX PR <url>`, `NO ACTION NEEDED` or `NEEDS YOU:`. Every value from the webhook is
+  put on one line and cut at 2,000 characters (300, with at most 40 labels and annotations
+  listed, when the prompt would otherwise pass the launcher's 64 KiB), and the prompt treats it
+  as evidence: a command it suggests is run only when it only reads. The Inbox report and the push
+  (`Run s-alert-<alertname>-<hash> <outcome>`) are the launcher's own. `[hostrun]` must be on
+  unless `dry_run` is set.
+- **Dedup**: the key is the alertname plus the `instance`, `name`, `namespace`, `pod` and
+  `cluster` labels that are present. A key gets no run while its last run is live (queued,
+  running, waiting on Jeremy, paused, being reviewed), none within `cooldown_minutes` of its last,
+  and a repeat notification of a firing already handled (same `startsAt`) is not a new firing. A
+  key that fired 3 or more times in 7 days gets a run marked `recurring`, which may start inside
+  the cooldown, once a day at most.
+- **Cap**: past `max_runs_per_day` runs in a UTC day, an alert is recorded and not started, and
+  one push a day (`Alert runs capped`) says so. A capped firing is looked at again on its next
+  notification.
+- **Resolved** alerts never start a run. When the key's run is still queued and the resolution
+  is of the firing that run was started for (or a later one), the resolution time is appended to
+  its prompt, once per run; a run that started is never cancelled.
+- **Ledger**: `<state dir>/alert-ledger.json` (`alert-ledger-dry-run.json` with `dry_run`, so
+  simulated runs never hold back real ones), so a restart resets nothing. A start is recorded
+  and saved before it is made: a ledger that cannot be read or written starts nothing. One that
+  cannot be parsed is kept beside it as `alert-ledger.json.corrupt-<ms>` and an empty one is
+  used. A key not seen for 30 days is dropped unless its cooldown is still running or its last
+  run is live; a firing that never ends keeps its identity, so its resends stay repeats.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Turns the route on (with `token_file`). |
+| `token_file` | none | The bearer token's file. None: the route answers 404. |
+| `cooldown_minutes` | `360` | No new run for a key within this long of its last. |
+| `max_runs_per_day` | `12` | Alert runs per UTC day; past it, recorded and one push. |
+| `min_severity` | `warning` | `warning` or `critical`. `info` and `none` never start a run; no `severity` label reads as `warning`. |
+| `repo` | `jeremyandrews/k3s` | The run's repository, where a configuration fix goes as a pull request. |
+| `ignore` | `[]` | Alert names that never start a run. |
+| `dry_run` | `false` | Write each prompt to `<state dir>/alert-dry-runs/<slug>.md` instead of starting a run, with a ledger of its own. |
+
+```bash
+curl -s -X POST http://127.0.0.1:8765/alerts/alertmanager \
+  -H "Authorization: Bearer $(cat ~/.jesse-bridge/alert-token)" \
+  -H "Content-Type: application/json" \
+  --data @bridge/tests/fixtures/alerts/seedbox-firing.json
+# → {"accepted":1}
+```
+
 ### How `claude` is run
 
 The bridge runs the turn as:

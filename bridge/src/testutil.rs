@@ -126,6 +126,8 @@ pub(crate) fn test_config() -> Config {
         gateway: crate::gateway::GatewaySettings::default(),
         devjob: crate::devjob::DevJobSettings::default(),
         hostrun: crate::hostrun::HostRunSettings::default(),
+        // No `[alerts]` table: the route answers 404. The alerts tests set it explicitly.
+        alerts: crate::alerts::AlertsConfig::Off,
         // No `[healthdb]` table: the shipped default. No pool, no task, `not_configured`.
         healthdb: HealthDbConfig::Absent,
         // No `[housedb]` table: the shipped default. No server is started.

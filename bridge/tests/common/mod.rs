@@ -115,6 +115,7 @@ pub fn test_config() -> Config {
         gateway: jesse_bridge::gateway::GatewaySettings::default(),
         devjob: jesse_bridge::devjob::DevJobSettings::default(),
         hostrun: jesse_bridge::hostrun::HostRunSettings::default(),
+        alerts: jesse_bridge::alerts::AlertsConfig::Off,
         healthdb: HealthDbConfig::Absent,
         housedb: HouseDbConfig::Absent,
         // Speech OFF, as in the unit fixture: no intake or models directory is touched.

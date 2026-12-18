@@ -969,6 +969,18 @@ The table never comes before the namespace: a pool whose namespace is missing st
 pass until it exists. The rules and the rest are in `docs/devjob-cloud.md`, "Cloud pools";
 `src/devjob/cloud/pools.rs` is the code.
 
+**A pool reserved for land rounds (0.262.0).** `land_rounds_only = true` in one
+`[devjob.cloud.pools.<name>]` table reserves that pool for rounds that finish work on an open
+pull request: an automatic land round, or a reply or continuation of a run with an open pull
+request. A new run never takes its slots, even when they are the only free ones, and
+`host: "cloud:<pool>"` naming it is refused at start. Rounds may still use any other pool; each
+pass offers the reserved pool first, so a queued round takes its free slot ahead of new runs of
+any priority. Only a pool table may set it (on `[devjob.cloud]` it refuses to boot); absent or
+`false` changes nothing. While it is on, every `cloud.pools` line of `devjob_list` has a
+`trial`: jobs and rounds started, median and longest round wait, and the reserved pool's idle
+slot minutes, over the last 24 hours and since the key was turned on. Details in
+`docs/devjob-cloud.md`, "A pool reserved for land rounds".
+
 **`timeout_minutes` has its own, usually higher, cap: `max_timeout_minutes` (default 1275 since
 0.255.0, was 555; not the cluster's 720).** The Job's own deadline is the agent timeout plus a 30 minute finish
 allowance (the entrypoint's rebase, test command, push and pull request after the agent exits)

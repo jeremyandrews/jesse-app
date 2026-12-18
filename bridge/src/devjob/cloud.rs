@@ -407,6 +407,10 @@ pub struct CloudToml {
     /// The model a Claude Job of this pool runs when its run names none of its own (DJ72), as
     /// the Job's `MODEL`. Default [`DEFAULT_CLOUD_MODEL`]; a pool table may set its own.
     pub model: Option<String>,
+    /// Reserve this pool for the rounds that finish work on an open pull request (DJ74): a land
+    /// round, or a reply or continuation of a run with an open pull request. A new run never
+    /// takes its slots. Only a pool table may set it; never inherited from `[devjob.cloud]`.
+    pub land_rounds_only: Option<bool>,
     /// `[devjob.cloud.pools.<name>]`, in config order (DJ55): each a partial table overlaid on
     /// this one ([`CloudPools::from_toml`]). Empty: the one pool `main`, which is this table.
     #[serde(default, deserialize_with = "pools::ordered_pools")]
@@ -491,6 +495,9 @@ pub struct CloudSettings {
     /// `model`, resolved (DJ72): the `MODEL` of every Claude Job of this pool whose run names
     /// no model of its own ([`cloud_job_model`]). Never empty on a config that boots.
     pub model: String,
+    /// `land_rounds_only` (DJ74): the pool takes only rounds of runs with an open pull request
+    /// ([`crate::hostrun::RunRecord::is_pull_round`]). False when the key is absent.
+    pub land_rounds_only: bool,
     /// The pool these settings are (DJ55): [`MAIN_POOL`] for `[devjob.cloud]` itself.
     pub pool: String,
 }
@@ -603,6 +610,7 @@ impl CloudSettings {
                 .model
                 .map(|m| m.trim().to_string())
                 .unwrap_or_else(|| DEFAULT_CLOUD_MODEL.to_string()),
+            land_rounds_only: t.land_rounds_only.unwrap_or(false),
             pool: MAIN_POOL.to_string(),
         }
     }
@@ -1827,6 +1835,10 @@ pub struct Ledger {
     /// `YYYY-MM-DD`, local time.
     pub day: String,
     pub committed_eur: f64,
+    /// When this pool's `land_rounds_only` was first seen on (DJ74, RFC 3339): the start of
+    /// the trial `devjob_list` reports. Cleared when the key is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land_rounds_since: Option<String>,
 }
 
 /// The worker time, in seconds, that extensions can still add to a worker that expires in
@@ -2180,6 +2192,9 @@ pub struct CloudRuntime {
     /// What the config earns without being refused ([`CloudPools::warnings`]), for
     /// `devjob_list`. Pool `main`'s runtime only.
     pub warnings: Vec<String>,
+    /// The `land_rounds_only` trial's start once read from the ledger ([`Self::land_rounds_since`]):
+    /// the key changes only with a restart, so the ledger is read and written once per runtime.
+    trial_since: Mutex<Option<Option<u64>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -2206,6 +2221,7 @@ impl CloudRuntime {
             channel: None,
             pull_since: Mutex::new(HashMap::new()),
             warnings: Vec::new(),
+            trial_since: Mutex::new(None),
         }
     }
 
@@ -2294,6 +2310,44 @@ impl CloudRuntime {
             .as_ref()
             .filter(|(at, _)| at.elapsed() < UP_RETRY)
             .map(|(_, e)| e.clone())
+    }
+
+    /// When this pool's `land_rounds_only` trial began (DJ74), kept in its own ledger: `now`
+    /// the first time the key is seen on, and cleared once it is seen off, so turning it on
+    /// again starts a new trial. `None` while it is off. A ledger that cannot be written leaves
+    /// the trial starting at `now`, and says why.
+    pub fn land_rounds_since(&self, now: u64) -> Option<u64> {
+        let mut cached = lock(&self.trial_since);
+        if let Some(since) = *cached {
+            return since;
+        }
+        let on = self.settings.land_rounds_only;
+        let got = with_ledger(&self.ledger, &self.settings, |l| {
+            match (on, l.land_rounds_since.as_deref()) {
+                (true, Some(s)) => (crate::hostrun::ms_of(s), false),
+                (true, None) => {
+                    l.land_rounds_since = Some(crate::hostrun::rfc(now));
+                    (Some(now), true)
+                }
+                (false, Some(_)) => {
+                    l.land_rounds_since = None;
+                    (None, true)
+                }
+                (false, None) => (None, false),
+            }
+        });
+        let since = match got {
+            Ok(since) => since.or(on.then_some(now)),
+            Err(e) => {
+                eprintln!(
+                    "jesse-bridge: devjob cloud pool {}: {e}",
+                    self.settings.pool
+                );
+                on.then_some(now)
+            }
+        };
+        *cached = Some(since);
+        since
     }
 
     /// What today has spent so far: the ledger file, and any spend not written to it yet.
@@ -3028,11 +3082,20 @@ impl DevJobs {
         let rt = self.runtime()?;
         // `cloud:<pool>`: a pool this bridge has, else refused with the ones it has.
         if let Some(p) = &req.pool {
-            let names: Vec<String> = self.pool_infos().into_iter().map(|i| i.name).collect();
+            let infos = self.pool_infos();
+            let names: Vec<String> = infos.iter().map(|i| i.name.clone()).collect();
             if !names.contains(p) {
                 return Err(format!(
                     "host \"cloud:{p}\": this bridge has no cloud pool {p:?}; its pools are {}",
                     names.join(", ")
+                ));
+            }
+            // A start is always a run's first Job, which a reserved pool never takes (DJ74).
+            if infos.iter().any(|i| &i.name == p && i.land_rounds_only) {
+                return Err(format!(
+                    "host \"cloud:{p}\": pool {p} is land_rounds_only, reserved for the rounds \
+                     that finish work on an open pull request; a new run may not be pinned to \
+                     it. Use cloud, or pin another pool."
                 ));
             }
         }
@@ -3368,6 +3431,7 @@ impl DevJobs {
             let (s, none) = (studio.clone(), !has_image.iter().any(|h| *h));
             let _ = tokio::task::spawn_blocking(move || s.cloud_image_wait(none)).await;
         }
+        let mut no_round: HashSet<usize> = HashSet::new();
         loop {
             let now = crate::hostrun::now_ms();
             let mut loads = Vec::new();
@@ -3406,6 +3470,7 @@ impl DevJobs {
                 .map(|(((free, held), ((_, rt), reserve)), &image)| PoolLoad {
                     free,
                     held,
+                    reserved: rt.settings.land_rounds_only,
                     under_cap: image
                         && free > 0
                         && ((idle_left && (!several || rt.can_resume(reserve)))
@@ -3414,6 +3479,10 @@ impl DevJobs {
                 .collect();
             let mut taken = None;
             for i in drain_order(&loads) {
+                // A reserved pool that found no round this pass finds none later in it.
+                if no_round.contains(&i) {
+                    continue;
+                }
                 let (s, n, pool) = (
                     studio.clone(),
                     notes.clone(),
@@ -3426,6 +3495,9 @@ impl DevJobs {
                 if let Some(rec) = got {
                     taken = Some((i, rec));
                     break;
+                }
+                if loads[i].reserved {
+                    no_round.insert(i);
                 }
             }
             let Some((i, rec)) = taken else {
@@ -3739,6 +3811,11 @@ impl DevJobs {
     /// workers are shared, each pool's slots, hold and cost cap its own.
     pub(super) async fn cloud_pass(&self, rt: &CloudRuntime) {
         let servers = self.pool_runtimes(rt);
+        // A `land_rounds_only` trial starts at the first pass that sees the key (DJ74).
+        let now = crate::hostrun::now_ms();
+        for (_, r) in &servers {
+            r.land_rounds_since(now);
+        }
         self.image_pass(&servers).await;
         let view = match self.pool(&servers).await {
             Ok(p) => p,

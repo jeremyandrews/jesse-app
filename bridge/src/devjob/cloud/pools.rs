@@ -152,6 +152,8 @@ fn overlay(base: &CloudToml, p: CloudToml) -> CloudToml {
         credential_retry_minutes: p.credential_retry_minutes.or(b.credential_retry_minutes),
         secret: p.secret.or(b.secret),
         model: p.model.or(b.model),
+        // A pool's own: inherited, it would reserve every pool and leave no slot for a new run.
+        land_rounds_only: p.land_rounds_only,
         pools: Vec::new(),
     }
 }
@@ -237,6 +239,14 @@ impl CloudPools {
     pub fn structure_problems(&self) -> Vec<String> {
         let mut out = self.errors.clone();
         let main = self.main();
+        // Pool main reserved would leave a new run no slot it is sure of (DJ74).
+        if main.land_rounds_only {
+            out.push(
+                "[devjob.cloud] land_rounds_only may be set only in a pool table: pool main takes \
+                 every new run"
+                    .to_string(),
+            );
+        }
         for p in self.pools.iter().skip(1) {
             if !valid_pool_name(&p.name) {
                 out.push(format!(
@@ -403,11 +413,18 @@ pub struct PoolLoad {
     pub held: bool,
     /// A worker can be had for it: an idle one, or a new one its own cost cap admits.
     pub under_cap: bool,
+    /// `land_rounds_only` (DJ74): it takes only rounds of runs with an open pull request.
+    pub reserved: bool,
 }
 
 /// Where a queued `host: "cloud"` run may go, best first, as indices into `pools`: each pool
 /// with a free slot, not on a limit hold and under its cost cap; the one with the most free
 /// slots first, ties in config order. Empty: the run stays queued.
+///
+/// A `land_rounds_only` pool (DJ74) is offered first, in config order: it takes only a round
+/// of a run with an open pull request, so a queued round lands there before it takes a slot a
+/// new run could use, and a new run passes it over to the pools after it. With no reserved
+/// pool the order is exactly the one above.
 pub fn placement_order(pools: &[PoolLoad]) -> Vec<usize> {
     let mut out: Vec<usize> = (0..pools.len())
         .filter(|&i| {
@@ -415,7 +432,13 @@ pub fn placement_order(pools: &[PoolLoad]) -> Vec<usize> {
             p.free > 0 && !p.held && p.under_cap
         })
         .collect();
-    out.sort_by_key(|&i| std::cmp::Reverse(pools[i].free));
+    out.sort_by_key(|&i| {
+        let p = pools[i];
+        (
+            !p.reserved,
+            std::cmp::Reverse(if p.reserved { 0 } else { p.free }),
+        )
+    });
     out
 }
 

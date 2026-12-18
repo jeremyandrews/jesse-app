@@ -3554,6 +3554,7 @@ impl DevJobs {
                 name: rt.settings.pool.clone(),
                 namespace: rt.settings.namespace.clone(),
                 secret: rt.settings.secret.clone(),
+                land_rounds_only: rt.settings.land_rounds_only,
             })
             .collect()
     }
@@ -5698,6 +5699,39 @@ impl DevJobs {
                 .ok(),
             None => None,
         };
+        // While a pool is `land_rounds_only` (DJ74), every pool's line shows the trial: a
+        // reserved pool's from when its own key was seen on, any other pool's from the earliest
+        // of those. With none, the lines are as before.
+        let runtimes: Vec<&cloud::CloudRuntime> = self
+            .pool_servers()
+            .into_iter()
+            .filter_map(|s| s.rt.as_ref())
+            .collect();
+        let sinces: Vec<Option<u64>> = runtimes
+            .iter()
+            .map(|rt| rt.land_rounds_since(now))
+            .collect();
+        let first = sinces.iter().flatten().min().copied();
+        let trials = match (first, self.studio.get().cloned()) {
+            (Some(first), Some(studio)) => {
+                let pools: Vec<(String, usize, bool, u64)> = runtimes
+                    .iter()
+                    .zip(&sinces)
+                    .map(|(rt, since)| {
+                        (
+                            rt.settings.pool.clone(),
+                            rt.settings.max_concurrent,
+                            rt.settings.land_rounds_only,
+                            since.unwrap_or(first),
+                        )
+                    })
+                    .collect();
+                tokio::task::spawn_blocking(move || studio.cloud_pool_trials(&pools, now))
+                    .await
+                    .ok()
+            }
+            _ => None,
+        };
         let mut out = Vec::new();
         for srv in self.pool_servers() {
             let Some(rt) = srv.rt.as_ref() else {
@@ -5728,6 +5762,9 @@ impl DevJobs {
             }
             // The image its new Jobs take, why, and the channel's state (DJ61).
             line["image"] = rt.image_json(&srv.settings.image);
+            if let Some(t) = trials.as_ref().and_then(|t| t.get(&pool)) {
+                line["trial"] = t.clone();
+            }
             out.push(line);
         }
         out

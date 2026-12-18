@@ -390,6 +390,7 @@ fn load(free: usize, held: bool, under_cap: bool) -> PoolLoad {
         free,
         held,
         under_cap,
+        reserved: false,
     }
 }
 
@@ -421,6 +422,78 @@ fn a_queued_run_goes_to_the_eligible_pool_with_the_most_free_slots_ties_in_confi
     assert!(placement_order(&[load(0, false, true), load(2, true, true)]).is_empty());
     // One pool: today's rule, a free slot.
     assert_eq!(placement_order(&[load(1, false, true)]), [0]);
+}
+
+/// A pool with `free` slots, eligible, `land_rounds_only` (DJ74).
+fn reserved(free: usize) -> PoolLoad {
+    PoolLoad {
+        reserved: true,
+        ..load(free, false, true)
+    }
+}
+
+#[test]
+fn a_reserved_pool_with_a_free_slot_is_offered_first_so_a_round_lands_there() {
+    // main has 2 free, r (reserved) 1: r first, though main has more free slots. A new run
+    // passes r over ([`crate::hostrun::HostRuns::take_for_cloud_in`]) and goes to main.
+    assert_eq!(
+        placement_order(&[load(2, false, true), reserved(1)]),
+        [1, 0]
+    );
+    // Several reserved pools: in config order, ahead of the rest by free slots.
+    assert_eq!(
+        placement_order(&[
+            load(1, false, true),
+            reserved(1),
+            load(3, false, true),
+            reserved(2)
+        ]),
+        [1, 3, 2, 0]
+    );
+    // A full, held or capped reserved pool is offered nothing, as any pool.
+    assert_eq!(placement_order(&[load(1, false, true), reserved(0)]), [0]);
+    let held = PoolLoad {
+        held: true,
+        ..reserved(1)
+    };
+    assert_eq!(placement_order(&[load(1, false, true), held]), [0]);
+    assert_eq!(drain_order(&[load(1, false, true), held]), [0, 1]);
+}
+
+#[test]
+fn land_rounds_only_is_a_pool_s_own_key_and_absent_changes_nothing() {
+    // Absent: false everywhere, and every setting is what it was.
+    let plain = parse(&pool_b(""));
+    assert!(plain.pools.iter().all(|p| !p.settings.land_rounds_only));
+    // Set on b: b alone, and a later pool does not inherit it.
+    let p = parse(&format!(
+        "{}land_rounds_only = true\n\n[cloud.pools.c]\nnamespace = \"jesse-dev-c\"\n",
+        pool_b("")
+    ));
+    assert!(!p.pools[0].settings.land_rounds_only);
+    assert!(p.pools[1].settings.land_rounds_only);
+    assert!(!p.pools[2].settings.land_rounds_only);
+    let mut same = p.pools[1].settings.clone();
+    same.land_rounds_only = false;
+    assert_eq!(same, plain.pools[1].settings, "nothing else about b moves");
+    assert!(
+        p.structure_problems().is_empty(),
+        "{:?}",
+        p.structure_problems()
+    );
+    // `false` is the same as absent.
+    let off = parse(&pool_b("land_rounds_only = false\n"));
+    assert_eq!(off, plain);
+    // On [devjob.cloud] itself it is refused: pool main takes every new run.
+    let base = parse(&format!("{BASE}land_rounds_only = true\n"));
+    assert!(
+        has(
+            &base.structure_problems(),
+            "[devjob.cloud] land_rounds_only"
+        ),
+        "{:?}",
+        base.structure_problems()
+    );
 }
 
 // ---- THE CLAUDE MODEL (DJ72) ---------------------------------------------------------------

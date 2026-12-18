@@ -4584,6 +4584,17 @@ fn pool_rig_on(
     answer: fn(&str, &str) -> (u16, String),
     burst: Arc<dyn Burst>,
 ) -> PoolRig {
+    pool_rig_with(main_slots, b_slots, answer, burst, false)
+}
+
+/// [`pool_rig_on`], with pool `b` set `land_rounds_only` when `b_reserved` (DJ74).
+fn pool_rig_with(
+    main_slots: usize,
+    b_slots: usize,
+    answer: fn(&str, &str) -> (u16, String),
+    burst: Arc<dyn Burst>,
+    b_reserved: bool,
+) -> PoolRig {
     use crate::hostrun::{HostRunSettings, HostRunToml, HostRuns};
     let base = std::env::temp_dir().join(format!("jesse-pools-{}", random_hex()));
     std::fs::create_dir_all(base.join("notes")).unwrap();
@@ -4614,6 +4625,9 @@ fn pool_rig_on(
         main.rt.as_ref(),
         burst,
     );
+    if let Some(rt) = b.rt.as_mut() {
+        rt.settings.land_rounds_only = b_reserved;
+    }
     b.wake = main.wake.clone();
     let _ = main.peers.set(vec![Arc::new(b)]);
     main.attach_studio(studio.clone());
@@ -5301,4 +5315,164 @@ async fn a_job_whose_agent_never_started_sends_no_start_turn() {
     assert!(jobs.follow_and_report().await);
     assert!(turns.0.lock().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(base);
+}
+
+// ---- A POOL RESERVED FOR LAND ROUNDS (DJ74) ----------------------------------------------------
+
+/// [`pool_rig`] with pool `b` set `land_rounds_only`.
+fn reserved_rig(main_slots: usize, b_slots: usize) -> PoolRig {
+    pool_rig_with(main_slots, b_slots, two_pool_kube, Arc::new(NoBurst), true)
+}
+
+const LAND_PR: &str = "https://github.com/o/n/pull/7";
+
+impl PoolRig {
+    /// A queued land round: run `slug`'s first Job ran on main and reported its pull request,
+    /// which the land sweep watches, and its second round is the sweep's.
+    fn queue_land_round(&self, slug: &str) -> String {
+        let id = self.queue(slug, crate::hostrun::CloudPart::default());
+        let first = format!("{id}-1");
+        crate::hostrun::update_run(&self.studio.settings.run_dir(&id), |x| {
+            let at = crate::hostrun::rfc(crate::hostrun::now_ms() - 3_600_000);
+            let c = x.cloud.as_mut().unwrap();
+            c.jobs = vec![first.clone()];
+            c.pool = Some(MAIN_POOL.into());
+            c.pull_request = Some(LAND_PR.into());
+            x.rounds[0].started_at = Some(at.clone());
+            x.rounds[0].finished_at = Some(at.clone());
+            x.rounds[0].outcome = Some(crate::hostrun::RunStatus::Reported);
+            x.rounds[0].pool = Some(MAIN_POOL.into());
+            x.rounds.push(crate::hostrun::Round {
+                n: 2,
+                text: Some("Merge origin/main and land the pull request.".into()),
+                queued_at: crate::hostrun::rfc(crate::hostrun::now_ms()),
+                auto: Some(crate::hostrun::AUTO_LAND.into()),
+                ..crate::hostrun::Round::default()
+            });
+            x.queued_at = Some(crate::hostrun::rfc(crate::hostrun::now_ms()));
+            x.landing = Some(crate::hostrun::Landing {
+                url: LAND_PR.into(),
+                ..crate::hostrun::Landing::default()
+            });
+        })
+        .unwrap();
+        id
+    }
+}
+
+#[tokio::test]
+async fn a_new_run_never_lands_on_a_reserved_pool_even_when_it_is_the_only_free_one() {
+    // Main is full (no slot), b is reserved with one free slot.
+    let r = reserved_rig(0, 1);
+    let id = r.queue("a", crate::hostrun::CloudPart::default());
+    r.pass().await;
+    assert!(r.made_in().is_empty(), "{:?}", r.made_in());
+    let rec = r.studio.get(&id).unwrap();
+    assert_eq!(rec.status, crate::hostrun::RunStatus::Queued);
+    assert_eq!(rec.cloud_pool(), None);
+}
+
+#[tokio::test]
+async fn a_land_round_takes_the_reserved_slot_ahead_of_an_older_higher_priority_new_run() {
+    // Main is full; b is reserved, with two free slots.
+    let r = reserved_rig(0, 2);
+    let old = r.queue("old", crate::hostrun::CloudPart::default());
+    crate::hostrun::update_run(&r.studio.settings.run_dir(&old), |x| {
+        x.priority = crate::hostrun::Priority::Urgent;
+        x.queued_at = Some(crate::hostrun::rfc(crate::hostrun::now_ms() - 7_200_000));
+    })
+    .unwrap();
+    let land = r.queue_land_round("land");
+    r.pass().await;
+    assert_eq!(
+        r.made_in(),
+        ["POST /apis/batch/v1/namespaces/jesse-dev-b/jobs"],
+        "the land round alone, on b"
+    );
+    let rec = r.studio.get(&land).unwrap();
+    assert_eq!(rec.status, crate::hostrun::RunStatus::Running);
+    assert_eq!(rec.cloud_pool(), Some("b"));
+    assert_eq!(
+        rec.round().unwrap().kind,
+        Some(crate::hostrun::CloudJobKind::Round)
+    );
+    assert_eq!(
+        r.studio.get(&old).unwrap().status,
+        crate::hostrun::RunStatus::Queued,
+        "the older new run waits for main"
+    );
+}
+
+#[tokio::test]
+async fn a_start_pinned_to_a_reserved_pool_is_refused_naming_why() {
+    let r = reserved_rig(1, 1);
+    let req =
+        cloud_start(json!({ "host": "cloud:b", "repo": "o/n", "prompt": "x", "branch_slug": "a" }));
+    let e = r
+        .main
+        .start_cloud(&r.studio, req, "turn")
+        .await
+        .unwrap_err();
+    assert!(e.contains("land_rounds_only"), "{e}");
+    assert!(e.contains("open pull request"), "{e}");
+    assert!(r.studio.run_ids().is_empty(), "nothing was queued");
+    // Plain cloud, or main, still starts.
+    let req = cloud_start(
+        json!({ "host": "cloud:main", "repo": "o/n", "prompt": "x", "branch_slug": "a" }),
+    );
+    r.main.start_cloud(&r.studio, req, "turn").await.unwrap();
+}
+
+#[tokio::test]
+async fn devjob_list_shows_the_trial_per_pool_only_while_a_pool_is_reserved() {
+    // Without the key: the pool lines are what they were, and no trial is started.
+    let plain = pool_rig(1, 1);
+    plain.pass().await;
+    for line in plain.main.pool_lines().await {
+        assert!(line.get("trial").is_none(), "{line}");
+    }
+    let ledger = Ledger::load(&plain.base.join("ledger-b.json"));
+    assert_eq!(ledger.land_rounds_since, None);
+    // With it: every pool's line counts, b's with its idle minutes, from when it was turned on.
+    let r = reserved_rig(0, 1);
+    let land = r.queue_land_round("land");
+    r.pass().await;
+    assert_eq!(r.studio.get(&land).unwrap().cloud_pool(), Some("b"));
+    let since = Ledger::load(&r.base.join("ledger-b.json"))
+        .land_rounds_since
+        .expect("the trial's start is kept in b's ledger");
+    let lines = r.main.pool_lines().await;
+    let b = &lines[1]["trial"];
+    assert_eq!(b["land_rounds_only"], true, "{b}");
+    assert_eq!(b["since"], since, "{b}");
+    for window in ["last_24h", "since_on"] {
+        assert_eq!(b[window]["jobs_started"], 1, "{b}");
+        assert_eq!(b[window]["rounds_started"], 1, "{b}");
+        assert!(b[window]["median_round_wait_secs"].is_u64(), "{b}");
+        assert!(b[window]["longest_round_wait_secs"].is_u64(), "{b}");
+        assert_eq!(b[window]["idle_minutes"], 0, "{b}");
+    }
+    let main = &lines[0]["trial"];
+    assert_eq!(main["land_rounds_only"], false, "{main}");
+    assert_eq!(main["last_24h"]["jobs_started"], 0, "{main}");
+    assert!(main["last_24h"].get("idle_minutes").is_none(), "{main}");
+}
+
+#[tokio::test]
+async fn a_pool_reads_its_trial_start_from_the_ledger_once() {
+    let r = reserved_rig(1, 1);
+    let rt = r.b().rt.as_ref().unwrap();
+    let path = r.base.join("ledger-b.json");
+    let since = rt.land_rounds_since(1_000).expect("on");
+    assert_eq!(since, 1_000);
+    assert_eq!(
+        Ledger::load(&path).land_rounds_since,
+        Some(crate::hostrun::rfc(1_000))
+    );
+    // Later passes and listings do not go back to the file.
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(rt.land_rounds_since(2_000), Some(1_000));
+    assert!(!path.exists(), "nothing was written again");
+    // Pool main, without the key, has no trial.
+    assert_eq!(r.main.rt.as_ref().unwrap().land_rounds_since(2_000), None);
 }

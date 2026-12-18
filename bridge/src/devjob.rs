@@ -5699,30 +5699,34 @@ impl DevJobs {
                 .ok(),
             None => None,
         };
-        // While a pool is `land_rounds_only` (DJ74), every pool's line shows the trial, from
-        // when the first reserved pool's key was seen on. With none, the lines are as before.
+        // While a pool is `land_rounds_only` (DJ74), every pool's line shows the trial: a
+        // reserved pool's from when its own key was seen on, any other pool's from the earliest
+        // of those. With none, the lines are as before.
         let runtimes: Vec<&cloud::CloudRuntime> = self
             .pool_servers()
             .into_iter()
             .filter_map(|s| s.rt.as_ref())
             .collect();
-        let since = runtimes
+        let sinces: Vec<Option<u64>> = runtimes
             .iter()
-            .filter_map(|rt| rt.land_rounds_since(now))
-            .min();
-        let trials = match (since, self.studio.get().cloned()) {
-            (Some(since), Some(studio)) => {
-                let pools: Vec<(String, usize, bool)> = runtimes
+            .map(|rt| rt.land_rounds_since(now))
+            .collect();
+        let first = sinces.iter().flatten().min().copied();
+        let trials = match (first, self.studio.get().cloned()) {
+            (Some(first), Some(studio)) => {
+                let pools: Vec<(String, usize, bool, u64)> = runtimes
                     .iter()
-                    .map(|rt| {
+                    .zip(&sinces)
+                    .map(|(rt, since)| {
                         (
                             rt.settings.pool.clone(),
                             rt.settings.max_concurrent,
                             rt.settings.land_rounds_only,
+                            since.unwrap_or(first),
                         )
                     })
                     .collect();
-                tokio::task::spawn_blocking(move || studio.cloud_pool_trials(&pools, since, now))
+                tokio::task::spawn_blocking(move || studio.cloud_pool_trials(&pools, now))
                     .await
                     .ok()
             }

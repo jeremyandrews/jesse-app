@@ -24,10 +24,40 @@ pub struct PoolTrial {
     pub idle_minutes: Option<u64>,
 }
 
-/// Pool `pool`'s numbers over `[from, now]`: the Jobs its slots took in the window (a round with
-/// a [`Round::kind`], so taken while the trial was on), the waits of its rounds, and, for a
-/// `reserved` pool of `slots` slots, the slot minutes no Job held. A round holds its slot from
-/// `started_at` to `finished_at`, or to `now` while it runs, whichever part falls in the window.
+/// One cloud Job of a round, as the trial reads it: an earlier attempt, or the current one.
+struct Span<'a> {
+    pool: Option<&'a str>,
+    kind: Option<CloudJobKind>,
+    queued: Option<u64>,
+    start: Option<u64>,
+    end: Option<u64>,
+}
+
+/// Every cloud Job of round `x`, oldest first: its kept attempts ([`Round::attempts`]), then its
+/// current one.
+fn spans(x: &Round) -> impl Iterator<Item = Span<'_>> {
+    let earlier = x.attempts.iter().map(|a| Span {
+        pool: a.pool.as_deref(),
+        kind: a.kind,
+        queued: ms_of(&a.queued_at),
+        start: ms_of(&a.started_at),
+        end: ms_of(&a.finished_at),
+    });
+    let current = Span {
+        pool: x.pool.as_deref(),
+        kind: x.kind,
+        queued: ms_of(&x.attempt_queued_at()),
+        start: ms_opt(&x.started_at),
+        end: ms_opt(&x.finished_at),
+    };
+    earlier.chain(std::iter::once(current))
+}
+
+/// Pool `pool`'s numbers over `[from, now]`: the Jobs its slots took in the window (a Job with a
+/// kind, so taken while the trial was on; a round taken again counts each of its Jobs on the
+/// pool it ran on), the waits of its rounds (a retry's from when it was queued again), and, for
+/// a `reserved` pool of `slots` slots, the slot minutes no Job held. A Job holds its slot from
+/// its start to its end, or to `now` while it runs, whichever part falls in the window.
 pub fn pool_trial(
     runs: &[RunRecord],
     pool: &str,
@@ -39,23 +69,22 @@ pub fn pool_trial(
     let mut out = PoolTrial::default();
     let mut waits: Vec<u64> = Vec::new();
     let mut busy_ms: u64 = 0;
-    for x in runs.iter().flat_map(|r| &r.rounds) {
-        if x.pool.as_deref() != Some(pool) {
+    for s in runs.iter().flat_map(|r| &r.rounds).flat_map(spans) {
+        if s.pool != Some(pool) {
             continue;
         }
-        let Some(start) = ms_opt(&x.started_at) else {
+        let Some(start) = s.start else {
             continue;
         };
-        let end = ms_opt(&x.finished_at).unwrap_or(now).min(now);
+        let end = s.end.unwrap_or(now).min(now);
         busy_ms += end.saturating_sub(start.max(from));
-        let Some(kind) = x.kind.filter(|_| (from..=now).contains(&start)) else {
+        let Some(kind) = s.kind.filter(|_| (from..=now).contains(&start)) else {
             continue;
         };
         out.jobs_started += 1;
         if kind == CloudJobKind::Round {
             out.rounds_started += 1;
-            let queued = ms_of(&x.queued_at).unwrap_or(start);
-            waits.push(start.saturating_sub(queued) / 1000);
+            waits.push(start.saturating_sub(s.queued.unwrap_or(start)) / 1000);
         }
     }
     waits.sort_unstable();

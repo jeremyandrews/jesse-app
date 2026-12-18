@@ -2192,6 +2192,9 @@ pub struct CloudRuntime {
     /// What the config earns without being refused ([`CloudPools::warnings`]), for
     /// `devjob_list`. Pool `main`'s runtime only.
     pub warnings: Vec<String>,
+    /// The `land_rounds_only` trial's start once read from the ledger ([`Self::land_rounds_since`]):
+    /// the key changes only with a restart, so the ledger is read and written once per runtime.
+    trial_since: Mutex<Option<Option<u64>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -2218,6 +2221,7 @@ impl CloudRuntime {
             channel: None,
             pull_since: Mutex::new(HashMap::new()),
             warnings: Vec::new(),
+            trial_since: Mutex::new(None),
         }
     }
 
@@ -2313,6 +2317,10 @@ impl CloudRuntime {
     /// again starts a new trial. `None` while it is off. A ledger that cannot be written leaves
     /// the trial starting at `now`, and says why.
     pub fn land_rounds_since(&self, now: u64) -> Option<u64> {
+        let mut cached = lock(&self.trial_since);
+        if let Some(since) = *cached {
+            return since;
+        }
         let on = self.settings.land_rounds_only;
         let got = with_ledger(&self.ledger, &self.settings, |l| {
             match (on, l.land_rounds_since.as_deref()) {
@@ -2328,7 +2336,7 @@ impl CloudRuntime {
                 (false, None) => (None, false),
             }
         });
-        match got {
+        let since = match got {
             Ok(since) => since.or(on.then_some(now)),
             Err(e) => {
                 eprintln!(
@@ -2337,7 +2345,9 @@ impl CloudRuntime {
                 );
                 on.then_some(now)
             }
-        }
+        };
+        *cached = Some(since);
+        since
     }
 
     /// What today has spent so far: the ledger file, and any spend not written to it yet.
@@ -3421,6 +3431,7 @@ impl DevJobs {
             let (s, none) = (studio.clone(), !has_image.iter().any(|h| *h));
             let _ = tokio::task::spawn_blocking(move || s.cloud_image_wait(none)).await;
         }
+        let mut no_round: HashSet<usize> = HashSet::new();
         loop {
             let now = crate::hostrun::now_ms();
             let mut loads = Vec::new();
@@ -3468,6 +3479,10 @@ impl DevJobs {
                 .collect();
             let mut taken = None;
             for i in drain_order(&loads) {
+                // A reserved pool that found no round this pass finds none later in it.
+                if no_round.contains(&i) {
+                    continue;
+                }
                 let (s, n, pool) = (
                     studio.clone(),
                     notes.clone(),
@@ -3480,6 +3495,9 @@ impl DevJobs {
                 if let Some(rec) = got {
                     taken = Some((i, rec));
                     break;
+                }
+                if loads[i].reserved {
+                    no_round.insert(i);
                 }
             }
             let Some((i, rec)) = taken else {

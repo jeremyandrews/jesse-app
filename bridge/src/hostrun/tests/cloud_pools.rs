@@ -626,3 +626,201 @@ fn the_pool_trial_counts_round_waits_and_idle_minutes_on_a_scripted_clock() {
     assert_eq!(none.median_round_wait_secs, None);
     assert_eq!(none.idle_minutes, Some(120));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_later_job_that_reports_no_pull_request_takes_the_run_off_the_reserved_pool() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig_reserved(&s);
+    let a = answered(&r, &s, "a", 1, Some(PR));
+    take(&r, &s, "r", NOW + HOUR, "job-a-2").expect("r takes the round");
+    // Round 2's Job ends naming no pull request: the run's newest report has none open.
+    let end = CloudEnd {
+        job: "job-a-2".into(),
+        status: RunStatus::NeedsYou,
+        report_path: Some("Inbox/a-2.md".into()),
+        continued_as: None,
+        error: None,
+        leaks: Vec::new(),
+        no_work: true,
+        pull_request: None,
+    };
+    r.svc.cloud_ended(&end).unwrap();
+    assert_eq!(r.svc.get(&a).unwrap().open_pull(), None);
+    r.svc.reply_to(&a, "and the docs").unwrap();
+    assert!(r
+        .svc
+        .take_for_cloud_in(&s.notes(), NOW + 2 * HOUR, "r")
+        .is_none());
+    assert_eq!(
+        take(&r, &s, "main", NOW + 2 * HOUR, "job-a-3").unwrap().run_id,
+        a
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_that_reported_its_pull_request_before_the_key_was_on_may_use_the_reserved_pool() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    // No pool reserved while its first Job runs and reports.
+    let r = rig_wide(&s);
+    r.svc.set_cloud_pools(pools(&[
+        ("main", "jesse-dev", "jesse-dev-agent-keys"),
+        ("r", "jesse-dev-r", "keys-r"),
+    ]));
+    let a = answered(&r, &s, "a", 1, Some(PR));
+    // The key goes on (a restart with it set), then the answered round is placed.
+    r.svc.set_cloud_pools(reserved_pools());
+    let rec = take(&r, &s, "r", NOW + HOUR, "job-a-2").expect("r takes the round");
+    assert_eq!(rec.run_id, a);
+    assert_eq!(rec.round().unwrap().kind, Some(CloudJobKind::Round));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_run_pinned_to_a_pool_that_became_reserved_is_unpinned_and_starts_elsewhere() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    let r = rig_wide(&s);
+    let pinned = queued_cloud(
+        &r,
+        "p",
+        1,
+        CloudPart {
+            pinned_pool: Some("r".into()),
+            ..CloudPart::default()
+        },
+    );
+    r.svc.set_cloud_pools(reserved_pools());
+    assert!(r.svc.take_for_cloud_in(&s.notes(), NOW, "r").is_none());
+    let rec = take(&r, &s, "main", NOW, "job-p").expect("main takes it");
+    assert_eq!(rec.run_id, pinned);
+    assert_eq!(rec.cloud.as_ref().unwrap().pinned_pool, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_run_waits_for_the_limit_when_every_pool_it_may_use_is_held() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    let r = rig_reserved(&s);
+    let a = queued_cloud(&r, "a", 1, CloudPart::default());
+    take(&r, &s, "main", NOW, "job-a").unwrap();
+    r.svc
+        .cloud_held("job-a", Some(NOW + 3 * HOUR), NOW)
+        .unwrap()
+        .expect("held");
+    assert!(r.svc.cloud_pool_held("main", NOW));
+    assert!(!r.svc.cloud_pool_held("r", NOW));
+    // Main is held and r is reserved: a new run can only wait for main's limit.
+    let c = queued_cloud(&r, "c", 2, CloudPart::default());
+    assert!(r.svc.take_for_cloud_in(&s.notes(), NOW, "r").is_none());
+    assert_eq!(
+        r.svc.get(&c).unwrap().waiting_for.as_deref(),
+        Some(WAITING_CLOUD_LIMIT)
+    );
+    assert_eq!(
+        r.svc.get(&a).unwrap().waiting_for.as_deref(),
+        Some(WAITING_CLOUD_LIMIT)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_held_on_main_and_retried_on_the_reserved_pool_counts_both_jobs() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig_reserved(&s);
+    let a = answered(&r, &s, "a", 1, Some(PR));
+    // Round 2 starts on main at NOW + 1h and main's limit refuses it at + 1h 10m.
+    take(&r, &s, "main", NOW + HOUR, "job-a-2").unwrap();
+    r.svc
+        .cloud_held("job-a-2", Some(NOW + 5 * HOUR), NOW + HOUR + 10 * MINUTE)
+        .unwrap()
+        .expect("held");
+    // r takes it again 5 minutes later.
+    let rec = take(&r, &s, "r", NOW + HOUR + 15 * MINUTE, "job-a-2b").unwrap();
+    assert_eq!(rec.run_id, a);
+    let round = rec.round().unwrap();
+    assert_eq!(round.attempts.len(), 1, "{round:?}");
+    assert_eq!(round.attempts[0].pool.as_deref(), Some("main"));
+    let runs = vec![rec.clone()];
+    let now = NOW + 2 * HOUR;
+    let main = pool_trial(&runs, "main", 1, false, NOW, now);
+    assert_eq!(main.jobs_started, 2, "round 1 and round 2's first Job");
+    assert_eq!(main.rounds_started, 1);
+    let on_r = pool_trial(&runs, "r", 1, true, NOW, now);
+    assert_eq!(on_r.jobs_started, 1);
+    assert_eq!(on_r.rounds_started, 1);
+    // Its wait on r runs from when main's hold sent it back.
+    assert_eq!(on_r.median_round_wait_secs, Some(5 * 60));
+    // r was busy from + 1h 15m to + 2h: 75 of 120 minutes idle.
+    assert_eq!(on_r.idle_minutes, Some(75));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_capped_job_s_continuation_counts_as_a_job_on_its_pool_and_not_a_round() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig_reserved(&s);
+    let a = answered(&r, &s, "a", 1, Some(PR));
+    take(&r, &s, "r", NOW + HOUR, "job-a-2").unwrap();
+    let end = CloudEnd {
+        job: "job-a-2".into(),
+        status: RunStatus::Failed,
+        report_path: None,
+        continued_as: Some("job-a-2-c2".into()),
+        error: None,
+        leaks: Vec::new(),
+        no_work: false,
+        pull_request: None,
+    };
+    r.svc.cloud_ended(&end).unwrap();
+    let rec = r.svc.get(&a).unwrap();
+    let cont = rec.round().unwrap();
+    assert_eq!(cont.kind, Some(CloudJobKind::Continuation));
+    assert_eq!(cont.pool.as_deref(), Some("r"));
+    assert_eq!(rec.open_pull(), Some(PR), "a continuation reports nothing yet");
+    let t = pool_trial(&[rec], "r", 1, true, NOW, now_ms().max(NOW + 2 * HOUR));
+    assert_eq!(t.jobs_started, 2);
+    assert_eq!(t.rounds_started, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_the_cloud_refuses_is_no_job_started() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    let r = rig_reserved(&s);
+    let a = queued_cloud(&r, "a", 1, CloudPart::default());
+    let rec = r.svc.take_for_cloud_in(&s.notes(), NOW, "main").unwrap();
+    assert_eq!(rec.round().unwrap().kind, Some(CloudJobKind::New));
+    r.svc.refused_by_cloud(&a, "no such repository").unwrap();
+    let rec = r.svc.get(&a).unwrap();
+    assert_eq!(rec.status, RunStatus::Failed);
+    let t = pool_trial(&[rec], "main", 1, false, NOW - HOUR, NOW + HOUR);
+    assert_eq!(t.jobs_started, 0);
+}
+
+#[test]
+fn each_reserved_pool_s_trial_runs_from_its_own_start() {
+    let s = Scratch::new();
+    let r = rig_with(&s, settings(&s));
+    let t0 = NOW;
+    let now = t0 + 48 * HOUR;
+    // r1 on since t0, r2 since a day later; main reports from the earliest.
+    let lines = r.svc.cloud_pool_trials(
+        &[
+            ("main".into(), 3, false, t0),
+            ("r1".into(), 1, true, t0),
+            ("r2".into(), 1, true, t0 + 24 * HOUR),
+        ],
+        now,
+    );
+    assert_eq!(lines["r1"]["since"], rfc(t0));
+    assert_eq!(lines["r1"]["since_on"]["idle_minutes"], 48 * 60);
+    assert_eq!(lines["r2"]["since"], rfc(t0 + 24 * HOUR));
+    assert_eq!(lines["r2"]["since_on"]["idle_minutes"], 24 * 60);
+    assert_eq!(lines["r2"]["last_24h"]["idle_minutes"], 24 * 60);
+    assert_eq!(lines["main"]["since"], rfc(t0));
+}

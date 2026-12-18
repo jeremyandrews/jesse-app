@@ -1026,11 +1026,53 @@ pub struct Round {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_reason: Option<String>,
     /// What kind of cloud Job the round was when a cloud slot took it (DJ74): the run's first,
-    /// a round finishing work on an open pull request, or another reply. Absent on a Studio round
-    /// and on one from before 0.262.0. With [`Round::queued_at`], [`Round::started_at`] and
+    /// a round finishing work on an open pull request, another reply, or a capped Job's
+    /// continuation. Recorded while a pool is `land_rounds_only`; absent on a Studio round and
+    /// on one from before 0.262.0. With [`Round::queued_at`], [`Round::started_at`] and
     /// [`Round::pool`], what `devjob_list`'s pool trial counts ([`pool_trial`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<CloudJobKind>,
+    /// The round's earlier cloud Jobs, oldest first (DJ74): each attempt a usage limit hold, a
+    /// failed credential or a struck image sent back to the queue, kept when a slot takes the
+    /// round again so the trial counts every Job on the pool it ran on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<JobAttempt>,
+}
+
+/// One earlier cloud Job of a round ([`Round::attempts`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobAttempt {
+    pub pool: Option<String>,
+    pub kind: Option<CloudJobKind>,
+    /// When this attempt was queued: the round's `queued_at`, or the previous attempt's end.
+    pub queued_at: String,
+    pub started_at: String,
+    pub finished_at: String,
+}
+
+impl Round {
+    /// When the round's current cloud Job was queued: its `queued_at`, or, for a retry, when the
+    /// previous attempt ended and sent it back to the queue.
+    pub fn attempt_queued_at(&self) -> String {
+        self.attempts
+            .last()
+            .map_or_else(|| self.queued_at.clone(), |a| a.finished_at.clone())
+    }
+
+    /// Keep the round's current cloud Job, if it had one, as an earlier attempt ending at its
+    /// `finished_at`, else at `now` (DJ74): a slot is taking the round again.
+    fn keep_attempt(&mut self, now: &str) {
+        let (Some(started), Some(_)) = (self.started_at.clone(), self.pool.as_ref()) else {
+            return;
+        };
+        self.attempts.push(JobAttempt {
+            pool: self.pool.clone(),
+            kind: self.kind,
+            queued_at: self.attempt_queued_at(),
+            started_at: started,
+            finished_at: self.finished_at.clone().unwrap_or_else(|| now.to_string()),
+        });
+    }
 }
 
 /// [`Round::kind`] (DJ74).
@@ -1044,6 +1086,9 @@ pub enum CloudJobKind {
     Round,
     /// Any other later round: a reply to a run with no open pull request.
     Reply,
+    /// A capped Job's continuation: the same round going on as the next Job of its chain, on
+    /// the same pool, never queued.
+    Continuation,
 }
 
 /// Where a run's start turn stands ([`RunRecord::start_turn`]).
@@ -4881,21 +4926,20 @@ impl HostRuns {
     }
 
     /// Every pool's `land_rounds_only` trial (DJ74, [`trial::pool_trial_json`]), from one read
-    /// of the runs, for `devjob_list`'s pool lines: `pools` as (name, slots, reserved), the
-    /// trial begun at `since`.
+    /// of the runs, for `devjob_list`'s pool lines: `pools` as (name, slots, reserved, since),
+    /// each from its own trial's start.
     pub fn cloud_pool_trials(
         &self,
-        pools: &[(String, usize, bool)],
-        since: u64,
+        pools: &[(String, usize, bool, u64)],
         now: u64,
     ) -> HashMap<String, serde_json::Value> {
         let runs: Vec<RunRecord> = self.runs().into_iter().map(|(_, r)| r).collect();
         pools
             .iter()
-            .map(|(name, slots, reserved)| {
+            .map(|(name, slots, reserved, since)| {
                 (
                     name.clone(),
-                    trial::pool_trial_json(&runs, name, *slots, *reserved, since, now),
+                    trial::pool_trial_json(&runs, name, *slots, *reserved, *since, now),
                 )
             })
             .collect()
@@ -7616,6 +7660,7 @@ impl HostRuns {
     /// passed over. The run's record, and its round, name the pool.
     pub fn take_for_cloud_in(&self, notes_root: &Path, now: u64, pool: &str) -> Option<RunRecord> {
         let _gate = lock(&self.gate);
+        self.unpin_from_reserved_locked();
         let runs = self.runs();
         let holding = self.pool_held_in(&runs, pool, now);
         self.mark_waits(&runs, now);
@@ -7777,6 +7822,10 @@ impl HostRuns {
                 x.started_at = Some(now.clone());
                 x.error = None;
                 if let Some(cur) = x.round_mut() {
+                    // A round taken again: its earlier Job stays counted where it ran (DJ74).
+                    if trial {
+                        cur.keep_attempt(&now);
+                    }
                     cur.started_at = Some(now.clone());
                     // The round the usage limit held, tried again.
                     if cur.outcome == Some(RunStatus::Held) {
@@ -7980,6 +8029,8 @@ impl HostRuns {
                     cur.finished_at = Some(now.clone());
                     cur.outcome = Some(RunStatus::Failed);
                     cur.notified = true;
+                    // No Job was made: the pool trial counts none (DJ74).
+                    cur.kind = None;
                 }
             } else {
                 forget_cloud_author(x);
@@ -8032,15 +8083,18 @@ impl HostRuns {
                 return;
             }
             changed = true;
-            // The pull request the Job reported: a later round of the run finishes work on it,
-            // which a `land_rounds_only` pool takes ([`RunRecord::is_pull_round`]).
-            if let Some(url) = end
-                .pull_request
-                .as_ref()
-                .filter(|u| trial && land::pull_of_repo(u, &x.repo))
-            {
+            // The pull request the round's last Job reported, or none: a later round of the run
+            // finishes work on it, which a `land_rounds_only` pool takes
+            // ([`RunRecord::is_pull_round`]). Kept whether or not a pool sets the key, so a run
+            // that reported before the key was turned on qualifies once it is. A Job that only
+            // continues as the next one reports nothing of the round yet.
+            if end.continued_as.is_none() {
+                let url = end
+                    .pull_request
+                    .clone()
+                    .filter(|u| land::pull_of_repo(u, &x.repo));
                 if let Some(c) = x.cloud.as_mut() {
-                    c.pull_request = Some(url.clone());
+                    c.pull_request = url;
                 }
             }
             // The usage limit hold's probe ended some other way than refused (that is
@@ -8087,10 +8141,11 @@ impl HostRuns {
                     // The same round going on as the next Job: the same author.
                     let n = x.rounds.len() as u32 + 1;
                     let author = (!x.cloud_gemini()).then(|| x.author());
-                    // On the same pool, which the pool trial counts busy (DJ74).
+                    // On the same pool: the pool trial counts it a Job started there (DJ74).
                     let pool = trial
                         .then(|| x.round().and_then(|r| r.pool.clone()))
                         .flatten();
+                    let kind = pool.as_ref().map(|_| CloudJobKind::Continuation);
                     x.rounds.push(Round {
                         n,
                         queued_at: now.clone(),
@@ -8098,6 +8153,7 @@ impl HostRuns {
                         auto: Some(AUTO_CONTINUATION.to_string()),
                         author,
                         pool,
+                        kind,
                         ..Round::default()
                     });
                     if let Some(c) = x.cloud.as_mut() {
@@ -8733,13 +8789,58 @@ impl HostRuns {
     /// every pool is held. Whether every pool is held.
     fn mark_waits(&self, runs: &[(PathBuf, RunRecord)], now: u64) -> bool {
         let every = self.all_pools_held(runs, now);
+        // A run a `land_rounds_only` pool may not take (DJ74) waits for the limit once every
+        // other pool is held.
+        let pools = self.cloud_pools();
+        let unreserved = pools
+            .iter()
+            .filter(|p| !p.land_rounds_only)
+            .all(|p| self.pool_held_in(runs, &p.name, now));
         mark_cloud_waits(runs, |r| {
             match r.cloud.as_ref().and_then(|c| c.pinned_pool.as_deref()) {
                 Some(p) => self.pool_held_in(runs, p, now),
-                None => every,
+                None if r.is_pull_round() => every,
+                None => unreserved,
             }
         });
         every
+    }
+
+    /// A queued run pinned (`host: "cloud:<pool>"`) to a pool that is now `land_rounds_only`
+    /// and that the pool may not take (DJ74): pinned before the key was set, it could never
+    /// start. Its pin is dropped, so any other pool may take it, and the log says so. The
+    /// caller holds the gate.
+    fn unpin_from_reserved_locked(&self) {
+        let reserved: Vec<String> = self
+            .cloud_pools()
+            .into_iter()
+            .filter(|p| p.land_rounds_only)
+            .map(|p| p.name)
+            .collect();
+        if reserved.is_empty() {
+            return;
+        }
+        let pinned_there = |r: &RunRecord| {
+            r.cloud
+                .as_ref()
+                .and_then(|c| c.pinned_pool.as_ref())
+                .is_some_and(|p| reserved.contains(p))
+        };
+        for (dir, r) in self.runs() {
+            if r.status != RunStatus::Queued || !pinned_there(&r) || r.is_pull_round() {
+                continue;
+            }
+            let _ = update_run(&dir, |x| {
+                if let Some(c) = x.cloud.as_mut() {
+                    c.pinned_pool = None;
+                }
+            });
+            eprintln!(
+                "jesse-bridge: hostrun {}: its pool is land_rounds_only and may not take it; \
+                 unpinned, any other cloud pool may take it",
+                r.run_id
+            );
+        }
     }
 
     /// Whether every pool's usage limit hold is on: only then does a queued cloud run wait for

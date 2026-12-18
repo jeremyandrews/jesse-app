@@ -62,6 +62,7 @@ pub mod review;
 pub mod runner;
 pub mod stream;
 pub mod sys;
+pub mod trial;
 pub mod work;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -80,6 +81,7 @@ pub use self::land::{
 };
 use self::pace::{PaceAccount, PaceHold, PaceSettings, PaceState, UsageReader, WAITING_PACING};
 use self::review::{Finding, Review, ReviewStatus, AUTO_REVIEW};
+pub use self::trial::{pool_trial, PoolTrial};
 use self::sys::{Forge, Launcher, PrState, PullMerge};
 
 // ---- CONSTANTS -----------------------------------------------------------------------
@@ -1023,6 +1025,25 @@ pub struct Round {
     /// author did not change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_reason: Option<String>,
+    /// What kind of cloud Job the round was when a cloud slot took it (DJ74): the run's first,
+    /// a round finishing work on an open pull request, or another reply. Absent on a Studio round
+    /// and on one from before 0.262.0. With [`Round::queued_at`], [`Round::started_at`] and
+    /// [`Round::pool`], what `devjob_list`'s pool trial counts ([`pool_trial`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<CloudJobKind>,
+}
+
+/// [`Round::kind`] (DJ74).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudJobKind {
+    /// The run's first round: a new run.
+    New,
+    /// A later round of a run with an open pull request ([`RunRecord::is_pull_round`]): what a
+    /// `land_rounds_only` pool takes.
+    Round,
+    /// Any other later round: a reply to a run with no open pull request.
+    Reply,
 }
 
 /// Where a run's start turn stands ([`RunRecord::start_turn`]).
@@ -1406,6 +1427,10 @@ pub struct CloudPart {
     /// Kimi Job, whose model is its author's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_model: Option<String>,
+    /// The pull request the run's newest Job reported (DJ74): with [`RunRecord::landing`], what
+    /// says the run has an open pull request ([`RunRecord::open_pull`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<String>,
 }
 
 /// One pool's state for `devjob_list` ([`HostRuns::cloud_pool_states`]).
@@ -1529,6 +1554,9 @@ pub struct CloudPoolInfo {
     pub name: String,
     pub namespace: String,
     pub secret: String,
+    /// `land_rounds_only` (DJ74): a slot of this pool takes only a run's round that
+    /// [`RunRecord::is_pull_round`].
+    pub land_rounds_only: bool,
 }
 
 impl Default for CloudPoolInfo {
@@ -1537,6 +1565,7 @@ impl Default for CloudPoolInfo {
             name: crate::devjob::cloud::MAIN_POOL.to_string(),
             namespace: crate::devjob::cloud::DEFAULT_NAMESPACE.to_string(),
             secret: crate::devjob::cloud::DEFAULT_SECRET.to_string(),
+            land_rounds_only: false,
         }
     }
 }

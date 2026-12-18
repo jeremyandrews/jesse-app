@@ -152,6 +152,8 @@ fn overlay(base: &CloudToml, p: CloudToml) -> CloudToml {
         credential_retry_minutes: p.credential_retry_minutes.or(b.credential_retry_minutes),
         secret: p.secret.or(b.secret),
         model: p.model.or(b.model),
+        // A pool's own: inherited, it would reserve every pool and leave no slot for a new run.
+        land_rounds_only: p.land_rounds_only,
         pools: Vec::new(),
     }
 }
@@ -403,6 +405,8 @@ pub struct PoolLoad {
     pub held: bool,
     /// A worker can be had for it: an idle one, or a new one its own cost cap admits.
     pub under_cap: bool,
+    /// `land_rounds_only` (DJ74): it takes only rounds of runs with an open pull request.
+    pub reserved: bool,
 }
 
 /// Where a queued `host: "cloud"` run may go, best first, as indices into `pools`: each pool

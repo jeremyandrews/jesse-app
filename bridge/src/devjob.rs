@@ -3554,6 +3554,7 @@ impl DevJobs {
                 name: rt.settings.pool.clone(),
                 namespace: rt.settings.namespace.clone(),
                 secret: rt.settings.secret.clone(),
+                land_rounds_only: rt.settings.land_rounds_only,
             })
             .collect()
     }

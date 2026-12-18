@@ -20,6 +20,7 @@ fn pools(names: &[(&str, &str, &str)]) -> Vec<CloudPoolInfo> {
             name: n.to_string(),
             namespace: ns.to_string(),
             secret: s.to_string(),
+            land_rounds_only: false,
         })
         .collect()
 }
@@ -358,4 +359,251 @@ async fn a_run_pinned_to_a_held_pool_waits_for_that_pool_s_limit_and_is_counted_
     assert_eq!(states["b"].pinned_waiting, 1);
     assert!(!states["main"].held);
     assert_eq!(states["main"].pinned_waiting, 0);
+}
+
+// ---- A POOL RESERVED FOR LAND ROUNDS (DJ74) ----------------------------------------------------
+
+/// Pool `main` and pool `r`, which sets `land_rounds_only`.
+fn reserved_pools() -> Vec<CloudPoolInfo> {
+    let mut p = pools(&[
+        ("main", "jesse-dev", "jesse-dev-agent-keys"),
+        ("r", "jesse-dev-r", "keys-r"),
+    ]);
+    p[1].land_rounds_only = true;
+    p
+}
+
+fn rig_reserved(s: &Scratch) -> Rig {
+    let r = rig_wide(s);
+    r.svc.set_cloud_pools(reserved_pools());
+    r
+}
+
+const PR: &str = "https://github.com/o/n/pull/7";
+
+/// A cloud run `slug` whose first round ran on main and ended `status` naming `pull`, then
+/// answered: its second round queued.
+fn answered(r: &Rig, s: &Scratch, slug: &str, at: u64, pull: Option<&str>) -> String {
+    let id = queued_cloud(r, slug, at, CloudPart::default());
+    let job = format!("job-{slug}");
+    let rec = r.svc.take_for_cloud_in(&s.notes(), NOW, "main").unwrap();
+    assert_eq!(rec.run_id, id);
+    r.svc
+        .note_job(&id, &job, &format!("jesse/{id}"))
+        .unwrap();
+    let out = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(s.base.join("remote/o/n.git"))
+        .args(["branch", &format!("jesse/{id}"), "main"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let end = CloudEnd {
+        job,
+        status: RunStatus::NeedsYou,
+        report_path: Some(format!("Inbox/{slug}.md")),
+        continued_as: None,
+        error: None,
+        leaks: Vec::new(),
+        no_work: pull.is_none(),
+        pull_request: pull.map(str::to_string),
+    };
+    r.svc.cloud_ended(&end).unwrap();
+    r.svc.reply_to(&id, "and the tests").unwrap();
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.status, RunStatus::Queued, "{rec:?}");
+    assert_eq!(rec.rounds.len(), 2);
+    id
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reserved_pool_never_takes_a_new_run_even_when_nothing_else_waits() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    let r = rig_reserved(&s);
+    let a = queued_cloud(&r, "a", 1, CloudPart::default());
+    assert!(r.svc.take_for_cloud_in(&s.notes(), NOW, "r").is_none());
+    assert_eq!(r.svc.get(&a).unwrap().status, RunStatus::Queued);
+    // Main takes it, and records it as a new run's Job.
+    let rec = take(&r, &s, "main", NOW, "job-a").unwrap();
+    assert_eq!(rec.run_id, a);
+    assert_eq!(rec.round().unwrap().kind, Some(CloudJobKind::New));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_round_of_a_run_with_an_open_pull_request_may_use_the_reserved_pool() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig_reserved(&s);
+    let a = answered(&r, &s, "a", 1, Some(PR));
+    let rec = take(&r, &s, "r", NOW + HOUR, "job-a-2").expect("r takes the round");
+    assert_eq!(rec.run_id, a);
+    assert_eq!(rec.cloud_pool(), Some("r"));
+    assert_eq!(rec.rounds[0].kind, Some(CloudJobKind::New));
+    assert_eq!(rec.rounds[1].kind, Some(CloudJobKind::Round));
+    assert_eq!(rec.rounds[1].pool.as_deref(), Some("r"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_without_an_open_pull_request_may_not_use_the_reserved_pool() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig_reserved(&s);
+    // A reply to a run that never opened a pull request.
+    let a = answered(&r, &s, "a", 1, None);
+    assert!(r.svc.take_for_cloud_in(&s.notes(), NOW + HOUR, "r").is_none());
+    // A run whose pull request merged or closed: it is open no more.
+    let b = answered(&r, &s, "b", 2, Some(PR));
+    update_run(&r.svc.settings.run_dir(&b), |x| {
+        x.landing = Some(Landing {
+            url: PR.into(),
+            ended: Some("merged".into()),
+            ..Landing::default()
+        });
+    })
+    .unwrap();
+    assert!(r.svc.take_for_cloud_in(&s.notes(), NOW + HOUR, "r").is_none());
+    // Main takes both, a as a reply.
+    let rec = take(&r, &s, "main", NOW + HOUR, "job-a-2").unwrap();
+    assert_eq!(rec.run_id, a);
+    assert_eq!(rec.rounds[1].kind, Some(CloudJobKind::Reply));
+    assert_eq!(take(&r, &s, "main", NOW + HOUR, "job-b-2").unwrap().run_id, b);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_land_round_takes_the_reserved_slot_ahead_of_an_older_higher_priority_new_run() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig_reserved(&s);
+    // The land sweep's round: automatic, on a run whose pull request it watches.
+    let land = answered(&r, &s, "land", 2, Some(PR));
+    // A new run queued before it, at a higher priority.
+    let old = queued_cloud(&r, "old", 1, CloudPart::default());
+    update_run(&r.svc.settings.run_dir(&old), |x| x.priority = Priority::Urgent).unwrap();
+    update_run(&r.svc.settings.run_dir(&land), |x| {
+        x.round_mut().unwrap().auto = Some(AUTO_LAND.into());
+        x.landing = Some(Landing {
+            url: PR.into(),
+            ..Landing::default()
+        });
+    })
+    .unwrap();
+    let rec = take(&r, &s, "r", NOW + HOUR, "job-land-2").expect("r takes the land round");
+    assert_eq!(rec.run_id, land);
+    assert_eq!(rec.round().unwrap().kind, Some(CloudJobKind::Round));
+    // r's next slot is no more the older run's than its first was.
+    assert!(r.svc.take_for_cloud_in(&s.notes(), NOW + HOUR, "r").is_none());
+    assert_eq!(r.svc.get(&old).unwrap().status, RunStatus::Queued);
+    assert_eq!(take(&r, &s, "main", NOW + HOUR, "job-old").unwrap().run_id, old);
+}
+
+/// A round of the trial: `kind` on `pool`, queued, started and finished at minutes after `t0`.
+fn trial_round(
+    kind: CloudJobKind,
+    pool: &str,
+    t0: u64,
+    (queued, started, finished): (i64, i64, Option<i64>),
+) -> RunRecord {
+    let at = |m: i64| rfc((t0 as i64 + m * MINUTE as i64) as u64);
+    RunRecord {
+        rounds: vec![Round {
+            n: 1,
+            queued_at: at(queued),
+            started_at: Some(at(started)),
+            finished_at: finished.map(at),
+            pool: Some(pool.into()),
+            kind: Some(kind),
+            ..Round::default()
+        }],
+        ..RunRecord::default()
+    }
+}
+
+#[test]
+fn the_pool_trial_counts_round_waits_and_idle_minutes_on_a_scripted_clock() {
+    let t0 = NOW;
+    let now = t0 + 120 * MINUTE;
+    let runs = vec![
+        // On r: a round queued at 10, started at 12 (2 minutes), done at 40.
+        trial_round(CloudJobKind::Round, "r", t0, (10, 12, Some(40))),
+        // On r: a round queued at 50, started at 60 (10 minutes), still running.
+        trial_round(CloudJobKind::Round, "r", t0, (50, 60, None)),
+        // On r: started before the window, done 5 minutes into it.
+        trial_round(CloudJobKind::Round, "r", t0, (-40, -30, Some(5))),
+        // On main: a new run, and a round that waited 30 seconds.
+        trial_round(CloudJobKind::New, "main", t0, (0, 5, Some(30))),
+        RunRecord {
+            rounds: vec![
+                Round {
+                    n: 1,
+                    ..Round::default()
+                },
+                Round {
+                    n: 2,
+                    queued_at: rfc(t0 + 20 * MINUTE),
+                    started_at: Some(rfc(t0 + 20 * MINUTE + 30_000)),
+                    pool: Some("main".into()),
+                    kind: Some(CloudJobKind::Round),
+                    ..Round::default()
+                },
+            ],
+            ..RunRecord::default()
+        },
+        // A Studio round: no pool, never counted.
+        RunRecord {
+            rounds: vec![Round {
+                n: 1,
+                queued_at: rfc(t0),
+                started_at: Some(rfc(t0 + MINUTE)),
+                ..Round::default()
+            }],
+            ..RunRecord::default()
+        },
+    ];
+    let r = pool_trial(&runs, "r", 1, true, t0, now);
+    assert_eq!(
+        r,
+        PoolTrial {
+            jobs_started: 2,
+            rounds_started: 2,
+            median_round_wait_secs: Some(360),
+            longest_round_wait_secs: Some(600),
+            // 120 minutes, less 28 + 60 + 5 busy.
+            idle_minutes: Some(27),
+        }
+    );
+    let main = pool_trial(&runs, "main", 3, false, t0, now);
+    assert_eq!(
+        main,
+        PoolTrial {
+            jobs_started: 2,
+            rounds_started: 1,
+            median_round_wait_secs: Some(30),
+            longest_round_wait_secs: Some(30),
+            idle_minutes: None,
+        }
+    );
+    // A later window: only the round started at 60, and r was busy all of it.
+    let late = pool_trial(&runs, "r", 1, true, t0 + 60 * MINUTE, now);
+    assert_eq!(late.jobs_started, 1);
+    assert_eq!(late.median_round_wait_secs, Some(600));
+    assert_eq!(late.idle_minutes, Some(0));
+    // Two slots: the second sat idle all 120 minutes.
+    assert_eq!(pool_trial(&runs, "r", 2, true, t0, now).idle_minutes, Some(147));
+    // An odd count's median is its middle wait; nothing started, no wait.
+    let three = vec![
+        trial_round(CloudJobKind::Round, "r", t0, (0, 1, Some(2))),
+        trial_round(CloudJobKind::Round, "r", t0, (0, 5, Some(6))),
+        trial_round(CloudJobKind::Round, "r", t0, (0, 9, Some(10))),
+    ];
+    let t = pool_trial(&three, "r", 1, true, t0, now);
+    assert_eq!(t.median_round_wait_secs, Some(300));
+    assert_eq!(t.longest_round_wait_secs, Some(540));
+    assert_eq!(t.idle_minutes, Some(117));
+    let none = pool_trial(&[], "r", 1, true, t0, now);
+    assert_eq!(none.median_round_wait_secs, None);
+    assert_eq!(none.idle_minutes, Some(120));
 }

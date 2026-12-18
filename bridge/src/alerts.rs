@@ -332,7 +332,9 @@ pub fn validate_alerts(cfg: &Config) -> Vec<ConfigError> {
             "the [alerts] table is enabled but unusable: {why}. Fix it in jesse.local.toml, or \
              set enabled = false."
         ),
-        AlertsConfig::Ready(s) if s.token.expose() == cfg.token => {
+        AlertsConfig::Ready(s)
+            if bool::from(s.token.expose().as_bytes().ct_eq(cfg.token.as_bytes())) =>
+        {
             "[alerts] token_file holds the app's JESSE_TOKEN: Alertmanager gets a token of its \
              own. Write a new one (openssl rand -hex 32) to the token file."
                 .to_string()

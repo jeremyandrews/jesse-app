@@ -14,9 +14,11 @@
 //!    [`LAND_RED_WAIT_MS`] counts as red).
 //! 3. conflicting: a land round to merge `origin/main` and resolve.
 //! 4. green and mergeable: a land round to merge.
-//! 5. red or no CI: a land round to fix and re-trigger; but when the last land round started
+//! 5. red only on checks `main` is red on too (DJ77, [`super::mainhealth`]): wait, `main red:
+//!    <checks>`, outside the cap; once `main` is green on them, a land round at once.
+//! 6. red or no CI: a land round to fix and re-trigger; but when the last land round started
 //!    from the same `main` and still ended red, only after [`LAND_RED_WAIT_MS`].
-//! 6. [`LAND_ROUND_CAP`] land rounds in a row already: the run goes `needs_you`, with hourly reminders.
+//! 7. [`LAND_ROUND_CAP`] land rounds in a row already: the run goes `needs_you`, with hourly reminders.
 //!
 //! A land round is queued as a reply is ([`HostRuns::queue_round_prepared`]) with `auto` set to
 //! [`AUTO_LAND`], at the run's own priority, author rules and review mode (a cloud land round runs
@@ -103,6 +105,11 @@ pub struct Landing {
     /// How the landing ended: `merged at <time> as <sha>` or `closed without merging`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<String>,
+    /// The checks the last check found red on the pull request and on `main` alike (DJ77,
+    /// [`super::mainhealth::inherited`]): it waits for `main` rather than taking a land round.
+    /// Once `main` is green on them, the next check rounds it at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_red: Option<Vec<String>>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -388,13 +395,16 @@ fn verdict_of(p: &PullLanding) -> String {
 /// THE DECISION for one read of an open (or just ended) pull request, in the module's order. `l`
 /// is the landing as it stood before this check, `used` the land rounds in a row
 /// ([`land_rounds_used`]), `last_land_ms` when the newest of them finished, `base_now` the base
-/// branch's head as just read (`None` when it could not be read). The cap is the caller's.
+/// branch's head as just read (`None` when it could not be read), `inherited` the failing checks
+/// the pull request shares with a red `main` when every one of its failures is `main`'s
+/// ([`super::mainhealth::inherited`]). The cap is the caller's.
 pub fn land_step(
     p: &PullLanding,
     l: &Landing,
     used: u32,
     last_land_ms: Option<u64>,
     base_now: Option<&str>,
+    inherited: Option<&[String]>,
     now: u64,
 ) -> LandStep {
     match p.state {
@@ -433,13 +443,23 @@ pub fn land_step(
         }
         return LandStep::Wait("green".into());
     }
+    // Red only where `main` is red too (DJ77): not the run's to fix. It waits for `main`, and the
+    // wait is no land round, so it never counts toward the cap.
+    if ci == CiVerdict::Red {
+        if let Some(checks) = inherited.filter(|c| !c.is_empty()) {
+            return LandStep::Wait(main_red_verdict(checks));
+        }
+    }
     // Red (or none, or stuck): a land round, unless the last one started from this very `main`
     // and still ended red, and the wait since has not passed. A `main` that moved since (a CI fix
-    // merged, say) rounds it at once. A base that could not be read counts as unmoved.
-    let same_base = match base_now {
-        Some(b) => l.base_sha.as_deref() == Some(b),
-        None => true,
-    };
+    // merged, say) rounds it at once. A base that could not be read counts as unmoved. A pull
+    // request the last check held on `main`'s red, which `main` no longer shares, counts as
+    // moved: `main` was fixed (perhaps by a re-run on the same head).
+    let same_base = l.main_red.is_none()
+        && match base_now {
+            Some(b) => l.base_sha.as_deref() == Some(b),
+            None => true,
+        };
     // At the cap nothing more is automatic: Jeremy hears at once rather than after the wait.
     if used > 0
         && used < LAND_ROUND_CAP
@@ -449,6 +469,11 @@ pub fn land_step(
         return LandStep::Wait(ci.label().into());
     }
     LandStep::Land(LandNeed::Fix(ci))
+}
+
+/// The verdict a pull request held on `main`'s red records ([`LandStep::Wait`]).
+pub fn main_red_verdict(checks: &[String]) -> String {
+    format!("main red: {}", checks.join(", "))
 }
 
 /// THE LAND ROUND'S TEXT, what the agent is told: merge the newest base first (never rebase,
@@ -593,6 +618,7 @@ pub fn landing_json(r: &RunRecord) -> Option<Value> {
         "due": l.due,
         "ended": l.ended,
         "stopped": l.stopped,
+        "main_red": l.main_red,
     }))
 }
 
@@ -607,6 +633,55 @@ enum LandOutcome {
 }
 
 impl HostRuns {
+    /// The checks a red pull request `p` of `repo` fails on, when every one of them is failing
+    /// on `repo`'s red `main` too ([`super::mainhealth::inherited`]); `None` otherwise, or while
+    /// `main` is green or unknown. The pull request's failing tests are read only when `main`
+    /// names tests for one of its checks. Blocking: it may ask GitHub.
+    pub(crate) fn inherited_red(
+        &self,
+        repo: &str,
+        p: &PullLanding,
+        now: u64,
+    ) -> Option<Vec<String>> {
+        if p.failing_checks.is_empty() {
+            return None;
+        }
+        let main = self.main_health_fresh(repo, &p.base, now)?;
+        if !main.red {
+            return None;
+        }
+        let mut pr: Vec<super::sys::FailingCheck> = p
+            .failing_checks
+            .iter()
+            .map(|n| super::sys::FailingCheck {
+                name: n.clone(),
+                ..Default::default()
+            })
+            .collect();
+        // Names first: a failure `main` does not have is the run's own, with no more reads.
+        super::mainhealth::inherited(&pr, &main)?;
+        let tests_named = main
+            .failing
+            .iter()
+            .any(|m| !m.tests.is_empty() && p.failing_checks.contains(&m.name));
+        if let (true, Some(head)) = (tests_named, p.head_sha.as_deref()) {
+            match self.forge.commit_ci(repo, head) {
+                Ok(ci) => {
+                    for f in pr.iter_mut() {
+                        if let Some(c) = ci.failing.iter().find(|c| c.name == f.name) {
+                            f.tests = c.tests.clone();
+                        }
+                    }
+                }
+                Err(e) => eprintln!(
+                    "jesse-bridge: hostrun could not read the failing tests of {repo} {head} \
+                     (comparing check names only): {e}"
+                ),
+            }
+        }
+        super::mainhealth::inherited(&pr, &main)
+    }
+
     /// Whether the run merges its own pull request: a cloud run whose merge decision is at green
     /// ([`crate::devjob::cloud::merge_decision`], what its Job is made with), a Studio run whose
     /// recorded `merges` says so. Never a `local/` repository nor one on the merge deny list.
@@ -820,16 +895,22 @@ impl HostRuns {
         let url = landing.url.clone();
         let forge = self.forge.clone();
         let (u, repo) = (url.clone(), rec.repo.clone());
+        let this = self.clone();
         let got = tokio::task::spawn_blocking(move || {
             let p = forge.pull_landing(&u)?;
             let base = (p.state == PrState::Open).then(|| forge.branch_head(&repo, &p.base));
-            Ok::<_, String>((p, base))
+            // A red pull request against a red `main` (DJ77): whether its failures are all
+            // `main`'s ([`super::mainhealth::inherited`]).
+            let inherited = (p.state == PrState::Open && p.ci == CiVerdict::Red)
+                .then(|| this.inherited_red(&repo, &p, now))
+                .flatten();
+            Ok::<_, String>((p, base, inherited))
         })
         .await
         .unwrap_or_else(|e| Err(format!("the check task failed: {e}")));
         let checked = rfc(now);
         let n = rec.rounds.len();
-        let (p, base) = match got {
+        let (p, base, inherited) = match got {
             Ok(x) => x,
             Err(e) => {
                 eprintln!(
@@ -892,8 +973,14 @@ impl HostRuns {
                 used,
                 last_land_finished_ms(&rec),
                 base_now.as_deref(),
+                inherited.as_deref(),
                 now,
             ),
+        };
+        // The checks it waits on `main` for, when that is the step; any other clears them.
+        let held_on = match &step {
+            LandStep::Wait(v) if v.starts_with("main red: ") => inherited.clone(),
+            _ => None,
         };
         let verdict = verdict_of(&p);
         let this = self.clone();
@@ -928,6 +1015,7 @@ impl HostRuns {
                     l.pending_since = None;
                 }
                 l.head_sha = p.head_sha.clone();
+                l.main_red = held_on.clone();
             };
             // The run goes to Jeremy with `line` first, once: the push goes out only when the
             // record says so on disk, so a write that fails sends nothing and the next check
@@ -983,6 +1071,12 @@ impl HostRuns {
                             l.verdict = Some(v.clone());
                         }
                     });
+                    if held_on.is_some() {
+                        eprintln!(
+                            "jesse-bridge: hostrun {id} LAND: {url} waits for main ({v}); no land \
+                             round"
+                        );
+                    }
                     LandOutcome::Done
                 }
                 LandStep::Land(_) if used >= LAND_ROUND_CAP => {

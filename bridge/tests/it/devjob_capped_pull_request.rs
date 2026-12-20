@@ -385,6 +385,7 @@ async fn a_capped_cloud_run_with_a_pull_request_is_continued_on_it_and_not_faile
             pull_request: Some(PR.into()),
             wants_normal_round: None,
             handoff_checkpoint: None,
+            blocked_main_red: None,
         })
         .expect("the record owns the Job");
     assert_eq!(rec.status, RunStatus::Running, "{rec:?}");
@@ -462,6 +463,7 @@ async fn a_capped_chain_with_a_pull_request_that_stops_needs_you_and_a_reply_con
             pull_request: Some(PR.into()),
             wants_normal_round: None,
             handoff_checkpoint: None,
+            blocked_main_red: None,
         })
         .expect("the record owns the Job");
     assert_eq!(rec.status, RunStatus::NeedsYou, "{rec:?}");
@@ -643,6 +645,7 @@ async fn the_reply_line_in_the_prompt_or_the_agents_message_is_not_the_bridges()
             pull_request: None,
             wants_normal_round: None,
             handoff_checkpoint: None,
+            blocked_main_red: None,
         })
         .expect("the record owns the Job");
     assert_eq!(rec.status, RunStatus::NeedsYou);
@@ -693,6 +696,7 @@ async fn a_retried_pass_keeps_the_pull_request_and_opens_the_start_review() {
             pull_request,
             wants_normal_round: None,
             handoff_checkpoint: None,
+            blocked_main_red: None,
         })
         .expect("the record owns the Job");
     assert_eq!(rec.status, RunStatus::NeedsYou, "{rec:?}");

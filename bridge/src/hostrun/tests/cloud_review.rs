@@ -151,6 +151,7 @@ pub(super) fn ended(job: &str, status: RunStatus, report: &str) -> CloudEnd {
         pull_request: None,
         wants_normal_round: None,
         handoff_checkpoint: None,
+        blocked_main_red: None,
     }
 }
 

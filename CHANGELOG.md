@@ -14,6 +14,38 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.264.0] - 2026-12-20
+
+**A red `main` holds runs at CI instead of burning rounds (DJ77).** Root cause: the scheduler and
+the land step treated every red pull request as the run's own failure, so a red `main` made every
+run spend rounds on breakage it did not cause. `land_step` sent any red pull request to a land
+round (`LandNeed::Fix`), often several in a row up to the cap; a normal round saw red CI with no
+word that `main` was red too; and `queue_order` and `start_order` knew nothing of `main`'s health.
+On the busiest repository this roughly halved merged pull requests per day.
+
+- **Main health per repository.** For every repository with a queued, running or landing run, the
+  watcher reads its default branch's head and that commit's GitHub check runs on the land check's
+  cadence (10 minutes): green or red, the failing checks, and the failing tests and files their
+  output summary or failure annotations name. A pending head keeps the last known state; one that
+  cannot be read counts as green, as before. Kept in `main-health.json` under the runs root.
+- **Inherited red waits at landing.** A pull request red only on checks that `main`'s newest
+  concluded head fails too (the same name; where both name tests, the pull request's are among
+  `main`'s) waits with `main red: <checks>`, never a land round, never counted toward the cap. A
+  failure `main` does not have gets its land round as before. Once `main` is green on those checks
+  the held landing is checked at once and gets its land round, whatever the red wait says.
+- **A round can stop on it.** While `main` is red, every round's prompt (Studio and cloud) says so
+  in one sentence; a report with a `Blocked by main red: <checks>` line makes the run wait queued
+  (`waiting_for` `main red <repo>`, its next round `auto: "main-green"` held), not Needs me and no
+  alert, with one push saying so. It holds no slot and starts by itself at its own priority once
+  `main` is green on those checks.
+- **The queue avoids known red.** Within one priority, a queued run whose draft or round text names
+  a failing test or its file goes behind the others, and one that names the fix (the failing test
+  and fix, flake or root cause) goes ahead. Priority order across levels is unchanged.
+- **Visible.** `devjob_list` gains `main_health` per repository (head, green or red, failing checks
+  and tests, since); a held run shows `waiting_for` `main red <repo>` and `main_red`; a held landing
+  shows `main_red`.
+- **New key `[devjob] main_red_hold`** (default `true`); `false` turns all of it off.
+
 ## [bridge 0.263.0] - 2026-12-20
 
 **A land round only lands; bigger work goes back to a normal round.** Root cause: land rounds had

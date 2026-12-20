@@ -977,6 +977,10 @@ pub struct DevJobToml {
     /// [`crate::hostrun::land::DEFAULT_LAND_ROUND_AGENT_MINUTES`]. A land round that runs out of
     /// it hands its work to a normal round.
     pub land_round_agent_minutes: Option<u64>,
+    /// Whether a red `main` holds runs at CI (DJ77, [`crate::hostrun::mainhealth`]): the land
+    /// step waits on a failure `main` has too, rounds are told `main` is red and may stop on it,
+    /// and the queue moves runs that name the failure. Default on.
+    pub main_red_hold: Option<bool>,
     /// `[devjob.cloud]`: the second cluster, kc1 ([`cloud`]).
     pub cloud: Option<cloud::CloudToml>,
 }
@@ -1014,6 +1018,8 @@ pub struct DevJobSettings {
     pub workflow_repos: Vec<String>,
     /// `land_round_agent_minutes`, resolved. Applies whether or not this table is enabled.
     pub land_round_agent_minutes: u64,
+    /// `main_red_hold`, resolved (default on). Applies whether or not this table is enabled.
+    pub main_red_hold: bool,
 }
 
 impl Default for DevJobSettings {
@@ -1091,6 +1097,7 @@ impl DevJobSettings {
             land_round_agent_minutes: t
                 .land_round_agent_minutes
                 .unwrap_or(crate::hostrun::land::DEFAULT_LAND_ROUND_AGENT_MINUTES),
+            main_red_hold: t.main_red_hold.unwrap_or(true),
         }
     }
 
@@ -4854,6 +4861,13 @@ impl DevJobs {
                 .as_ref()
                 .is_some_and(|r| RunOutcome::of(r) == RunOutcome::PullRequestOpened);
         let outcome = report.as_ref().map(RunOutcome::of);
+        // A run's Job whose agent stopped on `main`'s red (DJ77): the record waits for `main`,
+        // and its one push says so ([`crate::hostrun::HostRuns::push_main_red`]) in place of this.
+        let blocked_main_red = report
+            .as_ref()
+            .filter(|_| cloud_run.is_some() && continued_as.is_none() && handoff.is_none())
+            .and_then(|r| r.agent_final_message.as_deref())
+            .and_then(crate::hostrun::mainhealth::blocked_by_main_red);
         // A scheduled run is pushed by the scheduler, under its `notify`; only a turn's run pushes
         // here, so a scheduled run never pushes twice.
         if let (Some(report), Some(outcome), Some(n)) = (&report, outcome, &sink.notifier) {
@@ -4864,7 +4878,12 @@ impl DevJobs {
                     Some(outcome),
                     needs_reply.is_some(),
                 ));
-            if !v.origin.starts_with("schedule:") && attribution.is_none() && !held && !attention {
+            if !v.origin.starts_with("schedule:")
+                && attribution.is_none()
+                && !held
+                && !attention
+                && blocked_main_red.is_none()
+            {
                 if let Some(continued_as) = &continued_as {
                     let run_id = v.run_id.as_deref().unwrap_or(&v.name);
                     n.notify(
@@ -4963,6 +4982,7 @@ impl DevJobs {
                 pull_request: work.1,
                 wants_normal_round: wants,
                 handoff_checkpoint: checkpoint,
+                blocked_main_red: blocked_main_red.clone(),
             };
             let next_job = end.continued_as.clone();
             let s = studio.clone();
@@ -4976,6 +4996,8 @@ impl DevJobs {
             if let Some(rec) = rec {
                 // A land round that handed its work to a normal round (DJ76): one push, why.
                 studio.push_handoff(&rec).await;
+                // A run a red `main` holds (DJ77): one push, why.
+                studio.push_main_red(&rec).await;
                 if continuing {
                     if let Some(next) = next_job {
                         let (s, i) = (studio.clone(), rec.run_id.clone());
@@ -5730,6 +5752,10 @@ fn studio_brief(r: &crate::hostrun::RunRecord) -> Value {
     if let Some(l) = crate::hostrun::land::landing_json(r) {
         v["landing"] = l;
     }
+    // What a red `main` holds it on (DJ77).
+    if let Some(h) = &r.main_red {
+        v["main_red"] = json!(h);
+    }
     // A cloud run names its Job too; a Studio run's brief is what it was.
     if let Some(job) = r.cloud.as_ref().and_then(|c| c.job_name.as_deref()) {
         v["job_name"] = json!(job);
@@ -5754,13 +5780,16 @@ pub fn cloud_pool_label(r: &crate::hostrun::RunRecord) -> Option<String> {
 /// pass considers them ([`crate::hostrun::start_order`]), each with `queue_position`, its
 /// place among its repository's queued runs (from 1). Across repositories the caps still decide
 /// which starts next.
-fn studio_active(runs: &[crate::hostrun::RunRecord]) -> Vec<Value> {
+fn studio_active(
+    runs: &[crate::hostrun::RunRecord],
+    ranks: &std::collections::HashMap<String, crate::hostrun::mainhealth::Rank>,
+) -> Vec<Value> {
     let mut out: Vec<Value> = runs
         .iter()
         .filter(|r| !r.status.is_finished() && r.status != crate::hostrun::RunStatus::Queued)
         .map(studio_brief)
         .collect();
-    for (r, place) in crate::hostrun::start_order(runs) {
+    for (r, place) in crate::hostrun::start_order_ranked(runs, ranks) {
         let mut v = studio_brief(r);
         v["queue_position"] = json!(place);
         out.push(v);
@@ -6242,15 +6271,17 @@ impl crate::gateway::InProcessServer for DevJobs {
                         }
                     };
                     let svc = svc.clone();
-                    let runs = tokio::task::spawn_blocking(move || {
+                    let s2 = svc.clone();
+                    let (runs, ranks) = tokio::task::spawn_blocking(move || {
                         let mut runs: Vec<crate::hostrun::RunRecord> =
-                            crate::hostrun::scan_runs(&svc.settings.runs_dir())
+                            crate::hostrun::scan_runs(&s2.settings.runs_dir())
                                 .0
                                 .into_iter()
                                 .map(|(_, r)| r)
                                 .collect();
                         runs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-                        runs
+                        let ranks = s2.queue_ranks(runs.iter());
+                        (runs, ranks)
                     })
                     .await
                     .unwrap_or_default();
@@ -6262,9 +6293,12 @@ impl crate::gateway::InProcessServer for DevJobs {
                         .collect();
                     v["stuck"] = crate::hostrun::attention::stuck(&runs, crate::hostrun::now_ms());
                     v["studio"] = json!({
-                        "active": studio_active(&runs),
+                        "active": studio_active(&runs, &ranks),
                         "finished": finished,
                     });
+                    // Each tracked repository's `main` (DJ77): head, green or red, the failing
+                    // checks and tests, and since when.
+                    v["main_health"] = svc.main_health_json();
                     self.list_cloud(&mut v).await;
                     Ok(text_result(&v, false))
                 }

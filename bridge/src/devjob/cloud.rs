@@ -966,6 +966,7 @@ impl CloudSettings {
             overflow_agents: home.overflow_agents.clone(),
             workflow_repos: home.workflow_repos.clone(),
             land_round_agent_minutes: home.land_round_agent_minutes,
+            main_red_hold: home.main_red_hold,
         }
     }
 
@@ -2817,6 +2818,11 @@ pub fn record_job_after(
     // its Job keeps that decision (the merge annotation) for its continuation and its answer,
     // and its prompt says which round merges.
     let holds = matches!(review, Some(ReviewMode::Hold | ReviewMode::ContinueHold));
+    // What the round was told of its repository's red `main` when a slot took it (DJ77).
+    let prompt = match round.and_then(|r| r.main_red_note.as_deref()) {
+        Some(note) => crate::hostrun::runner::with_main_red_note(&prompt, note),
+        None => prompt,
+    };
     spec.prompt = cloud_prompt(&prompt, &rec.run_id, &rec.repo, &branch, &merge, holds);
     // The standing review and merge paragraph, for a listed repository that merges itself:
     // every Job of the run carries it once.
@@ -3600,6 +3606,7 @@ impl DevJobs {
                                     pull_request: None,
                                     wants_normal_round: None,
                                     handoff_checkpoint: None,
+                                    blocked_main_red: None,
                                 };
                                 let _ =
                                     tokio::task::spawn_blocking(move || s.cloud_ended(&end)).await;

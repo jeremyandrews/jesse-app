@@ -75,6 +75,7 @@ fn ended(job: &str, status: RunStatus, report: &str) -> CloudEnd {
         no_work: false,
         pull_request: None,
         wants_normal_round: None,
+        handoff_checkpoint: None,
     }
 }
 

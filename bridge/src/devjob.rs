@@ -2909,6 +2909,9 @@ pub struct CappedPlan {
     /// Why the next link could not be built (its prompt ConfigMap already gone, say): it stops
     /// on that only when kc1 does not already have the link ([`CappedPlan::listed`]).
     build_error: Option<String>,
+    /// A land round stopped at its budget (DJ76): the checkpoint commit its lead line names, the
+    /// one the normal round after it starts from.
+    pub handoff_checkpoint: Option<String>,
 }
 
 impl CappedPlan {
@@ -3005,6 +3008,7 @@ pub fn plan_capped(i: &CappedInput) -> CappedPlan {
             pull_request,
             minutes,
             build_error: None,
+            handoff_checkpoint: i.checkpoint.ok().map(|cp| cp.sha.clone()),
         };
     }
     let decision = cloud::continuation_decision(
@@ -3026,6 +3030,7 @@ pub fn plan_capped(i: &CappedInput) -> CappedPlan {
         pull_request: pull_request.clone(),
         minutes,
         build_error: None,
+        handoff_checkpoint: None,
     };
     let (link, on_pull_request) = match decision {
         cloud::ContinuationDecision::Stop(reason) => {
@@ -3062,6 +3067,7 @@ pub fn plan_capped(i: &CappedInput) -> CappedPlan {
         pull_request: pull_request.clone(),
         minutes,
         build_error: None,
+        handoff_checkpoint: None,
     };
     let mut new_chain = chain.chain.clone();
     new_chain.push(ChainLink {
@@ -4481,7 +4487,21 @@ impl DevJobs {
                     .and_then(|t| reported_needs_reply(&t));
                 // Its report names the pull request it waits on: a retried pass ends the record
                 // with that work, as the first pass would have ([`cloud_end_work`]).
-                (rel, None, None, None, Vec::new(), None, needs_reply)
+                // A land round's report that handed off says so on a line of its own, with the
+                // checkpoint it named: a retried pass hands off as the first would have.
+                let handoff = cloud_run
+                    .and_then(|_| std::fs::read_to_string(sink.notes_root.join(&rel)).ok())
+                    .and_then(|t| crate::hostrun::land::reported_handoff(&t));
+                (
+                    rel,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    None,
+                    needs_reply,
+                    handoff,
+                )
             }
             None => {
                 let pods = self.pods_of(&v.name).await;
@@ -4647,7 +4667,21 @@ impl DevJobs {
                 }
                 // A capped cloud run only: reads the checkpoint and decides whether to continue,
                 // before the report below is rendered, so its lead line can say what happened.
-                let (lead_line, continued_as, needs_you) = match cloud_run {
+                // Whether the Job is a land round's with its budget (DJ76): asked of the record
+                // that owns it, off the async worker since it reads every run.
+                let land_round = match (cloud_run, self.studio.get()) {
+                    (Some(_), Some(studio)) => {
+                        let (s, job_name) = (studio.clone(), v.name.clone());
+                        tokio::task::spawn_blocking(move || {
+                            s.record_of_job(&job_name)
+                                .is_some_and(|r| crate::hostrun::land::land_budget(&r).is_some())
+                        })
+                        .await
+                        .unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                let (lead_line, continued_as, needs_you, checkpoint_sha) = match cloud_run {
                     Some(id) => {
                         self.plan_continuation(
                             job,
@@ -4657,10 +4691,11 @@ impl DevJobs {
                             prompt.as_deref(),
                             id,
                             &predicted_rel,
+                            land_round,
                         )
                         .await
                     }
-                    None => (None, None, false),
+                    None => (None, None, false, None),
                 };
                 // NO AI ATTRIBUTION, the backstop: the pull request and commits the run pushed,
                 // read back from GitHub before the run is reported.
@@ -4772,27 +4807,20 @@ impl DevJobs {
                     let pull_request = report.pull_request_url()?.to_string();
                     Some(NeedsReply { line, pull_request })
                 });
-                // A land round's agent that said its work needs a normal round (DJ76): the
-                // report leads with what the bridge does about it. (One that ran out of its
-                // budget leads with that already, from its capped plan.)
-                let text = match (cloud_run, &continued_as, self.studio.get()) {
-                    (Some(_), None, Some(studio))
-                        if report
-                            .agent_final_message
-                            .as_deref()
-                            .is_some_and(crate::hostrun::land::asks_normal_round)
-                            && !cloud::stopped_at_time_limit(
-                                &report,
-                                v.failure_reason.as_deref(),
-                            )
-                            && studio.record_of_job(&v.name).is_some_and(|r| {
-                                crate::hostrun::land::land_round_live_kind(&r)
-                            }) =>
-                    {
-                        lead_with(
-                            &text,
-                            &crate::hostrun::land::handoff_line(crate::hostrun::land::ASKED_REASON),
-                        )
+                // A land round whose work needs a normal round (DJ76): one decision for the
+                // report's line and the record's next round. The report leads with the line (one
+                // that ran out of its budget has it already, from its capped plan, with the
+                // checkpoint it was saved at).
+                let handoff = wants_normal_round(v, Some(&report), continued_as.is_some())
+                    .filter(|_| land_round && cloud_run.is_some())
+                    .filter(|_| {
+                        capped_end_status(v, Some(RunOutcome::of(&report)), needs_reply.is_some())
+                            != crate::hostrun::RunStatus::NeedsYou
+                    })
+                    .map(|why| (why, checkpoint_sha.clone()));
+                let text = match &handoff {
+                    Some((why, _)) if !text.contains(crate::hostrun::land::HANDED_OFF_PREFIX) => {
+                        lead_with(&text, &crate::hostrun::land::handoff_line(why))
                     }
                     _ => text,
                 };
@@ -4811,10 +4839,11 @@ impl DevJobs {
                     leaks,
                     eviction,
                     needs_reply,
+                    handoff,
                 )
             }
         };
-        let (rel, report, attribution, continued_as, leaks, eviction, needs_reply) = rel;
+        let (rel, report, attribution, continued_as, leaks, eviction, needs_reply, handoff) = rel;
         // A reviewed cloud run's implementing Job that opened its pull request: nothing is sent,
         // as for a Studio run's implementing round; the push is the answer's.
         let held = matches!(
@@ -4919,7 +4948,10 @@ impl DevJobs {
                 return Err(format!("its continuation {id} is not listed yet"));
             }
             let work = cloud_end_work(report.as_ref(), needs_reply.as_ref());
-            let wants = wants_normal_round(v, report.as_ref(), continued_job.is_some());
+            let (wants, checkpoint) = match handoff.filter(|_| continued_job.is_none()) {
+                Some((why, sha)) => (Some(why), sha),
+                None => (None, None),
+            };
             let end = crate::hostrun::CloudEnd {
                 job: v.name.clone(),
                 status: capped_end_status(v, outcome, needs_reply.is_some()),
@@ -4930,6 +4962,7 @@ impl DevJobs {
                 no_work: work.0,
                 pull_request: work.1,
                 wants_normal_round: wants,
+                handoff_checkpoint: checkpoint,
             };
             let next_job = end.continued_as.clone();
             let s = studio.clone();
@@ -5080,12 +5113,13 @@ impl DevJobs {
         prompt_md: Option<&str>,
         run_id: &str,
         own_report_rel: &str,
-    ) -> (Option<String>, Option<String>, bool) {
+        land_round: bool,
+    ) -> (Option<String>, Option<String>, bool, Option<String>) {
         let Some(rt) = self.cloud_runtime() else {
-            return (None, None, false);
+            return (None, None, false, None);
         };
         if report.ok() {
-            return (None, None, false);
+            return (None, None, false, None);
         }
         let slug = v.spec.branch_slug.clone();
         let repo = v.spec.repo.clone();
@@ -5113,16 +5147,11 @@ impl DevJobs {
                     Some(checkpoint_visibility_line(&slug, &cp.sha)),
                     None,
                     false,
+                    None,
                 ),
-                _ => (None, None, false),
+                _ => (None, None, false, None),
             };
         }
-        // A land round's Job (DJ76): asked of the record that owns it.
-        let land_round = self
-            .studio
-            .get()
-            .and_then(|s| s.record_of_job(&v.name))
-            .is_some_and(|r| crate::hostrun::land::land_round_live_kind(&r));
         let plan = plan_capped(&CappedInput {
             job,
             view: v,
@@ -5153,7 +5182,12 @@ impl DevJobs {
             },
             None => plan,
         };
-        (Some(plan.lead_line), plan.continued_as, plan.needs_you)
+        (
+            Some(plan.lead_line),
+            plan.continued_as,
+            plan.needs_you,
+            plan.handoff_checkpoint,
+        )
     }
 
     /// The watcher: a pass now, then one every [`WATCH_INTERVAL`] or whenever a start wakes it.
@@ -5218,6 +5252,15 @@ pub fn wants_normal_round(
 ) -> Option<String> {
     let report = report?;
     if continued || v.cancelled {
+        return None;
+    }
+    // The run's own pull request merged: nothing is left for a normal round.
+    let own = report.pull_request_url();
+    if report
+        .pull_requests()
+        .iter()
+        .any(|p| p.squash.is_some() && own.is_none_or(|u| u == p.url))
+    {
         return None;
     }
     if cloud::stopped_at_time_limit(report, v.failure_reason.as_deref()) {

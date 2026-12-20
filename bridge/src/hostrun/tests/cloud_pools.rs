@@ -225,6 +225,7 @@ async fn each_round_records_its_pool_and_a_further_round_may_go_to_another() {
         no_work: true,
         pull_request: None,
         wants_normal_round: None,
+        handoff_checkpoint: None,
     };
     r.svc.cloud_ended(&end).unwrap();
     r.svc.reply_to(&a, "and the tests").unwrap();
@@ -407,6 +408,7 @@ fn answered(r: &Rig, s: &Scratch, slug: &str, at: u64, pull: Option<&str>) -> St
         no_work: pull.is_none(),
         pull_request: pull.map(str::to_string),
         wants_normal_round: None,
+        handoff_checkpoint: None,
     };
     r.svc.cloud_ended(&end).unwrap();
     r.svc.reply_to(&id, "and the tests").unwrap();
@@ -648,6 +650,7 @@ async fn a_later_job_that_reports_no_pull_request_takes_the_run_off_the_reserved
         no_work: true,
         pull_request: None,
         wants_normal_round: None,
+        handoff_checkpoint: None,
     };
     r.svc.cloud_ended(&end).unwrap();
     assert_eq!(r.svc.get(&a).unwrap().open_pull(), None);
@@ -781,6 +784,7 @@ async fn a_capped_job_s_continuation_counts_as_a_job_on_its_pool_and_not_a_round
         no_work: false,
         pull_request: None,
         wants_normal_round: None,
+        handoff_checkpoint: None,
     };
     r.svc.cloud_ended(&end).unwrap();
     let rec = r.svc.get(&a).unwrap();
@@ -842,7 +846,10 @@ fn each_reserved_pool_s_trial_runs_from_its_own_start() {
 fn land_round_on_reserved(r: &Rig, s: &Scratch, slug: &str) -> String {
     let id = answered(r, s, slug, 2, Some(PR));
     update_run(&r.svc.settings.run_dir(&id), |x| {
-        x.round_mut().unwrap().auto = Some(AUTO_LAND.into());
+        let cur = x.round_mut().unwrap();
+        cur.auto = Some(AUTO_LAND.into());
+        // As the land sweep queues it: with its budget.
+        cur.agent_budget_minutes = Some(60);
         x.landing = Some(Landing {
             url: PR.into(),
             ..Landing::default()
@@ -866,6 +873,7 @@ fn land_end(job: &str, status: RunStatus, why: &str) -> CloudEnd {
         no_work: false,
         pull_request: Some(PR.into()),
         wants_normal_round: Some(why.into()),
+        handoff_checkpoint: None,
     }
 }
 
@@ -884,6 +892,7 @@ fn assert_handed_off(r: &Rig, s: &Scratch, id: &str, why: &str) {
     let text = next.text.as_deref().unwrap();
     assert!(text.contains(why), "{text}");
     assert!(text.contains("This is a normal round"), "{text}");
+    assert!(!text.contains("-wip"), "no checkpoint was named: {text}");
     assert_eq!(rec.priority, Priority::High, "the run's own priority");
     assert!(!rec.is_pull_round(), "not a round the reserved pool takes");
     assert!(
@@ -961,4 +970,75 @@ async fn a_round_that_is_not_a_land_round_ignores_wants_normal_round() {
     assert_eq!(rec.rounds.len(), 2);
     assert_eq!(rec.round().unwrap().handed_off, None);
     assert_eq!(r.svc.get(&id).unwrap().rounds.len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_normal_round_starts_from_the_checkpoint_the_land_round_s_job_saved() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig_reserved(&s);
+    let id = land_round_on_reserved(&r, &s, "cp");
+    let why = crate::hostrun::land::over_budget_reason(60);
+    let mut end = land_end("job-cp-2", RunStatus::Failed, &why);
+    end.handoff_checkpoint = Some("c0ffee1".into());
+    r.svc.cloud_ended(&end).unwrap();
+    let rec = r.svc.get(&id).unwrap();
+    let text = rec.round().unwrap().text.clone().unwrap();
+    let slug = crate::devjob::cloud::record_slug(&rec);
+    assert!(
+        text.contains(&format!("`jesse/{slug}-wip` at commit c0ffee1")),
+        "{text}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handoff_whose_normal_round_cannot_be_queued_goes_to_jeremy() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig_reserved(&s);
+    let id = land_round_on_reserved(&r, &s, "gone");
+    // The run's branch is gone from origin: nothing to continue from.
+    let branch = r.svc.get(&id).unwrap().branch;
+    let out = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(s.base.join("remote/o/n.git"))
+        .args(["branch", "-D", &branch])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let why = crate::hostrun::land::ASKED_REASON;
+    let rec = r
+        .svc
+        .cloud_ended(&land_end("job-gone-2", RunStatus::Reported, why))
+        .unwrap();
+    assert_eq!(rec.status, RunStatus::NeedsYou, "{rec:?}");
+    assert_eq!(rec.rounds.len(), 2, "nothing queued");
+    let a = rec.attention.as_ref().expect("on the attention list");
+    assert!(a.reason.contains("could not be queued"), "{a:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_land_round_queued_before_the_budget_ignores_wants_normal_round() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig_reserved(&s);
+    let id = land_round_on_reserved(&r, &s, "old");
+    update_run(&r.svc.settings.run_dir(&id), |x| {
+        x.round_mut().unwrap().agent_budget_minutes = None;
+    })
+    .unwrap();
+    let rec = r
+        .svc
+        .cloud_ended(&land_end(
+            "job-old-2",
+            RunStatus::Reported,
+            crate::hostrun::land::ASKED_REASON,
+        ))
+        .unwrap();
+    assert_eq!(rec.status, RunStatus::Reported, "{rec:?}");
+    assert_eq!(rec.rounds.len(), 2);
+    assert_eq!(rec.round().unwrap().handed_off, None);
 }

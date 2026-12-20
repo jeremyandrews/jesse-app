@@ -315,6 +315,7 @@ async fn an_agent_without_added_context_gets_the_queued_for_next_round_answer() 
         no_work: false,
         pull_request: None,
         wants_normal_round: None,
+        handoff_checkpoint: None,
     });
     let rec = r.svc.get(&id).unwrap();
     assert!(undelivered_note(&rec).unwrap().contains("Change course."));

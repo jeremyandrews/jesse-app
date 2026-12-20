@@ -128,6 +128,7 @@ fn end_job(r: &Rig, id: &str, n: u64) {
         no_work: false,
         pull_request: Some(url(n)),
         wants_normal_round: None,
+        handoff_checkpoint: None,
     };
     let after = r.svc.cloud_ended(&end).unwrap();
     assert_eq!(after.status, RunStatus::Reported, "{after:?}");
@@ -495,6 +496,7 @@ async fn runs_that_do_not_merge_are_never_swept() {
             no_work: false,
             pull_request: Some(u.into()),
             wants_normal_round: None,
+            handoff_checkpoint: None,
         };
         r.svc.cloud_ended(&end).unwrap();
     }
@@ -811,9 +813,9 @@ fn the_land_text_is_pinned() {
          with `gh workflow run <workflow> --ref main`. If CI is still red when you stop, say so \
          in your report.\n\n\
          This round only resolves conflicts with `main` and fixes failures the merge caused, \
-         within about an hour. If it needs more, commit what is done, say `needs a normal \
-         round` and why in your report, and stop: the bridge then gives the work a normal \
-         round.\n\n\
+         within about an hour. If it needs more, commit what is done, start a line of your \
+         report with `needs a normal round` and say why, and stop: the bridge then gives the work \
+         a normal round.\n\n\
          This is an automatic land round: the run merges its own pull request, \
          https://github.com/o/n/pull/7, and it is still open. The bridge rounds it again while \
          it stays open, at most 4 times in a row before it asks Jeremy.\n"
@@ -1402,8 +1404,8 @@ fn a_land_round_s_prompt_says_it_only_lands_within_its_budget() {
     assert!(
         text.contains(
             "This round only resolves conflicts with `main` and fixes failures the merge caused, \
-             within about an hour. If it needs more, commit what is done, say `needs a normal \
-             round` and why in your report, and stop"
+             within about an hour. If it needs more, commit what is done, start a line of your \
+             report with `needs a normal round` and say why, and stop"
         ),
         "{text}"
     );
@@ -1415,8 +1417,22 @@ fn a_land_round_s_prompt_says_it_only_lands_within_its_budget() {
         90,
     );
     assert!(text.contains("within about 90 minutes"), "{text}");
+    // A line that starts with the phrase, past list marks, quotes, emphasis or backticks.
     assert!(asks_normal_round(
-        "Done in part.\n\nThis NEEDS A NORMAL ROUND: the rename touches 40 files."
+        "Done in part.\n\nNeeds a normal round: the rename touches 40 files."
+    ));
+    assert!(asks_normal_round(
+        "Done in part.\n- `needs a normal round`: the rename."
+    ));
+    assert!(asks_normal_round(
+        "> **NEEDS A NORMAL ROUND** for the schema change."
+    ));
+    // The phrase inside a sentence, quoted or denied, is not the agent asking.
+    assert!(!asks_normal_round(
+        "Merged successfully. The earlier assessment that this needs a normal round was wrong."
+    ));
+    assert!(!asks_normal_round(
+        "It does not need a normal round: merged."
     ));
     assert!(!asks_normal_round("Merged."));
 }
@@ -1436,50 +1452,6 @@ fn a_land_round_s_budget_defaults_to_an_hour_and_zero_is_refused() {
         .problems(false)
         .iter()
         .any(|p| p.contains("land_round_agent_minutes")));
-}
-
-/// A cloud land round's Job carries the land budget as its agent time limit; any other round's
-/// Job keeps the run's own limit.
-#[test]
-fn a_cloud_land_round_s_job_carries_the_sixty_minute_agent_budget() {
-    use crate::devjob::cloud::{record_job, with_land_budget, MergeDecision};
-    let mut rec = RunRecord {
-        run_id: "LR1".into(),
-        repo: "o/n".into(),
-        branch: "jesse/lr1".into(),
-        host: RunHost::Cloud,
-        cloud: Some(CloudPart::default()),
-        rounds: vec![auto_round(1, None), auto_round(2, Some(AUTO_LAND))],
-        ..RunRecord::default()
-    };
-    rec.rounds[1].text = Some("land it".into());
-    let job = |rec: &RunRecord| {
-        let run = record_job(
-            rec,
-            "Do the thing.",
-            MergeDecision::AtGreen,
-            crate::devjob::Agent::Claude,
-            720,
-            None,
-            &[],
-        )
-        .unwrap();
-        with_land_budget(run, rec, DEFAULT_LAND_ROUND_AGENT_MINUTES)
-    };
-    let land = job(&rec);
-    assert_eq!(land.spec.timeout_minutes, 60);
-    assert_eq!(land.spec.agent_timeout_secs(), 3600);
-    // The usage limit's resume of the land round is the land round going on: the same budget.
-    rec.rounds.push(auto_round(3, Some(AUTO_LIMIT)));
-    rec.rounds[2].text = Some("go on".into());
-    assert_eq!(job(&rec).spec.timeout_minutes, 60);
-    // The normal round it hands off to has the run's full limit.
-    rec.rounds[2].auto = Some(AUTO_HANDOFF.into());
-    assert_eq!(job(&rec).spec.timeout_minutes, 720);
-    // A run that asked for less than the budget keeps its own.
-    rec.rounds[2].auto = Some(AUTO_LAND.into());
-    rec.cloud.as_mut().unwrap().timeout_minutes = Some(30);
-    assert_eq!(job(&rec).spec.timeout_minutes, 30);
 }
 
 /// A Studio land round past its budget is stopped by the watcher, and its end queues a normal
@@ -1574,4 +1546,141 @@ async fn a_studio_land_round_past_its_budget_is_stopped_and_hands_off_to_a_norma
         !new.iter().any(|(t, _, _)| t.contains("failed")),
         "no failure push for a round that handed off: {new:?}"
     );
+}
+
+/// The land sweep stamps the configured budget on the land round it queues, and the round's
+/// text says that budget.
+#[tokio::test]
+async fn the_land_sweep_stamps_the_configured_budget_on_its_round() {
+    let s = Scratch::new();
+    remote_fixture(&s);
+    vault_fixture(&s);
+    let r = rig_wide(&s);
+    r.svc.set_land_round_agent_minutes(45);
+    set_main(&r, M1);
+    set_pull(&r, 7, open(CiVerdict::Red));
+    let id = cloud_run(&r, &s, "o/n", "stamp", true, None);
+    end_job(&r, &id, 7);
+    step(&r, now_ms()).await;
+    let rec = r.svc.get(&id).unwrap();
+    let round = rec.round().unwrap();
+    assert_eq!(round.auto.as_deref(), Some(AUTO_LAND));
+    assert_eq!(round.agent_budget_minutes, Some(45));
+    assert_eq!(crate::hostrun::land::land_budget(&rec), Some(45));
+    assert!(
+        round
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("within about 45 minutes"),
+        "{:?}",
+        round.text
+    );
+    // A later change of the key does not touch the round already queued.
+    r.svc.set_land_round_agent_minutes(60);
+    assert_eq!(
+        crate::hostrun::land::land_budget(&r.svc.get(&id).unwrap()),
+        Some(45)
+    );
+}
+
+/// A Studio land round queued before land rounds had a budget (no stamp) runs on: a deploy
+/// never stops a round that was already queued or running.
+#[tokio::test]
+async fn a_studio_land_round_queued_before_the_budget_is_never_stopped() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig(&s);
+    set_main(&r, M1);
+    set_pull(&r, 33, open(CiVerdict::Red));
+    let req = StartRequest {
+        merge: Some(true),
+        ..free_in("o/n", "studio-old")
+    };
+    let id = r.svc.start(req).await.unwrap().run_id;
+    lock(&r.forge.heads_of).insert(url(33), r.svc.get(&id).unwrap().branch);
+    finish_round(
+        &r,
+        &id,
+        0,
+        Some("CI is still red on https://github.com/o/n/pull/33 when I stopped.\n"),
+        "",
+    );
+    step(&r, now_ms()).await;
+    if r.svc.get(&id).unwrap().status == RunStatus::Queued {
+        step(&r, now_ms()).await;
+    }
+    assert_eq!(r.svc.get(&id).unwrap().status, RunStatus::Running);
+    agent_spawned(&r, &id);
+    // As an older bridge queued it: a land round with no budget, running for two hours.
+    update_run(&r.svc.settings.run_dir(&id), |x| {
+        let cur = x.round_mut().unwrap();
+        cur.agent_budget_minutes = None;
+        cur.started_at = Some(rfc(now_ms() - 120 * 60_000));
+    })
+    .unwrap();
+    r.svc.scan(now_ms());
+    let round = last_round(&r, &id);
+    assert_eq!(round.budget_stopped_at, None, "{round:?}");
+    assert_eq!(r.svc.get(&id).unwrap().status, RunStatus::Running);
+    // And its end hands nothing off, even when its report has the phrase.
+    finish_round(&r, &id, 0, Some("Needs a normal round: the rename.\n"), "");
+    step(&r, now_ms()).await;
+    let rec = r.svc.get(&id).unwrap();
+    assert!(
+        rec.rounds.iter().all(|x| x.handed_off.is_none()),
+        "{:?}",
+        rec.rounds
+    );
+    assert!(rec
+        .rounds
+        .iter()
+        .all(|x| x.auto.as_deref() != Some(AUTO_HANDOFF)));
+}
+
+#[test]
+fn a_handed_off_report_line_reads_back_with_its_checkpoint() {
+    let why = crate::hostrun::land::over_budget_reason(60);
+    let line = format!(
+        "{} Its work is saved on jesse/x-wip at c0ffee1.",
+        crate::hostrun::land::handoff_line(&why)
+    );
+    let report = format!("---\nrun: X\n---\n{line}\n\nthe agent's words\n");
+    assert_eq!(
+        crate::hostrun::land::reported_handoff(&report),
+        Some((why.clone(), Some("c0ffee1".to_string())))
+    );
+    let asked = crate::hostrun::land::handoff_line(crate::hostrun::land::ASKED_REASON);
+    assert_eq!(
+        crate::hostrun::land::reported_handoff(&format!("{asked}\n\nwords")),
+        Some((crate::hostrun::land::ASKED_REASON.to_string(), None))
+    );
+    // The agent's own words quoting the prefix mid-line are not the bridge's line.
+    assert_eq!(
+        crate::hostrun::land::reported_handoff("I was told HANDED OFF: x; no."),
+        None
+    );
+    // The normal round names a checkpoint only when one was checked.
+    let with = crate::hostrun::land::handoff_text(&why, "main", Some(("jesse/x-wip", "c0ffee1")));
+    assert!(with.contains("`jesse/x-wip` at commit c0ffee1"), "{with}");
+    let without = crate::hostrun::land::handoff_text(&why, "main", None);
+    assert!(!without.contains("-wip"), "{without}");
+}
+
+#[test]
+fn a_handoff_round_waits_by_its_priority_while_a_land_round_still_goes_first() {
+    let rec = |id: &str, prio: Priority, auto: Option<&str>| RunRecord {
+        run_id: id.into(),
+        priority: prio,
+        queued_at: Some("2026-12-20T10:00:00Z".into()),
+        rounds: vec![auto_round(1, None), auto_round(2, auto)],
+        ..RunRecord::default()
+    };
+    let high = rec("A-high", Priority::High, None);
+    let handoff = rec("B-handoff", Priority::Low, Some(AUTO_HANDOFF));
+    let land = rec("C-land", Priority::Low, Some(AUTO_LAND));
+    assert_eq!(queue_order(&high, &handoff), std::cmp::Ordering::Less);
+    assert_eq!(queue_order(&handoff, &high), std::cmp::Ordering::Greater);
+    assert_eq!(queue_order(&land, &high), std::cmp::Ordering::Less);
 }

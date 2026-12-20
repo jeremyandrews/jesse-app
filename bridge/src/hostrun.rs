@@ -815,9 +815,14 @@ pub struct PriorityChange {
 /// The order queued runs start in: the watcher's own resumed rounds first (a run the usage limit
 /// or a restart stopped gets its slot back before new work takes it), then priority, highest
 /// first, then the order of the wait (`queued_at`, else `created_at`), then the run id. With
-/// every run `normal` this is the order before priorities existed.
+/// every run `normal` this is the order before priorities existed. The normal round a land round
+/// handed its work to ([`land::AUTO_HANDOFF`]) is ordinary work and waits by its priority.
 pub fn queue_order(a: &RunRecord, b: &RunRecord) -> std::cmp::Ordering {
-    let resumed = |r: &RunRecord| r.round().is_some_and(|x| x.auto.is_some());
+    let resumed = |r: &RunRecord| {
+        r.round()
+            .and_then(|x| x.auto.as_deref())
+            .is_some_and(|a| a != land::AUTO_HANDOFF)
+    };
     let qa = a.queued_at.as_deref().unwrap_or(&a.created_at);
     let qb = b.queued_at.as_deref().unwrap_or(&b.created_at);
     resumed(b)
@@ -1046,6 +1051,11 @@ pub struct Round {
     /// SIGKILL after [`CANCEL_GRACE_MS`], as a cancel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_stopped_at: Option<String>,
+    /// A land round's agent budget in minutes, stamped when the land sweep queues it (DJ76):
+    /// `[devjob] land_round_agent_minutes` then. A land round without it (queued by a bridge
+    /// from before the budget) keeps the run's own limit ([`land::land_budget`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_budget_minutes: Option<u64>,
 }
 
 /// One earlier cloud Job of a round ([`Round::attempts`]).
@@ -4831,6 +4841,10 @@ pub struct CloudEnd {
     /// time limit without continuing, or its agent's report says `needs a normal round`. Only a
     /// land round acts on it: its next round is then a normal one ([`land::AUTO_HANDOFF`]).
     pub wants_normal_round: Option<String>,
+    /// With [`Self::wants_normal_round`] for a Job stopped at its budget: the commit its agent's
+    /// unfinished work was saved at, as the checkpoint check accepted it. The normal round is
+    /// told to start from that commit, and from no other.
+    pub handoff_checkpoint: Option<String>,
 }
 
 impl std::fmt::Debug for HostRuns {
@@ -8089,7 +8103,7 @@ impl HostRuns {
     /// capped Job that continues as a new one is the same run's next round, still running, on
     /// the new Job. `None` when no run owns the Job (one an earlier bridge created).
     pub fn cloud_ended(&self, end: &CloudEnd) -> Option<RunRecord> {
-        let _gate = lock(&self.gate);
+        let gate = lock(&self.gate);
         let runs = self.runs();
         let (dir, owner) = runs.iter().find(|(_, r)| r.owns_job(&end.job)).cloned()?;
         // A review this end opens is picked against the author of the round that made the head.
@@ -8110,7 +8124,7 @@ impl HostRuns {
         let handoff = end
             .wants_normal_round
             .clone()
-            .filter(|_| end.continued_as.is_none() && land::land_round_live_kind(&owner))
+            .filter(|_| end.continued_as.is_none() && land::land_budget(&owner).is_some())
             .filter(|_| !matches!(end.status, RunStatus::Cancelled | RunStatus::NeedsYou));
         // A pool is `land_rounds_only` (DJ74): the record keeps what the trial reads.
         let trial = lock(&self.cloud_pools).iter().any(|p| p.land_rounds_only);
@@ -8259,8 +8273,10 @@ impl HostRuns {
         if probe_past {
             self.lift_cloud_limit_locked(&rec.run_id, &probe_pool);
         }
+        // The normal round's preparation may ask origin: never under the gate.
+        drop(gate);
         let rec = match handoff.filter(|_| changed) {
-            Some(why) => self.queue_handoff_locked(rec, &why),
+            Some(why) => self.queue_handoff(rec, &why, end.handoff_checkpoint.as_deref()),
             None => rec,
         };
         if reviewing || settles_without_merge_wait(rec.status) || rec.status == RunStatus::Queued {
@@ -8270,17 +8286,40 @@ impl HostRuns {
     }
 
     /// Queue the normal round a land round handed its work to (DJ76, [`land::AUTO_HANDOFF`]):
-    /// any pool but a `land_rounds_only` one, the run's own priority. The caller holds the
-    /// gate. Answers the record as it then stands; one that could not be queued is logged and
-    /// left as it ended, for Jeremy.
-    fn queue_handoff_locked(&self, rec: RunRecord, why: &str) -> RunRecord {
+    /// any pool but a `land_rounds_only` one, the run's own priority. `checkpoint` is the commit
+    /// a cloud Job's agent stopped at its budget saved its work at, as checked when the Job
+    /// ended. The caller does not hold the gate: what the round needs from origin is read off it
+    /// ([`HostRuns::prepare_round`]), as the land sweep does, then the round is queued under it
+    /// only if the run is still as `rec` ended. Answers the record as it then stands. One whose
+    /// round could not be queued goes to Jeremy (`needs_you`, with why), never left reported with
+    /// nothing coming.
+    fn queue_handoff(&self, rec: RunRecord, why: &str, checkpoint: Option<&str>) -> RunRecord {
         let base = rec.default_branch.clone().unwrap_or_else(|| "main".into());
-        // A cloud Job's agent stopped at its limit saves its work beside the branch.
-        let wip = rec
-            .is_cloud()
-            .then(|| format!("jesse/{}-wip", crate::devjob::cloud::record_slug(&rec)));
-        let text = land::handoff_text(why, &base, wip.as_deref());
-        match self.queue_round_with(&rec.run_id, &text, Some(land::AUTO_HANDOFF), |_, _| {}) {
+        let saved = checkpoint.filter(|_| rec.is_cloud()).map(|sha| {
+            (
+                format!("jesse/{}-wip", crate::devjob::cloud::record_slug(&rec)),
+                sha,
+            )
+        });
+        let text = land::handoff_text(
+            why,
+            &base,
+            saved.as_ref().map(|(branch, sha)| (branch.as_str(), *sha)),
+        );
+        let prepared = self.prepare_round(&rec);
+        let _gate = lock(&self.gate);
+        let dir = self.settings.run_dir(&rec.run_id);
+        let Ok(cur) = read_run(&dir) else {
+            return rec;
+        };
+        // A reply, a close or anything else since the end wins.
+        if cur.rounds.len() != rec.rounds.len() || cur.status != rec.status {
+            return cur;
+        }
+        let queued = prepared.and_then(|note| {
+            self.queue_round_prepared(&cur, &text, Some(land::AUTO_HANDOFF), note, |_, _| {})
+        });
+        match queued {
             Ok(r) => {
                 eprintln!(
                     "jesse-bridge: hostrun {} {}",
@@ -8290,20 +8329,14 @@ impl HostRuns {
                 r
             }
             Err(e) => {
-                eprintln!(
-                    "jesse-bridge: hostrun {}: its land round handed off ({why}), but the normal \
-                     round could not be queued: {}",
-                    rec.run_id,
-                    e.message()
-                );
-                let dir = self.settings.run_dir(&rec.run_id);
-                let line = format!(
-                    "{NEEDS_YOU_PREFIX} {}; the normal round could not be queued: {}",
-                    land::handoff_line(why),
-                    e.message()
-                );
-                let url = rec.open_pull().map(str::to_string);
-                update_run(&dir, |x| x.note_attention(now_ms(), &line, url.clone())).unwrap_or(rec)
+                let line = land::handoff_failed_line(why, e.message());
+                eprintln!("jesse-bridge: hostrun {}: {line}", rec.run_id);
+                let url = cur.open_pull().map(str::to_string);
+                update_run(&dir, |x| {
+                    x.status = RunStatus::NeedsYou;
+                    x.note_attention(now_ms(), &line, url.clone());
+                })
+                .unwrap_or(cur)
             }
         }
     }
@@ -9042,6 +9075,7 @@ impl HostRuns {
                     no_work: false,
                     pull_request: None,
                     wants_normal_round: None,
+                    handoff_checkpoint: None,
                 });
                 Ok(())
             }
@@ -10996,12 +11030,15 @@ impl HostRuns {
             let label = self.settings.label(&r.run_id);
             // A land round past its agent budget (DJ76): SIGTERM now, the same SIGKILL after
             // the grace as a cancel. Its end hands the work to a normal round.
-            let budget_ms = self.land_round_agent_minutes().saturating_mul(60_000);
-            if round.cancel_requested_at.is_none()
-                && round.budget_stopped_at.is_none()
-                && land::land_round_live_kind(&r)
-                && ms_opt(&round.started_at).is_some_and(|s| now.saturating_sub(s) >= budget_ms)
-            {
+            // Only a round stamped with its budget when it was queued: one queued before the
+            // budget existed runs on as it was started.
+            let budget = land::land_budget(&r);
+            if let Some(minutes) = budget.filter(|m| {
+                round.cancel_requested_at.is_none()
+                    && round.budget_stopped_at.is_none()
+                    && ms_opt(&round.started_at)
+                        .is_some_and(|s| now.saturating_sub(s) >= m.saturating_mul(60_000))
+            }) {
                 let at = rfc(now);
                 let n = round.n;
                 let _ = update_run(&dir, |x| {
@@ -11020,8 +11057,7 @@ impl HostRuns {
                 eprintln!(
                     "jesse-bridge: hostrun {}: its land round ran past its {} minute agent \
                      budget; stopping it",
-                    r.run_id,
-                    self.land_round_agent_minutes()
+                    r.run_id, minutes
                 );
                 continue;
             }
@@ -11160,17 +11196,17 @@ impl HostRuns {
         // A land round whose work needs a normal round (DJ76): stopped at its agent budget, or
         // its agent said so. Its report leads with the line, and its next round is queued as a
         // normal one below. A question for Jeremy, or a cancel, wins.
-        let handoff = if !land::land_round_live_kind(&rec)
-            || matches!(status, RunStatus::Cancelled | RunStatus::NeedsYou)
-        {
-            None
-        } else if round.budget_stopped_at.is_some() {
-            Some(land::over_budget_reason(self.land_round_agent_minutes()))
-        } else if land::asks_normal_round(&report) {
-            Some(land::ASKED_REASON.to_string())
-        } else {
-            None
-        };
+        let budget = land::land_budget(&rec);
+        let handoff =
+            if budget.is_none() || matches!(status, RunStatus::Cancelled | RunStatus::NeedsYou) {
+                None
+            } else if round.budget_stopped_at.is_some() {
+                budget.map(land::over_budget_reason)
+            } else if land::asks_normal_round(&report) {
+                Some(land::ASKED_REASON.to_string())
+            } else {
+                None
+            };
         let report = match &handoff {
             Some(why) => format!("{}\n\n{report}", land::handoff_line(why)),
             None => report,
@@ -11379,10 +11415,7 @@ impl HostRuns {
         // The normal round the land round handed off to (DJ76), and its one push in place of
         // the round's own.
         if let Some(why) = &handoff {
-            let queued = {
-                let _gate = lock(&self.gate);
-                self.queue_handoff_locked(rec.clone(), why)
-            };
+            let queued = self.queue_handoff(rec.clone(), why, None);
             // The land round's own round is the one notified: the new one has not run.
             let _ = update_run(&dir, |r| {
                 if let Some(x) = r.rounds.iter_mut().find(|x| x.n == round.n) {
@@ -11397,7 +11430,7 @@ impl HostRuns {
                 self.wake();
                 return Ok(());
             }
-            if settles_without_merge_wait(status) {
+            if settles_without_merge_wait(queued.status) {
                 self.alert_now(now).await;
             }
             return Ok(());

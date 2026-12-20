@@ -2724,16 +2724,13 @@ pub fn record_job_in(
     )
 }
 
-/// A land round's Job (DJ76): its agent time limit is at most `land_minutes`
-/// (`[devjob] land_round_agent_minutes`), the CI waits and merge after it unchanged. Any other
-/// round's Job is returned as it is.
-pub fn with_land_budget(
-    mut run: CloudRun,
-    rec: &crate::hostrun::RunRecord,
-    land_minutes: u64,
-) -> CloudRun {
-    if crate::hostrun::land::land_round_live_kind(rec) {
-        run.spec.timeout_minutes = run.spec.timeout_minutes.min(land_minutes.max(1));
+/// A land round's Job (DJ76): its agent time limit is at most the budget stamped on the round
+/// when it was queued ([`crate::hostrun::land::land_budget`]), the CI waits and merge after it
+/// unchanged. Any other round's Job, and a land round queued before the budget, is returned as
+/// it is.
+pub fn with_land_budget(mut run: CloudRun, rec: &crate::hostrun::RunRecord) -> CloudRun {
+    if let Some(minutes) = crate::hostrun::land::land_budget(rec) {
+        run.spec.timeout_minutes = run.spec.timeout_minutes.min(minutes.max(1));
     }
     run
 }
@@ -3221,11 +3218,6 @@ impl DevJobs {
             .get()
             .map(|s| s.workflow_repos())
             .unwrap_or_default();
-        let land = self
-            .studio
-            .get()
-            .map(|s| s.land_round_agent_minutes())
-            .unwrap_or(crate::hostrun::land::DEFAULT_LAND_ROUND_AGENT_MINUTES);
         record_job_in(
             rec,
             section,
@@ -3236,7 +3228,7 @@ impl DevJobs {
             last,
             &workflow,
         )
-        .map(|run| with_land_budget(run, rec, land))
+        .map(|run| with_land_budget(run, rec))
     }
 
     /// Create a resolved cloud run's ConfigMap and Job, suspended until a worker is idle.
@@ -3607,6 +3599,7 @@ impl DevJobs {
                                     no_work: false,
                                     pull_request: None,
                                     wants_normal_round: None,
+                                    handoff_checkpoint: None,
                                 };
                                 let _ =
                                     tokio::task::spawn_blocking(move || s.cloud_ended(&end)).await;

@@ -384,6 +384,7 @@ async fn a_capped_cloud_run_with_a_pull_request_is_continued_on_it_and_not_faile
             no_work: false,
             pull_request: Some(PR.into()),
             wants_normal_round: None,
+            handoff_checkpoint: None,
         })
         .expect("the record owns the Job");
     assert_eq!(rec.status, RunStatus::Running, "{rec:?}");
@@ -460,6 +461,7 @@ async fn a_capped_chain_with_a_pull_request_that_stops_needs_you_and_a_reply_con
             no_work: false,
             pull_request: Some(PR.into()),
             wants_normal_round: None,
+            handoff_checkpoint: None,
         })
         .expect("the record owns the Job");
     assert_eq!(rec.status, RunStatus::NeedsYou, "{rec:?}");
@@ -640,6 +642,7 @@ async fn the_reply_line_in_the_prompt_or_the_agents_message_is_not_the_bridges()
             no_work: true,
             pull_request: None,
             wants_normal_round: None,
+            handoff_checkpoint: None,
         })
         .expect("the record owns the Job");
     assert_eq!(rec.status, RunStatus::NeedsYou);
@@ -689,6 +692,7 @@ async fn a_retried_pass_keeps_the_pull_request_and_opens_the_start_review() {
             no_work,
             pull_request,
             wants_normal_round: None,
+            handoff_checkpoint: None,
         })
         .expect("the record owns the Job");
     assert_eq!(rec.status, RunStatus::NeedsYou, "{rec:?}");
@@ -740,5 +744,33 @@ async fn a_capped_land_round_is_not_continued_and_says_it_hands_off() {
         jesse_bridge::devjob::wants_normal_round(&v, Some(&report), true),
         None,
         "a Job that continued wants nothing yet"
+    );
+}
+
+/// DJ76: what a finished Job's end says of a normal round. The agent asking on a line of its own
+/// wants one; a Job whose own pull request merged wants none, whatever its words.
+#[tokio::test(start_paused = true)]
+async fn a_job_that_asks_wants_a_normal_round_unless_its_pull_request_merged() {
+    let r = rig("asks");
+    let v = capped_view(&r);
+    let asked = |extra: &str| {
+        parse_report(&format!(
+            "agent output\nJESSE-DEV-REPORT\nstatus: ok\nrepo: o/n\nagent: claude\nbranch: \
+             jesse/{}\npull_request: {PR}\n{extra}agent_final_message: Needs a normal round: the \
+             schema change is too big.\nJESSE-DEV-REPORT-END\n",
+            r.slug
+        ))
+        .unwrap()
+    };
+    let report = asked("");
+    assert!(report.agent_final_message.is_some(), "{report:?}");
+    assert_eq!(
+        jesse_bridge::devjob::wants_normal_round(&v, Some(&report), false),
+        Some(jesse_bridge::hostrun::land::ASKED_REASON.to_string())
+    );
+    let merged = asked(&format!("pull_requests: {PR} 0123abc\n"));
+    assert_eq!(
+        jesse_bridge::devjob::wants_normal_round(&v, Some(&merged), false),
+        None
     );
 }

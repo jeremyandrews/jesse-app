@@ -224,6 +224,7 @@ async fn each_round_records_its_pool_and_a_further_round_may_go_to_another() {
         leaks: Vec::new(),
         no_work: true,
         pull_request: None,
+        wants_normal_round: None,
     };
     r.svc.cloud_ended(&end).unwrap();
     r.svc.reply_to(&a, "and the tests").unwrap();
@@ -405,6 +406,7 @@ fn answered(r: &Rig, s: &Scratch, slug: &str, at: u64, pull: Option<&str>) -> St
         leaks: Vec::new(),
         no_work: pull.is_none(),
         pull_request: pull.map(str::to_string),
+        wants_normal_round: None,
     };
     r.svc.cloud_ended(&end).unwrap();
     r.svc.reply_to(&id, "and the tests").unwrap();
@@ -645,6 +647,7 @@ async fn a_later_job_that_reports_no_pull_request_takes_the_run_off_the_reserved
         leaks: Vec::new(),
         no_work: true,
         pull_request: None,
+        wants_normal_round: None,
     };
     r.svc.cloud_ended(&end).unwrap();
     assert_eq!(r.svc.get(&a).unwrap().open_pull(), None);
@@ -777,6 +780,7 @@ async fn a_capped_job_s_continuation_counts_as_a_job_on_its_pool_and_not_a_round
         leaks: Vec::new(),
         no_work: false,
         pull_request: None,
+        wants_normal_round: None,
     };
     r.svc.cloud_ended(&end).unwrap();
     let rec = r.svc.get(&a).unwrap();
@@ -829,4 +833,132 @@ fn each_reserved_pool_s_trial_runs_from_its_own_start() {
     assert_eq!(lines["r2"]["since_on"]["idle_minutes"], 24 * 60);
     assert_eq!(lines["r2"]["last_24h"]["idle_minutes"], 24 * 60);
     assert_eq!(lines["main"]["since"], rfc(t0));
+}
+
+// ---- DJ76: A LAND ROUND ONLY LANDS -------------------------------------------------------------
+
+/// A land round of a run with pull request [`PR`], taken by the reserved pool `r` as its Job
+/// `job-<slug>-2`.
+fn land_round_on_reserved(r: &Rig, s: &Scratch, slug: &str) -> String {
+    let id = answered(r, s, slug, 2, Some(PR));
+    update_run(&r.svc.settings.run_dir(&id), |x| {
+        x.round_mut().unwrap().auto = Some(AUTO_LAND.into());
+        x.landing = Some(Landing {
+            url: PR.into(),
+            ..Landing::default()
+        });
+        x.priority = Priority::High;
+    })
+    .unwrap();
+    let rec = take(r, s, "r", NOW + HOUR, &format!("job-{slug}-2")).expect("r takes it");
+    assert_eq!(rec.run_id, id);
+    id
+}
+
+fn land_end(job: &str, status: RunStatus, why: &str) -> CloudEnd {
+    CloudEnd {
+        job: job.into(),
+        status,
+        report_path: Some(format!("Inbox/{job}.md")),
+        continued_as: None,
+        error: None,
+        leaks: Vec::new(),
+        no_work: false,
+        pull_request: Some(PR.into()),
+        wants_normal_round: Some(why.into()),
+    }
+}
+
+/// What both ends below must come to: the next round a normal one at the run's own priority,
+/// queued, that the reserved pool refuses and `main` takes.
+fn assert_handed_off(r: &Rig, s: &Scratch, id: &str, why: &str) {
+    let rec = r.svc.get(id).unwrap();
+    assert_eq!(rec.status, RunStatus::Queued, "{rec:?}");
+    assert_eq!(rec.rounds.len(), 3);
+    assert_eq!(rec.rounds[1].handed_off.as_deref(), Some(why));
+    let next = rec.round().unwrap();
+    assert_eq!(
+        next.auto.as_deref(),
+        Some(crate::hostrun::land::AUTO_HANDOFF)
+    );
+    let text = next.text.as_deref().unwrap();
+    assert!(text.contains(why), "{text}");
+    assert!(text.contains("This is a normal round"), "{text}");
+    assert_eq!(rec.priority, Priority::High, "the run's own priority");
+    assert!(!rec.is_pull_round(), "not a round the reserved pool takes");
+    assert!(
+        rec.landing.as_ref().is_some_and(|l| !l.due),
+        "the land sweep does not round it meanwhile: {:?}",
+        rec.landing
+    );
+    assert_eq!(rec.attention, None, "nothing for Jeremy: it is moving");
+    assert_eq!(
+        crate::hostrun::land::fresh_handoff(&rec),
+        Some(crate::hostrun::land::handoff_line(why))
+    );
+    // The reserved pool refuses it, with nothing else waiting; main takes it.
+    assert!(r
+        .svc
+        .take_for_cloud_in(&s.notes(), NOW + 2 * HOUR, "r")
+        .is_none());
+    let taken = take(r, s, "main", NOW + 2 * HOUR, "job-next").expect("main takes it");
+    assert_eq!(taken.run_id, id);
+    assert_eq!(taken.round().unwrap().pool.as_deref(), Some("main"));
+    assert_ne!(taken.round().unwrap().kind, Some(CloudJobKind::Round));
+    // Its retry may not use the reserved pool either.
+    assert!(!r.svc.get(id).unwrap().is_pull_round());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_land_round_over_its_agent_budget_queues_a_normal_round_the_reserved_pool_refuses() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig_reserved(&s);
+    let id = land_round_on_reserved(&r, &s, "big");
+    let why = crate::hostrun::land::over_budget_reason(60);
+    // The Job's agent stopped at its 60 minute limit and was not continued: `failed`.
+    let rec = r
+        .svc
+        .cloud_ended(&land_end("job-big-2", RunStatus::Failed, &why))
+        .unwrap();
+    assert_eq!(rec.status, RunStatus::Queued, "{rec:?}");
+    assert_handed_off(&r, &s, &id, &why);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_land_round_that_says_it_needs_a_normal_round_queues_one_the_reserved_pool_refuses() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig_reserved(&s);
+    let id = land_round_on_reserved(&r, &s, "asks");
+    let why = crate::hostrun::land::ASKED_REASON;
+    r.svc
+        .cloud_ended(&land_end("job-asks-2", RunStatus::Reported, why))
+        .unwrap();
+    assert_handed_off(&r, &s, &id, why);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_that_is_not_a_land_round_ignores_wants_normal_round() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig_reserved(&s);
+    // A reply round of a run with an open pull request, taken by the reserved pool.
+    let id = answered(&r, &s, "reply", 2, Some(PR));
+    take(&r, &s, "r", NOW + HOUR, "job-reply-2").expect("r takes the reply round");
+    let rec = r
+        .svc
+        .cloud_ended(&land_end(
+            "job-reply-2",
+            RunStatus::Reported,
+            crate::hostrun::land::ASKED_REASON,
+        ))
+        .unwrap();
+    assert_eq!(rec.status, RunStatus::Reported, "{rec:?}");
+    assert_eq!(rec.rounds.len(), 2);
+    assert_eq!(rec.round().unwrap().handed_off, None);
+    assert_eq!(r.svc.get(&id).unwrap().rounds.len(), 2);
 }

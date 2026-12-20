@@ -564,6 +564,8 @@ async fn main() {
         h.set_overflow_agents(state.cfg.devjob.overflow());
         // Whose runs get the standing review and merge paragraph, on both hosts.
         h.set_workflow_repos(state.cfg.devjob.workflow_repos.clone());
+        // A land round's agent time limit, on both hosts (DJ76).
+        h.set_land_round_agent_minutes(state.cfg.devjob.land_round_agent_minutes);
         // And which never merge, whatever a run asked: the same deny list as the cloud's.
         h.set_merge_deny(state.cfg.devjob.cloud.merge_deny.clone());
         // And while Claude is held in the cloud, the cloud's own overflow agents (default the

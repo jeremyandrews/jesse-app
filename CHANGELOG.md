@@ -14,6 +14,39 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.263.0] - 2026-12-20
+
+**A land round only lands; bigger work goes back to a normal round.** Root cause: land rounds had
+no budget of their own, so conflict resolution that needed a normal round held the reserved slot
+for hours (BG94's round 16 ran about 8.2 h on the one `land_rounds_only` slot). A land round got
+the run's full agent limit, a cloud land round at its limit was continued on the same pool, and
+when a land round ended unmerged the next automatic round was another land round, so the same
+oversized work came back to the same slot.
+
+- **New key `[devjob] land_round_agent_minutes`** (default 60; 0 refuses to boot). A cloud land
+  round's Job gets it as its agent time limit (`AGENT_TIMEOUT_SECONDS`; the CI waits and merge
+  after the agent stay outside it; a run that asked for less keeps its own). On the Studio the
+  watcher stops a land round whose agent has run that long (SIGTERM, SIGKILL after the cancel
+  grace). A usage limit resume or restart of a land round gets the same budget.
+- **The prompt says so.** A land round's text gains: this round only resolves conflicts with
+  `main` and fixes failures the merge caused, within about an hour; if it needs more, commit what
+  is done, say `needs a normal round` and why in the report, and stop.
+- **Too big goes back to a normal round.** A land round that ends unmerged because its agent ran
+  out of the budget, or whose agent says `needs a normal round`, gets its next round queued at once
+  as a normal round (`auto: "handoff"`, the run's own priority, any pool), never another land
+  round. A `land_rounds_only` pool never takes it, nor a continuation or retry of it. A cloud land
+  round's Job at its limit is not continued; its report leads with `HANDED OFF: <why>; its next
+  round is a normal round, not a land round.` and names its `-wip` checkpoint, which the normal
+  round starts from. One push, `Run <id> handed off`, says why; nothing goes on the attention list.
+  The record keeps why on the land round (`rounds[].handed_off`, and on a Studio round stopped at
+  its budget `budget_stopped_at`).
+- **The cap still counts only land rounds.** A handoff round neither counts toward the 4 land
+  rounds before Needs me nor resets the count. `land_rounds_only` placement and DJ74's trial
+  counters are otherwise unchanged (a handoff round's Job counts as `reply`). Rounds already
+  running when the bridge is deployed keep their limits; nothing live is cancelled.
+- Docs: `docs/devjob-cloud.md` ("A land round only lands"), `bridge/README.md`,
+  `jesse.example.toml`.
+
 ## [bridge 0.262.0] - 2026-12-18
 
 **One cloud pool can be reserved for land rounds.** A round that finishes work on an open pull

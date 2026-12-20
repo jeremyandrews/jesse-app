@@ -127,6 +127,7 @@ fn end_job(r: &Rig, id: &str, n: u64) {
         leaks: Vec::new(),
         no_work: false,
         pull_request: Some(url(n)),
+        wants_normal_round: None,
     };
     let after = r.svc.cloud_ended(&end).unwrap();
     assert_eq!(after.status, RunStatus::Reported, "{after:?}");
@@ -493,6 +494,7 @@ async fn runs_that_do_not_merge_are_never_swept() {
             leaks: Vec::new(),
             no_work: false,
             pull_request: Some(u.into()),
+            wants_normal_round: None,
         };
         r.svc.cloud_ended(&end).unwrap();
     }
@@ -808,6 +810,10 @@ fn the_land_text_is_pinned() {
          on the merge commit, and start any workflow that runs on a push to `main` and did not \
          with `gh workflow run <workflow> --ref main`. If CI is still red when you stop, say so \
          in your report.\n\n\
+         This round only resolves conflicts with `main` and fixes failures the merge caused, \
+         within about an hour. If it needs more, commit what is done, say `needs a normal \
+         round` and why in your report, and stop: the bridge then gives the work a normal \
+         round.\n\n\
          This is an automatic land round: the run merges its own pull request, \
          https://github.com/o/n/pull/7, and it is still open. The bridge rounds it again while \
          it stays open, at most 4 times in a row before it asks Jeremy.\n"
@@ -1334,3 +1340,238 @@ fn a_forge_command_past_its_limit_is_stopped() {
 }
 
 mod attention;
+
+// ---- DJ76: A LAND ROUND ONLY LANDS -------------------------------------------------------------
+
+use crate::hostrun::land::{
+    asks_normal_round, handoff_round_live, land_round_live_kind, land_text_within, AUTO_HANDOFF,
+    DEFAULT_LAND_ROUND_AGENT_MINUTES,
+};
+
+fn auto_round(n: u32, auto: Option<&str>) -> Round {
+    Round {
+        n,
+        auto: auto.map(str::to_string),
+        ..Round::default()
+    }
+}
+
+#[test]
+fn the_cap_of_four_counts_only_land_rounds_and_a_handoff_neither_counts_nor_resets_it() {
+    let rec = |autos: &[Option<&str>]| RunRecord {
+        rounds: autos
+            .iter()
+            .enumerate()
+            .map(|(i, a)| auto_round(i as u32 + 1, *a))
+            .collect(),
+        ..RunRecord::default()
+    };
+    let land = Some(AUTO_LAND);
+    let handoff = Some(AUTO_HANDOFF);
+    // Three land rounds, each handing off to a normal round: three, not six, and not reset.
+    let r = rec(&[None, land, handoff, land, handoff, land, handoff]);
+    assert_eq!(land_rounds_used(&r), 3);
+    assert!(handoff_round_live(&r));
+    assert!(
+        !land_round_live_kind(&r),
+        "a handoff round is not a land round"
+    );
+    // The fourth land round reaches the cap.
+    let r = rec(&[None, land, handoff, land, handoff, land, handoff, land]);
+    assert_eq!(land_rounds_used(&r), LAND_ROUND_CAP);
+    assert!(land_round_live_kind(&r));
+    assert!(!handoff_round_live(&r));
+    // Jeremy's reply still ends the count.
+    let r = rec(&[None, land, handoff, None, land]);
+    assert_eq!(land_rounds_used(&r), 1);
+    // A continuation of a handoff round is still the handoff round.
+    let r = rec(&[None, land, handoff, Some(AUTO_CONTINUATION)]);
+    assert!(handoff_round_live(&r));
+    assert_eq!(land_rounds_used(&r), 1);
+}
+
+#[test]
+fn a_land_round_s_prompt_says_it_only_lands_within_its_budget() {
+    let text = land_text_within(
+        LandNeed::Resolve,
+        "https://github.com/o/n/pull/7",
+        "main",
+        true,
+        DEFAULT_LAND_ROUND_AGENT_MINUTES,
+    );
+    assert!(
+        text.contains(
+            "This round only resolves conflicts with `main` and fixes failures the merge caused, \
+             within about an hour. If it needs more, commit what is done, say `needs a normal \
+             round` and why in your report, and stop"
+        ),
+        "{text}"
+    );
+    let text = land_text_within(
+        LandNeed::Merge,
+        "https://github.com/o/n/pull/7",
+        "main",
+        false,
+        90,
+    );
+    assert!(text.contains("within about 90 minutes"), "{text}");
+    assert!(asks_normal_round(
+        "Done in part.\n\nThis NEEDS A NORMAL ROUND: the rename touches 40 files."
+    ));
+    assert!(!asks_normal_round("Merged."));
+}
+
+#[test]
+fn a_land_round_s_budget_defaults_to_an_hour_and_zero_is_refused() {
+    assert_eq!(DEFAULT_LAND_ROUND_AGENT_MINUTES, 60);
+    let d = crate::devjob::DevJobSettings::default();
+    assert_eq!(d.land_round_agent_minutes, 60);
+    let t: crate::devjob::DevJobToml = toml::from_str("land_round_agent_minutes = 45").unwrap();
+    let set = crate::devjob::DevJobSettings::from_toml(Some(t), "/h");
+    assert_eq!(set.land_round_agent_minutes, 45);
+    assert!(set.problems(false).is_empty(), "{:?}", set.problems(false));
+    let t: crate::devjob::DevJobToml = toml::from_str("land_round_agent_minutes = 0").unwrap();
+    let zero = crate::devjob::DevJobSettings::from_toml(Some(t), "/h");
+    assert!(zero
+        .problems(false)
+        .iter()
+        .any(|p| p.contains("land_round_agent_minutes")));
+}
+
+/// A cloud land round's Job carries the land budget as its agent time limit; any other round's
+/// Job keeps the run's own limit.
+#[test]
+fn a_cloud_land_round_s_job_carries_the_sixty_minute_agent_budget() {
+    use crate::devjob::cloud::{record_job, with_land_budget, MergeDecision};
+    let mut rec = RunRecord {
+        run_id: "LR1".into(),
+        repo: "o/n".into(),
+        branch: "jesse/lr1".into(),
+        host: RunHost::Cloud,
+        cloud: Some(CloudPart::default()),
+        rounds: vec![auto_round(1, None), auto_round(2, Some(AUTO_LAND))],
+        ..RunRecord::default()
+    };
+    rec.rounds[1].text = Some("land it".into());
+    let job = |rec: &RunRecord| {
+        let run = record_job(
+            rec,
+            "Do the thing.",
+            MergeDecision::AtGreen,
+            crate::devjob::Agent::Claude,
+            720,
+            None,
+            &[],
+        )
+        .unwrap();
+        with_land_budget(run, rec, DEFAULT_LAND_ROUND_AGENT_MINUTES)
+    };
+    let land = job(&rec);
+    assert_eq!(land.spec.timeout_minutes, 60);
+    assert_eq!(land.spec.agent_timeout_secs(), 3600);
+    // The usage limit's resume of the land round is the land round going on: the same budget.
+    rec.rounds.push(auto_round(3, Some(AUTO_LIMIT)));
+    rec.rounds[2].text = Some("go on".into());
+    assert_eq!(job(&rec).spec.timeout_minutes, 60);
+    // The normal round it hands off to has the run's full limit.
+    rec.rounds[2].auto = Some(AUTO_HANDOFF.into());
+    assert_eq!(job(&rec).spec.timeout_minutes, 720);
+    // A run that asked for less than the budget keeps its own.
+    rec.rounds[2].auto = Some(AUTO_LAND.into());
+    rec.cloud.as_mut().unwrap().timeout_minutes = Some(30);
+    assert_eq!(job(&rec).spec.timeout_minutes, 30);
+}
+
+/// A Studio land round past its budget is stopped by the watcher, and its end queues a normal
+/// round with one push that says why.
+#[tokio::test]
+async fn a_studio_land_round_past_its_budget_is_stopped_and_hands_off_to_a_normal_round() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig(&s);
+    set_main(&r, M1);
+    set_pull(&r, 32, open(CiVerdict::Red));
+    let req = StartRequest {
+        merge: Some(true),
+        ..free_in("o/n", "studio-big")
+    };
+    let id = r.svc.start(req).await.unwrap().run_id;
+    lock(&r.forge.heads_of).insert(url(32), r.svc.get(&id).unwrap().branch);
+    finish_round(
+        &r,
+        &id,
+        0,
+        Some("CI is still red on https://github.com/o/n/pull/32 when I stopped.\n"),
+        "",
+    );
+    step(&r, now_ms()).await;
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.round().unwrap().auto.as_deref(), Some(AUTO_LAND));
+    if rec.status == RunStatus::Queued {
+        step(&r, now_ms()).await;
+    }
+    assert_eq!(r.svc.get(&id).unwrap().status, RunStatus::Running);
+    agent_spawned(&r, &id);
+    // 59 minutes in: nothing.
+    let started = now_ms() - 59 * 60_000;
+    update_run(&r.svc.settings.run_dir(&id), |x| {
+        x.round_mut().unwrap().started_at = Some(rfc(started));
+    })
+    .unwrap();
+    r.svc.scan(now_ms());
+    assert_eq!(last_round(&r, &id).budget_stopped_at, None);
+    // 61 minutes in: stopped.
+    update_run(&r.svc.settings.run_dir(&id), |x| {
+        x.round_mut().unwrap().started_at = Some(rfc(now_ms() - 61 * 60_000));
+    })
+    .unwrap();
+    r.svc.scan(now_ms());
+    let stopped = last_round(&r, &id);
+    assert!(stopped.budget_stopped_at.is_some(), "{stopped:?}");
+    assert_eq!(stopped.cancel_requested_at, None, "not a cancel");
+    // The agent goes on SIGTERM.
+    let dir = r.svc.settings.run_dir(&id);
+    write_exit(
+        &dir,
+        &ExitInfo {
+            round: stopped.n,
+            code: None,
+            signal: Some(libc::SIGTERM),
+            ended_at: rfc(now_ms()),
+        },
+    )
+    .unwrap();
+    r.launcher.gone(&id);
+    let before = pushes(&r).len();
+    step(&r, now_ms()).await;
+    let rec = r.svc.get(&id).unwrap();
+    let why = crate::hostrun::land::over_budget_reason(60);
+    assert_eq!(rec.rounds.len(), 3, "{:?}", rec.rounds);
+    assert_eq!(rec.rounds[1].handed_off.as_deref(), Some(why.as_str()));
+    assert_eq!(rec.rounds[1].outcome, Some(RunStatus::Failed));
+    assert_eq!(rec.round().unwrap().auto.as_deref(), Some(AUTO_HANDOFF));
+    assert!(matches!(rec.status, RunStatus::Queued | RunStatus::Running));
+    assert_eq!(land_rounds_used(&rec), 1);
+    // The report leads with the line, and the push says it.
+    let report = std::fs::read_to_string(
+        s.notes()
+            .join(rec.rounds[1].report_path.as_deref().unwrap()),
+    )
+    .unwrap();
+    assert!(
+        report.contains(&crate::hostrun::land::handoff_line(&why)),
+        "{report}"
+    );
+    let new: Vec<_> = pushes(&r).into_iter().skip(before).collect();
+    assert!(
+        new.iter()
+            .any(|(t, b, _)| t.contains("handed off")
+                && *b == crate::hostrun::land::handoff_line(&why)),
+        "{new:?}"
+    );
+    assert!(
+        !new.iter().any(|(t, _, _)| t.contains("failed")),
+        "no failure push for a round that handed off: {new:?}"
+    );
+}

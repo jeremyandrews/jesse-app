@@ -40,6 +40,16 @@ use super::*;
 
 /// The automatic round the land sweep queues ([`Round::auto`]).
 pub const AUTO_LAND: &str = "land";
+/// The normal round that follows a land round too big for one (DJ76): it ran out of its agent
+/// budget ([`DEFAULT_LAND_ROUND_AGENT_MINUTES`]), or its agent said [`NEEDS_NORMAL_ROUND`]. Not a
+/// land round: a `land_rounds_only` pool never takes it ([`RunRecord::is_pull_round`]), and the
+/// cap passes over it ([`land_rounds_used`]).
+pub const AUTO_HANDOFF: &str = "handoff";
+/// The default `[devjob] land_round_agent_minutes`: a land round's agent time limit, on the
+/// cloud (the Job's CI waits and merge come after it, outside it) and on the Studio.
+pub const DEFAULT_LAND_ROUND_AGENT_MINUTES: u64 = 60;
+/// What a land round's agent says in its report when the work needs more than a land round.
+pub const NEEDS_NORMAL_ROUND: &str = "needs a normal round";
 /// How often the sweep reads an open pull request of a run it watches.
 pub const LAND_CHECK_EVERY_MS: u64 = 10 * 60 * 1000;
 /// Land rounds in a row (no round of any other kind between them) before the run needs Jeremy.
@@ -173,7 +183,12 @@ pub fn land_rounds_used(r: &RunRecord) -> u32 {
     for x in r.rounds.iter().rev() {
         match x.auto.as_deref() {
             Some(AUTO_LAND) => n += 1,
-            Some(AUTO_CONTINUATION) | Some(AUTO_LIMIT) | Some(AUTO_RESTART) => {}
+            // A normal round a land round handed its work to (DJ76) neither counts nor ends the
+            // count: land rounds that keep handing off still reach the cap.
+            Some(AUTO_CONTINUATION)
+            | Some(AUTO_LIMIT)
+            | Some(AUTO_RESTART)
+            | Some(AUTO_HANDOFF) => {}
             _ => break,
         }
     }
@@ -194,6 +209,74 @@ pub fn land_round_live_kind(r: &RunRecord) -> bool {
             )
         })
         .is_some_and(|x| x.auto.as_deref() == Some(AUTO_LAND))
+}
+
+/// Whether the run's current round is the normal round a land round handed off to
+/// ([`AUTO_HANDOFF`]), or carries one on: the newest round that is not a carry is that one.
+pub fn handoff_round_live(r: &RunRecord) -> bool {
+    r.rounds
+        .iter()
+        .rev()
+        .find(|x| {
+            !matches!(
+                x.auto.as_deref(),
+                Some(AUTO_CONTINUATION) | Some(AUTO_LIMIT) | Some(AUTO_RESTART)
+            )
+        })
+        .is_some_and(|x| x.auto.as_deref() == Some(AUTO_HANDOFF))
+}
+
+/// Whether an agent's report says its work [`NEEDS_NORMAL_ROUND`], in any case.
+pub fn asks_normal_round(report: &str) -> bool {
+    report.to_lowercase().contains(NEEDS_NORMAL_ROUND)
+}
+
+/// Why a land round's work goes to a normal round when its agent ran out of its budget.
+pub fn over_budget_reason(minutes: u64) -> String {
+    format!("the land round ran out of its {minutes} minute agent budget")
+}
+
+/// Why it goes there when its agent said so.
+pub const ASKED_REASON: &str = "the land round's agent said it needs a normal round";
+
+/// The one line the report and the push carry when a land round hands off (DJ76).
+pub fn handoff_line(reason: &str) -> String {
+    format!("HANDED OFF: {reason}; its next round is a normal round, not a land round.")
+}
+
+/// The push line of a land round that just handed off: the record's current round is the
+/// queued [`AUTO_HANDOFF`] round, not started, and the round before it says why.
+pub fn fresh_handoff(r: &RunRecord) -> Option<String> {
+    let (cur, prev) = match r.rounds.as_slice() {
+        [.., p, c] => (c, p),
+        _ => return None,
+    };
+    if r.status != RunStatus::Queued
+        || cur.auto.as_deref() != Some(AUTO_HANDOFF)
+        || cur.started_at.is_some()
+    {
+        return None;
+    }
+    prev.handed_off.as_deref().map(handoff_line)
+}
+
+/// The normal round's text: what happened, and to finish the work and land it. `wip` names the
+/// branch a cloud Job's stopped agent saved its unfinished work on, when there may be one.
+pub fn handoff_text(reason: &str, base: &str, wip: Option<&str>) -> String {
+    let saved = match wip {
+        Some(b) => format!(
+            " If `{b}` exists on origin, it holds the land round's unfinished work: start from \
+             it."
+        ),
+        None => String::new(),
+    };
+    format!(
+        "The last automatic land round stopped unmerged: {reason}. This is a normal round, with \
+         the run's full time: first run `git fetch origin` and merge `origin/{base}` into this \
+         branch (never rebase, never force push), then finish resolving the conflicts and fixing \
+         what the merge broke, build and run the tests, and land the pull request as the run's \
+         own instructions say.{saved}\n"
+    )
 }
 
 /// When the newest land round finished, in ms.
@@ -330,6 +413,17 @@ pub fn land_step(
 /// commit; a cloud run commits only and its Job merges at green (the Job already rebases onto a
 /// fresh `origin/main` before it pushes, which the agent keeps).
 pub fn land_text(need: LandNeed, url: &str, base: &str, cloud: bool) -> String {
+    land_text_within(need, url, base, cloud, DEFAULT_LAND_ROUND_AGENT_MINUTES)
+}
+
+/// [`land_text`] for a land round whose agent budget is `minutes` ([`land_scope`]).
+pub fn land_text_within(
+    need: LandNeed,
+    url: &str,
+    base: &str,
+    cloud: bool,
+    minutes: u64,
+) -> String {
     let number = pull_number(url)
         .map(|n| n.to_string())
         .unwrap_or_else(|| url.to_string());
@@ -386,10 +480,30 @@ pub fn land_text(need: LandNeed, url: &str, base: &str, cloud: bool) -> String {
     };
     format!(
         "First run `git fetch origin` and merge `origin/{base}` into this branch: never rebase, \
-         never force push.\n\n{task}\n\n{rule}\n\n{merge}\n\nThis is an automatic land round: \
-         the run merges its own pull request, {url}, and it is still open. The bridge rounds it \
-         again while it stays open, at most {LAND_ROUND_CAP} times in a row before it asks \
-         Jeremy.\n"
+         never force push.\n\n{task}\n\n{rule}\n\n{merge}\n\n{scope}\n\nThis is an automatic \
+         land round: the run merges its own pull request, {url}, and it is still open. The \
+         bridge rounds it again while it stays open, at most {LAND_ROUND_CAP} times in a row \
+         before it asks Jeremy.\n",
+        scope = land_scope(base, minutes),
+    )
+}
+
+/// What a land round is for and how long it has (DJ76): only the conflicts with the base and
+/// the failures the merge caused, within its agent budget; work that needs more goes to a normal
+/// round, which the agent asks for by saying [`NEEDS_NORMAL_ROUND`].
+pub fn land_scope(base: &str, minutes: u64) -> String {
+    let time = if minutes.is_multiple_of(60) && minutes >= 60 {
+        match minutes / 60 {
+            1 => "about an hour".to_string(),
+            h => format!("about {h} hours"),
+        }
+    } else {
+        format!("about {minutes} minutes")
+    };
+    format!(
+        "This round only resolves conflicts with `{base}` and fixes failures the merge caused, \
+         within {time}. If it needs more, commit what is done, say `{NEEDS_NORMAL_ROUND}` and \
+         why in your report, and stop: the bridge then gives the work a normal round."
     )
 }
 
@@ -864,7 +978,13 @@ impl HostRuns {
                         }
                         None => None,
                     };
-                    let text = land_text(need, &url, &p.base, cur.is_cloud());
+                    let text = land_text_within(
+                        need,
+                        &url,
+                        &p.base,
+                        cur.is_cloud(),
+                        this.land_round_agent_minutes(),
+                    );
                     let base_sha = base_now.clone();
                     match this.queue_round_prepared(cur, &text, Some(AUTO_LAND), note, |r, _| {
                         // A land round brings an archived run back to the list: it is moving.

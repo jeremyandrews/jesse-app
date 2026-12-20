@@ -972,6 +972,11 @@ pub struct DevJobToml {
     /// ([`crate::hostrun::review::WORKFLOW_PARAGRAPH`]), Studio and cloud alike. Default
     /// [`crate::hostrun::review::DEFAULT_WORKFLOW_REPOS`]; `[]` turns it off.
     pub workflow_repos: Option<Vec<String>>,
+    /// A land round's agent time limit in minutes (DJ76), on the cloud (the Job's CI waits and
+    /// merge come after it, outside it) and on the Studio. Default
+    /// [`crate::hostrun::land::DEFAULT_LAND_ROUND_AGENT_MINUTES`]. A land round that runs out of
+    /// it hands its work to a normal round.
+    pub land_round_agent_minutes: Option<u64>,
     /// `[devjob.cloud]`: the second cluster, kc1 ([`cloud`]).
     pub cloud: Option<cloud::CloudToml>,
 }
@@ -1007,6 +1012,8 @@ pub struct DevJobSettings {
     /// `workflow_repos`, as written; checked by [`DevJobSettings::problems`]. Applies whether
     /// or not this table is enabled.
     pub workflow_repos: Vec<String>,
+    /// `land_round_agent_minutes`, resolved. Applies whether or not this table is enabled.
+    pub land_round_agent_minutes: u64,
 }
 
 impl Default for DevJobSettings {
@@ -1081,6 +1088,9 @@ impl DevJobSettings {
                     .map(|s| s.to_string())
                     .collect()
             }),
+            land_round_agent_minutes: t
+                .land_round_agent_minutes
+                .unwrap_or(crate::hostrun::land::DEFAULT_LAND_ROUND_AGENT_MINUTES),
         }
     }
 
@@ -1117,6 +1127,9 @@ impl DevJobSettings {
             if !ok {
                 out.push(format!("[devjob] workflow_repos {r:?} is not owner/name"));
             }
+        }
+        if self.land_round_agent_minutes == 0 {
+            out.push("[devjob] land_round_agent_minutes must be at least 1".into());
         }
         if self.agent_idle_minutes > MAX_AGENT_IDLE_MINUTES {
             out.push(format!(
@@ -2873,6 +2886,9 @@ pub struct CappedInput<'a> {
     pub checkpoint: Result<&'a crate::hostrun::sys::Checkpoint, &'a str>,
     pub settings: &'a cloud::CloudSettings,
     pub default_agent: Agent,
+    /// The Job is a land round's (DJ76): at its time limit it is never continued, so the
+    /// reserved slot is not held again; the bridge gives the work a normal round instead.
+    pub land_round: bool,
 }
 
 /// What a capped cloud run's finalize does ([`plan_capped`]).
@@ -2968,6 +2984,29 @@ pub fn plan_capped(i: &CappedInput) -> CappedPlan {
         .last()
         .and_then(|l| l.checkpoint_tree.as_deref().map(|t| (l.run_id.as_str(), t)));
     let max = i.settings.max_continuations;
+    // A land round that ran out of its agent budget stops here (DJ76): its work goes to a
+    // normal round, which the bridge queues when it reads this end.
+    if i.land_round
+        && !v.cancelled
+        && !i.oom_killed
+        && !needs_you
+        && cloud::stopped_at_time_limit(i.report, v.failure_reason.as_deref())
+    {
+        let mut line =
+            crate::hostrun::land::handoff_line(&crate::hostrun::land::over_budget_reason(minutes));
+        if let Ok(cp) = i.checkpoint {
+            line = format!("{line} {}", checkpoint_visibility_line(&slug, &cp.sha));
+        }
+        return CappedPlan {
+            lead_line: line,
+            create: None,
+            continued_as: None,
+            needs_you: false,
+            pull_request,
+            minutes,
+            build_error: None,
+        };
+    }
     let decision = cloud::continuation_decision(
         v.cancelled,
         i.oom_killed,
@@ -4733,6 +4772,30 @@ impl DevJobs {
                     let pull_request = report.pull_request_url()?.to_string();
                     Some(NeedsReply { line, pull_request })
                 });
+                // A land round's agent that said its work needs a normal round (DJ76): the
+                // report leads with what the bridge does about it. (One that ran out of its
+                // budget leads with that already, from its capped plan.)
+                let text = match (cloud_run, &continued_as, self.studio.get()) {
+                    (Some(_), None, Some(studio))
+                        if report
+                            .agent_final_message
+                            .as_deref()
+                            .is_some_and(crate::hostrun::land::asks_normal_round)
+                            && !cloud::stopped_at_time_limit(
+                                &report,
+                                v.failure_reason.as_deref(),
+                            )
+                            && studio.record_of_job(&v.name).is_some_and(|r| {
+                                crate::hostrun::land::land_round_live_kind(&r)
+                            }) =>
+                    {
+                        lead_with(
+                            &text,
+                            &crate::hostrun::land::handoff_line(crate::hostrun::land::ASKED_REASON),
+                        )
+                    }
+                    _ => text,
+                };
                 let text = with_final_leads(text, reply_line.as_deref(), eviction.as_deref());
                 let rel = write_report(sink, &v.name, &date, &stem, &text).await?;
                 eprintln!(
@@ -4856,6 +4919,7 @@ impl DevJobs {
                 return Err(format!("its continuation {id} is not listed yet"));
             }
             let work = cloud_end_work(report.as_ref(), needs_reply.as_ref());
+            let wants = wants_normal_round(v, report.as_ref(), continued_job.is_some());
             let end = crate::hostrun::CloudEnd {
                 job: v.name.clone(),
                 status: capped_end_status(v, outcome, needs_reply.is_some()),
@@ -4865,6 +4929,7 @@ impl DevJobs {
                 leaks,
                 no_work: work.0,
                 pull_request: work.1,
+                wants_normal_round: wants,
             };
             let next_job = end.continued_as.clone();
             let s = studio.clone();
@@ -4876,6 +4941,8 @@ impl DevJobs {
             // The mailbox outlives a Job only into the run's continuation, without what that
             // Job's pod delivered; it goes with the run's last Job.
             if let Some(rec) = rec {
+                // A land round that handed its work to a normal round (DJ76): one push, why.
+                studio.push_handoff(&rec).await;
                 if continuing {
                     if let Some(next) = next_job {
                         let (s, i) = (studio.clone(), rec.run_id.clone());
@@ -5050,6 +5117,12 @@ impl DevJobs {
                 _ => (None, None, false),
             };
         }
+        // A land round's Job (DJ76): asked of the record that owns it.
+        let land_round = self
+            .studio
+            .get()
+            .and_then(|s| s.record_of_job(&v.name))
+            .is_some_and(|r| crate::hostrun::land::land_round_live_kind(&r));
         let plan = plan_capped(&CappedInput {
             job,
             view: v,
@@ -5061,6 +5134,7 @@ impl DevJobs {
             checkpoint: checkpoint.as_ref().map_err(String::as_str),
             settings: &rt.settings,
             default_agent: self.default_agent,
+            land_round,
         });
         // kc1's Jobs are listed only for a plan that continues: one that stops needs nothing.
         let plan = if plan.must_list() {
@@ -5132,6 +5206,30 @@ pub fn cloud_end_status(v: &JobView, outcome: Option<RunOutcome>) -> crate::host
         }
         s => s,
     }
+}
+
+/// [`crate::hostrun::CloudEnd::wants_normal_round`] for a finished Job (DJ76): its agent
+/// stopped at its time limit and the Job did not continue, or its agent's own message says
+/// [`crate::hostrun::land::NEEDS_NORMAL_ROUND`]. Only a land round's end acts on it.
+pub fn wants_normal_round(
+    v: &JobView,
+    report: Option<&DevJobReport>,
+    continued: bool,
+) -> Option<String> {
+    let report = report?;
+    if continued || v.cancelled {
+        return None;
+    }
+    if cloud::stopped_at_time_limit(report, v.failure_reason.as_deref()) {
+        return Some(crate::hostrun::land::over_budget_reason(
+            v.spec.timeout_minutes,
+        ));
+    }
+    report
+        .agent_final_message
+        .as_deref()
+        .filter(|m| crate::hostrun::land::asks_normal_round(m))
+        .map(|_| crate::hostrun::land::ASKED_REASON.to_string())
 }
 
 /// Write `text` as the run's report, under the write lock, at a name no other report has.

@@ -965,6 +965,7 @@ impl CloudSettings {
             pace: home.pace,
             overflow_agents: home.overflow_agents.clone(),
             workflow_repos: home.workflow_repos.clone(),
+            land_round_agent_minutes: home.land_round_agent_minutes,
         }
     }
 
@@ -2723,6 +2724,20 @@ pub fn record_job_in(
     )
 }
 
+/// A land round's Job (DJ76): its agent time limit is at most `land_minutes`
+/// (`[devjob] land_round_agent_minutes`), the CI waits and merge after it unchanged. Any other
+/// round's Job is returned as it is.
+pub fn with_land_budget(
+    mut run: CloudRun,
+    rec: &crate::hostrun::RunRecord,
+    land_minutes: u64,
+) -> CloudRun {
+    if crate::hostrun::land::land_round_live_kind(rec) {
+        run.spec.timeout_minutes = run.spec.timeout_minutes.min(land_minutes.max(1));
+    }
+    run
+}
+
 /// [`record_job`], given what the run's previous round reported (`last_report`): a round whose
 /// author is not the previous round's (DJ57) carries it, as a Studio round on a new session does
 /// ([`crate::hostrun::author::fresh_round_text`]).
@@ -3206,6 +3221,11 @@ impl DevJobs {
             .get()
             .map(|s| s.workflow_repos())
             .unwrap_or_default();
+        let land = self
+            .studio
+            .get()
+            .map(|s| s.land_round_agent_minutes())
+            .unwrap_or(crate::hostrun::land::DEFAULT_LAND_ROUND_AGENT_MINUTES);
         record_job_in(
             rec,
             section,
@@ -3216,6 +3236,7 @@ impl DevJobs {
             last,
             &workflow,
         )
+        .map(|run| with_land_budget(run, rec, land))
     }
 
     /// Create a resolved cloud run's ConfigMap and Job, suspended until a worker is idle.
@@ -3585,6 +3606,7 @@ impl DevJobs {
                                     leaks: Vec::new(),
                                     no_work: false,
                                     pull_request: None,
+                                    wants_normal_round: None,
                                 };
                                 let _ =
                                     tokio::task::spawn_blocking(move || s.cloud_ended(&end)).await;

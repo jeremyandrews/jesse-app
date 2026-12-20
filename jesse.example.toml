@@ -358,6 +358,11 @@ Answer the question I asked, not the one you wish I had asked.
 #   only for a run that merges at green). Default the eleven in
 #   bridge/src/hostrun/review.rs (DEFAULT_WORKFLOW_REPOS); [] turns it off. local/ repositories
 #   never get it.
+# land_round_agent_minutes (optional, bridge 0.263.0, DJ76): an automatic land round's agent time
+#   limit, on the cloud (the Job's CI waits and merge come after it, outside it) and on the
+#   Studio. A land round that runs out of it, or whose agent says `needs a normal round`, hands
+#   its work to a normal round, which a land_rounds_only pool never takes. Default 60; 0 refuses
+#   to boot. See "A land round only lands" in docs/devjob-cloud.md.
 #
 # [devjob.cloud] image channel (bridge 0.247.0, DJ61): cloud Jobs run the newest dev-agent build
 # that passed a smoke check, with no config edit and no restart; see "The image channel" in
@@ -381,6 +386,7 @@ Answer the question I asked, not the one you wish I had asked.
 # [devjob]
 # enabled = true
 # workflow_repos = ["jeremyandrews/trovato", "jeremyandrews/jesse-app"]
+# land_round_agent_minutes = 60
 
 # -----------------------------------------------------------------------------
 # [hostrun]: coding agents on the Mac Studio (optional, OFF by default)

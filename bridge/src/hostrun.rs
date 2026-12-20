@@ -57,6 +57,7 @@ pub mod disk;
 pub mod git;
 pub mod land;
 pub mod mailbox;
+pub mod mainhealth;
 pub mod pace;
 pub mod review;
 pub mod runner;
@@ -816,18 +817,38 @@ pub struct PriorityChange {
 /// or a restart stopped gets its slot back before new work takes it), then priority, highest
 /// first, then the order of the wait (`queued_at`, else `created_at`), then the run id. With
 /// every run `normal` this is the order before priorities existed. The normal round a land round
-/// handed its work to ([`land::AUTO_HANDOFF`]) is ordinary work and waits by its priority.
+/// handed its work to ([`land::AUTO_HANDOFF`]) is ordinary work and waits by its priority, as
+/// does the round a red `main` held ([`mainhealth::AUTO_MAIN_GREEN`]).
 pub fn queue_order(a: &RunRecord, b: &RunRecord) -> std::cmp::Ordering {
+    queue_order_ranked(a, b, &HashMap::new())
+}
+
+/// [`queue_order`] with each run's place against its repository's red `main` (DJ77,
+/// [`mainhealth::rank`]) between priority and the order of the wait: within one priority a run
+/// that names the fix goes first and one that names a failing test or its file last. A run with
+/// no rank in `ranks` is [`mainhealth::Rank::Clear`]. Priority order across levels is unchanged.
+pub fn queue_order_ranked(
+    a: &RunRecord,
+    b: &RunRecord,
+    ranks: &HashMap<String, mainhealth::Rank>,
+) -> std::cmp::Ordering {
     let resumed = |r: &RunRecord| {
         r.round()
             .and_then(|x| x.auto.as_deref())
-            .is_some_and(|a| a != land::AUTO_HANDOFF)
+            .is_some_and(|a| a != land::AUTO_HANDOFF && a != mainhealth::AUTO_MAIN_GREEN)
+    };
+    let rank = |r: &RunRecord| {
+        ranks
+            .get(&r.run_id)
+            .copied()
+            .unwrap_or(mainhealth::Rank::Clear)
     };
     let qa = a.queued_at.as_deref().unwrap_or(&a.created_at);
     let qb = b.queued_at.as_deref().unwrap_or(&b.created_at);
     resumed(b)
         .cmp(&resumed(a))
         .then(b.priority.cmp(&a.priority))
+        .then(rank(a).cmp(&rank(b)))
         .then(qa.cmp(qb))
         .then(a.run_id.cmp(&b.run_id))
 }
@@ -836,11 +857,19 @@ pub fn queue_order(a: &RunRecord, b: &RunRecord) -> std::cmp::Ordering {
 /// each with its place, from 1, among its own repository's queued runs. Which of them starts
 /// next still depends on the caps: a run whose repository is full waits whatever its place.
 pub fn start_order(runs: &[RunRecord]) -> Vec<(&RunRecord, usize)> {
+    start_order_ranked(runs, &HashMap::new())
+}
+
+/// [`start_order`] with the ranks a red `main` gives ([`queue_order_ranked`]).
+pub fn start_order_ranked<'a>(
+    runs: &'a [RunRecord],
+    ranks: &HashMap<String, mainhealth::Rank>,
+) -> Vec<(&'a RunRecord, usize)> {
     let mut queued: Vec<&RunRecord> = runs
         .iter()
         .filter(|r| r.status == RunStatus::Queued)
         .collect();
-    queued.sort_by(|a, b| queue_order(a, b));
+    queued.sort_by(|a, b| queue_order_ranked(a, b, ranks));
     let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
     queued
         .into_iter()
@@ -1056,6 +1085,11 @@ pub struct Round {
     /// from before the budget) keeps the run's own limit ([`land::land_budget`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_budget_minutes: Option<u64>,
+    /// What the round's prompt was told of its repository's red `main` when it started (DJ77,
+    /// [`mainhealth::MainHealth::sentence`]): appended to the text the agent is given. Absent
+    /// while `main` is green.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_red_note: Option<String>,
 }
 
 /// One earlier cloud Job of a round ([`Round::attempts`]).
@@ -1347,6 +1381,20 @@ pub struct RunRecord {
     pub landing: Option<Landing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<attention::Attention>,
+    /// The checks a red `main` holds this run on (DJ77, [`mainhealth`]): its round reported
+    /// [`mainhealth::BLOCKED_PREFIX`], and its next round waits `queued` (`waiting_for`
+    /// `main red <repo>`) until `main` is green on them. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_red: Option<MainRedHold>,
+}
+
+/// Why and since when a red `main` holds a run ([`RunRecord::main_red`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainRedHold {
+    /// The checks (or tests) it waits on.
+    pub checks: Vec<String>,
+    /// When it began waiting (RFC 3339).
+    pub since: String,
 }
 
 /// One message to a running run ([`RunRecord::messages`]).
@@ -4213,7 +4261,10 @@ fn left_hold_until(r: &RunRecord, pool: &str) -> Option<u64> {
 }
 
 fn mark_cloud_waits(runs: &[(PathBuf, RunRecord)], held: impl Fn(&RunRecord) -> bool) {
-    for (dir, r) in runs.iter().filter(|(_, r)| r.status == RunStatus::Queued) {
+    for (dir, r) in runs
+        .iter()
+        .filter(|(_, r)| r.status == RunStatus::Queued && r.main_red.is_none())
+    {
         let want = if r.is_cloud() && !r.claude_free() && held(r) {
             WAITING_CLOUD_LIMIT
         } else if r.waiting_for.as_deref() == Some(WAITING_CLOUD_LIMIT) {
@@ -4587,6 +4638,15 @@ pub struct HostRuns {
     /// The runs the land sweep already looked for a pull request in their reports, in this
     /// process ([`HostRuns::backfill_landings`]). Not run state.
     land_seen: Mutex<HashSet<String>>,
+    /// Each repository's `main` as the tracker last read it (DJ77, [`mainhealth`]), kept in
+    /// [`mainhealth::MAIN_HEALTH_FILE`] under the runs root.
+    main_health: Mutex<mainhealth::HealthMap>,
+    /// Each repository's `main` read in flight. Not run state.
+    main_checks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    /// One lock per repository that every read of its `main` takes. Not run state.
+    main_reads: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// `[devjob] main_red_hold` (DJ77): whether a red `main` holds runs at all.
+    main_red_hold: std::sync::atomic::AtomicBool,
     /// Who runs the cloud's Jobs ([`HostRuns::attach_cloud`]), when this bridge has a cloud.
     cloud_jobs: OnceLock<Arc<dyn CloudJobs>>,
     /// The run ids the cloud's Jobs carry, as its watcher last listed them
@@ -4845,6 +4905,9 @@ pub struct CloudEnd {
     /// unfinished work was saved at, as the checkpoint check accepted it. The normal round is
     /// told to start from that commit, and from no other.
     pub handoff_checkpoint: Option<String>,
+    /// The checks the Job's agent said its only failures were, on `main` too (DJ77): its report
+    /// has a [`mainhealth::BLOCKED_PREFIX`] line. A reported end then waits for `main`.
+    pub blocked_main_red: Option<Vec<String>>,
 }
 
 impl std::fmt::Debug for HostRuns {
@@ -4866,6 +4929,7 @@ impl HostRuns {
         launcher: Arc<dyn Launcher>,
         forge: Arc<dyn Forge>,
     ) -> HostRuns {
+        let health = mainhealth::load(&settings.root.join(mainhealth::MAIN_HEALTH_FILE));
         HostRuns {
             settings,
             notes_root,
@@ -4883,6 +4947,10 @@ impl HostRuns {
             attention_check: Mutex::new(None),
             land_checks: Mutex::new(HashMap::new()),
             land_seen: Mutex::new(HashSet::new()),
+            main_health: Mutex::new(health),
+            main_checks: Mutex::new(HashMap::new()),
+            main_reads: Mutex::new(HashMap::new()),
+            main_red_hold: std::sync::atomic::AtomicBool::new(true),
             cloud_jobs: OnceLock::new(),
             cloud_ids: Mutex::new(HashSet::new()),
             image_wait: Mutex::new(None),
@@ -5879,7 +5947,11 @@ impl HostRuns {
         .then(|| self.relieve_disk(now));
         let _gate = lock(&self.gate);
         let mut effects = Vec::new();
-        let runs = self.runs();
+        // A run a red `main` held goes back to the queue once `main` is green (DJ77).
+        let mut runs = self.runs();
+        if !self.release_main_red_locked(&runs).is_empty() {
+            runs = self.runs();
+        }
         // A run on the cloud holds a cloud slot, not one of these.
         let on_studio = |r: &RunRecord| r.status == RunStatus::Running && !r.on_cloud();
         let mut running_total = runs.iter().filter(|(_, r)| on_studio(r)).count();
@@ -5896,8 +5968,10 @@ impl HostRuns {
             .collect();
         // Resumed rounds, then priority, then the order of the wait ([`queue_order`]). Each run
         // is still checked on its own below, so a high run in a full repository leaves the slot
-        // to a lower one in an idle repository.
-        queued.sort_by(|a, b| queue_order(&a.1, &b.1));
+        // to a lower one in an idle repository. Within a priority, a red `main` moves the runs
+        // that name its failure (DJ77).
+        let ranks = self.queue_ranks(queued.iter().map(|(_, r)| r));
+        queued.sort_by(|a, b| queue_order_ranked(&a.1, &b.1, &ranks));
         // While any run is paused for the usage limit, nothing new starts: only the paused runs'
         // own rounds, which find out whether the limit has passed.
         let limit_hold = runs.iter().any(|(_, r)| r.status == RunStatus::Paused);
@@ -5908,6 +5982,10 @@ impl HostRuns {
         // No overflow agent could take a run this pass ([`HostRuns::pick_round_author`]).
         let mut no_overflow = false;
         for (dir, r) in queued {
+            // Held for a red `main` (DJ77): it waits, and says so, until `main` is green.
+            if Self::mark_main_red_wait(dir, r) {
+                continue;
+            }
             let probe = r.round().and_then(|x| x.auto.as_deref()) == Some(AUTO_LIMIT);
             // What holds Claude for this run, if anything.
             let claude_hold = if limit_hold && !probe {
@@ -6169,6 +6247,8 @@ impl HostRuns {
         let base_fields = base.clone();
         let label_for_record = self.settings.label(&rec.run_id);
         let draft_env = self.draft_agent_env(rec);
+        // What the round is told of a red `main` (DJ77), fixed as it starts.
+        let main_note = self.main_red_note(&rec.repo);
         let _ = update_run(dir, |r| {
             settle_start_turn(r);
             // The draft's own build and temp folders, unless the record already names them.
@@ -6194,6 +6274,7 @@ impl HostRuns {
                 cur.started_at = Some(started.clone());
                 cur.stream_offset = offset;
                 cur.author = Some(author);
+                cur.main_red_note = main_note.clone();
             }
             r.cleanup.kept = true;
         });
@@ -7216,6 +7297,8 @@ impl HostRuns {
             if auto == Some(AUTO_RESTART) {
                 r.restart_resumed = true;
             }
+            // Any new round ends a red `main`'s hold; the held round's own sets it in `also`.
+            r.main_red = None;
             also(r, n);
         })
         .map_err(Refusal::Internal)?;
@@ -7709,7 +7792,10 @@ impl HostRuns {
     pub fn take_for_cloud_in(&self, notes_root: &Path, now: u64, pool: &str) -> Option<RunRecord> {
         let _gate = lock(&self.gate);
         self.unpin_from_reserved_locked();
-        let runs = self.runs();
+        let mut runs = self.runs();
+        if !self.release_main_red_locked(&runs).is_empty() {
+            runs = self.runs();
+        }
         let holding = self.pool_held_in(&runs, pool, now);
         self.mark_waits(&runs, now);
         let mine = |r: &RunRecord| r.cloud_limit().is_some_and(|l| pool_name(&l.pool) == pool);
@@ -7724,7 +7810,8 @@ impl HostRuns {
             .into_iter()
             .filter(|(_, r)| r.status == RunStatus::Queued)
             .collect();
-        queued.sort_by(|a, b| queue_order(&a.1, &b.1));
+        let ranks = self.queue_ranks(queued.iter().map(|(_, r)| r));
+        queued.sort_by(|a, b| queue_order_ranked(&a.1, &b.1, &ranks));
         let due = |r: &RunRecord| mine(r) && ms_opt(&r.resume_at).is_none_or(|t| t <= now);
         let released = |r: &RunRecord| mine(r) && r.cloud_limit().is_some_and(|l| l.released);
         // A run a reply released goes first, whichever other held runs are due too.
@@ -7764,6 +7851,10 @@ impl HostRuns {
         let mut no_overflow = false;
         for (dir, r) in queued {
             if !r.may_go_to_pool(pool) || (reserved && !r.is_pull_round()) {
+                continue;
+            }
+            // Held for a red `main` (DJ77).
+            if Self::mark_main_red_wait(&dir, &r) {
                 continue;
             }
             // What holds Claude in the cloud for this run: the usage limit hold (all but the
@@ -7852,6 +7943,8 @@ impl HostRuns {
                     }
                 }
             }
+            // What the round is told of a red `main` (DJ77), fixed as it is taken.
+            let main_note = self.main_red_note(&r.repo);
             let now = rfc(now);
             let mut took = false;
             let rec = update_run(&dir, |x| {
@@ -7875,6 +7968,7 @@ impl HostRuns {
                         cur.keep_attempt(&now);
                     }
                     cur.started_at = Some(now.clone());
+                    cur.main_red_note = main_note.clone();
                     // The round the usage limit held, tried again.
                     if cur.outcome == Some(RunStatus::Held) {
                         cur.finished_at = None;
@@ -8277,7 +8371,16 @@ impl HostRuns {
         drop(gate);
         let rec = match handoff.filter(|_| changed) {
             Some(why) => self.queue_handoff(rec, &why, end.handoff_checkpoint.as_deref()),
-            None => rec,
+            // Blocked by `main`'s red (DJ77): its next round waits for `main`.
+            None => match end.blocked_main_red.as_ref().filter(|_| {
+                changed
+                    && end.continued_as.is_none()
+                    && rec.status == RunStatus::Reported
+                    && self.main_red_hold_on()
+            }) {
+                Some(named) => self.hold_for_main_red(rec, named),
+                None => rec,
+            },
         };
         if reviewing || settles_without_merge_wait(rec.status) || rec.status == RunStatus::Queued {
             self.wake();
@@ -9076,6 +9179,7 @@ impl HostRuns {
                     pull_request: None,
                     wants_normal_round: None,
                     handoff_checkpoint: None,
+                    blocked_main_red: None,
                 });
                 Ok(())
             }
@@ -11215,6 +11319,11 @@ impl HostRuns {
         if round.budget_stopped_at.is_some() && status == RunStatus::Reported {
             status = RunStatus::Failed;
         }
+        // A round that stopped on `main`'s red (DJ77): its next round waits for `main`, below.
+        let blocked =
+            (status == RunStatus::Reported && handoff.is_none() && self.main_red_hold_on())
+                .then(|| mainhealth::blocked_by_main_red(&report))
+                .flatten();
         // The pull request an `AWAITING MERGE:` report names, read before anything is put above
         // its first line.
         let wait = (status == RunStatus::AwaitingMerge)
@@ -11434,6 +11543,25 @@ impl HostRuns {
                 self.alert_now(now).await;
             }
             return Ok(());
+        }
+        // Blocked by `main`'s red (DJ77): the run waits queued for `main`, with one push saying
+        // so in place of the round's own. Not Needs me, no alert. One whose round could not be
+        // queued is reported as usual.
+        if let Some(named) = blocked.filter(|_| status == RunStatus::Reported) {
+            let held = self.hold_for_main_red(rec.clone(), &named);
+            if held.status == RunStatus::Queued && held.main_red.is_some() {
+                let _ = update_run(&dir, |r| {
+                    if let Some(x) = r.rounds.iter_mut().find(|x| x.n == round.n) {
+                        x.notified = true;
+                    }
+                });
+                self.push_main_red(&held).await;
+                if let Some(note) = &rec.strand {
+                    self.send_turn(report_turn_text(run_id, note, &rel)).await;
+                }
+                self.wake();
+                return Ok(());
+            }
         }
         // A local repository's readable copy of `main`, once per finished round.
         if let Some(checkout) = self.settings.local_checkout(&rec.repo) {
@@ -11928,6 +12056,8 @@ impl HostRuns {
         let this = self.clone();
         let _ = tokio::task::spawn_blocking(move || this.archive_settled(now)).await;
         self.start_merge_checks(now);
+        // Each tracked repository's `main` (DJ77), read on the land check's cadence.
+        self.start_main_checks(now).await;
         // The land sweep, beside the merge watch: a run that merges and ended with its pull
         // request open gets its check on its own task ([`land`]).
         self.start_land_checks(now).await;

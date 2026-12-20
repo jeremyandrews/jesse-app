@@ -375,6 +375,23 @@ pub fn new_session(rec: &RunRecord) -> bool {
 /// round reported and the round's text ([`super::author::fresh_round_text`]), the hold swapped
 /// for the run's finish once its review is answered.
 pub fn round_input(dir: &Path, rec: &RunRecord, round: &Round) -> Result<String, String> {
+    let text = round_text(dir, rec, round)?;
+    // What the round was told of its repository's red `main` when it started (DJ77).
+    Ok(match &round.main_red_note {
+        Some(note) => with_main_red_note(&text, note),
+        None => text,
+    })
+}
+
+/// `text` with the red `main` sentence after it, once.
+pub fn with_main_red_note(text: &str, note: &str) -> String {
+    if text.contains(note) {
+        return text.to_string();
+    }
+    format!("{}\n\n{note}\n", text.trim_end())
+}
+
+fn round_text(dir: &Path, rec: &RunRecord, round: &Round) -> Result<String, String> {
     Ok(match &round.text {
         // No session to resume: a new one, given the first prompt and what the last round
         // reported.

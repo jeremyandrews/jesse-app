@@ -779,7 +779,68 @@ How a fix on `main` reaches the waiting pull requests, now and later:
 
 `GET /jesse/runs/:id`, `devjob_list` and `devjob_status` carry `landing` on a run the sweep looked
 at: its `url`, `rounds_used` of `round_cap`, the last `verdict`, `checked_at` and `next_check_at`,
-and `ended` or `stopped` once it is over.
+`main_red` while it waits for a red `main`, and `ended` or `stopped` once it is over.
+
+### A red main holds runs at CI (0.264.0)
+
+Before 0.264.0 the scheduler and the land step treated every red pull request as the run's own
+failure. With `main` itself red, a land round tried to fix breakage the run did not cause, often
+up to the cap; a normal round saw red CI with no word that `main` was red; and the queue kept
+starting work that would hit the same failure. Now (code: `bridge/src/hostrun/mainhealth.rs`):
+
+- **Main health, per repository.** For every GitHub repository with a queued, running or landing
+  run, the watcher reads the check runs of its default branch's head every 10 minutes (the land
+  check's cadence): `gh api repos/<repo>/git/ref/heads/<branch>`, then
+  `gh api repos/<repo>/commits/<sha>/check-runs`, and the annotations of up to five failing check
+  runs. It records the head, green or red, the failing checks, and the failing tests and files
+  their output summary or failure annotations name (`test <name> ... FAILED`, nextest's
+  `FAIL [..] <name>`, `--- FAIL: <name>`, the names under `failures:`, an annotation title that
+  reads as a test name, an annotation's path). A failed, timed out, action required or startup
+  failure conclusion is red; a cancelled or stale run is not counted. Jobs that share a check name
+  are one check, failing all their tests. A head with any check still running (or with no check
+  yet) keeps the last concluded state, whatever has already failed on it; a branch whose head or
+  checks cannot be read counts as green, as before, and so does an answer with more check runs
+  than one page holds (more than 100), which is never read in part. Reads of one repository never
+  overlap: callers that find the state stale together share one read. Check and test names are
+  kept as data: backticks and control characters dropped, cut to 120 characters. The state lives
+  in `main-health.json` under the runs root, so a restart keeps it.
+- **Inherited red waits at landing.** When a pull request's CI is red and every failing check on
+  its head is failing on `main`'s newest concluded head too (the same check name; where both sides
+  name tests, the pull request's failing tests are among `main`'s), the land step waits with the
+  verdict `main red: <checks>` instead of a land round. The wait is no land round: it never counts
+  toward the cap and never sends the run to Jeremy. A failure `main` does not have is still the
+  run's own and gets its land round as before. When `main` is green on those checks (a new head or
+  a re-run), the held landing is due at once and gets its land round at that check, whatever the
+  red wait would say.
+- **A round may stop on it.** While `main` is red, every round that starts (Studio and cloud) is
+  told so in one sentence: `` `main` is currently red on <checks/tests> since <time>; if your pull
+  request's only CI failures are these, do not fix them in this branch: commit, push, end the report
+  with the line `Blocked by main red: <checks>` naming those of these checks that fail on your pull
+  request, and stop.`` (at most 8 checks and 5 tests each are named; the rest are counted). A
+  report whose last line starts `Blocked by main red:` (on a round that reported; an earlier or
+  quoted line does not count) makes the run wait: its next round
+  (`auto: "main-green"`) is queued at once and held, `status` `queued`, `waiting_for`
+  `main red <owner>/<repo>`, `main_red` `{checks, since}`. It is not Needs me and sends no alert,
+  only one push: `<run> is waiting: main of <repo> is red on <checks>; it starts again by itself
+  once main is green.` It holds no slot. It waits only on the named checks (or tests) that `main`
+  is still red on, case ignored; a name `main` is no longer red on holds nothing, and a line that
+  names nothing waits on every check `main` is red on. With the hold off the line is ordinary
+  text and the report is pushed as usual. Once `main` is no longer red on those checks, the hold is
+  cleared and the round waits by the run's own priority; it merges `origin/main`, pushes so CI
+  reruns, and carries on.
+- **The queue avoids known red.** While a repository's `main` is red and names failing tests, a
+  queued run whose draft (`section.md`) or queued round text names a failing test (the whole name,
+  or a last part of eight characters or more) or a failing test's file goes behind the other queued
+  runs of the same priority, and one that names a failing test and the word fix, flake or root cause
+  goes ahead of them. Priority order across levels, resumed rounds first, is unchanged.
+- **Visible.** `devjob_list` has `main_health`: per repository, `branch`, `head`, `state` (`green`
+  or `red`), `failing_checks`, `failing_tests`, `since`, `pending_head` and `checked_at`. A held
+  run's brief has `waiting_for` `main red <repo>` and `main_red`.
+- **`[devjob] main_red_hold`** (default `true`) turns it all off with `false`: no landing waits,
+  no prompt sentence, no reordering, and a run already held goes at the next pass.
+
+Never touched: a round already running (the hold applies at a round's end and at landing only),
+priorities, pools, caps, and the land round budget and hand off.
 
 ## Continuing a capped run
 

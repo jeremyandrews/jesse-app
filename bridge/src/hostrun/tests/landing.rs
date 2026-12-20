@@ -29,6 +29,7 @@ fn pull(state: PrState, ci: CiVerdict, mergeable: Mergeable) -> PullLanding {
         cross_repository: false,
         base: "main".into(),
         ci,
+        failing_checks: Vec::new(),
         merged_at: (state == PrState::Merged).then(|| "2026-12-09T10:00:00Z".to_string()),
         merge_commit: (state == PrState::Merged).then(|| "c0ffee".to_string()),
     }
@@ -129,6 +130,7 @@ fn end_job(r: &Rig, id: &str, n: u64) {
         pull_request: Some(url(n)),
         wants_normal_round: None,
         handoff_checkpoint: None,
+        blocked_main_red: None,
     };
     let after = r.svc.cloud_ended(&end).unwrap();
     assert_eq!(after.status, RunStatus::Reported, "{after:?}");
@@ -497,6 +499,7 @@ async fn runs_that_do_not_merge_are_never_swept() {
             pull_request: Some(u.into()),
             wants_normal_round: None,
             handoff_checkpoint: None,
+            blocked_main_red: None,
         };
         r.svc.cloud_ended(&end).unwrap();
     }
@@ -997,7 +1000,7 @@ fn land_step_rounds_a_green_pull_request_whose_mergeability_never_settles() {
     let fresh = Landing::default();
     let now = 1_800_000_000_000;
     assert_eq!(
-        land_step(&unknown, &fresh, 0, None, Some(M1), now),
+        land_step(&unknown, &fresh, 0, None, Some(M1), None, now),
         LandStep::Wait("green".into())
     );
     let seen = Landing {
@@ -1006,7 +1009,7 @@ fn land_step_rounds_a_green_pull_request_whose_mergeability_never_settles() {
         ..Landing::default()
     };
     assert_eq!(
-        land_step(&unknown, &seen, 0, None, Some(M1), now),
+        land_step(&unknown, &seen, 0, None, Some(M1), None, now),
         LandStep::Land(LandNeed::Merge)
     );
     // A new head is asked again first.
@@ -1015,7 +1018,7 @@ fn land_step_rounds_a_green_pull_request_whose_mergeability_never_settles() {
         ..seen
     };
     assert_eq!(
-        land_step(&unknown, &moved, 0, None, Some(M1), now),
+        land_step(&unknown, &moved, 0, None, Some(M1), None, now),
         LandStep::Wait("green".into())
     );
 }
@@ -1031,29 +1034,37 @@ fn land_step_waits_on_red_from_the_same_main_but_not_once_the_cap_is_reached() {
     let now = 1_800_000_000_000;
     let just = Some(now - 1000);
     assert_eq!(
-        land_step(&red, &l, 1, just, Some(M1), now),
+        land_step(&red, &l, 1, just, Some(M1), None, now),
         LandStep::Wait("red".into())
     );
     // `main` moved, or the base could not be read (counts as unmoved), or the wait passed.
     assert_eq!(
-        land_step(&red, &l, 1, just, Some(M2), now),
+        land_step(&red, &l, 1, just, Some(M2), None, now),
         LandStep::Land(LandNeed::Fix(CiVerdict::Red))
     );
     assert_eq!(
-        land_step(&red, &l, 1, just, None, now),
+        land_step(&red, &l, 1, just, None, None, now),
         LandStep::Wait("red".into())
     );
     assert_eq!(
-        land_step(&red, &l, 1, Some(now - LAND_RED_WAIT_MS), Some(M1), now),
+        land_step(
+            &red,
+            &l,
+            1,
+            Some(now - LAND_RED_WAIT_MS),
+            Some(M1),
+            None,
+            now
+        ),
         LandStep::Land(LandNeed::Fix(CiVerdict::Red))
     );
     // No land round yet: at once. At the cap: at once too, so the caller sends it to Jeremy.
     assert_eq!(
-        land_step(&red, &l, 0, None, Some(M1), now),
+        land_step(&red, &l, 0, None, Some(M1), None, now),
         LandStep::Land(LandNeed::Fix(CiVerdict::Red))
     );
     assert_eq!(
-        land_step(&red, &l, LAND_ROUND_CAP, just, Some(M1), now),
+        land_step(&red, &l, LAND_ROUND_CAP, just, Some(M1), None, now),
         LandStep::Land(LandNeed::Fix(CiVerdict::Red))
     );
     // Pending on one head for the red wait counts as red; a new head starts over.
@@ -1064,7 +1075,7 @@ fn land_step_waits_on_red_from_the_same_main_but_not_once_the_cap_is_reached() {
         ..Landing::default()
     };
     assert_eq!(
-        land_step(&pending, &stuck, 0, None, Some(M1), now),
+        land_step(&pending, &stuck, 0, None, Some(M1), None, now),
         LandStep::Land(LandNeed::Fix(CiVerdict::Pending))
     );
     let newer = Landing {
@@ -1072,7 +1083,7 @@ fn land_step_waits_on_red_from_the_same_main_but_not_once_the_cap_is_reached() {
         ..stuck
     };
     assert_eq!(
-        land_step(&pending, &newer, 0, None, Some(M1), now),
+        land_step(&pending, &newer, 0, None, Some(M1), None, now),
         LandStep::Wait("pending".into())
     );
 }
@@ -1342,6 +1353,7 @@ fn a_forge_command_past_its_limit_is_stopped() {
 }
 
 mod attention;
+mod main_red;
 
 // ---- DJ76: A LAND ROUND ONLY LANDS -------------------------------------------------------------
 

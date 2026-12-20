@@ -566,6 +566,8 @@ async fn main() {
         h.set_workflow_repos(state.cfg.devjob.workflow_repos.clone());
         // A land round's agent time limit, on both hosts (DJ76).
         h.set_land_round_agent_minutes(state.cfg.devjob.land_round_agent_minutes);
+        // Whether a red `main` holds runs at CI rather than burning their rounds (DJ77).
+        h.set_main_red_hold(state.cfg.devjob.main_red_hold);
         // And which never merge, whatever a run asked: the same deny list as the cloud's.
         h.set_merge_deny(state.cfg.devjob.cloud.merge_deny.clone());
         // And while Claude is held in the cloud, the cloud's own overflow agents (default the

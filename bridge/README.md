@@ -990,6 +990,17 @@ but a `land_rounds_only` one), queued at once with one push that says why; a clo
 Job is never continued. The cap of 4 still counts only land rounds. Details
 in `docs/devjob-cloud.md`, "A land round only lands".
 
+**A red main holds runs at CI (0.264.0).** For every repository with a queued, running or landing
+run the watcher reads its default branch's check runs every 10 minutes (`main-health.json` under
+the runs root; pending keeps the last state, unreadable counts as green). A pull request red only
+on checks `main` fails too waits (`main red: <checks>`, outside the land round cap) and gets its
+land round as soon as `main` is green on them. Every round that starts while `main` is red is told
+so; a report ending with the line `Blocked by main red: <checks>` makes the run wait queued (`waiting_for`
+`main red <repo>`, not Needs me, one push) until `main` is green, then its next round starts at its
+own priority. Within a priority the queue puts runs that name a failing test or its file last and
+runs that name the fix first. `devjob_list` has `main_health`. `[devjob] main_red_hold = false`
+turns it off. Details in `docs/devjob-cloud.md`, "A red main holds runs at CI".
+
 **`timeout_minutes` has its own, usually higher, cap: `max_timeout_minutes` (default 1275 since
 0.255.0, was 555; not the cluster's 720).** The Job's own deadline is the agent timeout plus a 30 minute finish
 allowance (the entrypoint's rebase, test command, push and pull request after the agent exits)

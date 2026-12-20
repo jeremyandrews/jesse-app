@@ -383,6 +383,14 @@ pub trait Forge: Send + Sync {
         Err(format!("this forge cannot read {repo} {branch}"))
     }
 
+    /// The CI of commit `sha` on `repo` (`owner/name`) from its GitHub check runs, for the main
+    /// health tracker (DJ77, [`super::mainhealth`]): the verdict, and every failing check run
+    /// with the tests and files its output summary or annotations name. `Err` says why it could
+    /// not be read; the tracker then counts the branch green.
+    fn commit_ci(&self, repo: &str, sha: &str) -> Result<CommitCi, String> {
+        Err(format!("this forge cannot read the checks of {repo} {sha}"))
+    }
+
     /// The tip of `jesse/<slug>-wip` on `repo`, for a cloud run to continue from. `Ok(None)`
     /// when the ref does not exist. Whether the tip actually looks like one of the entrypoint's
     /// checkpoints ([`Checkpoint::is_valid_for`]) is for the caller to decide: this answers only
@@ -553,6 +561,10 @@ pub struct PullLanding {
     /// The base branch's name (`main`).
     pub base: String,
     pub ci: CiVerdict,
+    /// The names of the checks that failed on the head (a check run's `name`, a commit status's
+    /// `context`), as [`ci_verdict`] counts a failure: what the main health tracker compares
+    /// with `main`'s own failures (DJ77).
+    pub failing_checks: Vec<String>,
     pub merged_at: Option<String>,
     pub merge_commit: Option<String>,
 }
@@ -571,25 +583,7 @@ pub fn ci_verdict(rollup: &serde_json::Value) -> CiVerdict {
     };
     let mut pending = false;
     for c in items {
-        let s = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("");
-        let outcome = if c.get("state").is_some() && c.get("conclusion").is_none() {
-            // A commit status.
-            match s("state") {
-                "SUCCESS" => Some(true),
-                "FAILURE" | "ERROR" => Some(false),
-                _ => None,
-            }
-        } else if s("status") != "COMPLETED" {
-            None
-        } else {
-            match s("conclusion") {
-                "SUCCESS" | "NEUTRAL" | "SKIPPED" => Some(true),
-                "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
-                | "STALE" => Some(false),
-                _ => None,
-            }
-        };
-        match outcome {
+        match rollup_outcome(c) {
             Some(false) => return CiVerdict::Red,
             Some(true) => {}
             None => pending = true,
@@ -600,6 +594,274 @@ pub fn ci_verdict(rollup: &serde_json::Value) -> CiVerdict {
     } else {
         CiVerdict::Green
     }
+}
+
+/// One `statusCheckRollup` entry, a check run (`status`, `conclusion`) or a commit status
+/// (`state`): `Some(true)` passed, `Some(false)` failed, `None` not concluded (or a state this
+/// build does not know). The one rule [`ci_verdict`] and [`failing_check_names`] share.
+fn rollup_outcome(c: &serde_json::Value) -> Option<bool> {
+    let s = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("");
+    if c.get("state").is_some() && c.get("conclusion").is_none() {
+        // A commit status.
+        return match s("state") {
+            "SUCCESS" => Some(true),
+            "FAILURE" | "ERROR" => Some(false),
+            _ => None,
+        };
+    }
+    if s("status") != "COMPLETED" {
+        return None;
+    }
+    match s("conclusion") {
+        "SUCCESS" | "NEUTRAL" | "SKIPPED" => Some(true),
+        "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "STALE" => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// The names of the failing entries of a `statusCheckRollup` array, as [`ci_verdict`] counts a
+/// failure, in order, each once ([`clean_name`]).
+pub fn failing_check_names(rollup: &serde_json::Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in rollup.as_array().map(Vec::as_slice).unwrap_or_default() {
+        let s = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("");
+        let name = if s("name").is_empty() {
+            s("context")
+        } else {
+            s("name")
+        };
+        if rollup_outcome(c) == Some(false) {
+            push_once(&mut out, &clean_name(name));
+        }
+    }
+    out
+}
+
+/// The longest check or test name kept, in characters.
+pub const MAX_NAME_CHARS: usize = 120;
+
+/// A check or test name as CI reported it, made safe to quote in a prompt: control characters
+/// (line breaks included) and backticks dropped, surrounding space trimmed, cut to
+/// [`MAX_NAME_CHARS`]. CI output is data: a name can never break out of its quotes or start a
+/// new line of instructions.
+pub fn clean_name(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && *c != '`')
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_NAME_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Failing runs with one name merged into one check, their tests and files together, in the order
+/// first seen: two jobs called `test` that fail different tests are one check failing both.
+pub fn merge_by_name(runs: Vec<FailingCheck>) -> Vec<FailingCheck> {
+    let mut out: Vec<FailingCheck> = Vec::new();
+    for f in runs {
+        match out.iter_mut().find(|o| o.name == f.name) {
+            Some(o) => {
+                for t in &f.tests {
+                    push_once(&mut o.tests, t);
+                }
+                for p in &f.files {
+                    push_once(&mut o.files, p);
+                }
+            }
+            None => out.push(f),
+        }
+    }
+    out
+}
+
+/// One failing check run of a commit ([`CommitCi`]): its name, and the tests and files its output
+/// names as failing, when it names any ([`failing_tests_in`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailingCheck {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+}
+
+/// A commit's CI from its check runs ([`Forge::commit_ci`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitCi {
+    pub verdict: CiVerdict,
+    pub failing: Vec<FailingCheck>,
+}
+
+/// A check run conclusion the main health tracker counts as a failure. A cancelled or stale run
+/// says nothing about the code (a newer push superseded it), so unlike [`ci_verdict`] it is
+/// passed over: a hold on inherited red holds only on a real failure.
+fn check_run_failed(conclusion: &str) -> bool {
+    matches!(
+        conclusion,
+        "failure" | "timed_out" | "action_required" | "startup_failure"
+    )
+}
+
+/// The verdict and failing runs of `gh api repos/<repo>/commits/<sha>/check-runs`'s JSON
+/// (`check_runs[]` with `name`, `status`, `conclusion`, `output.summary`, `output.text`). The
+/// tests a failing run names are read from its output here; its annotations are the caller's,
+/// and so is merging runs that share a name ([`merge_by_name`]). The verdict is the commit's
+/// concluded CI: while any run is still going it is pending, whatever has failed already, so a
+/// half finished head never replaces the last concluded one. An answer that holds fewer runs
+/// than its `total_count` (more than one page) is refused rather than read in part.
+pub fn parse_check_runs(
+    v: &serde_json::Value,
+) -> Result<(CiVerdict, Vec<(u64, FailingCheck)>), String> {
+    let runs = v
+        .get("check_runs")
+        .and_then(|x| x.as_array())
+        .ok_or("the check-runs answer has no check_runs")?;
+    if let Some(total) = v.get("total_count").and_then(|x| x.as_u64()) {
+        if total > runs.len() as u64 {
+            return Err(format!(
+                "the check-runs answer holds {} of {total} runs; not reading part of them",
+                runs.len()
+            ));
+        }
+    }
+    if runs.is_empty() {
+        return Ok((CiVerdict::None, Vec::new()));
+    }
+    let mut pending = false;
+    let mut failing: Vec<(u64, FailingCheck)> = Vec::new();
+    for c in runs {
+        let s = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("");
+        if s("status") != "completed" {
+            pending = true;
+            continue;
+        }
+        if !check_run_failed(s("conclusion")) {
+            continue;
+        }
+        let name = clean_name(s("name"));
+        if name.is_empty() {
+            continue;
+        }
+        let out = |k: &str| {
+            c.get("output")
+                .and_then(|o| o.get(k))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let tests = failing_tests_in(&format!("{}\n{}", out("summary"), out("text")));
+        let id = c.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+        failing.push((
+            id,
+            FailingCheck {
+                name,
+                tests,
+                files: Vec::new(),
+            },
+        ));
+    }
+    let verdict = if pending {
+        CiVerdict::Pending
+    } else if !failing.is_empty() {
+        CiVerdict::Red
+    } else {
+        CiVerdict::Green
+    };
+    Ok((verdict, failing))
+}
+
+/// The tests and files the failure-level annotations of a check run name
+/// (`gh api repos/<repo>/check-runs/<id>/annotations`): a title that reads as a test name
+/// ([`test_like`]), the failing tests its message names ([`failing_tests_in`]), and its `path`.
+pub fn annotation_failures(v: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+    let mut tests = Vec::new();
+    let mut files = Vec::new();
+    for a in v.as_array().map(Vec::as_slice).unwrap_or_default() {
+        let s = |k: &str| a.get(k).and_then(|x| x.as_str()).unwrap_or("").trim();
+        if s("annotation_level") != "failure" {
+            continue;
+        }
+        if test_like(s("title")) {
+            push_once(&mut tests, s("title"));
+        }
+        for t in failing_tests_in(s("message")) {
+            push_once(&mut tests, &t);
+        }
+        let path = s("path");
+        if !path.is_empty() && path != ".github" && !path.starts_with(".github/") {
+            push_once(&mut files, path);
+        }
+    }
+    (tests, files)
+}
+
+/// `s`, made safe ([`clean_name`]), onto `v` unless empty or there already.
+fn push_once(v: &mut Vec<String>, s: &str) {
+    let s = clean_name(s);
+    if !s.is_empty() && !v.contains(&s) {
+        v.push(s);
+    }
+}
+
+/// Whether `s` reads as a test's name: one word, no spaces, with a path separator a test
+/// harness uses (`::`, `.`, `/`), as `it::land::holds` or `tests/foo.spec.ts`.
+pub fn test_like(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 200
+        && !s.contains(char::is_whitespace)
+        && (s.contains("::") || s.contains('.') || s.contains('/'))
+        && s.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// The failing tests a test harness's output names: `test <name> ... FAILED` (cargo test),
+/// `FAIL [ <time>] <crate> <name>` (cargo nextest), `--- FAIL: <name>` (go test), and the indented
+/// names under a `failures:` heading (cargo test's summary). Each once, in order.
+pub fn failing_tests_in(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_failures = false;
+    for raw in text.lines() {
+        let l = raw.trim();
+        if let Some(rest) = l.strip_prefix("test ") {
+            if let Some(name) = rest.strip_suffix("... FAILED").map(str::trim) {
+                push_once(&mut out, name);
+                continue;
+            }
+        }
+        if let Some(rest) = l.strip_prefix("--- FAIL: ") {
+            if let Some(name) = rest.split_whitespace().next() {
+                push_once(&mut out, name);
+            }
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix("FAIL [") {
+            if let Some((_, after)) = rest.split_once(']') {
+                if let Some(name) = after.split_whitespace().last() {
+                    push_once(&mut out, name);
+                }
+            }
+            continue;
+        }
+        if l == "failures:" {
+            in_failures = true;
+            continue;
+        }
+        if in_failures {
+            if l.is_empty() || l.starts_with("test result:") {
+                in_failures = false;
+                continue;
+            }
+            // `---- name stdout ----` blocks come under the first heading; the bare names under
+            // the second.
+            if raw.starts_with("    ") && test_like(l) {
+                push_once(&mut out, l);
+            }
+        }
+    }
+    out
 }
 
 /// [`PullLanding`] from `gh pr view`'s JSON.
@@ -631,6 +893,10 @@ pub fn parse_pull_landing(v: &serde_json::Value) -> Result<PullLanding, String> 
             v.get("statusCheckRollup")
                 .unwrap_or(&serde_json::Value::Null),
         ),
+        failing_checks: failing_check_names(
+            v.get("statusCheckRollup")
+                .unwrap_or(&serde_json::Value::Null),
+        ),
         merged_at: merge.merged_at,
         merge_commit: merge.merge_commit,
     })
@@ -645,6 +911,9 @@ pub fn parse_branch_head(v: &serde_json::Value) -> Result<String, String> {
         .map(str::to_string)
         .ok_or_else(|| "the ref answer has no object.sha".to_string())
 }
+
+/// Failing check runs of one commit whose annotations [`GhForge::commit_ci`] reads.
+pub const MAX_ANNOTATED_RUNS: usize = 5;
 
 /// How long one `gh` read of the land sweep may take before it is killed: a hung `gh` would
 /// otherwise hold its check's slot (and its repository's) for good.
@@ -801,6 +1070,45 @@ impl Forge for GhForge {
             "api",
             &format!("repos/{repo}/git/ref/heads/{branch}"),
         ])?)
+    }
+
+    fn commit_ci(&self, repo: &str, sha: &str) -> Result<CommitCi, String> {
+        let ok = |s: &str| {
+            !s.is_empty()
+                && !s.contains("..")
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+        };
+        if !ok(repo) || !sha.chars().all(|c| c.is_ascii_hexdigit()) || sha.is_empty() {
+            return Err(format!("{repo:?} {sha:?} cannot name a commit to read"));
+        }
+        let (verdict, runs) = parse_check_runs(&gh_read(&[
+            "api",
+            &format!("repos/{repo}/commits/{sha}/check-runs?per_page=100"),
+        ])?)?;
+        let mut failing = Vec::new();
+        // The annotations of at most a few failing runs: each is one more request.
+        for (i, (id, mut f)) in runs.into_iter().enumerate() {
+            if id != 0 && i < MAX_ANNOTATED_RUNS {
+                if let Ok(a) = gh_read(&[
+                    "api",
+                    &format!("repos/{repo}/check-runs/{id}/annotations?per_page=50"),
+                ]) {
+                    let (tests, files) = annotation_failures(&a);
+                    for t in tests {
+                        push_once(&mut f.tests, &t);
+                    }
+                    for p in files {
+                        push_once(&mut f.files, &p);
+                    }
+                }
+            }
+            failing.push(f);
+        }
+        Ok(CommitCi {
+            verdict,
+            failing: merge_by_name(failing),
+        })
     }
 
     fn checkpoint(&self, repo: &str, slug: &str) -> Result<Option<Checkpoint>, String> {

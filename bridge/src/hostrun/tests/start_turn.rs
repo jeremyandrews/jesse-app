@@ -378,6 +378,7 @@ async fn a_cloud_runs_held_and_continued_rounds_never_send_a_second_start_turn()
         pull_request: None,
         wants_normal_round: None,
         handoff_checkpoint: None,
+        blocked_main_red: None,
     };
     assert_eq!(r.svc.cloud_ended(&cap).unwrap().status, RunStatus::Running);
     r.svc.cloud_job_running("GD5", "job-3").await;

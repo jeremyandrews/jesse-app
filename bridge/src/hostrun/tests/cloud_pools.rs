@@ -226,6 +226,7 @@ async fn each_round_records_its_pool_and_a_further_round_may_go_to_another() {
         pull_request: None,
         wants_normal_round: None,
         handoff_checkpoint: None,
+        blocked_main_red: None,
     };
     r.svc.cloud_ended(&end).unwrap();
     r.svc.reply_to(&a, "and the tests").unwrap();
@@ -409,6 +410,7 @@ fn answered(r: &Rig, s: &Scratch, slug: &str, at: u64, pull: Option<&str>) -> St
         pull_request: pull.map(str::to_string),
         wants_normal_round: None,
         handoff_checkpoint: None,
+        blocked_main_red: None,
     };
     r.svc.cloud_ended(&end).unwrap();
     r.svc.reply_to(&id, "and the tests").unwrap();
@@ -651,6 +653,7 @@ async fn a_later_job_that_reports_no_pull_request_takes_the_run_off_the_reserved
         pull_request: None,
         wants_normal_round: None,
         handoff_checkpoint: None,
+        blocked_main_red: None,
     };
     r.svc.cloud_ended(&end).unwrap();
     assert_eq!(r.svc.get(&a).unwrap().open_pull(), None);
@@ -785,6 +788,7 @@ async fn a_capped_job_s_continuation_counts_as_a_job_on_its_pool_and_not_a_round
         pull_request: None,
         wants_normal_round: None,
         handoff_checkpoint: None,
+        blocked_main_red: None,
     };
     r.svc.cloud_ended(&end).unwrap();
     let rec = r.svc.get(&a).unwrap();
@@ -874,6 +878,7 @@ fn land_end(job: &str, status: RunStatus, why: &str) -> CloudEnd {
         pull_request: Some(PR.into()),
         wants_normal_round: Some(why.into()),
         handoff_checkpoint: None,
+        blocked_main_red: None,
     }
 }
 

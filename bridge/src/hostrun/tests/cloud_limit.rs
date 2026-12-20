@@ -298,6 +298,7 @@ async fn a_probe_whose_job_ends_without_a_refusal_releases_the_rest() {
             pull_request: None,
             wants_normal_round: None,
             handoff_checkpoint: None,
+            blocked_main_red: None,
         })
         .unwrap();
     assert_eq!(end.status, RunStatus::Reported);
@@ -436,6 +437,7 @@ async fn a_probe_that_fails_for_another_reason_does_not_lift_the_hold() {
             pull_request: None,
             wants_normal_round: None,
             handoff_checkpoint: None,
+            blocked_main_red: None,
         })
         .unwrap();
     assert_eq!(end.status, RunStatus::Failed);

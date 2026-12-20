@@ -193,6 +193,10 @@ struct FakeForge {
     heads: Mutex<BTreeMap<String, String>>,
     /// Each pull request URL's head branch, given to a `pull_landing` answer that names none.
     heads_of: Mutex<BTreeMap<String, String>>,
+    /// What `commit_ci` answers for `<repo> <sha>` (DJ77); unanswered when absent.
+    cis: Mutex<BTreeMap<String, Result<sys::CommitCi, String>>>,
+    /// Every `<repo> <sha>` `commit_ci` was asked about, in order.
+    ci_asks: Mutex<Vec<String>>,
 }
 
 impl Forge for FakeForge {
@@ -231,6 +235,15 @@ impl Forge for FakeForge {
             .get(&format!("{repo} {branch}"))
             .cloned()
             .ok_or_else(|| format!("no head for {repo} {branch}"))
+    }
+
+    fn commit_ci(&self, repo: &str, sha: &str) -> Result<sys::CommitCi, String> {
+        let key = format!("{repo} {sha}");
+        lock(&self.ci_asks).push(key.clone());
+        lock(&self.cis)
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| Err(format!("no checks for {key}")))
     }
 }
 

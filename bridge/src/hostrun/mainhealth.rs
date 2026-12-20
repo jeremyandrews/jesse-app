@@ -42,6 +42,10 @@ pub const BLOCKED_PREFIX: &str = "Blocked by main red:";
 pub const WAITING_MAIN_RED: &str = "main red";
 /// The round queued for a run a red `main` holds, which starts once `main` is green.
 pub const AUTO_MAIN_GREEN: &str = "main-green";
+/// Failing checks the round prompt's sentence names; the rest are counted.
+pub const SENTENCE_MAX_CHECKS: usize = 8;
+/// Failing tests of one check the sentence names; the rest are counted.
+pub const SENTENCE_MAX_TESTS: usize = 5;
 
 /// The `waiting_for` of a run of `repo` held for its red `main`.
 pub fn waiting_main_red(repo: &str) -> String {
@@ -130,26 +134,46 @@ impl MainHealth {
         if !self.red || self.failing.is_empty() {
             return None;
         }
+        // Names are cleaned where they are read ([`super::sys::clean_name`]); the lists are cut
+        // here so a broken CI run can never make the sentence long.
+        let quoted = |v: &[String], max: usize| {
+            let mut out: Vec<String> = v
+                .iter()
+                .take(max)
+                .map(|t| format!("`{}`", super::sys::clean_name(t)))
+                .collect();
+            if v.len() > max {
+                out.push(format!("and {} more", v.len() - max));
+            }
+            out.join(", ")
+        };
         let on = self
             .failing
             .iter()
+            .take(SENTENCE_MAX_CHECKS)
             .map(|f| {
+                let name = format!("`{}`", super::sys::clean_name(&f.name));
                 if f.tests.is_empty() {
-                    format!("`{}`", f.name)
+                    name
                 } else {
-                    let tests: Vec<String> = f.tests.iter().map(|t| format!("`{t}`")).collect();
-                    format!("`{}` (tests {})", f.name, tests.join(", "))
+                    format!("{name} (tests {})", quoted(&f.tests, SENTENCE_MAX_TESTS))
                 }
             })
+            .chain((self.failing.len() > SENTENCE_MAX_CHECKS).then(|| {
+                format!(
+                    "and {} more checks",
+                    self.failing.len() - SENTENCE_MAX_CHECKS
+                )
+            }))
             .collect::<Vec<_>>()
             .join(", ");
         let since = self.since.as_deref().unwrap_or(&self.checked_at);
         Some(format!(
             "`{branch}` is currently red on {on} since {since}; if your pull request's only CI \
              failures are these, do not fix them in this branch: commit, push, end the report with \
-             the line `{BLOCKED_PREFIX} {checks}` and stop.",
-            branch = self.branch,
-            checks = self.failing_checks().join(", "),
+             the line `{BLOCKED_PREFIX} <checks>` naming those of these checks that fail on your \
+             pull request, and stop.",
+            branch = super::sys::clean_name(&self.branch),
         ))
     }
 
@@ -243,13 +267,19 @@ pub fn inherited(pr: &[FailingCheck], main: &MainHealth) -> Option<Vec<String>> 
     Some(out)
 }
 
-/// The checks a report's [`BLOCKED_PREFIX`] line names, when it has one: a line that starts with
-/// it, in any case, past any list mark, quote mark, emphasis or backtick. The names are split on
-/// commas, backticks and a closing period trimmed. The phrase inside a sentence does not count.
+/// The checks a report's [`BLOCKED_PREFIX`] line names, when the report ends with one: its last
+/// line that is not blank starts with it, in any case, past any list mark, emphasis or backtick.
+/// The names are split on commas, backticks and a closing period trimmed. The phrase earlier in
+/// the report (an example, a quote, a line the agent went on past) or inside a sentence, or a
+/// quoted line (`>`), does not count.
 pub fn blocked_by_main_red(report: &str) -> Option<Vec<String>> {
     let prefix = BLOCKED_PREFIX.to_lowercase();
-    report.lines().find_map(|l| {
-        let t = l.trim_start_matches(|c: char| c.is_whitespace() || "-*>_`#".contains(c));
+    let last = report.lines().rev().find(|l| !l.trim().is_empty())?;
+    if last.trim_start().starts_with('>') {
+        return None;
+    }
+    std::iter::once(last).find_map(|l| {
+        let t = l.trim_start_matches(|c: char| c.is_whitespace() || "-*_`#".contains(c));
         if !t.to_lowercase().starts_with(&prefix) {
             return None;
         }
@@ -269,24 +299,41 @@ pub fn blocked_by_main_red(report: &str) -> Option<Vec<String>> {
     })
 }
 
+/// The checks a round's report holds its run on: its [`blocked_by_main_red`] line, only while
+/// the hold is on (`[devjob] main_red_hold`). Off, the report is an ordinary report.
+pub fn blocked_report(report: Option<&str>, hold_on: bool) -> Option<Vec<String>> {
+    report.filter(|_| hold_on).and_then(blocked_by_main_red)
+}
+
 /// The checks a run that reported [`BLOCKED_PREFIX`] is held on: those it named that `main` is
-/// red on (by check or test name); when it named none of them, every check `main` is red on;
-/// with `main` not known red, what it named (which lets it go at once).
+/// red on (by check or test name, case ignored), as `main` spells them. A name `main` is not red
+/// on holds nothing: the run waits only for failures `main` still has, so one whose named check
+/// recovered (even while another turned red) goes at once. A line that names nothing holds on
+/// every check `main` is red on. With `main` not known red, what it named (which lets it go).
 pub fn hold_checks(named: &[String], main: Option<&MainHealth>) -> Vec<String> {
-    match main.filter(|m| m.red) {
-        Some(m) => {
-            let hit: Vec<String> = named
-                .iter()
-                .filter(|n| m.red_on_any(std::slice::from_ref(n)))
-                .cloned()
-                .collect();
-            if hit.is_empty() {
-                m.failing_checks()
+    let Some(m) = main.filter(|m| m.red) else {
+        return named.to_vec();
+    };
+    if named.is_empty() {
+        return m.failing_checks();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for n in named {
+        let hit = m.failing.iter().find_map(|f| {
+            if f.name.eq_ignore_ascii_case(n) {
+                Some(f.name.clone())
             } else {
-                hit
+                f.tests.iter().find(|t| t.eq_ignore_ascii_case(n)).cloned()
             }
+        });
+        if let Some(h) = hit.filter(|h| !out.contains(h)) {
+            out.push(h);
         }
-        None => named.to_vec(),
+    }
+    if out.is_empty() {
+        named.to_vec()
+    } else {
+        out
     }
 }
 
@@ -450,9 +497,38 @@ impl HostRuns {
         prev
     }
 
+    /// The lock one repository's `main` reads take, so two never run at once: a slower answer
+    /// for an older head can never overwrite a newer one, and callers that find the state stale
+    /// together share one read.
+    fn main_read_lock(&self, repo: &str) -> Arc<Mutex<()>> {
+        lock(&self.main_reads)
+            .entry(repo.to_lowercase())
+            .or_default()
+            .clone()
+    }
+
     /// Read `repo`'s `branch` now (its head, then that head's check runs) and record what it
-    /// comes to ([`next_health`]). Blocking: it asks GitHub.
+    /// comes to ([`next_health`]). Blocking: it asks GitHub, under the repository's read lock.
     pub fn read_main_health(&self, repo: &str, branch: &str, now: u64) -> MainHealth {
+        let l = self.main_read_lock(repo);
+        let _read = lock(&l);
+        self.read_main_health_locked(repo, branch, now).1
+    }
+
+    /// Whether a change from `before` to `after` may let a held run or landing go: `main` was red
+    /// and is now green, or red on other checks.
+    fn may_free(before: Option<&MainHealth>, after: &MainHealth) -> bool {
+        before.is_some_and(|b| b.red && (!after.red || b.failing != after.failing))
+    }
+
+    /// [`HostRuns::read_main_health`] with the repository's read lock held: what it replaced, and
+    /// what it stored.
+    fn read_main_health_locked(
+        &self,
+        repo: &str,
+        branch: &str,
+        now: u64,
+    ) -> (Option<MainHealth>, MainHealth) {
         let prev = lock(&self.main_health).get(&repo.to_lowercase()).cloned();
         let at = rfc(now);
         let h = match self.forge.branch_head(repo, branch) {
@@ -460,14 +536,14 @@ impl HostRuns {
                 let ci = self.forge.commit_ci(repo, &head);
                 if let Err(e) = &ci {
                     eprintln!(
-                        "jesse-bridge: hostrun could not read the checks of {repo} {branch} at                          {head} (counting it green): {e}"
+                        "jesse-bridge: hostrun could not read the checks of {repo} {branch} at {head} (counting it green): {e}"
                     );
                 }
                 next_health(prev.as_ref(), repo, branch, &head, ci, &at)
             }
             Err(e) => {
                 eprintln!(
-                    "jesse-bridge: hostrun could not read {repo}'s {branch} head (counting it                      green): {e}"
+                    "jesse-bridge: hostrun could not read {repo}'s {branch} head (counting it green): {e}"
                 );
                 MainHealth {
                     repo: repo.to_string(),
@@ -490,7 +566,7 @@ impl HostRuns {
                 }
             );
         }
-        h
+        (before, h)
     }
 
     /// `repo`'s health no older than [`MAIN_CHECK_EVERY_MS`]: what the tracker has, or a fresh
@@ -499,13 +575,30 @@ impl HostRuns {
         if !self.main_red_hold_on() || is_local_repo(repo) {
             return None;
         }
-        let have = lock(&self.main_health).get(&repo.to_lowercase()).cloned();
-        if let Some(h) = have.filter(|h| {
-            ms_of(&h.checked_at).is_some_and(|t| now.saturating_sub(t) < MAIN_CHECK_EVERY_MS)
-        }) {
+        let fresh = |me: &Self| {
+            lock(&me.main_health)
+                .get(&repo.to_lowercase())
+                .cloned()
+                .filter(|h| {
+                    ms_of(&h.checked_at)
+                        .is_some_and(|t| now.saturating_sub(t) < MAIN_CHECK_EVERY_MS)
+                })
+        };
+        if let Some(h) = fresh(self) {
             return Some(h);
         }
-        Some(self.read_main_health(repo, branch, now))
+        let l = self.main_read_lock(repo);
+        let read = lock(&l);
+        // Another caller may have read it while this one waited for the lock.
+        if let Some(h) = fresh(self) {
+            return Some(h);
+        }
+        let (before, h) = self.read_main_health_locked(repo, branch, now);
+        drop(read);
+        if Self::may_free(before.as_ref(), &h) {
+            self.main_turned_green(repo);
+        }
+        Some(h)
     }
 
     /// The repositories the tracker reads: every GitHub repository with a queued, running or
@@ -560,8 +653,12 @@ impl HostRuns {
                 tokio::spawn(async move {
                     let t = this.clone();
                     let freed = tokio::task::spawn_blocking(move || {
-                        t.read_main_health(&repo, &branch, now);
-                        t.main_turned_green(&repo)
+                        let l = t.main_read_lock(&repo);
+                        let read = lock(&l);
+                        let (before, after) = t.read_main_health_locked(&repo, &branch, now);
+                        drop(read);
+                        // Only a change that can let something go is worth a scan of the runs.
+                        Self::may_free(before.as_ref(), &after) && t.main_turned_green(&repo)
                     })
                     .await
                     .unwrap_or(false);
@@ -632,11 +729,12 @@ impl HostRuns {
 
     /// Let go every queued run a red `main` held whose checks it is no longer red on (or every
     /// one, with the hold off): its hold and its wait are cleared, so the queue takes it at its
-    /// own priority. The caller holds the gate. Answers the runs let go.
-    pub(crate) fn release_main_red_locked(&self) -> Vec<String> {
+    /// own priority. The caller holds the gate and passes the runs it read under it. Answers the
+    /// runs let go; with none, nothing was written and the caller's snapshot still stands.
+    pub(crate) fn release_main_red_locked(&self, runs: &[(PathBuf, RunRecord)]) -> Vec<String> {
         let on = self.main_red_hold_on();
         let mut out = Vec::new();
-        for (dir, r) in self.runs() {
+        for (dir, r) in runs {
             let Some(h) = &r.main_red else {
                 continue;
             };
@@ -647,7 +745,7 @@ impl HostRuns {
                 continue;
             }
             let wait = waiting_main_red(&r.repo);
-            let _ = update_run(&dir, |x| {
+            let _ = update_run(dir, |x| {
                 x.main_red = None;
                 if x.waiting_for.as_deref() == Some(wait.as_str()) {
                     x.waiting_for = x.on_cloud().then(|| WAITING_CLOUD.to_string());
@@ -655,7 +753,7 @@ impl HostRuns {
             });
             if r.status == RunStatus::Queued {
                 eprintln!(
-                    "jesse-bridge: hostrun {} main of {} is green on {}; its round goes to the                      queue",
+                    "jesse-bridge: hostrun {} main of {} is green on {}; its round goes to the queue",
                     r.run_id,
                     r.repo,
                     h.checks.join(", ")
@@ -764,7 +862,7 @@ impl HostRuns {
             }
             Err(e) => {
                 eprintln!(
-                    "jesse-bridge: hostrun {}: blocked by main red, but its next round could not                      be queued (left as it ended): {}",
+                    "jesse-bridge: hostrun {}: blocked by main red, but its next round could not be queued (left as it ended): {}",
                     rec.run_id,
                     e.message()
                 );

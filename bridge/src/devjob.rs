@@ -4863,11 +4863,22 @@ impl DevJobs {
         let outcome = report.as_ref().map(RunOutcome::of);
         // A run's Job whose agent stopped on `main`'s red (DJ77): the record waits for `main`,
         // and its one push says so ([`crate::hostrun::HostRuns::push_main_red`]) in place of this.
+        // Only where the record will act on it: the hold on, the run's Job reported.
         let blocked_main_red = report
             .as_ref()
-            .filter(|_| cloud_run.is_some() && continued_as.is_none() && handoff.is_none())
-            .and_then(|r| r.agent_final_message.as_deref())
-            .and_then(crate::hostrun::mainhealth::blocked_by_main_red);
+            .filter(|_| {
+                cloud_run.is_some()
+                    && continued_as.is_none()
+                    && handoff.is_none()
+                    && capped_end_status(v, outcome, needs_reply.is_some())
+                        == crate::hostrun::RunStatus::Reported
+            })
+            .and_then(|r| {
+                crate::hostrun::mainhealth::blocked_report(
+                    r.agent_final_message.as_deref(),
+                    self.studio.get().is_some_and(|s| s.main_red_hold_on()),
+                )
+            });
         // A scheduled run is pushed by the scheduler, under its `notify`; only a turn's run pushes
         // here, so a scheduled run never pushes twice.
         if let (Some(report), Some(outcome), Some(n)) = (&report, outcome, &sink.notifier) {
@@ -4996,8 +5007,19 @@ impl DevJobs {
             if let Some(rec) = rec {
                 // A land round that handed its work to a normal round (DJ76): one push, why.
                 studio.push_handoff(&rec).await;
-                // A run a red `main` holds (DJ77): one push, why.
+                // A run a red `main` holds (DJ77): one push, why. One whose hold could not be
+                // queued gets the ordinary push its report would have had.
                 studio.push_main_red(&rec).await;
+                if let (Some(_), None, Some(n), Some(o)) =
+                    (&blocked_main_red, &rec.main_red, &sink.notifier, outcome)
+                {
+                    n.notify(
+                        o.title().to_string(),
+                        format!("{} in the cloud", rec.run_id),
+                        v.name.clone(),
+                    )
+                    .await;
+                }
                 if continuing {
                     if let Some(next) = next_job {
                         let (s, i) = (studio.clone(), rec.run_id.clone());

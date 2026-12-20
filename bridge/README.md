@@ -995,7 +995,7 @@ run the watcher reads its default branch's check runs every 10 minutes (`main-he
 the runs root; pending keeps the last state, unreadable counts as green). A pull request red only
 on checks `main` fails too waits (`main red: <checks>`, outside the land round cap) and gets its
 land round as soon as `main` is green on them. Every round that starts while `main` is red is told
-so; a report line `Blocked by main red: <checks>` makes the run wait queued (`waiting_for`
+so; a report ending with the line `Blocked by main red: <checks>` makes the run wait queued (`waiting_for`
 `main red <repo>`, not Needs me, one push) until `main` is green, then its next round starts at its
 own priority. Within a priority the queue puts runs that name a failing test or its file last and
 runs that name the fix first. `devjob_list` has `main_health`. `[devjob] main_red_hold = false`

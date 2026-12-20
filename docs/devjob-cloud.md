@@ -796,10 +796,14 @@ starting work that would hit the same failure. Now (code: `bridge/src/hostrun/ma
   their output summary or failure annotations name (`test <name> ... FAILED`, nextest's
   `FAIL [..] <name>`, `--- FAIL: <name>`, the names under `failures:`, an annotation title that
   reads as a test name, an annotation's path). A failed, timed out, action required or startup
-  failure conclusion is red; a cancelled or stale run is not counted. A head still pending (or with
-  no check yet) keeps the last known state; a branch whose head or checks cannot be read counts as
-  green, as before. The state lives in `main-health.json` under the runs root, so a restart keeps
-  it.
+  failure conclusion is red; a cancelled or stale run is not counted. Jobs that share a check name
+  are one check, failing all their tests. A head with any check still running (or with no check
+  yet) keeps the last concluded state, whatever has already failed on it; a branch whose head or
+  checks cannot be read counts as green, as before, and so does an answer with more check runs
+  than one page holds (more than 100), which is never read in part. Reads of one repository never
+  overlap: callers that find the state stale together share one read. Check and test names are
+  kept as data: backticks and control characters dropped, cut to 120 characters. The state lives
+  in `main-health.json` under the runs root, so a restart keeps it.
 - **Inherited red waits at landing.** When a pull request's CI is red and every failing check on
   its head is failing on `main`'s newest concluded head too (the same check name; where both sides
   name tests, the pull request's failing tests are among `main`'s), the land step waits with the
@@ -811,12 +815,17 @@ starting work that would hit the same failure. Now (code: `bridge/src/hostrun/ma
 - **A round may stop on it.** While `main` is red, every round that starts (Studio and cloud) is
   told so in one sentence: `` `main` is currently red on <checks/tests> since <time>; if your pull
   request's only CI failures are these, do not fix them in this branch: commit, push, end the report
-  with the line `Blocked by main red: <checks>` and stop.`` A report with a line that starts
-  `Blocked by main red:` (on a round that reported) makes the run wait: its next round
+  with the line `Blocked by main red: <checks>` naming those of these checks that fail on your pull
+  request, and stop.`` (at most 8 checks and 5 tests each are named; the rest are counted). A
+  report whose last line starts `Blocked by main red:` (on a round that reported; an earlier or
+  quoted line does not count) makes the run wait: its next round
   (`auto: "main-green"`) is queued at once and held, `status` `queued`, `waiting_for`
   `main red <owner>/<repo>`, `main_red` `{checks, since}`. It is not Needs me and sends no alert,
   only one push: `<run> is waiting: main of <repo> is red on <checks>; it starts again by itself
-  once main is green.` It holds no slot. Once `main` is no longer red on those checks, the hold is
+  once main is green.` It holds no slot. It waits only on the named checks (or tests) that `main`
+  is still red on, case ignored; a name `main` is no longer red on holds nothing, and a line that
+  names nothing waits on every check `main` is red on. With the hold off the line is ordinary
+  text and the report is pushed as usual. Once `main` is no longer red on those checks, the hold is
   cleared and the round waits by the run's own priority; it merges `origin/main`, pushes so CI
   reruns, and carries on.
 - **The queue avoids known red.** While a repository's `main` is red and names failing tests, a

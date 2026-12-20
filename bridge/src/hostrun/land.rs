@@ -978,10 +978,9 @@ impl HostRuns {
             ),
         };
         // The checks it waits on `main` for, when that is the step; any other clears them.
-        let held_on = match &step {
-            LandStep::Wait(v) if v.starts_with("main red: ") => inherited.clone(),
-            _ => None,
-        };
+        let held_on = inherited
+            .clone()
+            .filter(|c| step == LandStep::Wait(main_red_verdict(c)));
         let verdict = verdict_of(&p);
         let this = self.clone();
         let id = run_id.clone();

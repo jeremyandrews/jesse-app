@@ -583,25 +583,7 @@ pub fn ci_verdict(rollup: &serde_json::Value) -> CiVerdict {
     };
     let mut pending = false;
     for c in items {
-        let s = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("");
-        let outcome = if c.get("state").is_some() && c.get("conclusion").is_none() {
-            // A commit status.
-            match s("state") {
-                "SUCCESS" => Some(true),
-                "FAILURE" | "ERROR" => Some(false),
-                _ => None,
-            }
-        } else if s("status") != "COMPLETED" {
-            None
-        } else {
-            match s("conclusion") {
-                "SUCCESS" | "NEUTRAL" | "SKIPPED" => Some(true),
-                "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
-                | "STALE" => Some(false),
-                _ => None,
-            }
-        };
-        match outcome {
+        match rollup_outcome(c) {
             Some(false) => return CiVerdict::Red,
             Some(true) => {}
             None => pending = true,
@@ -614,33 +596,83 @@ pub fn ci_verdict(rollup: &serde_json::Value) -> CiVerdict {
     }
 }
 
+/// One `statusCheckRollup` entry, a check run (`status`, `conclusion`) or a commit status
+/// (`state`): `Some(true)` passed, `Some(false)` failed, `None` not concluded (or a state this
+/// build does not know). The one rule [`ci_verdict`] and [`failing_check_names`] share.
+fn rollup_outcome(c: &serde_json::Value) -> Option<bool> {
+    let s = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("");
+    if c.get("state").is_some() && c.get("conclusion").is_none() {
+        // A commit status.
+        return match s("state") {
+            "SUCCESS" => Some(true),
+            "FAILURE" | "ERROR" => Some(false),
+            _ => None,
+        };
+    }
+    if s("status") != "COMPLETED" {
+        return None;
+    }
+    match s("conclusion") {
+        "SUCCESS" | "NEUTRAL" | "SKIPPED" => Some(true),
+        "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "STALE" => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
 /// The names of the failing entries of a `statusCheckRollup` array, as [`ci_verdict`] counts a
-/// failure, in order, each once.
+/// failure, in order, each once ([`clean_name`]).
 pub fn failing_check_names(rollup: &serde_json::Value) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for c in rollup.as_array().map(Vec::as_slice).unwrap_or_default() {
         let s = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("");
-        let failed = if c.get("state").is_some() && c.get("conclusion").is_none() {
-            matches!(s("state"), "FAILURE" | "ERROR")
-        } else {
-            s("status") == "COMPLETED"
-                && matches!(
-                    s("conclusion"),
-                    "FAILURE"
-                        | "TIMED_OUT"
-                        | "CANCELLED"
-                        | "ACTION_REQUIRED"
-                        | "STARTUP_FAILURE"
-                        | "STALE"
-                )
-        };
         let name = if s("name").is_empty() {
             s("context")
         } else {
             s("name")
         };
-        if failed && !name.is_empty() && !out.iter().any(|n| n == name) {
-            out.push(name.to_string());
+        if rollup_outcome(c) == Some(false) {
+            push_once(&mut out, &clean_name(name));
+        }
+    }
+    out
+}
+
+/// The longest check or test name kept, in characters.
+pub const MAX_NAME_CHARS: usize = 120;
+
+/// A check or test name as CI reported it, made safe to quote in a prompt: control characters
+/// (line breaks included) and backticks dropped, surrounding space trimmed, cut to
+/// [`MAX_NAME_CHARS`]. CI output is data: a name can never break out of its quotes or start a
+/// new line of instructions.
+pub fn clean_name(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && *c != '`')
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_NAME_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Failing runs with one name merged into one check, their tests and files together, in the order
+/// first seen: two jobs called `test` that fail different tests are one check failing both.
+pub fn merge_by_name(runs: Vec<FailingCheck>) -> Vec<FailingCheck> {
+    let mut out: Vec<FailingCheck> = Vec::new();
+    for f in runs {
+        match out.iter_mut().find(|o| o.name == f.name) {
+            Some(o) => {
+                for t in &f.tests {
+                    push_once(&mut o.tests, t);
+                }
+                for p in &f.files {
+                    push_once(&mut o.files, p);
+                }
+            }
+            None => out.push(f),
         }
     }
     out
@@ -676,7 +708,11 @@ fn check_run_failed(conclusion: &str) -> bool {
 
 /// The verdict and failing runs of `gh api repos/<repo>/commits/<sha>/check-runs`'s JSON
 /// (`check_runs[]` with `name`, `status`, `conclusion`, `output.summary`, `output.text`). The
-/// tests a failing run names are read from its output here; its annotations are the caller's.
+/// tests a failing run names are read from its output here; its annotations are the caller's,
+/// and so is merging runs that share a name ([`merge_by_name`]). The verdict is the commit's
+/// concluded CI: while any run is still going it is pending, whatever has failed already, so a
+/// half finished head never replaces the last concluded one. An answer that holds fewer runs
+/// than its `total_count` (more than one page) is refused rather than read in part.
 pub fn parse_check_runs(
     v: &serde_json::Value,
 ) -> Result<(CiVerdict, Vec<(u64, FailingCheck)>), String> {
@@ -684,6 +720,14 @@ pub fn parse_check_runs(
         .get("check_runs")
         .and_then(|x| x.as_array())
         .ok_or("the check-runs answer has no check_runs")?;
+    if let Some(total) = v.get("total_count").and_then(|x| x.as_u64()) {
+        if total > runs.len() as u64 {
+            return Err(format!(
+                "the check-runs answer holds {} of {total} runs; not reading part of them",
+                runs.len()
+            ));
+        }
+    }
     if runs.is_empty() {
         return Ok((CiVerdict::None, Vec::new()));
     }
@@ -698,8 +742,8 @@ pub fn parse_check_runs(
         if !check_run_failed(s("conclusion")) {
             continue;
         }
-        let name = s("name").to_string();
-        if name.is_empty() || failing.iter().any(|(_, f)| f.name == name) {
+        let name = clean_name(s("name"));
+        if name.is_empty() {
             continue;
         }
         let out = |k: &str| {
@@ -720,10 +764,10 @@ pub fn parse_check_runs(
             },
         ));
     }
-    let verdict = if !failing.is_empty() {
-        CiVerdict::Red
-    } else if pending {
+    let verdict = if pending {
         CiVerdict::Pending
+    } else if !failing.is_empty() {
+        CiVerdict::Red
     } else {
         CiVerdict::Green
     };
@@ -755,9 +799,11 @@ pub fn annotation_failures(v: &serde_json::Value) -> (Vec<String>, Vec<String>) 
     (tests, files)
 }
 
+/// `s`, made safe ([`clean_name`]), onto `v` unless empty or there already.
 fn push_once(v: &mut Vec<String>, s: &str) {
-    if !s.is_empty() && !v.iter().any(|x| x == s) {
-        v.push(s.to_string());
+    let s = clean_name(s);
+    if !s.is_empty() && !v.contains(&s) {
+        v.push(s);
     }
 }
 
@@ -1059,7 +1105,10 @@ impl Forge for GhForge {
             }
             failing.push(f);
         }
-        Ok(CommitCi { verdict, failing })
+        Ok(CommitCi {
+            verdict,
+            failing: merge_by_name(failing),
+        })
     }
 
     fn checkpoint(&self, repo: &str, slug: &str) -> Result<Option<Checkpoint>, String> {

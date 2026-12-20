@@ -4643,6 +4643,8 @@ pub struct HostRuns {
     main_health: Mutex<mainhealth::HealthMap>,
     /// Each repository's `main` read in flight. Not run state.
     main_checks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    /// One lock per repository that every read of its `main` takes. Not run state.
+    main_reads: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// `[devjob] main_red_hold` (DJ77): whether a red `main` holds runs at all.
     main_red_hold: std::sync::atomic::AtomicBool,
     /// Who runs the cloud's Jobs ([`HostRuns::attach_cloud`]), when this bridge has a cloud.
@@ -4947,6 +4949,7 @@ impl HostRuns {
             land_seen: Mutex::new(HashSet::new()),
             main_health: Mutex::new(health),
             main_checks: Mutex::new(HashMap::new()),
+            main_reads: Mutex::new(HashMap::new()),
             main_red_hold: std::sync::atomic::AtomicBool::new(true),
             cloud_jobs: OnceLock::new(),
             cloud_ids: Mutex::new(HashSet::new()),
@@ -5945,8 +5948,10 @@ impl HostRuns {
         let _gate = lock(&self.gate);
         let mut effects = Vec::new();
         // A run a red `main` held goes back to the queue once `main` is green (DJ77).
-        self.release_main_red_locked();
-        let runs = self.runs();
+        let mut runs = self.runs();
+        if !self.release_main_red_locked(&runs).is_empty() {
+            runs = self.runs();
+        }
         // A run on the cloud holds a cloud slot, not one of these.
         let on_studio = |r: &RunRecord| r.status == RunStatus::Running && !r.on_cloud();
         let mut running_total = runs.iter().filter(|(_, r)| on_studio(r)).count();
@@ -7787,8 +7792,10 @@ impl HostRuns {
     pub fn take_for_cloud_in(&self, notes_root: &Path, now: u64, pool: &str) -> Option<RunRecord> {
         let _gate = lock(&self.gate);
         self.unpin_from_reserved_locked();
-        self.release_main_red_locked();
-        let runs = self.runs();
+        let mut runs = self.runs();
+        if !self.release_main_red_locked(&runs).is_empty() {
+            runs = self.runs();
+        }
         let holding = self.pool_held_in(&runs, pool, now);
         self.mark_waits(&runs, now);
         let mine = |r: &RunRecord| r.cloud_limit().is_some_and(|l| pool_name(&l.pool) == pool);

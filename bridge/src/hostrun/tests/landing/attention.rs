@@ -494,6 +494,8 @@ async fn a_new_question_after_the_cap_replaces_the_cap_line() {
         leaks: Vec::new(),
         no_work: false,
         pull_request: Some(url(7)),
+        wants_normal_round: None,
+        handoff_checkpoint: None,
     };
     r.svc.cloud_ended(&end).unwrap();
     step(&r, t + 600_000).await;

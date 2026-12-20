@@ -965,6 +965,7 @@ impl CloudSettings {
             pace: home.pace,
             overflow_agents: home.overflow_agents.clone(),
             workflow_repos: home.workflow_repos.clone(),
+            land_round_agent_minutes: home.land_round_agent_minutes,
         }
     }
 
@@ -2723,6 +2724,17 @@ pub fn record_job_in(
     )
 }
 
+/// A land round's Job (DJ76): its agent time limit is at most the budget stamped on the round
+/// when it was queued ([`crate::hostrun::land::land_budget`]), the CI waits and merge after it
+/// unchanged. Any other round's Job, and a land round queued before the budget, is returned as
+/// it is.
+pub fn with_land_budget(mut run: CloudRun, rec: &crate::hostrun::RunRecord) -> CloudRun {
+    if let Some(minutes) = crate::hostrun::land::land_budget(rec) {
+        run.spec.timeout_minutes = run.spec.timeout_minutes.min(minutes.max(1));
+    }
+    run
+}
+
 /// [`record_job`], given what the run's previous round reported (`last_report`): a round whose
 /// author is not the previous round's (DJ57) carries it, as a Studio round on a new session does
 /// ([`crate::hostrun::author::fresh_round_text`]).
@@ -3216,6 +3228,7 @@ impl DevJobs {
             last,
             &workflow,
         )
+        .map(|run| with_land_budget(run, rec))
     }
 
     /// Create a resolved cloud run's ConfigMap and Job, suspended until a worker is idle.
@@ -3585,6 +3598,8 @@ impl DevJobs {
                                     leaks: Vec::new(),
                                     no_work: false,
                                     pull_request: None,
+                                    wants_normal_round: None,
+                                    handoff_checkpoint: None,
                                 };
                                 let _ =
                                     tokio::task::spawn_blocking(move || s.cloud_ended(&end)).await;

@@ -696,6 +696,44 @@ Jeremy closed or archived, one superseded by a newer run of its item, one whose 
 held for its review, and one queued, running, reviewing or awaiting a merge are never swept; a run
 closed only because its report was archived, or archived only for its age, still is.
 
+**A land round only lands (0.263.0).** A land round has its own agent budget,
+`[devjob] land_round_agent_minutes` (default 60), stamped on the round when the land sweep queues
+it (`rounds[].agent_budget_minutes`): a later change of the key never touches a round already
+queued, and a land round queued by an older bridge (no stamp) keeps the run's own limit and is
+never stopped or handed off for it, so a deploy stops nothing that is running. On the cloud the
+budget is the land round's Job's agent time limit (`AGENT_TIMEOUT_SECONDS`; the Job's CI waits and
+merge come after it, outside it, as for any Job; a run that asked for less keeps its own). On the
+Studio the watcher stops a land round whose agent has run that long (SIGTERM, then SIGKILL after
+the cancel grace). A usage limit resume or a restart of a land round is the land round going on
+and keeps its budget. Its text says so: the round only resolves conflicts with `main` and fixes
+failures the merge caused, within about an hour; if it needs more, the agent commits what is
+done, starts a line of its report with `needs a normal round` and says why, and stops. Only a
+line that starts with the phrase (past list marks, quote marks, emphasis or backticks) counts:
+the phrase quoted or denied inside a sentence does not.
+
+A land round that ends unmerged because its agent ran out of that budget, or whose agent asks
+that way, hands its work off: the bridge queues the next round at once as a normal round
+(`auto: "handoff"`), never as another land round. A cloud Job whose own pull request merged hands
+nothing off. A cloud land round's Job at its limit is never continued (a continuation would hold
+the reserved slot again); its report leads with `HANDED OFF: the land round ran out of its 60
+minute agent budget; its next round is a normal round, not a land round.` and the checkpoint the
+bridge checked (`Its work is saved on jesse/<slug>-wip at <sha>.`). The normal round is told to
+start from that commit and no other; with no checked checkpoint it names none. The report of a
+land round whose agent asked leads with the same line, its reason `the land round's agent said it
+needs a normal round`. A retried report pass reads the line back, so the handoff is never lost.
+One push, `Run <id> handed off`, carries the line; nothing goes on the attention list, since the
+run is moving. What the normal round needs from origin is read outside the queue's lock; if the
+round cannot be queued (its branch gone from origin, say), the run goes `needs_you` with why.
+
+The normal round is ordinary work: it waits in the queue by the run's own priority (not ahead of
+other work, as the bridge's resumed rounds and land rounds do), may take any pool but a
+`land_rounds_only` one (it is not a round that pool takes, nor is a continuation or retry of it),
+and runs with the run's full time; the pool trial counts its Job as `reply`. The land round's
+record keeps why (`rounds[].handed_off`; a Studio round stopped at its budget also has
+`budget_stopped_at`). The cap still counts only land rounds: a handoff round neither counts nor
+resets it, so land rounds that keep handing off still reach the 4 before Needs me. Once the normal
+round reports, the land sweep reads its pull request as after any round.
+
 ### Stuck runs
 
 The first unresolved run sends **Run stuck**. Every hour after that the bridge sends
@@ -977,7 +1015,8 @@ land_rounds_only = true
   held; a reserved pool does not count.
 - **Continuations.** A capped Job's continuation is the same round going on as the next Job of
   its chain, in its own pool's namespace: it is never queued, so it stays on its pool whichever
-  pool is reserved.
+  pool is reserved. A land round's Job is never continued (0.263.0): at its agent budget it hands
+  its work to a normal round, which the reserved pool never takes ("A land round only lands").
 - **Only a pool table.** `land_rounds_only` on `[devjob.cloud]` itself refuses to boot (pool
   `main` takes every new run), and a pool table never inherits it.
 - **Absent or false changes nothing.** Placement, priority, caps, Jobs and `devjob_list` are

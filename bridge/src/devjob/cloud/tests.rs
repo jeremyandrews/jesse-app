@@ -5476,3 +5476,37 @@ async fn a_pool_reads_its_trial_start_from_the_ledger_once() {
     // Pool main, without the key, has no trial.
     assert_eq!(r.main.rt.as_ref().unwrap().land_rounds_since(2_000), None);
 }
+
+/// DJ76: the Job a pool makes for a land round (through `record_run`, as its pass does) carries
+/// the budget stamped on the round as its agent time limit; a land round queued before the
+/// budget, and any other round, keeps the run's own limit.
+#[tokio::test]
+async fn a_land_round_s_job_from_record_run_carries_its_stamped_agent_budget() {
+    let r = reserved_rig(0, 1);
+    let land = r.queue_land_round("land");
+    let b = r.b();
+    let rt = b.rt.as_ref().unwrap();
+    let notes = r.base.join("notes");
+    let job = |id: &str| {
+        let rec = r.studio.get(id).unwrap();
+        b.record_run(rt, &notes, &rec, "Write a file.", None)
+            .unwrap()
+    };
+    let full = rt.settings.effective_max_timeout_minutes();
+    assert!(full > 60);
+    // Queued by an older bridge: no budget on the round.
+    assert_eq!(job(&land).spec.timeout_minutes, full);
+    crate::hostrun::update_run(&r.studio.settings.run_dir(&land), |x| {
+        x.round_mut().unwrap().agent_budget_minutes = Some(60);
+    })
+    .unwrap();
+    let run = job(&land);
+    assert_eq!(run.spec.timeout_minutes, 60);
+    assert_eq!(run.spec.agent_timeout_secs(), 3600);
+    // The normal round it hands off to has the run's full limit.
+    crate::hostrun::update_run(&r.studio.settings.run_dir(&land), |x| {
+        x.round_mut().unwrap().auto = Some(crate::hostrun::land::AUTO_HANDOFF.into());
+    })
+    .unwrap();
+    assert_eq!(job(&land).spec.timeout_minutes, full);
+}

@@ -325,6 +325,8 @@ async fn a_continuation_s_model_replaces_the_capped_job_s() {
         leaks: Vec::new(),
         no_work: false,
         pull_request: None,
+        wants_normal_round: None,
+        handoff_checkpoint: None,
     });
     let rec = r.svc.get(&id).unwrap();
     assert_eq!(

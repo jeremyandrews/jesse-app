@@ -981,6 +981,15 @@ any priority. Only a pool table may set it (on `[devjob.cloud]` it refuses to bo
 slot minutes, over the last 24 hours and since the key was turned on. Details in
 `docs/devjob-cloud.md`, "A pool reserved for land rounds".
 
+**A land round only lands (0.263.0).** `[devjob] land_round_agent_minutes` (default 60) is an
+automatic land round's agent time limit, stamped on the round when it is queued, on the cloud (the
+Job's CI waits and merge stay outside it) and on the Studio (the watcher stops the agent). A land
+round that runs out of it, or whose agent starts a line of its report with `needs a normal round`,
+hands its work to a normal round (`auto: "handoff"`, waiting by the run's own priority, any pool
+but a `land_rounds_only` one), queued at once with one push that says why; a cloud land round's
+Job is never continued. The cap of 4 still counts only land rounds. Details
+in `docs/devjob-cloud.md`, "A land round only lands".
+
 **`timeout_minutes` has its own, usually higher, cap: `max_timeout_minutes` (default 1275 since
 0.255.0, was 555; not the cluster's 720).** The Job's own deadline is the agent timeout plus a 30 minute finish
 allowance (the entrypoint's rebase, test command, push and pull request after the agent exits)

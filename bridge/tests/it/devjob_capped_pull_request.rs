@@ -313,6 +313,7 @@ async fn a_capped_cloud_run_with_a_pull_request_is_continued_on_it_and_not_faile
         checkpoint: Ok(&cp),
         settings: &r.settings,
         default_agent: Agent::Claude,
+        land_round: false,
     })
     // kc1 does not have the link yet.
     .listed(Ok(&[]));
@@ -382,6 +383,8 @@ async fn a_capped_cloud_run_with_a_pull_request_is_continued_on_it_and_not_faile
             leaks: Vec::new(),
             no_work: false,
             pull_request: Some(PR.into()),
+            wants_normal_round: None,
+            handoff_checkpoint: None,
         })
         .expect("the record owns the Job");
     assert_eq!(rec.status, RunStatus::Running, "{rec:?}");
@@ -421,6 +424,7 @@ async fn a_capped_chain_with_a_pull_request_that_stops_needs_you_and_a_reply_con
         checkpoint: Ok(&cp),
         settings: &at_cap,
         default_agent: Agent::Claude,
+        land_round: false,
     });
     assert!(plan.needs_you, "{plan:?}");
     assert!(
@@ -456,6 +460,8 @@ async fn a_capped_chain_with_a_pull_request_that_stops_needs_you_and_a_reply_con
             leaks: Vec::new(),
             no_work: false,
             pull_request: Some(PR.into()),
+            wants_normal_round: None,
+            handoff_checkpoint: None,
         })
         .expect("the record owns the Job");
     assert_eq!(rec.status, RunStatus::NeedsYou, "{rec:?}");
@@ -504,6 +510,7 @@ fn continue_plan(r: &Rig, v: &JobView, prompt_md: Option<&str>) -> CappedPlan {
         checkpoint: Ok(&cp),
         settings: &r.settings,
         default_agent: Agent::Claude,
+        land_round: false,
     })
 }
 
@@ -527,6 +534,7 @@ async fn only_a_continuing_plan_asks_for_kc1s_jobs_and_a_listed_link_is_reused()
         checkpoint: Err("jesse/capped-wip does not exist on origin"),
         settings: &r.settings,
         default_agent: Agent::Claude,
+        land_round: false,
     });
     assert!(!stop.must_list() && stop.needs_you, "{stop:?}");
     // A continuing plan does.
@@ -633,6 +641,8 @@ async fn the_reply_line_in_the_prompt_or_the_agents_message_is_not_the_bridges()
             leaks: Vec::new(),
             no_work: true,
             pull_request: None,
+            wants_normal_round: None,
+            handoff_checkpoint: None,
         })
         .expect("the record owns the Job");
     assert_eq!(rec.status, RunStatus::NeedsYou);
@@ -681,11 +691,86 @@ async fn a_retried_pass_keeps_the_pull_request_and_opens_the_start_review() {
             leaks: Vec::new(),
             no_work,
             pull_request,
+            wants_normal_round: None,
+            handoff_checkpoint: None,
         })
         .expect("the record owns the Job");
     assert_eq!(rec.status, RunStatus::NeedsYou, "{rec:?}");
     assert!(
         rec.reviews.iter().any(|x| x.origin == "start"),
         "the start review opens: {rec:?}"
+    );
+}
+
+/// DJ76: a land round's Job that hit its agent budget is never continued (that would hold the
+/// reserved slot again); its report leads with the handoff line, and its end says the work wants
+/// a normal round.
+#[tokio::test(start_paused = true)]
+async fn a_capped_land_round_is_not_continued_and_says_it_hands_off() {
+    let r = rig("land");
+    let v = capped_view(&r);
+    let report = capped_report(&r, v.spec.timeout_minutes);
+    let cp = checkpoint(&r.slug, "tree1");
+    let plan = plan_capped(&CappedInput {
+        job: &r.job,
+        view: &v,
+        report: &report,
+        oom_killed: false,
+        prompt_md: Some(&r.prompt_md),
+        run_id: &r.id,
+        own_report_rel: "Inbox/capped.md",
+        checkpoint: Ok(&cp),
+        settings: &r.settings,
+        default_agent: Agent::Claude,
+        land_round: true,
+    })
+    .listed(Ok(&[]));
+    assert_eq!(plan.continued_as, None, "{plan:?}");
+    assert!(plan.create.is_none(), "{plan:?}");
+    assert!(!plan.needs_you, "{plan:?}");
+    let why = jesse_bridge::hostrun::land::over_budget_reason(v.spec.timeout_minutes);
+    assert!(
+        plan.lead_line
+            .starts_with(&jesse_bridge::hostrun::land::handoff_line(&why)),
+        "{}",
+        plan.lead_line
+    );
+    assert!(plan.lead_line.contains(&cp.sha), "{}", plan.lead_line);
+    assert_eq!(
+        jesse_bridge::devjob::wants_normal_round(&v, Some(&report), false),
+        Some(why)
+    );
+    assert_eq!(
+        jesse_bridge::devjob::wants_normal_round(&v, Some(&report), true),
+        None,
+        "a Job that continued wants nothing yet"
+    );
+}
+
+/// DJ76: what a finished Job's end says of a normal round. The agent asking on a line of its own
+/// wants one; a Job whose own pull request merged wants none, whatever its words.
+#[tokio::test(start_paused = true)]
+async fn a_job_that_asks_wants_a_normal_round_unless_its_pull_request_merged() {
+    let r = rig("asks");
+    let v = capped_view(&r);
+    let asked = |extra: &str| {
+        parse_report(&format!(
+            "agent output\nJESSE-DEV-REPORT\nstatus: ok\nrepo: o/n\nagent: claude\nbranch: \
+             jesse/{}\npull_request: {PR}\n{extra}agent_final_message: Needs a normal round: the \
+             schema change is too big.\nJESSE-DEV-REPORT-END\n",
+            r.slug
+        ))
+        .unwrap()
+    };
+    let report = asked("");
+    assert!(report.agent_final_message.is_some(), "{report:?}");
+    assert_eq!(
+        jesse_bridge::devjob::wants_normal_round(&v, Some(&report), false),
+        Some(jesse_bridge::hostrun::land::ASKED_REASON.to_string())
+    );
+    let merged = asked(&format!("pull_requests: {PR} 0123abc\n"));
+    assert_eq!(
+        jesse_bridge::devjob::wants_normal_round(&v, Some(&merged), false),
+        None
     );
 }

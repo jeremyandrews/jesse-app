@@ -40,9 +40,21 @@ use super::*;
 
 /// The automatic round the land sweep queues ([`Round::auto`]).
 pub const AUTO_LAND: &str = "land";
+/// The normal round that follows a land round too big for one (DJ76): it ran out of its agent
+/// budget ([`DEFAULT_LAND_ROUND_AGENT_MINUTES`]), or its agent said [`NEEDS_NORMAL_ROUND`]. Not a
+/// land round: a `land_rounds_only` pool never takes it ([`RunRecord::is_pull_round`]), and the
+/// cap passes over it ([`land_rounds_used`]).
+pub const AUTO_HANDOFF: &str = "handoff";
+/// The default `[devjob] land_round_agent_minutes`: a land round's agent time limit, on the
+/// cloud (the Job's CI waits and merge come after it, outside it) and on the Studio.
+pub const DEFAULT_LAND_ROUND_AGENT_MINUTES: u64 = 60;
+/// What a land round's agent says in its report when the work needs more than a land round.
+pub const NEEDS_NORMAL_ROUND: &str = "needs a normal round";
 /// How often the sweep reads an open pull request of a run it watches.
 pub const LAND_CHECK_EVERY_MS: u64 = 10 * 60 * 1000;
-/// Land rounds in a row (no round of any other kind between them) before the run needs Jeremy.
+/// Land rounds in a row before the run needs Jeremy: no round of any other kind between them
+/// but the ones [`land_rounds_used`] passes over (a carry, or the normal round a land round
+/// handed off to).
 pub const LAND_ROUND_CAP: u32 = 4;
 /// Land rounds of one repository queued or running at once.
 pub const LAND_PER_REPO: usize = 3;
@@ -167,33 +179,148 @@ pub enum LandStep {
 /// How many land rounds in a row the run has had: its rounds from the newest back, counting
 /// [`AUTO_LAND`] ones and passing over the ones that only carry a round on (a capped cloud Job's
 /// continuation, the usage limit's resume, an interruption's restart), up to the first round of
-/// any other kind (Jeremy's reply, a review's hand off, a merge resume).
+/// any other kind (Jeremy's reply, a review's hand off, a merge resume). The normal round a land
+/// round handed its work to ([`AUTO_HANDOFF`]) is passed over too: it neither counts nor ends
+/// the count.
 pub fn land_rounds_used(r: &RunRecord) -> u32 {
     let mut n = 0;
     for x in r.rounds.iter().rev() {
         match x.auto.as_deref() {
             Some(AUTO_LAND) => n += 1,
-            Some(AUTO_CONTINUATION) | Some(AUTO_LIMIT) | Some(AUTO_RESTART) => {}
+            // A normal round a land round handed its work to (DJ76) neither counts nor ends the
+            // count: land rounds that keep handing off still reach the cap.
+            Some(AUTO_CONTINUATION)
+            | Some(AUTO_LIMIT)
+            | Some(AUTO_RESTART)
+            | Some(AUTO_HANDOFF) => {}
             _ => break,
         }
     }
     n
 }
 
-/// Whether the run's current round is a land round, or carries one on (a capped cloud Job's
-/// continuation, the usage limit's resume, an interruption's restart of it): the newest round
-/// that is not such a carry is [`AUTO_LAND`]. What [`LAND_PER_REPO`] counts, while the run moves.
+/// The round the run's current round belongs to: the newest round that only carries none on
+/// (a capped cloud Job's continuation, the usage limit's resume, an interruption's restart).
+fn live_round(r: &RunRecord) -> Option<&Round> {
+    r.rounds.iter().rev().find(|x| {
+        !matches!(
+            x.auto.as_deref(),
+            Some(AUTO_CONTINUATION) | Some(AUTO_LIMIT) | Some(AUTO_RESTART)
+        )
+    })
+}
+
+/// Whether the run's current round is a land round, or carries one on: its [`live_round`] is
+/// [`AUTO_LAND`]. What [`LAND_PER_REPO`] counts, while the run moves.
 pub fn land_round_live_kind(r: &RunRecord) -> bool {
-    r.rounds
-        .iter()
-        .rev()
-        .find(|x| {
-            !matches!(
-                x.auto.as_deref(),
-                Some(AUTO_CONTINUATION) | Some(AUTO_LIMIT) | Some(AUTO_RESTART)
-            )
-        })
-        .is_some_and(|x| x.auto.as_deref() == Some(AUTO_LAND))
+    live_round(r).is_some_and(|x| x.auto.as_deref() == Some(AUTO_LAND))
+}
+
+/// Whether the run's current round is the normal round a land round handed off to
+/// ([`AUTO_HANDOFF`]), or carries one on.
+pub fn handoff_round_live(r: &RunRecord) -> bool {
+    live_round(r).is_some_and(|x| x.auto.as_deref() == Some(AUTO_HANDOFF))
+}
+
+/// The agent budget of the run's current land round, in minutes (DJ76): the one stamped on it
+/// when the land sweep queued it ([`Round::agent_budget_minutes`]), carried on by its
+/// continuation, limit resume or restart. `None` for any other round, and for a land round
+/// queued before land rounds had a budget, which keeps the run's own limit and is never stopped
+/// or handed off for it.
+pub fn land_budget(r: &RunRecord) -> Option<u64> {
+    live_round(r)
+        .filter(|x| x.auto.as_deref() == Some(AUTO_LAND))
+        .and_then(|x| x.agent_budget_minutes)
+}
+
+/// Whether an agent's report says its work [`NEEDS_NORMAL_ROUND`]: a line that starts with it,
+/// in any case, past any list mark, quote mark, emphasis or backtick. The phrase inside a
+/// sentence (quoted, or denied) does not count.
+pub fn asks_normal_round(report: &str) -> bool {
+    report.lines().any(|l| {
+        l.trim_start_matches(|c: char| c.is_whitespace() || "-*>_`#".contains(c))
+            .to_lowercase()
+            .starts_with(NEEDS_NORMAL_ROUND)
+    })
+}
+
+/// Why a land round's work goes to a normal round when its agent ran out of its budget.
+pub fn over_budget_reason(minutes: u64) -> String {
+    format!("the land round ran out of its {minutes} minute agent budget")
+}
+
+/// Why it goes there when its agent said so.
+pub const ASKED_REASON: &str = "the land round's agent said it needs a normal round";
+
+/// The one line the report and the push carry when a land round hands off (DJ76).
+pub fn handoff_line(reason: &str) -> String {
+    format!("{HANDED_OFF_PREFIX}{reason}{HANDED_OFF_TAIL}")
+}
+
+/// The prefix of [`handoff_line`].
+pub const HANDED_OFF_PREFIX: &str = "HANDED OFF: ";
+const HANDED_OFF_TAIL: &str = "; its next round is a normal round, not a land round.";
+
+/// A cloud land round's report already written with its [`handoff_line`] (a retried pass): the
+/// reason, and the checkpoint commit the line names after it, when it names one
+/// (`Its work is saved on jesse/<slug>-wip at <sha>.`).
+pub fn reported_handoff(report: &str) -> Option<(String, Option<String>)> {
+    let line = report
+        .lines()
+        .find_map(|l| l.strip_prefix(HANDED_OFF_PREFIX))?;
+    let (why, rest) = line.split_once(HANDED_OFF_TAIL)?;
+    let sha = rest
+        .trim()
+        .strip_prefix("Its work is saved on ")
+        .and_then(|r| r.split_once(" at "))
+        .map(|(_, sha)| sha.trim_end_matches('.').to_string())
+        .filter(|sha| !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()));
+    Some((why.to_string(), sha))
+}
+
+/// The line a land round that handed off goes to Jeremy with when its normal round could not
+/// be queued (its branch gone from origin, say).
+pub fn handoff_failed_line(reason: &str, error: &str) -> String {
+    format!(
+        "{NEEDS_YOU_PREFIX} {reason}, and its normal round could not be queued: {error}. Reply to \
+         give it one."
+    )
+}
+
+/// The push line of a land round that just handed off: the record's current round is the
+/// queued [`AUTO_HANDOFF`] round, not started, and the round before it says why.
+pub fn fresh_handoff(r: &RunRecord) -> Option<String> {
+    let (cur, prev) = match r.rounds.as_slice() {
+        [.., p, c] => (c, p),
+        _ => return None,
+    };
+    if r.status != RunStatus::Queued
+        || cur.auto.as_deref() != Some(AUTO_HANDOFF)
+        || cur.started_at.is_some()
+    {
+        return None;
+    }
+    prev.handed_off.as_deref().map(handoff_line)
+}
+
+/// The normal round's text: what happened, and to finish the work and land it. `checkpoint` is
+/// the branch and commit a cloud Job's agent stopped at its budget saved its unfinished work at,
+/// as the bridge checked it when the Job ended; none otherwise, and then none is named.
+pub fn handoff_text(reason: &str, base: &str, checkpoint: Option<(&str, &str)>) -> String {
+    let saved = match checkpoint {
+        Some((branch, sha)) => format!(
+            " The land round's unfinished work is saved on `{branch}` at commit {sha}: start \
+             from that commit, and from no other on that branch."
+        ),
+        None => String::new(),
+    };
+    format!(
+        "The last automatic land round stopped unmerged: {reason}. This is a normal round, with \
+         the run's full time: first run `git fetch origin` and merge `origin/{base}` into this \
+         branch (never rebase, never force push), then finish resolving the conflicts and fixing \
+         what the merge broke, build and run the tests, and land the pull request as the run's \
+         own instructions say.{saved}\n"
+    )
 }
 
 /// When the newest land round finished, in ms.
@@ -330,6 +457,17 @@ pub fn land_step(
 /// commit; a cloud run commits only and its Job merges at green (the Job already rebases onto a
 /// fresh `origin/main` before it pushes, which the agent keeps).
 pub fn land_text(need: LandNeed, url: &str, base: &str, cloud: bool) -> String {
+    land_text_within(need, url, base, cloud, DEFAULT_LAND_ROUND_AGENT_MINUTES)
+}
+
+/// [`land_text`] for a land round whose agent budget is `minutes` ([`land_scope`]).
+pub fn land_text_within(
+    need: LandNeed,
+    url: &str,
+    base: &str,
+    cloud: bool,
+    minutes: u64,
+) -> String {
     let number = pull_number(url)
         .map(|n| n.to_string())
         .unwrap_or_else(|| url.to_string());
@@ -386,10 +524,31 @@ pub fn land_text(need: LandNeed, url: &str, base: &str, cloud: bool) -> String {
     };
     format!(
         "First run `git fetch origin` and merge `origin/{base}` into this branch: never rebase, \
-         never force push.\n\n{task}\n\n{rule}\n\n{merge}\n\nThis is an automatic land round: \
-         the run merges its own pull request, {url}, and it is still open. The bridge rounds it \
-         again while it stays open, at most {LAND_ROUND_CAP} times in a row before it asks \
-         Jeremy.\n"
+         never force push.\n\n{task}\n\n{rule}\n\n{merge}\n\n{scope}\n\nThis is an automatic \
+         land round: the run merges its own pull request, {url}, and it is still open. The \
+         bridge rounds it again while it stays open, at most {LAND_ROUND_CAP} times in a row \
+         before it asks Jeremy.\n",
+        scope = land_scope(base, minutes),
+    )
+}
+
+/// What a land round is for and how long it has (DJ76): only the conflicts with the base and
+/// the failures the merge caused, within its agent budget; work that needs more goes to a normal
+/// round, which the agent asks for by saying [`NEEDS_NORMAL_ROUND`].
+pub fn land_scope(base: &str, minutes: u64) -> String {
+    let time = if minutes.is_multiple_of(60) && minutes >= 60 {
+        match minutes / 60 {
+            1 => "about an hour".to_string(),
+            h => format!("about {h} hours"),
+        }
+    } else {
+        format!("about {minutes} minutes")
+    };
+    format!(
+        "This round only resolves conflicts with `{base}` and fixes failures the merge caused, \
+         within {time}. If it needs more, commit what is done, start a line of your report with \
+         `{NEEDS_NORMAL_ROUND}` and say why, and stop: the bridge then gives the work a normal \
+         round."
     )
 }
 
@@ -864,9 +1023,15 @@ impl HostRuns {
                         }
                         None => None,
                     };
-                    let text = land_text(need, &url, &p.base, cur.is_cloud());
+                    let minutes = this.land_round_agent_minutes();
+                    let text = land_text_within(need, &url, &p.base, cur.is_cloud(), minutes);
                     let base_sha = base_now.clone();
                     match this.queue_round_prepared(cur, &text, Some(AUTO_LAND), note, |r, _| {
+                        // The budget is fixed when the round is queued: a later change of the
+                        // key, or a deploy, never shortens a round already queued or running.
+                        if let Some(x) = r.round_mut() {
+                            x.agent_budget_minutes = Some(minutes);
+                        }
                         // A land round brings an archived run back to the list: it is moving.
                         r.archived_at = None;
                         r.archived_reason = None;

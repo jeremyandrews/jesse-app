@@ -149,6 +149,8 @@ pub(super) fn ended(job: &str, status: RunStatus, report: &str) -> CloudEnd {
         leaks: Vec::new(),
         no_work: false,
         pull_request: None,
+        wants_normal_round: None,
+        handoff_checkpoint: None,
     }
 }
 

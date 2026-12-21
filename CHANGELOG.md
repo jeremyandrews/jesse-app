@@ -32,8 +32,11 @@ model with the same window, so pin the plain slugs. Unpinned, the CLI's default 
 `claude-opus-5-6`.
 
 **The effort scales were re-measured, not copied**: two hard counting prompts, each level the CLI
-accepts, two samples per level, output tokens from the result event, every answer correct. A level
-is declared only when it stood clear of its neighbours on both prompts.
+accepts, two samples per level, output tokens from the result event, every answer correct. `medium`
+is declared because it is the default, the value a turn that names no effort runs at. Any other
+level had to stand clear, on both prompts, of the default and of the declared levels beside it.
+Sonnet's `xhigh` and `max` overlapped on prompt 2, so only `max`, the stronger, is declared;
+Opus's `low` came within 11 tokens of `medium` on prompt 1, too close to count.
 
 | level | Opus 5.6, prompt 1 | prompt 2 | declared | Sonnet 5.6, prompt 1 | prompt 2 | declared |
 |-|-|-|-|-|-|-|
@@ -48,8 +51,9 @@ nothing sent to a provider).
 
 ### Changed
 - `opus` effort scale: `medium, high, max` is now `medium, xhigh, max`. `sonnet`:
-  `medium, high, max` is now `medium, max`. A `high` stored on a thread for either model is no
-  longer declared: the apps drop it and the turn runs at the default, and a request that names it
+  `medium, high, max` is now `medium, max`. An entry still pinned to a 5.5 slug keeps
+  `medium, high, max`, the scale measured on 5.5. On 5.6 a `high` stored on a thread is no longer
+  declared: the apps drop it and the turn runs at the default, and a request that names it
   is refused with a 400. `JESSE_MODEL_OPUS_EFFORT` and `JESSE_MODEL_SONNET_EFFORT` re-declare it.
 - Price constants `OPUS_5_5_*` and `SONNET_5_5_*` are now `OPUS_5_6_*` (4.00 / 0.20 / 20.00) and
   `SONNET_5_6_*` (2.00 / 0.10 / 10.00), read from the pricing page. No figure changes.
@@ -57,6 +61,7 @@ nothing sent to a provider).
   devjob examples that name a Sonnet model.
 
 ### Tests
+- New `opus_and_sonnet_effort_scales_follow_the_pinned_slug`.
 - The pin, scale and deck tests assert the 5.6 slugs, labels, scales and prices;
   `the_opus_deck_is_opus_5_5s` is now `the_opus_deck_is_opus_5_6s`. An arbitrary slug still passes
   through unchanged.

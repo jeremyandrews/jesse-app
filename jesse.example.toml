@@ -805,6 +805,7 @@ Answer the question I asked, not the one you wish I had asked.
 #                    glm, qwen ... low, high, max     fable ......... high, max
 #                    opus ........ medium, xhigh, max (its CLI default is `medium`)
 #                    sonnet ...... medium, max (its CLI default is `medium`)
+#                                  (both on 5.6; a 5.5 pin keeps medium, high, max)
 #                    muse ........ low, medium, high
 #                    kimi ........ none. On K3 `low` and `max` did not differ measurably on
 #                                  Fireworks; K3.1 Pro (2026-11-05) does move with effort,

@@ -2739,12 +2739,12 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
 /// | GLM 5.3 (09-10)          | 1,176 / 2,824 | 5,462 / 3,646  | 6,234 / 5,976* | —              | 16,000+ / 10,531 | low, high, max      |
 /// | Qwen 3.8 Max (09-10)     | 4,197 / 6,286 | —              | 8,365 / 8,953* | —              | 9,580 / 11,803   | low, high, max      |
 /// | Opus 5.6 (12-21)         | 2,133 / 2,048 | 2,217 / 2,192* | 2,600 / 2,827  | 3,078 / 2,925  | 5,267 / 5,318    | medium, xhigh, max  |
-/// | Opus 5.5 (09-24, superseded)| 3,547 / 2,728 | 4,418 / 4,327* | 6,514 / 5,312 | 8,220 / 6,647 | 34,436 / 33,839 | (was medium, high, max) |
+/// | Opus 5.5 (09-24, superseded)| 3,547 / 2,728 | 4,418 / 4,327* | 6,514 / 5,312 | 8,220 / 6,647 | 34,436 / 33,839 | medium, high, max (5.5 pin) |
 /// | Opus 5 (09-10, superseded)| 976 / 1,164  | —              | 682 / 1,774*   | —              | 4,974 / 4,095    | (was high, max)     |
 /// | Fable 5.2 (11-17)        | 521 / 570     | 620 / 514*     | 743 / 720      | 862 / 830      | 1,273 / 1,493    | medium, xhigh, max  |
 /// | Fable 5.1 (09-10)        | 973 / 3,470   | —              | 3,949 / 2,087* | —              | 5,635 / 5,547    | high, max (5.1 pin) |
 /// | Sonnet 5.6 (12-22)       | 2,460 / 7,584 | 9,885 / 6,394* | 11,549 / 10,772 | 21,665 / 12,948 | 17,933 / 26,919 | medium, max         |
-/// | Sonnet 5.5 (10-17, superseded)| 1,011 / 947 | 962 / 933*  | 1,169 / 1,162  | 1,256 / 1,306  | 2,211 / 3,353    | (was medium, high, max) |
+/// | Sonnet 5.5 (10-17, superseded)| 1,011 / 947 | 962 / 933*  | 1,169 / 1,162  | 1,256 / 1,306  | 2,211 / 3,353    | medium, high, max (5.5 pin) |
 /// | Kimi K3.1 Pro (11-05)    | 917 / 947     | 1,828 / 1,297  | 1,355 / 1,405* | 4,162 / 3,888  | 3,605 / 4,223    | none (held, below)  |
 /// | Kimi K3 (09-10, superseded)| 6,039 / 3,035 | —            | —              | —              | 3,575 / 10,694   | none                |
 /// | Muse Spark Open (10-15)  | 1,759 / 1,131 | 2,053 / 2,001  | 4,128 / 3,877* | 4,279 / 3,921  | 3,129 / 3,181    | low, medium, high   |
@@ -2813,7 +2813,8 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
 /// `high` in all four samples but overlapped `max` on the second prompt; `high` overlapped
 /// `medium` on the first; `low` overlapped `medium` on the second. None of the three cleared
 /// the bar against both neighbours. `JESSE_MODEL_SONNET_EFFORT=medium,xhigh,max` re-declares
-/// the middle step.
+/// the middle step. A 5.5 pin of either model keeps the scale measured on 5.5
+/// ([`opus_effort_scale`], [`sonnet_effort_scale`]).
 ///
 /// **Opus 5.5 (superseded) was measured on 2026-09-24**, on the pinned CLI (2.1.281) with
 /// `ANTHROPIC_MODEL=claude-opus-5-5` and no API-key variables, in two sweeps. The row above is
@@ -4383,7 +4384,7 @@ fn opus_entry() -> RegistryModel {
         family: Some("Claude".to_string()),
         // Opus 5.6's measured scale and its CLI default (see [`effort_from_env`]). Unpinned,
         // the CLI's default model is Opus 5.6 too (2026-12-21), so this describes that turn.
-        effort: Some(EffortScale::scale(&["medium", "xhigh", "max"], "medium")),
+        effort: Some(opus_effort_scale(None)),
         codex: CodexTuning::default(),
         id: DEFAULT_MODEL_ID.to_string(),
         label: "Claude Opus".to_string(),
@@ -4462,9 +4463,31 @@ fn opus_env_entry() -> RegistryModel {
         // The subagents follow the pin, as they follow every other switch; unpinned they are
         // left to the CLI, exactly as before.
         subagent_model: login_model.clone(),
+        effort: effort_from_env(
+            "JESSE_MODEL_OPUS",
+            "opus",
+            Some(opus_effort_scale(login_model.as_deref())),
+        ),
         login_model,
-        effort: effort_from_env("JESSE_MODEL_OPUS", "opus", opus_entry().effort),
         ..opus_entry()
+    }
+}
+
+/// The built-in effort scale for the `opus` entry, chosen by the slug it is pinned to: a deploy
+/// still on Opus 5.5 keeps the scale measured on 5.5, and every other slug, or no pin at all,
+/// gets 5.6's. The login serves the `[1m]` form as the plain model, so both spellings match.
+fn opus_effort_scale(slug: Option<&str>) -> EffortScale {
+    match slug.map(|s| s.trim_end_matches("[1m]")) {
+        Some("claude-opus-5-5") => EffortScale::scale(&["medium", "high", "max"], "medium"),
+        _ => EffortScale::scale(&["medium", "xhigh", "max"], "medium"),
+    }
+}
+
+/// The built-in effort scale for the `sonnet` entry, chosen by slug as [`opus_effort_scale`] is.
+fn sonnet_effort_scale(slug: Option<&str>) -> EffortScale {
+    match slug.map(|s| s.trim_end_matches("[1m]")) {
+        Some("claude-sonnet-5-5") => EffortScale::scale(&["medium", "high", "max"], "medium"),
+        _ => EffortScale::scale(&["medium", "max"], "medium"),
     }
 }
 
@@ -4581,7 +4604,7 @@ fn sonnet_env_entry() -> RegistryModel {
         effort: effort_from_env(
             "JESSE_MODEL_SONNET",
             "sonnet",
-            Some(EffortScale::scale(&["medium", "max"], "medium")),
+            Some(sonnet_effort_scale(login_model.as_deref())),
         ),
         codex: CodexTuning::default(),
         id: "sonnet".to_string(),
@@ -7029,7 +7052,9 @@ mod tests {
             "JESSE_MODEL_FABLE_EFFORT",
             "JESSE_MODEL_FABLE_MODEL",
             "JESSE_MODEL_SONNET_EFFORT",
+            "JESSE_MODEL_SONNET_MODEL",
             "JESSE_MODEL_OPUS_EFFORT",
+            "JESSE_MODEL_OPUS_MODEL",
         ];
         let saved: Vec<(&str, Option<String>)> =
             vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
@@ -7133,6 +7158,54 @@ mod tests {
             ))
         );
 
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    /// A PIN KEEPS THE SCALE MEASURED ON ITS OWN MODEL. A deploy still on 5.5 must not lose
+    /// `high`, which was measured there, nor be offered `xhigh`, which did not clear the bar.
+    #[test]
+    fn opus_and_sonnet_effort_scales_follow_the_pinned_slug() {
+        let _g = ENV_LOCK.lock_ok();
+        let vars = [
+            "JESSE_MODEL_OPUS_MODEL",
+            "JESSE_MODEL_OPUS_EFFORT",
+            "JESSE_MODEL_SONNET_MODEL",
+            "JESSE_MODEL_SONNET_EFFORT",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for k in vars {
+            std::env::remove_var(k);
+        }
+        let old: &[&str] = &["medium", "high", "max"];
+        for (opus, sonnet, want_opus, want_sonnet) in [
+            ("claude-opus-5-5", "claude-sonnet-5-5", old, old),
+            ("claude-opus-5-5[1m]", "claude-sonnet-5-5[1m]", old, old),
+            (
+                "claude-opus-5-6",
+                "claude-sonnet-5-6",
+                &["medium", "xhigh", "max"],
+                &["medium", "max"],
+            ),
+        ] {
+            std::env::set_var("JESSE_MODEL_OPUS_MODEL", opus);
+            std::env::set_var("JESSE_MODEL_SONNET_MODEL", sonnet);
+            assert_eq!(
+                opus_env_entry().effort,
+                Some(EffortScale::scale(want_opus, "medium")),
+                "{opus}"
+            );
+            assert_eq!(
+                sonnet_env_entry().effort,
+                Some(EffortScale::scale(want_sonnet, "medium")),
+                "{sonnet}"
+            );
+        }
         for (k, v) in saved {
             match v {
                 Some(val) => std::env::set_var(k, val),

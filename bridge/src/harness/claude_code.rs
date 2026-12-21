@@ -4140,7 +4140,7 @@ mod tests {
         }
         std::env::set_var("JESSE_CONFIG", "/nonexistent/jesse.local.toml");
         std::env::set_var("JESSE_MODEL_FABLE_MODEL", "claude-fable-5-1");
-        std::env::set_var("JESSE_MODEL_SONNET_MODEL", "claude-sonnet-5-5");
+        std::env::set_var("JESSE_MODEL_SONNET_MODEL", "claude-sonnet-5-6");
 
         let cfg = test_config();
         let Runner::Spawned(harness) = cfg.harnesses.fallback_harness().runner() else {
@@ -4192,11 +4192,11 @@ mod tests {
         let env = env_of(&sonnet);
         assert_eq!(
             env.get("ANTHROPIC_MODEL").map(String::as_str),
-            Some("claude-sonnet-5-5")
+            Some("claude-sonnet-5-6")
         );
         assert_eq!(
             env.get("CLAUDE_CODE_SUBAGENT_MODEL").map(String::as_str),
-            Some("claude-sonnet-5-5")
+            Some("claude-sonnet-5-6")
         );
         assert!(!env.contains_key("CLAUDE_CODE_SUBAGENT_MODEL_FORCE"));
         for k in METERED {
@@ -4214,12 +4214,12 @@ mod tests {
         }
 
         // Pinned: the slug and nothing metered.
-        std::env::set_var("JESSE_MODEL_OPUS_MODEL", "claude-opus-5-5");
+        std::env::set_var("JESSE_MODEL_OPUS_MODEL", "claude-opus-5-6");
         let pinned = ModelRegistry::from_env("");
         let env = env_of(&ActiveModel::from_registry(pinned.default_model()));
         assert_eq!(
             env.get("ANTHROPIC_MODEL").map(String::as_str),
-            Some("claude-opus-5-5")
+            Some("claude-opus-5-6")
         );
         for k in METERED {
             assert!(!env.contains_key(k), "a pinned opus must not carry {k}");

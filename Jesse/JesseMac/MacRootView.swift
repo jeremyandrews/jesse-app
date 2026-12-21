@@ -2,8 +2,10 @@ import SwiftUI
 import JesseOps
 import SwiftData
 import JesseCore
+import JesseNetworking
 import JesseConversations
 import JesseSearch
+import JesseTodayDisplay
 import JesseVault
 
 // The Mac shell: a NavigationSplitView with the thread list on the left and the
@@ -31,26 +33,62 @@ import JesseVault
 // started. Each tab owns its own ⌘R, which is unambiguous because only the selected
 // tab's toolbar is live — the Health tab has worked that way since it landed.
 struct MacShellView: View {
+    /// The four tabs, named so one of them can be SELECTED from code. A hand-written enum
+    /// rather than the iPhone's `RootTabView.Tab`, which lives in a target this one cannot
+    /// import; the comment above already says the two lists are kept in step by hand.
+    ///
+    /// It exists because a strand's menu can say `Search this strand` from the Today tab,
+    /// and answering that means putting the Vault tab on screen. A `TabView` with no
+    /// selection cannot be driven at all.
+    enum Tab: Hashable {
+        case chats, today, health, vault
+    }
+
     @Environment(MacCoordinator.self) private var coordinator
     @Environment(\.scenePhase) private var scenePhase
     /// Store-open failure banner, threaded down to the Chats tab.
     var storeError: Error?
 
+    /// The tab on screen. Chats leads, as on the iPhone.
+    @State private var tab: Tab = .chats
+
     /// The Vault tab's model, and with it this Mac's index. Built HERE rather than in the
     /// tab because the indexer is driven by the WINDOW becoming active, which is a fact
     /// about the app and not about which tab is showing. The real on-device expander is
     /// injected at this one point, exactly as the sidebar's search does below.
-    @State private var vaultModel = VaultBrowserModel(
-        expander: VaultModelExpansion(FoundationModelExpander()))
+    @State private var vaultModel: VaultBrowserModel
+
+    /// The conversation search's expander, for a test; nil is the real on-device one.
+    private let searchExpander: (any QueryExpanding)?
+
+    /// This window's menu-command state, published to the menu bar as a focused scene value
+    /// (`MacConversationCommands`).
+    @State private var commands: MacWindowCommands
+
+    /// `vaultModel`, `initialTab` and `commands` are for a test that hosts the whole shell
+    /// over a scratch vault (so it never reads the folder this Mac holds) and drives its
+    /// commands. The app passes none of them.
+    init(storeError: Error? = nil, vaultModel: VaultBrowserModel? = nil,
+         initialTab: Tab = .chats, commands: MacWindowCommands? = nil,
+         searchExpander: (any QueryExpanding)? = nil) {
+        self.storeError = storeError
+        self.searchExpander = searchExpander
+        _tab = State(initialValue: initialTab)
+        _commands = State(initialValue: commands ?? MacWindowCommands())
+        _vaultModel = State(initialValue: vaultModel ?? VaultBrowserModel(
+            expander: VaultModelExpansion(FoundationModelExpander())))
+    }
 
     var body: some View {
-        TabView {
-            MacRootView(storeError: storeError)
+        TabView(selection: $tab) {
+            MacRootView(storeError: storeError, commands: commands, isActive: tab == .chats,
+                        searchExpander: searchExpander)
                 .safeAreaInset(edge: .top, spacing: 0) {
                     AwayProfileBanner(configuration: coordinator.configStore.opsConfiguration)
                 }
                 .tabItem { Label("Chats", systemImage: "bubble.left.and.bubble.right") }
-            MacTodayView(configStore: coordinator.configStore)
+                .tag(Tab.chats)
+            MacTodayView(configStore: coordinator.configStore, onOpenVaultNote: openVaultNote)
                 // The profile the day is derived in, above the day itself — the same shared
                 // banner the phone shows, from the same model.
                 .safeAreaInset(edge: .top, spacing: 0) {
@@ -58,18 +96,61 @@ struct MacShellView: View {
                                       alwaysShowName: true)
                 }
                 .tabItem { Label("Today", systemImage: "sunrise") }
+                .tag(Tab.today)
             MacHealthView(configStore: coordinator.configStore)
                 .tabItem { Label("Health", systemImage: "heart.text.square") }
+                .tag(Tab.health)
             // FOURTH, and last, mirroring the iPhone's bar (`RootTabView.Tab.allCases`):
             // every note on this Mac, searchable with the Studio asleep.
-            VaultBrowserView(model: vaultModel)
+            // Hosted rather than rendered bare: the host is where a strand discussion
+            // started from a `Strands/` row is staged and presented, which is a
+            // conversation and so does not belong on this shell. See `MacVaultTabView`.
+            MacVaultTabView(model: vaultModel)
                 .tabItem { Label("Vault", systemImage: "text.book.closed") }
+                .tag(Tab.vault)
+        }
+        // `Search this strand`, for both tabs that list a strand: only this shell can put
+        // the Vault tab on screen, and doing so touches no conversation.
+        //
+        // ITS SIBLING DOES NOT LIVE HERE. `Discuss this strand` opens a conversation, and
+        // the thread it needs while its sheet is up is held by the tab that started it —
+        // `MacTodayView` and `MacVaultTabView` — which is where the phone holds its own,
+        // and which keeps a save to one thread from re-evaluating a body that builds all
+        // four tabs.
+        .environment(\.strandRecord, StrandRecordAction { slug, section in
+            showStrandRecord(slug, section: section)
+        })
+        // The conversation list's poll, once per window and HERE rather than on the Chats tab:
+        // a conversation started on the phone should be in the sidebar when Jeremy switches
+        // back to Chats, whichever tab he was reading. See `MacSessionPoller`.
+        .macSessionPolling()
+        // The menu bar reads this window's commands while the window is key.
+        .focusedSceneValue(\.macWindowCommands, commands)
+        .onChange(of: tab, initial: true) { _, now in commands.tab = now }
+        // All reminders hangs on the Today tab: a tapped reminder notification (RM4) puts
+        // that tab up first.
+        .onChange(of: MacNotificationDelegate.reminders.presentsList) { _, presented in
+            if presented { tab = .today }
+        }
+        // Command F: the Vault tab searches its notes; every other tab searches
+        // conversations, which means putting the Chats tab on screen first.
+        .onChange(of: commands.searchRequest) { _, request in
+            guard request != nil else { return }
+            commands.searchRequest = nil
+            if tab == .vault {
+                vaultModel.searchFocusRequested = true
+            } else {
+                tab = .chats
+                commands.chatsSearchFocusPending = true
+            }
         }
         // The vault index's one automatic trigger, the same one the iPhone uses: the window
         // becoming active is when the synced folder may have changed behind the app's back.
         // Debounced to once per 30 seconds inside the indexer, and never on a timer.
         .onChange(of: scenePhase, initial: true) { _, phase in
             guard phase == .active else { return }
+            // The reminders, which may have fired or been answered elsewhere meanwhile.
+            Task { await MacNotificationDelegate.reminders.load() }
             vaultModel.refresh()
             vaultModel.indexer.reindexIfDue()
             // AND the captures, the same pass the phone runs on activation: re-read only the
@@ -77,11 +158,30 @@ struct MacShellView: View {
             Task { await InboxCaptureService.shared.verifyRecent() }
         }
     }
+
+    /// **Show one strand's record in the Vault tab**, optionally at one section. The tab
+    /// first, then the narrowing, so the screen that changes is the one on display.
+    /// **Open one note in the Vault tab**: a Studio run's Inbox report.
+    private func openVaultNote(_ path: String) {
+        tab = .vault
+        vaultModel.openNote(path)
+    }
+
+    private func showStrandRecord(_ slug: String, section: VaultStrandSection) {
+        tab = .vault
+        vaultModel.showStrand(slug, section: section)
+    }
 }
 
 struct MacRootView: View {
     @Environment(\.modelContext) private var context
     @Environment(MacCoordinator.self) private var coordinator
+
+    /// The window's menu-command state: this view publishes what the Conversations menu may
+    /// offer and carries out what it asks for.
+    let commands: MacWindowCommands
+    /// Whether the Chats tab is the one on screen. Only then does the menu act on it.
+    let isActive: Bool
 
     /// The raw store rows. Sort order here is immaterial; `threadListLayout` groups
     /// and orders them, and the @Query just keeps the set live as the store changes.
@@ -104,7 +204,7 @@ struct MacRootView: View {
     /// `NoExpansion` so unit tests never spin up the real on-device model. Do not
     /// push `FoundationModelExpander()` down into a test-reachable default. The
     /// Settings toggle drives the tier's enabled flag each keystroke.
-    @State private var listModel = MacThreadListModel(searchExpander: FoundationModelExpander())
+    @State private var listModel: MacThreadListModel
 
     // Whether the on-device query-expansion tier is enabled (Settings toggle, default
     // ON). Off -> no `expand` calls, pure Tier-1 multi-token search. Same key and
@@ -118,13 +218,27 @@ struct MacRootView: View {
     /// Store-open failure banner (in-memory fallback — history not being saved).
     var storeError: Error?
 
+    /// Whether the caret is in the sidebar's search field. Command F sets it.
+    @State private var searchFocused = false
+
+    /// `searchExpander` is for a test, which passes an inert one; the app passes nothing and
+    /// gets the real on-device expander (see `listModel`).
+    init(storeError: Error? = nil, commands: MacWindowCommands = MacWindowCommands(),
+         isActive: Bool = true, searchExpander: (any QueryExpanding)? = nil) {
+        self.storeError = storeError
+        _listModel = State(initialValue: MacThreadListModel(
+            searchExpander: searchExpander ?? FoundationModelExpander()))
+        self.commands = commands
+        self.isActive = isActive
+    }
+
     private var selectedThread: JesseThread? {
         threads.first { $0.id == selection }
     }
 
     /// The sidebar shape, computed by the shared pure function so the Mac matches iOS.
-    /// Reads `listModel.searchQueries`, which reads the shared model's `activeTerms`,
-    /// so the list widens automatically when on-device expansion terms arrive.
+    /// While a search shows it is the settled ranked result, which the shared model
+    /// republishes when expansion terms arrive, so the list widens by itself.
     private var layout: ThreadListLayout {
         listModel.layout(threads, now: .now, calendar: .current)
     }
@@ -143,17 +257,26 @@ struct MacRootView: View {
         }
     }
 
-    /// Feed the live query into the shared expansion model: prewarm once per session
-    /// on the first keystroke, then let the model debounce/gate/cache/cancel. The
-    /// base-match count is the Tier-1 hit count within the current scope, so the model
-    /// only spends the on-device model when direct results are thin. A no-op for the
-    /// tier when Settings has it off (pure Tier-1 search, zero `expand` calls).
-    private func driveSearch() {
-        if !searchExpansionEnabled || listModel.searchText.isEmpty {
-            didPrewarm = false
-        } else if !didPrewarm {
+    /// Give the search model its index and build it in the background, once the field
+    /// gains focus (or the first keystroke lands), and warm the on-device model.
+    private func prepareSearch() {
+        listModel.search.attach(context.container)
+        listModel.search.prepare(threads)
+        if searchExpansionEnabled && !didPrewarm {
             listModel.search.prewarm()
             didPrewarm = true
+        }
+    }
+
+    /// Feed the live query into the shared search model. Cheap on every keystroke: the
+    /// model debounces, runs the pass off the main actor, and gates, caches and cancels
+    /// the expansion tier. With the tier off in Settings the pass still runs on the
+    /// typed query alone and the expander is never called.
+    private func driveSearch() {
+        if listModel.searchText.isEmpty {
+            didPrewarm = false
+        } else {
+            prepareSearch()
         }
         listModel.updateSearch(threads, enabled: searchExpansionEnabled)
     }
@@ -184,14 +307,27 @@ struct MacRootView: View {
             // accumulate and read exactly like duplicates. The phone already prunes on its
             // list appear; this is the Mac's half.
             pruneEmptyThreads()
-            await coordinator.refreshSessions(context: context)
+            // Debounced like every automatic trigger, so the Chats tab coming back on screen
+            // right after a poll tick or an activation pull does not pay for a second one.
+            await coordinator.refreshSessionsUnlessRecent(context: context)
         }
         // The sidebar's half of the wake story. A Mac that slept holds a dead socket and
         // a `lastError` from the first request that noticed; without a re-pull on wake
         // the list stays stale and the window stays red until someone hits the refresh
         // button. See `MacWake`.
+        //
+        // Debounced: a return to `.active` arrives together with the app's
+        // `didBecomeActiveNotification`, which `macSessionPolling` also pulls on.
         .onReconnect {
-            Task { await coordinator.refreshSessions(context: context) }
+            Task { await coordinator.refreshSessionsUnlessRecent(context: context) }
+        }
+        // AND WHAT THIS MAC ANSWERED WHILE IT WAS AWAY. An exchange the on-device model
+        // handled with the Studio asleep is persisted, not sent, because there was nowhere to
+        // send it; the bridge coming back is the moment it goes, with no message from Jeremy
+        // needed. `initial: true` so a launch that finds the bridge already there drains too.
+        .onChange(of: BridgeReachabilityModel.shared.state, initial: true) { _, state in
+            guard state == .reachable else { return }
+            coordinator.sendPendingOfflineReviews(context: context)
         }
         // THE DOCK TILE FOLLOWS THE LIST, the Mac's half of the phone's icon badge, from
         // the same count. `nil` at zero, because `"0"` on a Dock tile is a badge saying
@@ -230,7 +366,7 @@ struct MacRootView: View {
             && (t.sessionId ?? "").isEmpty
             && t.registeredAt == nil
             && ComposerDraftStore.shared.mayReap(t.id)
-            && !(coordinator.isRunning && coordinator.activeThreadID == t.id) {
+            && !coordinator.isRunning(t.id) {
             if selection == t.id { selection = nil }
             if let cid = t.conversationId, !cid.isEmpty { MacCursorStore.clear(cid) }
             ComposerDraftStore.shared.delete(t.id)
@@ -242,69 +378,75 @@ struct MacRootView: View {
 
     private var sidebar: some View {
         List(selection: $selection) {
-            switch layout {
-            case .flat(let threads):
-                // Favorites scope: one flat, newest-first list, no folder chrome.
-                ForEach(threads) { row($0) }
-            case .sectioned(let sections):
-                ForEach(sections) { rendered in
-                    if rendered.isFolder {
-                        folderSection(rendered)
-                    } else {
-                        // Loose day rows: today / yesterday / the one weekday.
-                        Section(rendered.section.title()) {
-                            ForEach(rendered.threads) { row($0) }
+            if let found = listModel.searchRows(threads) {
+                // A search: one flat list in rank order, snippets on visible rows.
+                let result = listModel.search.result
+                ForEach(found, id: \.thread.id) {
+                    row($0.thread, hit: $0.hit, queries: result.queries(for: $0.hit))
+                }
+            } else {
+                switch layout {
+                case .flat(let threads):
+                    // Favorites scope: one flat, newest-first list, no folder chrome.
+                    ForEach(threads) { row($0) }
+                case .sectioned(let sections):
+                    ForEach(sections) { rendered in
+                        if rendered.isFolder {
+                            folderSection(rendered)
+                        } else {
+                            // Loose day rows: today / yesterday / the one weekday.
+                            Section(rendered.section.title()) {
+                                ForEach(rendered.threads) { row($0) }
+                            }
                         }
                     }
                 }
             }
         }
-        .safeAreaInset(edge: .top) { scopePicker }
+        .safeAreaInset(edge: .top) {
+            VStack(spacing: 0) {
+                // THE SEARCH FIELD LIVES IN THE COLUMN, not the toolbar: see
+                // `MacSidebarSearchField` for why a `.searchable` cannot be used here.
+                MacSidebarSearchField(text: $listModel.searchText, isFocused: $searchFocused,
+                                      prompt: SearchFieldDriving.prompt)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 6)
+                scopePicker
+                // What the on-device tier is doing: expanding, or the terms it added.
+                SearchExpansionCaption(model: listModel.search, searchActive: isSearching)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, isSearching ? 4 : 0)
+            }
+        }
         .overlay { emptyState }
-        // Live sidebar search, matching the iPhone: instant Tier-1 token matching,
-        // widened by Tier-2 on-device query expansion when available. On the first
+        // Live sidebar search, matching the iPhone: a debounced pass off the main actor,
+        // widened by on-device query expansion when available. On the first
         // keystroke the model is prewarmed; every keystroke re-drives it.
-        .searchable(text: $listModel.searchText, placement: .sidebar,
-                    prompt: "Search conversations")
-        .onChange(of: listModel.searchText) { _, _ in driveSearch() }
-        .onChange(of: searchExpansionEnabled) { _, _ in driveSearch() }
+        .modifier(SearchFieldDriving(
+            text: $listModel.searchText, presentsField: false, focus: $searchFocused,
+            threadCount: threads.count, newestStamp: threads.first?.updatedAt,
+            expansionEnabled: searchExpansionEnabled,
+            onFocus: prepareSearch,
+            onQuery: { _ in driveSearch() },
+            onThreadsChanged: { listModel.search.threadsChanged(threads) }))
         .navigationTitle("Jesse")
         // DECLARATION ORDER IS LEFT-TO-RIGHT, ordered by taps per day exactly as on the
         // iPhone: New Chat is the most-used action here so it is declared LAST and sits
-        // farthest right, the morning routine is next, and the rest work inward through
-        // Refresh, the favorites filter, Archive, and Settings, which is opened least of
-        // all. See README, "UI conventions".
+        // farthest right, the morning routine is next, then Refresh. See README, "UI
+        // conventions".
         //
-        // ONE MAC-ONLY CONSEQUENCE, measured rather than assumed: this group renders
-        // above the SIDEBAR, so its width is the sidebar's, not the window's, and at the
-        // default sidebar width only three of the six items are laid out. The rest go
-        // into the "more toolbar items" overflow, and NSToolbar clips from the trailing
-        // end. Every keyboard shortcut in this group still works while clipped, and
-        // widening the sidebar reveals more items.
+        // THREE ITEMS, AND NO SIDEBAR TOGGLE, BECAUSE THIS SECTION IS THE SIDEBAR'S WIDTH.
+        // It renders above the sidebar, beside the window buttons, and at the narrowest
+        // width the split view allows it holds exactly three buttons; a fourth item goes into
+        // the toolbar's overflow menu, clipped from the trailing end, which is where New Chat
+        // sits. The system's sidebar toggle is that fourth item, so it is removed here; hiding
+        // the sidebar stays in the menu bar, with its shortcut. Settings (app menu, ⌘,), the
+        // favorites filter (the picker below, Conversations menu, ⇧⌘F) and Archive (each
+        // row's context menu and swipe, Conversations menu, ⇧⌘A) are reached elsewhere.
+        // `MacSearchVisibilityTests` pins that every item here is laid out at that width.
+        .toolbar(removing: .sidebarToggle)
         .toolbar {
             ToolbarItemGroup {
-                // Opens the shared Settings scene. The scene owns the standard ⌘, shortcut
-                // globally, so this button carries none of its own (a second ⌘, binding
-                // would just shadow the system one).
-                Button { openSettings() } label: { Label("Settings", systemImage: "gearshape") }
-                // Archive / restore the selected conversation. ⌘⇧A works with only a
-                // sidebar selection (no visible control focused); the row's context
-                // menu and trailing swipe mirror the same action. Disabled with no
-                // selection so the shortcut is a no-op then.
-                Button { archiveSelected() } label: {
-                    Label(selectedThread?.isArchived == true ? "Unarchive" : "Archive",
-                          systemImage: selectedThread?.isArchived == true
-                              ? "tray.and.arrow.up" : "archivebox")
-                }
-                .keyboardShortcut("a", modifiers: [.command, .shift])
-                .disabled(selectedThread == nil)
-                // Toggle the favorites filter. ⌘⇧F flips scope even with no visible
-                // control focused; the segmented picker below mirrors the same state.
-                Button { listModel.toggleFavoritesScope() } label: {
-                    Label("Show Favorites",
-                          systemImage: listModel.scope == .favorites ? "star.fill" : "star")
-                }
-                .keyboardShortcut("f", modifiers: [.command, .shift])
                 Button { Task { await coordinator.refreshSessions(context: context) } } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
@@ -314,9 +456,8 @@ struct MacRootView: View {
                 // `cup.and.saucer` because both sun glyphs are spoken for: `sun.horizon`
                 // is the Health tab's "Start new day" and `sunrise` is the Today tab.
                 //
-                // NO KEYBOARD SHORTCUT, unlike every other button in this group. The
-                // other four are cheap and reversible (a new chat, a refresh, a filter
-                // flip, an archive toggle); this one starts a routine that runs for
+                // NO KEYBOARD SHORTCUT, unlike the other buttons in this group. They are
+                // cheap and reversible (a new chat, a refresh); this one starts a routine that runs for
                 // minutes and rewrites the day file, and a shortcut is exactly how it
                 // would get fired by a mistyped ⌘-something. Being heavy is also why it
                 // sits inward of New Chat rather than in the rightmost, mis-click slot.
@@ -342,6 +483,42 @@ struct MacRootView: View {
                                                         ? nil : morningRoutineLastFiredDay,
                                                     now: .now))
         }
+        // The Conversations menu: what it may offer, and what it asks for.
+        .onChange(of: menuState, initial: true) { _, state in commands.conversations = state }
+        .onDisappear { commands.conversations = nil }
+        .onChange(of: commands.pending) { _, filed in
+            guard let filed, isActive else { return }
+            commands.pending = nil
+            perform(filed.request)
+        }
+        // Command F, once the shell has put this tab on screen. `initial` because the tab
+        // may have been built by that very switch.
+        .onChange(of: commands.chatsSearchFocusPending, initial: true) { _, pending in
+            guard pending else { return }
+            commands.chatsSearchFocusPending = false
+            searchFocused = true
+        }
+    }
+
+    /// What the Conversations menu may offer while this tab is on screen.
+    private var menuState: MacWindowCommands.Conversations? {
+        guard isActive else { return nil }
+        return MacWindowCommands.Conversations(
+            favoritesShown: listModel.scope == .favorites,
+            selectionArchived: selectedThread?.isArchived,
+            canStartChat: coordinator.configStore.isConfigured)
+    }
+
+    /// A Conversations menu item, carried out by the same code as the control it mirrors.
+    private func perform(_ request: MacWindowCommands.Request) {
+        switch request {
+        case .toggleFavorites: listModel.toggleFavoritesScope()
+        case .archiveSelected: archiveSelected()
+        case .newChat:
+            if coordinator.configStore.isConfigured { newChat() }
+        case .refresh:
+            Task { await coordinator.refreshSessions(context: context) }
+        }
     }
 
     /// Fire the morning routine and SELECT the conversation, so the briefing streams
@@ -358,7 +535,10 @@ struct MacRootView: View {
         try? context.save()
         selection = thread.id
         let text = MorningRoutine.prompt(now: .now, includeHealthNewDay: includeHealth)
-        Task { await coordinator.send(text: text, mode: .tell, thread: thread, context: context) }
+        Task {
+            await coordinator.send(text: text, mode: .tell, thread: thread, context: context,
+                                   sentFor: PromptSender.morningRoutine)
+        }
         morningRoutineLastFiredDay = MorningRoutine.dayStamp(.now)
     }
 
@@ -384,8 +564,8 @@ struct MacRootView: View {
                 "No conversations yet",
                 systemImage: "bubble.left.and.bubble.right",
                 description: Text(coordinator.configStore.isConfigured
-                    ? "Start one with the compose button, or pull your phone’s threads with Refresh."
-                    : "Connect to your bridge in Settings to begin."))
+                    ? "Start one with the compose button, or pull your phone’s conversations with Refresh."
+                    : "Pair with Jesse in Settings to begin."))
         } else if isSearching && layoutIsEmpty {
             // A search is active but nothing in this scope matches, neither the typed
             // query nor any expansion term. Clearing the field restores the list.
@@ -399,16 +579,19 @@ struct MacRootView: View {
             ContentUnavailableView(
                 "No archived conversations",
                 systemImage: "archivebox",
-                description: Text("Archive a conversation to hide it from your list. It stays here until you restore it, and never leaves this Mac."))
+                description: Text("Archive a conversation to hide it from your list. It stays here until you restore it."))
         }
     }
 
     /// One sidebar row, with a star affordance plus context-menu and swipe toggles,
     /// mirroring the iPhone. Selection stays tagged by thread id so restoring the
     /// selected conversation across relaunches keeps working.
-    private func row(_ thread: JesseThread) -> some View {
+    private func row(_ thread: JesseThread, hit: ThreadSearchHit? = nil,
+                     queries: [String] = []) -> some View {
         MacThreadRow(thread: thread,
                      running: coordinator.isRunning(thread.id),
+                     searchHit: hit,
+                     searchQueries: queries,
                      onToggleFavorite: { toggleFavorite(thread) })
             .tag(thread.id)
             .contextMenu {
@@ -520,7 +703,7 @@ struct MacRootView: View {
     }
 
     /// The ⌘⇧A action: archive / restore whatever thread is selected in the sidebar.
-    /// No-op with no selection (the toolbar button is disabled then).
+    /// No-op with no selection (the menu item is disabled then).
     private func archiveSelected() {
         guard let thread = selectedThread else { return }
         toggleArchived(thread)
@@ -557,6 +740,11 @@ struct MacRootView: View {
 struct MacThreadRow: View {
     let thread: JesseThread
     let running: Bool
+    /// This row's search hit while searching, nil when idle: set, the second line is the
+    /// highlighted matched snippet instead of the latest answer.
+    var searchHit: ThreadSearchHit? = nil
+    /// The query entries this row's snippet highlights (`ThreadSearchResult.queries(for:)`).
+    var searchQueries: [String] = []
     /// Star / unstar this conversation (the parent persists the context).
     let onToggleFavorite: () -> Void
 
@@ -590,8 +778,17 @@ struct MacThreadRow: View {
                     }
                     Spacer(minLength: 0)
                 }
-                if let last = thread.orderedTurns.last {
-                    Text(last.text)
+                // The latest ANSWER, never a prompt the owner did not type and never narration.
+                if let hit = searchHit,
+                   let snippet = searchSnippet(for: hit, queries: searchQueries) {
+                    // Search only: the matched excerpt, cut from the one text the pass
+                    // recorded, the matched terms emphasized.
+                    Text(highlighted(snippet))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                } else if let last = thread.lastAnswerText {
+                    Text(last)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -625,7 +822,7 @@ struct MacEmptyDetail: View {
                 Text("Pick a conversation, or start a new one with ⌘N.")
                     .foregroundStyle(.secondary)
             } else {
-                Text("Connect to your bridge to begin.").foregroundStyle(.secondary)
+                Text("Pair with Jesse to begin.").foregroundStyle(.secondary)
                 Button("Open Settings", action: openSettings)
                     .buttonStyle(.borderedProminent)
             }
@@ -649,5 +846,22 @@ struct MacStoreErrorBanner: View {
         .padding(.horizontal, 14).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.red)
+    }
+}
+
+extension MacThreadRow {
+    /// An `AttributedString` from a snippet, the matched range(s) emphasized (bold +
+    /// accent tint) so the term that caused the match stands out. Same as the phone's row.
+    fileprivate func highlighted(_ snippet: SearchSnippet) -> AttributedString {
+        var attributed = AttributedString(snippet.text)
+        for range in snippet.ranges {
+            guard let lo = AttributedString.Index(range.lowerBound, within: attributed),
+                  let hi = AttributedString.Index(range.upperBound, within: attributed) else {
+                continue
+            }
+            attributed[lo..<hi].font = .caption.bold()
+            attributed[lo..<hi].foregroundColor = .accentColor
+        }
+        return attributed
     }
 }

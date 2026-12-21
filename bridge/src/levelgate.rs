@@ -776,8 +776,9 @@ pub fn validate_toolset_argv(
         // The row's SET, resolved the same way its capability is. A label this build does not
         // know is refused rather than compared against a stand-in: the argv is keyed on the
         // row, so comparing one row's grant against another set's posture would report a
-        // mismatch that means nothing — or, worse, agreement that does.
-        let Some(mcp) = McpSet::parse(&row.mcp_set) else {
+        // mismatch that means nothing — or, worse, agreement that does. Resolved through the
+        // harness, because `direct` keys its rows on its grants rather than on a shipped set.
+        let Some(mcp) = harness.parse_record_mcp(cfg, &row.mcp_set) else {
             errors.push(ConfigError::global(format!(
                 "the containment record has a row with an MCP set this build does not know \
                  ('{}'). A set that does not resolve names a posture nothing here can spawn, \
@@ -824,7 +825,9 @@ pub fn validate_toolset_argv(
 /// deployment's `[direct]` table, not to a model — every direct model on this bridge runs
 /// under the same one.
 pub fn validate_direct_mcp(cfg: &Config) -> Vec<ConfigError> {
-    match jesse_agent::mcp::validate_grants(&direct_mcp_grants(&cfg.direct.mcp)) {
+    // The shipped `house` grant is checked WITH the configured ones, so a `[[direct.mcp]]`
+    // entry named `house` is refused as a duplicate server rather than shadowing it.
+    match jesse_agent::mcp::validate_grants(&direct_mcp_grants(&direct_record_grants(cfg))) {
         Ok(()) => Vec::new(),
         Err(e) => vec![ConfigError::global(format!(
             "the [[direct.mcp]] grants are unusable: {e}\n\
@@ -1058,6 +1061,7 @@ mod tests {
             health: HealthConfig::default(),
             vision: Vec::new(),
             vision_complementary: false,
+            transcription: None,
         });
         cfg.model_registry = ModelRegistry { models };
         cfg
@@ -1125,7 +1129,7 @@ mod tests {
     #[test]
     fn an_unparseable_reasoning_effort_is_refused_and_names_the_model_and_the_value() {
         let decl = vec![ModelToml {
-            id: Some("gpt-6-astra".to_string()),
+            id: Some("gpt-6.3-astra".to_string()),
             reasoning_effort: Some("evar so high".to_string()),
             ..ModelToml::default()
         }];
@@ -1134,13 +1138,13 @@ mod tests {
             .iter()
             .find(|e| e.message.contains("reasoning_effort"))
             .expect("an unparseable reasoning_effort must be refused");
-        assert_eq!(e.model.as_deref(), Some("gpt-6-astra"));
+        assert_eq!(e.model.as_deref(), Some("gpt-6.3-astra"));
         assert!(
             e.message.contains("'evar so high'"),
             "the error must quote the value the operator wrote: {e}"
         );
         assert!(e.message.contains("\"xhigh\""), "{e}");
-        assert!(e.to_string().starts_with("model 'gpt-6-astra'"), "{e}");
+        assert!(e.to_string().starts_with("model 'gpt-6.3-astra'"), "{e}");
     }
 
     /// `none` IS REFUSED, AND THE ERROR SAYS WHAT TO DO INSTEAD.
@@ -1153,7 +1157,7 @@ mod tests {
     #[test]
     fn a_none_reasoning_effort_is_refused_and_points_at_deleting_the_key() {
         let decl = vec![ModelToml {
-            id: Some("gpt-6-astra".to_string()),
+            id: Some("gpt-6.3-astra".to_string()),
             reasoning_effort: Some("none".to_string()),
             ..ModelToml::default()
         }];
@@ -1174,7 +1178,7 @@ mod tests {
     fn every_accepted_reasoning_effort_starts() {
         for effort in ReasoningEffort::ALL {
             let decl = vec![ModelToml {
-                id: Some("gpt-6-astra".to_string()),
+                id: Some("gpt-6.3-astra".to_string()),
                 // Upper case on purpose: the parser is case-insensitive like its siblings.
                 reasoning_effort: Some(effort.as_str().to_ascii_uppercase()),
                 ..ModelToml::default()
@@ -1188,7 +1192,7 @@ mod tests {
             );
         }
         let absent = vec![ModelToml {
-            id: Some("gpt-6-astra".to_string()),
+            id: Some("gpt-6.3-astra".to_string()),
             ..ModelToml::default()
         }];
         let errors = validate(&test_config(), &absent, &claude_only(claude_record()));
@@ -1925,8 +1929,11 @@ mod tests {
         // this label has a PASSING `read` row in the committed record, and only the set the
         // main turn actually spawns is re-probed on every battery. Pinning a retired label
         // here would quietly stop testing anything the moment the main set moved — which is
-        // exactly what 0.146.0 did to `MessagesBuildPlacesInbound`.
-        let main_turn = McpSet::MessagesBuildPlacesInboundKubernetes.label();
+        // exactly what 0.146.0 did to `MessagesBuildPlacesInbound`, 0.163.0 to
+        // `MessagesBuildPlacesInboundKubernetes`, 0.164.0 to `…Rybbit`, 0.166.0 to `…Tag1`, 0.167.0 to `…Plex`, 0.169.0 to `…Clockify`, 0.173.0 to `…House`, 0.175.0 to `…Healthdb`, 0.176.0 to `…ClockifyHouseHealthdbClockifyRs`, 0.180.0 to `…PlexHouseHealthdbClockifyRs`, 0.182.0 to `…ClockifyRsRunnRs` and 0.188.0 to `…RunnRsGoogleSheets`.
+        let main_turn =
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch
+                .label();
         assert!(
             read_row_passes(&record(), &format!("read/{main_turn}")),
             "precondition: the main-turn read row passes, which is why the rule cannot be \

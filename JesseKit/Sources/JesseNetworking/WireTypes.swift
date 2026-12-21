@@ -84,16 +84,23 @@ public struct JesseReply: Equatable, Sendable {
     // the degradation being that two devices' unread marks can then disagree by their
     // skew, which is strictly better than not marking anything at all.
     public var lastReplyMs: UInt64
+    // The model's working narration (bridge `narration`): what it said on its way to a tool
+    // call, kept apart from `text` so the thread can fold it away above the answer. Nil for a
+    // reply with none, and against a bridge that predates the field, whose `text` is the
+    // whole answer either way.
+    public var narration: String?
 
     public init(text: String, sessionId: String?,
                 directives: JesseDirectives? = nil, provenance: JesseProvenance? = nil,
-                artifacts: [JesseArtifact] = [], lastReplyMs: UInt64 = 0) {
+                artifacts: [JesseArtifact] = [], lastReplyMs: UInt64 = 0,
+                narration: String? = nil) {
         self.text = text
         self.sessionId = sessionId
         self.directives = directives
         self.provenance = provenance
         self.artifacts = artifacts
         self.lastReplyMs = lastReplyMs
+        self.narration = narration
     }
 
     private static let marker = "SPOKEN:"
@@ -108,6 +115,15 @@ public struct JesseReply: Equatable, Sendable {
             .filter { !$0.trimmingCharacters(in: .whitespaces).uppercased().hasPrefix(Self.marker) }
             .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The narration a Jesse turn stores beside this answer: trimmed, nil when blank. The
+    /// phone and the Mac persist exactly this, so a reply folds the same way on both.
+    public var storedNarration: String? {
+        guard let n = narration?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty else {
+            return nil
+        }
+        return n
     }
 
     /// What to read aloud: the SPOKEN: line if present, else a short fallback.
@@ -168,9 +184,16 @@ public struct OutgoingDeviceContext: Sendable, Equatable {
                               unavailableReason: reason)
     }
 
+    /// The workouts a fulfilled health block describes, as structured records (sent as
+    /// `workout_records`). Empty on every other channel and outcome.
+    public var workoutRecords: [WorkoutRecord] = []
+
     /// A fulfilled channel carrying `block`.
-    public static func fulfilled(_ block: String) -> OutgoingDeviceContext {
-        OutgoingDeviceContext(block: block, requested: true, unavailable: false)
+    public static func fulfilled(_ block: String,
+                                 workoutRecords: [WorkoutRecord] = []) -> OutgoingDeviceContext {
+        var c = OutgoingDeviceContext(block: block, requested: true, unavailable: false)
+        c.workoutRecords = workoutRecords
+        return c
     }
 }
 
@@ -327,12 +350,34 @@ public struct ToolActivity: Equatable, Sendable {
 /// whole-answer one it is the entire difference between a turn the user can see working
 /// and one indistinguishable from a turn that has silently hung.
 public enum JesseStreamEvent: Equatable, Sendable {
+    /// Replace the shown text. Against a bridge that knows no narration, or before anything
+    /// was narrated, this is the whole reply so far.
     case reset(String)
+    /// Replace the shown text, already split: the narration so far and the answer since the
+    /// last tool call. What a newer bridge sends once the turn has narrated something.
+    case resetSplit(narration: String, answer: String)
+    /// One whole block of narration reported on the harness's own channel (Codex commentary).
+    case narration(String)
     case delta(String)
     case activity(ToolActivity)
     case done(JesseReply)
     case failed(String)
     case cancelled
+}
+
+/// One item off a live turn's stream: a decoded frame, or evidence that the connection is
+/// still there.
+///
+/// `alive` is NOT a frame the bridge sends. The bridge sends SSE keep-alive COMMENTS (axum's
+/// `KeepAlive::default()`, a `:` line every 15 seconds) and `SSEParser` drops them, which is
+/// correct — a comment is not an event — but it also means a caller watching the event stream
+/// cannot tell a long quiet turn from a connection that died without closing. A dead socket
+/// then looks exactly like a model thinking, for as long as the stream session's ceiling
+/// allows (a day). `alive` is that distinction, reported at the LINE level where the bytes
+/// actually arrive, rather than as an invented event type.
+public enum JesseStreamItem: Sendable {
+    case event(JesseStreamEvent)
+    case alive
 }
 
 // MARK: - Sessions / hydration
@@ -408,18 +453,23 @@ public struct HydratedTurn: Decodable, Sendable, Equatable {
     /// of silently losing it. Empty on a user turn, on a turn that returned nothing, and
     /// against a bridge that predates the field.
     public let artifacts: [JesseArtifact]
+    /// An assistant turn the model said on its way to a tool call: narration, not the answer.
+    /// The bridge takes this from the harness's own record of the boundary. False on every
+    /// other turn and against a bridge that predates the field.
+    public let narration: Bool
     public init(role: String, text: String, timestamp: String?, turnKey: String = "",
-                artifacts: [JesseArtifact] = []) {
+                artifacts: [JesseArtifact] = [], narration: Bool = false) {
         self.role = role
         self.text = text
         self.timestamp = timestamp
         self.turnKey = turnKey
         self.artifacts = artifacts
+        self.narration = narration
     }
     enum CodingKeys: String, CodingKey {
         case role, text, timestamp
         case turnKey = "turn_key"
-        case artifacts
+        case artifacts, narration
     }
     // Custom decode so `turn_key` DEFAULTS rather than failing the whole hydrate against
     // the deprecated route (which omits it), the same additive-forward-compatible pattern
@@ -431,6 +481,7 @@ public struct HydratedTurn: Decodable, Sendable, Equatable {
         timestamp = try c.decodeIfPresent(String.self, forKey: .timestamp)
         turnKey = try c.decodeIfPresent(String.self, forKey: .turnKey) ?? ""
         artifacts = try c.decodeIfPresent([JesseArtifact].self, forKey: .artifacts) ?? []
+        narration = try c.decodeIfPresent(Bool.self, forKey: .narration) ?? false
     }
 }
 
@@ -493,13 +544,17 @@ public struct ConversationSummary: Decodable, Sendable, Equatable {
     public let readThroughMs: UInt64
     public let readUpdatedMs: UInt64
     public let registeredMs: UInt64
+    /// What sent the conversation's opening turn when the owner did not type it ("Scheduled:
+    /// archive box", "Morning routine"). Nil for a typed conversation and against a bridge
+    /// that predates the field.
+    public let sentFor: String?
 
     public init(conversationId: String, sessionId: String? = nil, sessionIds: [String] = [],
                 lastModified: UInt64 = 0, firstMessage: String? = nil, title: String? = nil,
                 favorite: Bool = false, favoriteUpdatedMs: UInt64 = 0,
                 archived: Bool = false, archivedUpdatedMs: UInt64 = 0,
                 lastReplyMs: UInt64 = 0, readThroughMs: UInt64 = 0, readUpdatedMs: UInt64 = 0,
-                registeredMs: UInt64 = 0) {
+                registeredMs: UInt64 = 0, sentFor: String? = nil) {
         self.conversationId = conversationId
         self.sessionId = sessionId
         self.sessionIds = sessionIds
@@ -514,6 +569,7 @@ public struct ConversationSummary: Decodable, Sendable, Equatable {
         self.readThroughMs = readThroughMs
         self.readUpdatedMs = readUpdatedMs
         self.registeredMs = registeredMs
+        self.sentFor = sentFor
     }
 
     enum CodingKeys: String, CodingKey {
@@ -530,6 +586,7 @@ public struct ConversationSummary: Decodable, Sendable, Equatable {
         case readThroughMs = "read_through_ms"
         case readUpdatedMs = "read_updated_ms"
         case registeredMs = "registered_ms"
+        case sentFor = "sent_for"
     }
 
     // Only `conversation_id` is required; every other field defaults, so an added or
@@ -550,6 +607,7 @@ public struct ConversationSummary: Decodable, Sendable, Equatable {
         readThroughMs = try c.decodeIfPresent(UInt64.self, forKey: .readThroughMs) ?? 0
         readUpdatedMs = try c.decodeIfPresent(UInt64.self, forKey: .readUpdatedMs) ?? 0
         registeredMs = try c.decodeIfPresent(UInt64.self, forKey: .registeredMs) ?? 0
+        sentFor = try c.decodeIfPresent(String.self, forKey: .sentFor)
     }
 }
 
@@ -660,6 +718,25 @@ public struct JesseRequest: Encodable, Equatable, Sendable {
     // dated from whenever it happened to arrive. Omitted (nil) is the bridge's own clock,
     // which is byte-for-byte what every build before this one did.
     public private(set) var sentAt: String?
+    // WHAT KIND OF DEVICE sent this turn: `phone`, `ipad` or `mac` (the bridge also accepts
+    // `watch`). Stamped in the same one place as `clientTz`, so the bridge's `SOURCE:` header
+    // line can tell the agent a Mac turn from a phone one. Nil omits the key; the bridge then
+    // says the app did not report its device, which is what every older build produces.
+    public private(set) var clientKind: String?
+    // The device's own name, on the Mac only (`Host.current().localizedName`). iOS hides the
+    // user-assigned name behind an entitlement this app does not have, so it is never sent
+    // from there. The bridge sanitizes it before it reaches the header. Nil omits the key.
+    public private(set) var clientDevice: String?
+    // Who sent this turn when the owner did NOT type it: the label his threads show on the
+    // folded prompt ("Morning routine", "Health ask"). Nil for a typed turn, and omitted from
+    // the body then. The bridge records it on the conversation this turn opens, so every
+    // device folds that opening turn away; a later turn's value is ignored.
+    public var sentFor: String?
+    // The workouts the attached health block describes, as STRUCTURED DATA (`WorkoutRecord`),
+    // so the bridge can write each figure into its own column of
+    // `diet-logs/workout-detail.csv` before the model runs. Data only: the bridge never puts
+    // it in a prompt. Nil omits the key, which is what every older build sends.
+    public var workoutRecords: [WorkoutRecord]?
 
     public init(mode: String, text: String, sessionId: String?, conversationId: String? = nil,
                 voice: Bool?,
@@ -692,20 +769,28 @@ public struct JesseRequest: Encodable, Equatable, Sendable {
         self.effort = effort
         self.clientTz = nil
         self.sentAt = nil
+        self.clientKind = nil
+        self.clientDevice = nil
+        self.sentFor = nil
+        self.workoutRecords = nil
     }
 
-    /// The same request, carrying the two facts only the DEVICE knows: the zone it is
-    /// standing in and the instant it says it sent this turn.
+    /// The same request, carrying the facts only the DEVICE knows: the zone it is standing
+    /// in, the instant it says it sent this turn, and what kind of device it is (with its
+    /// name, on the Mac).
     ///
     /// The ONE place either is set. Every caller (the Mac's plain send, the iOS layer's
     /// health-laden one) goes through `JesseBridgeClient.sendPrepared`, and that stamps
     /// here, so there is no path that can build a turn body without them. A blank value
     /// omits its field rather than sending an empty string, which the bridge would have to
     /// parse and reject.
-    public func stamped(clientTz: String, sentAt: String) -> JesseRequest {
+    public func stamped(clientTz: String, sentAt: String,
+                        clientKind: String? = nil, clientDevice: String? = nil) -> JesseRequest {
         var copy = self
         copy.clientTz = clientTz.isEmpty ? nil : clientTz
         copy.sentAt = sentAt.isEmpty ? nil : sentAt
+        copy.clientKind = clientKind?.isEmpty == false ? clientKind : nil
+        copy.clientDevice = clientDevice?.isEmpty == false ? clientDevice : nil
         return copy
     }
 
@@ -743,6 +828,10 @@ public struct JesseRequest: Encodable, Equatable, Sendable {
         case model, effort
         case clientTz = "client_tz"
         case sentAt = "sent_at"
+        case clientKind = "client_kind"
+        case clientDevice = "client_device"
+        case sentFor = "sent_for"
+        case workoutRecords = "workout_records"
     }
 }
 
@@ -779,11 +868,14 @@ public struct JesseResultResponse: Decodable {
     /// When the bridge finalized this reply, on its own clock. Absent against a bridge
     /// that predates the field, which decodes to nil and is read as "no bridge value".
     public let lastReplyMs: UInt64?
+    /// The reply's narration, apart from `response`. Absent or null when there was none and
+    /// against a bridge that predates the field.
+    public let narration: String?
     public let error: String?
     enum CodingKeys: String, CodingKey {
         case status, response
         case sessionId = "session_id"
-        case directives, provenance, artifacts, error
+        case directives, provenance, artifacts, error, narration
         case lastReplyMs = "last_reply_ms"
     }
 }
@@ -986,19 +1078,55 @@ public struct JesseStreamFrameData: Decodable {
     /// identical value the poll result carries, so a streaming client and a polling one
     /// time the reply the same way. Absent from a bridge that predates the field.
     public let lastReplyMs: UInt64?
+    /// On a `done` frame, the reply's narration apart from `response`; on a live `reset`, the
+    /// narration so far (with `answer` the text since the last tool call). Absent when nothing
+    /// was narrated and from a bridge that predates the field.
+    public let narration: String?
+    public let answer: String?
     public let error: String?
     enum CodingKeys: String, CodingKey {
         case text, name, refused, response
         case sessionId = "session_id"
-        case directives, provenance, artifacts, error
+        case directives, provenance, artifacts, error, narration, answer
         case lastReplyMs = "last_reply_ms"
     }
 }
 
-/// The `POST /jesse/device` body — register this phone's APNs token.
-public struct JesseDeviceRegistration: Encodable {
+/// The `POST /jesse/device` body — register this device's APNs token.
+///
+/// `deviceID`, `platform` and `topic` are what let the bridge keep ONE ENTRY PER DEVICE and push
+/// every one of them: before, it kept a single token and each registration replaced it, so the
+/// iPhone and the Mac took turns receiving every push. All three are optional on the wire and
+/// left out when nil, so the body of a bare token is the one older bridges were always sent.
+public struct JesseDeviceRegistration: Encodable, Equatable, Sendable {
     public let token: String
-    public init(token: String) { self.token = token }
+    /// Stable per install: `identifierForVendor` on iOS, a UUID the Mac app keeps.
+    public let deviceID: String?
+    /// `ios` or `macos`.
+    public let platform: String?
+    /// The app's bundle id, which APNs needs as the `apns-topic` of this token's pushes.
+    public let topic: String?
+
+    public init(token: String, deviceID: String? = nil, platform: String? = nil,
+                topic: String? = nil) {
+        self.token = token
+        self.deviceID = deviceID
+        self.platform = platform
+        self.topic = topic
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case token, platform, topic
+        case deviceID = "device_id"
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(token, forKey: .token)
+        try c.encodeIfPresent(deviceID, forKey: .deviceID)
+        try c.encodeIfPresent(platform, forKey: .platform)
+        try c.encodeIfPresent(topic, forKey: .topic)
+    }
 }
 
 // MARK: - Global model switch (GET /jesse/models, POST /jesse/model)
@@ -1020,7 +1148,8 @@ public struct ModelInfo: Decodable, Equatable, Sendable, Identifiable {
     /// anything to the client (it is the always-available default — see `isDefault`).
     public let kind: String
     /// Whether this model may be selected RIGHT NOW: the bridge's `available` = `configured`
-    /// AND `healthy`. The switcher renders an unavailable model disabled with `unavailableReason`.
+    /// AND `healthy`. The switcher hides an unconfigured model (`ModelSwitchState.offered`) and
+    /// renders a configured but unhealthy one disabled with `unavailableReason`.
     public let available: Bool
     /// Whether the model's backend/token RESOLVED (an unconfigured model is `kimi-k3` until a
     /// live slug is armed, or a declarative entry whose token env var is unset). Defaults to
@@ -1151,9 +1280,10 @@ public struct ModelInfo: Decodable, Equatable, Sendable, Identifiable {
     /// The ambient default (`opus`) — never applies overrides and is always writes-on.
     public var isDefault: Bool { kind == "ambient" }
 
-    /// A short reason this model is NOT selectable, or `nil` when it is. Distinguishes the two
-    /// disabled states the switcher explains: `not configured` (no token/triple armed) vs
-    /// `unreachable` (configured, but the last health probe failed).
+    /// A short reason this model is NOT selectable, or `nil` when it is: `not configured` (no
+    /// token/triple armed) vs `unreachable` (configured, but the last health probe failed). The
+    /// pickers only ever show `unreachable`, because they list `ModelSwitchState.offered`, which
+    /// hides unconfigured models; `not configured` remains for diagnostics.
     public var unavailableReason: String? {
         if available { return nil }
         if !configured { return "not configured" }

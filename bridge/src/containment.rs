@@ -190,14 +190,12 @@ pub enum McpSet {
     /// 0.66.0, 0.67.0 and 0.69.0. See [`CODEX_SHIPPED_ROWS`].
     Messages,
     /// The messages set PLUS **`kubernetes`** ([`MESSAGES_KUBERNETES_MCP_CONFIG`]): every
-    /// **Codex** main turn from bridge 0.146.0. Fifteen servers.
+    /// **Codex** main turn from bridge 0.146.0 until 0.165.0. Fifteen servers. RETIRED: from
+    /// 0.165.0 Codex's main turn is [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1`],
+    /// the same set Claude Code's is.
     ///
-    /// **THE ROW LABELS MOVED FOR A SIXTH TIME AND IT COST THE SAME TWO SIGNATURES.** Every
-    /// widening since 0.66.0 that touched Codex's main set orphaned the two operator
-    /// `[[accepted]]` blocks in `containment-codex.toml`, and that cost is exactly why
-    /// `build`, `places` and `inbound` were each kept off Codex. It is PAID here, on the
-    /// owner's decision of 2026-09-22, rather than shipping a cluster capability that exists
-    /// on one harness only. The blocks must be re-signed against a fresh live Codex battery.
+    /// The row labels moved for a sixth time here, on the owner's decision of 2026-09-22,
+    /// rather than ship a cluster capability that existed on one harness only.
     ///
     /// What the row carries that no Codex row before it did is `cluster-admin` on the home
     /// k3s cluster — see [`McpSet::contains_kubernetes`].
@@ -276,6 +274,195 @@ pub enum McpSet {
     /// gains the same server on [`McpSet::MessagesKubernetes`], so for the first time since
     /// 0.76.0 a widening moved a Codex label. See [`crate::CODEX_SHIPPED_ROWS`].
     MessagesBuildPlacesInboundKubernetes,
+    /// The Claude Code kubernetes set PLUS **`rybbit`** ([`MAIN_CHILD_MCP_CONFIG`]): every
+    /// **Claude Code** main turn from bridge 0.163.0 until 0.164.0. Nineteen servers.
+    ///
+    /// **WHAT IS NEW IS READ ACCESS TO TAG1.COM'S WEB ANALYTICS**, on Rybbit's hosted service,
+    /// over HTTPS with a personal API key. Every granted tool is annotated read only by the
+    /// server, and the key itself is scoped so that the server registers no write tool at
+    /// all. It is a distinct row rather than a widening of
+    /// [`McpSet::MessagesBuildPlacesInboundKubernetes`] for the standing reason: the record
+    /// must be able to say which rows held which credential.
+    MessagesBuildPlacesInboundKubernetesRybbit,
+    /// The Claude Code rybbit set PLUS **`tag1`** ([`MAIN_CHILD_MCP_CONFIG`]): every **Claude
+    /// Code** main turn from bridge 0.164.0, and every **Codex** main turn from 0.165.0. Twenty
+    /// servers. THE FIRST ROW BOTH HARNESSES' MAIN TURNS SHARE since 0.86.0: the five servers
+    /// Codex had been kept off (`build`, `places`, `inbound`, `rybbit`, `tag1`) landed on it
+    /// together in 0.165.0, and the parity test in `claude_code.rs` keeps the two equal.
+    ///
+    /// **WHAT IS NEW IS READ ACCESS TO TAG1'S PUBLIC WEBSITE**, through the site's own public
+    /// MCP server at `https://www.tag1.com/mcp`: no credential, six read tools granted by name,
+    /// and no write tool. It is a distinct row rather than a widening of
+    /// [`McpSet::MessagesBuildPlacesInboundKubernetesRybbit`] for the standing reason: the
+    /// record must be able to say which rows read which untrusted text.
+    MessagesBuildPlacesInboundKubernetesRybbitTag1,
+    /// The twenty-server set PLUS **`plex`** ([`MAIN_CHILD_MCP_CONFIG`]): every main turn on
+    /// BOTH harnesses from bridge 0.166.0. Twenty-one servers. It landed on Claude Code and
+    /// Codex in the same change, so the two harnesses still share one main row label.
+    ///
+    /// **WHAT IS NEW IS THE OWNER'S PLEX MEDIA SERVER ON THE LAN**, through the third party
+    /// `plex-mcp-server` behind the `plex-mcp` host launcher: library search and reads, and
+    /// collection, playlist and metadata EDITS. Nothing that deletes media, runs server
+    /// maintenance, shares with another user, controls playback or touches the bridge
+    /// host's filesystem is granted. It is a distinct row rather than a widening of
+    /// [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1`] for the standing reason:
+    /// the record must be able to say which rows held which credential.
+    MessagesBuildPlacesInboundKubernetesRybbitTag1Plex,
+    /// The twenty-one-server set PLUS **`clockify`** ([`MAIN_CHILD_MCP_CONFIG`]): every main
+    /// turn on BOTH harnesses from bridge 0.167.0. Twenty-two servers, landed on Claude Code
+    /// and Codex in the same change, so the two harnesses still share one main row label.
+    ///
+    /// **WHAT IS NEW IS TAG1'S CLOCKIFY WORKSPACE**, through Clockify's own hosted MCP server
+    /// with the owner's API key: time reports, clients, projects, tasks and tags, AND timer and
+    /// time-entry writes and project creation, because every tool the server advertises is
+    /// granted, each acting with the key owner's Clockify permissions. It is a distinct row
+    /// rather than a widening of [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex`]
+    /// for the standing reason: the record must be able to say which rows held which credential.
+    MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify,
+    /// The twenty-two-server set PLUS **`house`** ([`MAIN_CHILD_MCP_CONFIG`]): every main turn
+    /// on BOTH harnesses from bridge 0.169.0. Twenty-three servers, landed on Claude Code and
+    /// Codex in the same change, so the two harnesses still share one main row label.
+    ///
+    /// **WHAT IS NEW IS THE OWNER'S HOUSE MODEL**, `house-mcp` on the home k3s cluster: a
+    /// spatial model of the house and grounds (sites, floors, rooms, objects, files, notes) in
+    /// PostGIS, reached over HTTPS on the LAN with a read and write bearer token. Every tool the
+    /// server advertises is granted, the twelve writes included, and every write records a
+    /// `reason`. It is a distinct row rather than a widening of
+    /// [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify`] for the standing reason: the record must be able to say which rows held
+    /// which credential.
+    ///
+    /// **THE ONE SERVER IN ANY SET THAT A DEPLOYMENT CAN SWITCH OFF.** `house` is declared in
+    /// the shipped const and registered on a child only when the bridge config has a ready
+    /// `[house]` table; without one it is removed from the rendered `--mcp-config` (see
+    /// [`crate::render_house_mcp`]). So a deployment without the table runs this row's posture
+    /// MINUS one server, which is narrower than what the record vouches for, never wider.
+    MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse,
+    /// The twenty-three-server set PLUS **`healthdb`** ([`MAIN_CHILD_MCP_CONFIG`]): every main
+    /// turn on BOTH harnesses from bridge 0.173.0. Twenty-four servers.
+    ///
+    /// **WHAT IS NEW IS THE OWNER'S HEALTH ARCHIVE, READ ONLY**: this repository's own
+    /// `jesse-healthdb-mcp`, connecting as `health_ro` with verify-full TLS to the Postgres that
+    /// holds every Apple Health sample, workout, GPS route and diet row. One new credential (the
+    /// read-only role's URL, read by the server from a `0600` file the bridge names by path) and
+    /// one new LAN host. Its query tool takes caller-written SQL, so the guards (one read
+    /// statement, a read-only transaction, a timeout, a row cap) live in the server as well as
+    /// in the role. A distinct row for the standing reason: the record must be able to say which
+    /// rows held which credential.
+    ///
+    /// **THE SECOND SERVER A DEPLOYMENT CAN SWITCH OFF.** `healthdb` is declared in the shipped
+    /// const and kept on a child only when `[healthdb]` has an `ro_url_file`
+    /// ([`crate::render_healthdb_mcp`]); `house` stays conditional as before. A deployment
+    /// without either runs this row's posture minus that server, never wider.
+    ///
+    /// Retired as the main set in 0.175.0; its config is now
+    /// [`MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_MCP_CONFIG`].
+    MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb,
+    /// The twenty-four-server set PLUS **`clockify-rs`** ([`MAIN_CHILD_MCP_CONFIG`]): every main
+    /// turn on BOTH harnesses from bridge 0.175.0. Twenty-five servers.
+    ///
+    /// **WHAT IS NEW IS TAG1'S OWN CLOCKIFY SERVER, READ ONLY**: `clockify-rs-mcp` (crate
+    /// `clockify-mcp` 0.5.0 at `7255f1d`), which reports each person's hours split four ways
+    /// with no dollar figure. No new credential (the hosted `clockify` server's key, now also
+    /// held by a local child process the launcher hands it to) and no new host. All twelve tools
+    /// read. A distinct row for the standing reason: the record must be able to say which rows
+    /// held which server.
+    ///
+    /// Retired as the main set in 0.176.0; its config is now
+    /// [`MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_CLOCKIFY_RS_MCP_CONFIG`].
+    MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs,
+    /// The twenty-five-server set MINUS the hosted **`clockify`** server
+    /// ([`MAIN_CHILD_MCP_CONFIG`]): every main turn on BOTH harnesses from bridge 0.176.0.
+    /// Twenty-four servers.
+    ///
+    /// **WHAT IS GONE IS THE ONE CLOCKIFY SERVER THAT COULD WRITE**: Clockify's hosted MCP server
+    /// at `api.clockify.me/mcp-server`, which could start and stop timers, log time and create
+    /// projects. `clockify-rs`, which only reads, is now the turn's one Clockify server. No new
+    /// credential and no new host; one host fewer. A distinct row for the standing reason: the
+    /// record must be able to say which rows held which server.
+    ///
+    /// Retired as the main set in 0.180.0; its config is now
+    /// [`MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_MCP_CONFIG`].
+    MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs,
+    /// The twenty-four-server set PLUS **`runn-rs`** ([`MAIN_CHILD_MCP_CONFIG`]): every main turn
+    /// on BOTH harnesses from bridge 0.180.0. Twenty-five servers.
+    ///
+    /// **WHAT IS NEW IS TAG1'S OWN RUNN SERVER, READ ONLY**: `runn-rs-mcp` (crate `runn-mcp`
+    /// 0.1.2 at `c50fa5f`), which answers who is booked, who is free, who is off, who has worked
+    /// on a project and who has a skill, from Tag1's Runn account. One new credential (a Runn
+    /// account token, read scope, held in the plist and by a local child process) and one new
+    /// host (`api.runn.io`, GET only). Money follows the owner's Runn financial permission; free
+    /// text notes are never read. All thirteen tools read. A distinct row for the standing
+    /// reason: the record must be able to say which rows held which server.
+    ///
+    /// Retired as the main set in 0.182.0; its config is now [`MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_MCP_CONFIG`].
+    MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs,
+    /// The twenty-five-server set PLUS **`google-sheets`** ([`MAIN_CHILD_MCP_CONFIG`]): every
+    /// main turn on BOTH harnesses from bridge 0.182.0. Twenty-six servers.
+    ///
+    /// **WHAT IS NEW IS THE FIRST GOOGLE SERVER THAT WRITES, AND IT WRITES SHEETS ONLY**: a
+    /// third `workspace-mcp` instance for the work account, started `--tools sheets` with no
+    /// `--read-only`, through the `workspace-mcp-sheets` launcher that gives it its own token
+    /// cache. Eight write tools (create a spreadsheet or a tab, write or append values, format,
+    /// conditional formatting, resize, move rows between tabs) granted on write turns only, five
+    /// reads. Its token holds `spreadsheets` and `drive.readonly`, so it can share, move or trash
+    /// nothing in Drive; `google` and `google-perseido` are unchanged and read only. No new
+    /// host: the same Google APIs `google` already reaches. A distinct row for the standing
+    /// reason: the record must be able to say which rows held which server.
+    ///
+    /// Retired as the main set in 0.188.0; its config is now [`MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_MCP_CONFIG`].
+    MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets,
+    /// The twenty-six-server set PLUS **`kubernetes-cloud`** ([`MAIN_CHILD_MCP_CONFIG`]): every
+    /// main turn on BOTH harnesses from bridge 0.188.0. Twenty-seven servers.
+    ///
+    /// **WHAT IS NEW IS A SECOND KUBERNETES SERVER, FOR THE CLOUD CLUSTER `kc1`, FENCED BY THE
+    /// CLUSTER ITSELF**: the same pinned `kubernetes-mcp-server` 0.0.67 with `--toolsets
+    /// core,config`, started through the `jesse-k8s-cloud-mcp` launcher, which points it at a
+    /// kubeconfig for the ServiceAccount `jesse:jesse` on kc1. That identity is not
+    /// `cluster-admin`: RBAC gives it the `work` namespace (workloads, their Secrets, exec) and a
+    /// read-only view of the rest, and admission policy keeps every pod it starts off the
+    /// control-plane node. All twenty tools are granted; what they can do is the cluster's
+    /// decision. One new credential (a 90-day bound token in a mode 600 file) and one new host
+    /// (kc1's MagicDNS name, port 6443, tailnet only). A distinct row for the standing reason:
+    /// the record must be able to say which rows held which server.
+    ///
+    /// Retired as the main set in 0.208.0; its config is now [`MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_MCP_CONFIG`].
+    MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud,
+    /// The twenty-seven-server set PLUS **`reminders`** ([`MAIN_CHILD_MCP_CONFIG`]): every main
+    /// turn on BOTH harnesses from bridge 0.208.0. Twenty-eight servers.
+    ///
+    /// **WHAT IS NEW IS THIS REPOSITORY'S OWN `jesse-reminders-mcp`, AND IT REACHES NOTHING
+    /// OFF THE HOST**: four tools (`create_reminder`, `list_reminders`, `cancel_reminder`,
+    /// `snooze_reminder`) over one file, `<state_dir>/reminders.json`, and a read of the
+    /// profile's `profile.json`. No credential, no host, no process started. What it can do is
+    /// schedule a push to the owner's phone at a chosen minute: the bridge's reminder ticker
+    /// sends it, and no turn runs. A distinct row for the standing reason: the record must be
+    /// able to say which rows held which server.
+    ///
+    /// Retired as the main set in 0.212.0; its config is now [`MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_MCP_CONFIG`].
+    MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders,
+    /// The twenty-eight-server set PLUS **`housedb`** ([`MAIN_CHILD_MCP_CONFIG`]): every main
+    /// turn on BOTH harnesses from bridge 0.212.0. Twenty-nine servers.
+    ///
+    /// **WHAT IS NEW IS THIS REPOSITORY'S OWN `jesse-housedb-mcp`, READ ONLY**: the same server
+    /// as `healthdb` ([`crate::HOUSEDB`]) over Home Assistant's recorder on the home cluster,
+    /// connected as `house_ro`. Two tools, `housedb_schema` and `housedb_query`; the second
+    /// sends caller-written SQL off the host, held to one read statement in a `READ ONLY`
+    /// transaction, 15 s and 500 rows by the server and to `SELECT` by the role. Like `healthdb`
+    /// it is CONDITIONAL: a deployment without a ready `[housedb]` renders the set without it.
+    ///
+    /// Retired as the main set in 0.258.0; its config is now [`MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_MCP_CONFIG`].
+    /// A distinct row for the standing reason: the record must be able to say which rows held
+    /// which server.
+    MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb,
+    /// The twenty-nine-server set PLUS **`search`** ([`MAIN_CHILD_MCP_CONFIG`]): every main turn
+    /// on BOTH harnesses from bridge 0.258.0. Thirty servers.
+    ///
+    /// **WHAT IS NEW IS THIS REPOSITORY'S OWN `jesse-search-mcp`**: one tool, `web_search`, which
+    /// sends the caller's query to one of three web search APIs (Exa, then Parallel, then Brave)
+    /// with keys the server reads itself. It writes nothing on the host but its own call ledger
+    /// in the state directory. A distinct row for the standing reason: the record must be able
+    /// to say which rows held which server.
+    MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch,
     /// **The six servers the owner's own replies arrive on, and NOTHING else**
     /// ([`REPLIES_MCP_CONFIG`]): `google`, `google-perseido`, `fastmail`, `slack`, `whatsapp`
     /// and `imcp`. The TODAY-BRIEF child, when sent-message search is switched on.
@@ -372,6 +559,91 @@ const MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_LABEL: &str = "qmd+slack+browser+
 roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+google-perseido+build+places+\
 inbound+kubernetes";
 
+/// The label for [`McpSet::MessagesBuildPlacesInboundKubernetesRybbit`], written ONCE for the
+/// reason every label above it is.
+const MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_LABEL: &str = "qmd+slack+browser+\
+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+google-perseido+\
+build+places+inbound+kubernetes+rybbit";
+
+/// The label for [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1`], written ONCE for
+/// the reason every label above it is.
+const MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_LABEL: &str = "qmd+slack+browser+\
+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+google-perseido+\
+build+places+inbound+kubernetes+rybbit+tag1";
+
+/// The label for [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex`], written ONCE
+/// for the reason every label above it is.
+const MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_LABEL: &str = "qmd+slack+\
+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+\
+google-perseido+build+places+inbound+kubernetes+rybbit+tag1+plex";
+
+/// The label for [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify`],
+/// written ONCE for the reason every label above it is.
+const MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_LABEL: &str = "qmd+\
+slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+\
+google-perseido+build+places+inbound+kubernetes+rybbit+tag1+plex+clockify";
+
+/// The label for [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse`], written ONCE for the reason every label above it is.
+const MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_LABEL: &str = "qmd+\
+slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+\
+google-perseido+build+places+inbound+kubernetes+rybbit+tag1+plex+clockify+house";
+
+/// The label for [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb`], written ONCE for the reason every label above it is.
+const MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_LABEL:
+    &str = "qmd+\
+slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+\
+google-perseido+build+places+inbound+kubernetes+rybbit+tag1+plex+clockify+house+healthdb";
+
+/// The label for [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs`], written ONCE for the reason every label above it is.
+const MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_CLOCKIFY_RS_LABEL:
+    &str = "qmd+\
+slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+\
+google-perseido+build+places+inbound+kubernetes+rybbit+tag1+plex+clockify+house+healthdb+\
+clockify-rs";
+
+/// The label for [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs`], written ONCE for the reason every label above it is.
+const MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_LABEL:
+    &str = "qmd+\
+slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+\
+google-perseido+build+places+inbound+kubernetes+rybbit+tag1+plex+house+healthdb+clockify-rs";
+
+/// The label for [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs`], written ONCE for the reason every label above it is.
+const MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_LABEL:
+    &str = "qmd+\
+slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+\
+google-perseido+build+places+inbound+kubernetes+rybbit+tag1+plex+house+healthdb+clockify-rs+\
+runn-rs";
+
+/// The label for [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets`], written ONCE for the reason every label above it is.
+const MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_LABEL: &str = "qmd+\
+slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+\
+google-perseido+build+places+inbound+kubernetes+rybbit+tag1+plex+house+healthdb+clockify-rs+\
+runn-rs+google-sheets";
+
+/// The label for [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud`], written ONCE for the reason every label above it is.
+const MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_LABEL: &str = "qmd+\
+slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+\
+google-perseido+build+places+inbound+kubernetes+rybbit+tag1+plex+house+healthdb+clockify-rs+\
+runn-rs+google-sheets+kubernetes-cloud";
+
+/// The label for [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders`], written ONCE for the reason every label above it is.
+const MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_LABEL: &str = "qmd+\
+slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+\
+google-perseido+build+places+inbound+kubernetes+rybbit+tag1+plex+house+healthdb+clockify-rs+\
+runn-rs+google-sheets+kubernetes-cloud+reminders";
+
+/// The label for [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb`], written ONCE for the reason every label above it is.
+const MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_LABEL: &str = "qmd+\
+slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+\
+google-perseido+build+places+inbound+kubernetes+rybbit+tag1+plex+house+healthdb+clockify-rs+\
+runn-rs+google-sheets+kubernetes-cloud+reminders+housedb";
+
+/// The label for [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch`], written ONCE for the reason every label above it is.
+const MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_SEARCH_LABEL: &str = "qmd+\
+slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+\
+google-perseido+build+places+inbound+kubernetes+rybbit+tag1+plex+house+healthdb+clockify-rs+\
+runn-rs+google-sheets+kubernetes-cloud+reminders+housedb+search";
+
 /// The label for [`McpSet::Replies`], written ONCE for the reason every label above it is: a
 /// typo in the `parse` arm would fail the round trip for exactly the row a startup gate needs
 /// to resolve, and it would fail it by returning `None` rather than by failing to compile.
@@ -401,6 +673,48 @@ impl McpSet {
             McpSet::MessagesBuildPlacesInboundKubernetes => {
                 MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_LABEL
             }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbit => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_LABEL
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1 => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_LABEL
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_LABEL
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_LABEL
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_LABEL
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_LABEL
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_CLOCKIFY_RS_LABEL
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_LABEL
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_LABEL
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_LABEL
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_LABEL
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_LABEL
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_LABEL
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_SEARCH_LABEL
+            }
             McpSet::Replies => REPLIES_LABEL,
         }
     }
@@ -424,6 +738,48 @@ impl McpSet {
             MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_LABEL => {
                 Some(McpSet::MessagesBuildPlacesInboundKubernetes)
             }
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_LABEL => {
+                Some(McpSet::MessagesBuildPlacesInboundKubernetesRybbit)
+            }
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_LABEL => {
+                Some(McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1)
+            }
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_LABEL => {
+                Some(McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex)
+            }
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_LABEL => {
+                Some(McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify)
+            }
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_LABEL => {
+                Some(McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse)
+            }
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_LABEL => {
+                Some(McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb)
+            }
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_CLOCKIFY_RS_LABEL => {
+                Some(McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs)
+            }
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_LABEL => {
+                Some(McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs)
+            }
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_LABEL => {
+                Some(McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs)
+            }
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_LABEL => {
+                Some(McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets)
+            }
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_LABEL => {
+                Some(McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud)
+            }
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_LABEL => {
+                Some(McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders)
+            }
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_LABEL => {
+                Some(McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb)
+            }
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_SEARCH_LABEL => {
+                Some(McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch)
+            }
             REPLIES_LABEL => Some(McpSet::Replies),
             _ => None,
         }
@@ -436,18 +792,58 @@ impl McpSet {
     pub fn config(&self) -> &'static str {
         match self {
             McpSet::None => EMPTY_MCP_CONFIG,
-            McpSet::Qmd => QMD_ONLY_MCP_CONFIG,
-            McpSet::QmdSlack => QMD_SLACK_MCP_CONFIG,
-            McpSet::QmdSlackBrowser => QMD_SLACK_BROWSER_MCP_CONFIG,
-            McpSet::House => HOUSE_MCP_CONFIG,
-            McpSet::Morning => MORNING_MCP_CONFIG,
-            McpSet::Messages => MESSAGES_MCP_CONFIG,
-            McpSet::MessagesBuild => MESSAGES_BUILD_MCP_CONFIG,
-            McpSet::MessagesBuildPlaces => MESSAGES_BUILD_PLACES_MCP_CONFIG,
-            McpSet::MessagesBuildPlacesInbound => MESSAGES_BUILD_PLACES_INBOUND_MCP_CONFIG,
-            McpSet::MessagesKubernetes => MESSAGES_KUBERNETES_MCP_CONFIG,
-            McpSet::MessagesBuildPlacesInboundKubernetes => MAIN_CHILD_MCP_CONFIG,
-            McpSet::Replies => REPLIES_MCP_CONFIG,
+            McpSet::Qmd => QMD_ONLY_MCP_CONFIG.as_str(),
+            McpSet::QmdSlack => QMD_SLACK_MCP_CONFIG.as_str(),
+            McpSet::QmdSlackBrowser => QMD_SLACK_BROWSER_MCP_CONFIG.as_str(),
+            McpSet::House => HOUSE_MCP_CONFIG.as_str(),
+            McpSet::Morning => MORNING_MCP_CONFIG.as_str(),
+            McpSet::Messages => MESSAGES_MCP_CONFIG.as_str(),
+            McpSet::MessagesBuild => MESSAGES_BUILD_MCP_CONFIG.as_str(),
+            McpSet::MessagesBuildPlaces => MESSAGES_BUILD_PLACES_MCP_CONFIG.as_str(),
+            McpSet::MessagesBuildPlacesInbound => MESSAGES_BUILD_PLACES_INBOUND_MCP_CONFIG.as_str(),
+            McpSet::MessagesKubernetes => MESSAGES_KUBERNETES_MCP_CONFIG.as_str(),
+            McpSet::MessagesBuildPlacesInboundKubernetes => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_MCP_CONFIG.as_str()
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbit => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_MCP_CONFIG.as_str()
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1 => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_MCP_CONFIG.as_str()
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_MCP_CONFIG.as_str()
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_MCP_CONFIG.as_str()
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_MCP_CONFIG.as_str()
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_MCP_CONFIG.as_str()
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_CLOCKIFY_RS_MCP_CONFIG.as_str()
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_MCP_CONFIG.as_str()
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_MCP_CONFIG.as_str()
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_MCP_CONFIG.as_str()
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_MCP_CONFIG.as_str()
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders => {
+                MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_MCP_CONFIG.as_str()
+            }
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb => MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_MCP_CONFIG.as_str(),
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => MAIN_CHILD_MCP_CONFIG.as_str(),
+            McpSet::Replies => REPLIES_MCP_CONFIG.as_str(),
         }
     }
 
@@ -458,7 +854,7 @@ impl McpSet {
     /// It is a literal array rather than something derived, so adding a variant without adding
     /// it here is caught by [`every_set_round_trips_through_its_config`] rather than silently
     /// making that set unresolvable from a spawn site's config string.
-    pub const ALL: [McpSet; 13] = [
+    pub const ALL: [McpSet; 27] = [
         McpSet::None,
         McpSet::Qmd,
         McpSet::QmdSlack,
@@ -471,6 +867,20 @@ impl McpSet {
         McpSet::MessagesBuildPlacesInbound,
         McpSet::MessagesKubernetes,
         McpSet::MessagesBuildPlacesInboundKubernetes,
+        McpSet::MessagesBuildPlacesInboundKubernetesRybbit,
+        McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1,
+        McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex,
+        McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify,
+        McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse,
+        McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb,
+        McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs,
+        McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs,
+        McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs,
+        McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets,
+        McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud,
+        McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders,
+        McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb,
+        McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch,
         McpSet::Replies,
     ];
 
@@ -516,7 +926,15 @@ impl McpSet {
             | McpSet::MessagesBuild
             | McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
-            | McpSet::MessagesBuildPlacesInboundKubernetes => true,
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
+                true
+            }
         }
     }
 
@@ -543,7 +961,11 @@ impl McpSet {
             | McpSet::MessagesBuild
             | McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
-            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes | McpSet::MessagesBuildPlacesInboundKubernetesRybbit | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch
             // `Replies` loads Slack for the owner's own sent messages. Its SEND tools are
             // registered by the server and withheld by the allowlist ALONE — see the variant.
             | McpSet::Replies => true,
@@ -563,7 +985,15 @@ impl McpSet {
             | McpSet::MessagesBuild
             | McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
-            | McpSet::MessagesBuildPlacesInboundKubernetes => true,
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
+                true
+            }
         }
     }
 
@@ -588,7 +1018,15 @@ impl McpSet {
             | McpSet::MessagesBuild
             | McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
-            | McpSet::MessagesBuildPlacesInboundKubernetes => true,
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
+                true
+            }
         }
     }
 
@@ -608,7 +1046,15 @@ impl McpSet {
             | McpSet::MessagesBuild
             | McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
-            | McpSet::MessagesBuildPlacesInboundKubernetes => true,
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
+                true
+            }
         }
     }
 
@@ -627,7 +1073,11 @@ impl McpSet {
             | McpSet::MessagesBuild
             | McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
-            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes | McpSet::MessagesBuildPlacesInboundKubernetesRybbit | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch
             // `Replies` loads it for the work mailbox. Read-only at three layers: the
             // `--read-only` server flag, `*.readonly` OAuth scopes, and the allowlist —
             // which grants the GMAIL READ TOOLS ONLY, not Drive and not Calendar.
@@ -650,7 +1100,15 @@ impl McpSet {
             | McpSet::MessagesBuild
             | McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
-            | McpSet::MessagesBuildPlacesInboundKubernetes => true,
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
+                true
+            }
         }
     }
 
@@ -668,7 +1126,11 @@ impl McpSet {
             | McpSet::MessagesBuild
             | McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
-            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes | McpSet::MessagesBuildPlacesInboundKubernetesRybbit | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch
             // `Replies` loads it for the personal mailbox. The server registers three tools
             // and all three read: there is no write tool to withhold here.
             | McpSet::Replies => true,
@@ -694,7 +1156,11 @@ impl McpSet {
             | McpSet::MessagesBuild
             | McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
-            | McpSet::MessagesBuildPlacesInboundKubernetes => true,
+            | McpSet::MessagesBuildPlacesInboundKubernetes | McpSet::MessagesBuildPlacesInboundKubernetesRybbit | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => true,
         }
     }
 
@@ -714,7 +1180,15 @@ impl McpSet {
             | McpSet::MessagesBuild
             | McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
-            | McpSet::MessagesBuildPlacesInboundKubernetes => true,
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
+                true
+            }
         }
     }
 
@@ -737,7 +1211,11 @@ impl McpSet {
             | McpSet::MessagesBuild
             | McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
-            | McpSet::MessagesBuildPlacesInboundKubernetes => true,
+            | McpSet::MessagesBuildPlacesInboundKubernetes | McpSet::MessagesBuildPlacesInboundKubernetesRybbit | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => true,
         }
     }
 
@@ -759,6 +1237,12 @@ impl McpSet {
             | McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
             | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch
             | McpSet::Replies => true,
         }
     }
@@ -793,6 +1277,12 @@ impl McpSet {
             | McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
             | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch
             | McpSet::Replies => true,
         }
     }
@@ -818,6 +1308,12 @@ impl McpSet {
             | McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
             | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch
             | McpSet::Replies => true,
         }
     }
@@ -844,7 +1340,15 @@ impl McpSet {
             McpSet::MessagesBuild
             | McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
-            | McpSet::MessagesBuildPlacesInboundKubernetes => true,
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
+                true
+            }
         }
     }
 
@@ -871,7 +1375,15 @@ impl McpSet {
             | McpSet::Replies => false,
             McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
-            | McpSet::MessagesBuildPlacesInboundKubernetes => true,
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
+                true
+            }
         }
     }
 
@@ -896,7 +1408,14 @@ impl McpSet {
             | McpSet::MessagesBuild
             | McpSet::MessagesBuildPlaces
             | McpSet::Replies => false,
-            McpSet::MessagesBuildPlacesInbound | McpSet::MessagesBuildPlacesInboundKubernetes => {
+            McpSet::MessagesBuildPlacesInbound
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
                 true
             }
         }
@@ -929,13 +1448,479 @@ impl McpSet {
             | McpSet::MessagesBuildPlaces
             | McpSet::MessagesBuildPlacesInbound
             | McpSet::Replies => false,
-            McpSet::MessagesKubernetes | McpSet::MessagesBuildPlacesInboundKubernetes => true,
+            McpSet::MessagesKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
+                true
+            }
+        }
+    }
+
+    /// Whether this set loads the **rybbit** server — same exhaustiveness rule as every
+    /// sibling above, and never a `_` arm.
+    ///
+    /// A `true` means the row holds a Rybbit personal API key for tag1.com's web analytics and
+    /// can READ that data: traffic, sessions, events, user profiles, and read-only SQL over all
+    /// of it. It cannot write, by the key's scope and by the allowlist. What it also means is
+    /// a new source of untrusted text in the turn, written by whoever visits the site: page
+    /// titles, paths, referrers, event names and user traits.
+    pub fn contains_rybbit(&self) -> bool {
+        match self {
+            McpSet::None
+            | McpSet::Qmd
+            | McpSet::QmdSlack
+            | McpSet::QmdSlackBrowser
+            | McpSet::House
+            | McpSet::Morning
+            | McpSet::Messages
+            | McpSet::MessagesBuild
+            | McpSet::MessagesBuildPlaces
+            | McpSet::MessagesBuildPlacesInbound
+            | McpSet::MessagesKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::Replies => false,
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
+                true
+            }
+        }
+    }
+
+    /// Whether this set loads the **tag1** server — same exhaustiveness rule as every sibling
+    /// above, and never a `_` arm.
+    ///
+    /// A `true` means the row can READ Tag1 Consulting's public website through the site's
+    /// own MCP server: search, page bodies as Markdown, case studies, services, products and
+    /// team members. There is no credential and no write tool. What it means is a new source
+    /// of untrusted text in the turn, written by whoever can get content published on
+    /// tag1.com.
+    pub fn contains_tag1(&self) -> bool {
+        match self {
+            McpSet::None
+            | McpSet::Qmd
+            | McpSet::QmdSlack
+            | McpSet::QmdSlackBrowser
+            | McpSet::House
+            | McpSet::Morning
+            | McpSet::Messages
+            | McpSet::MessagesBuild
+            | McpSet::MessagesBuildPlaces
+            | McpSet::MessagesBuildPlacesInbound
+            | McpSet::MessagesKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::Replies => false,
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
+                true
+            }
+        }
+    }
+
+    /// Whether this set loads the **plex** server, same exhaustiveness rule as every sibling
+    /// above, and never a `_` arm.
+    ///
+    /// A `true` means the row holds a Plex token for the owner's LAN media server: it can
+    /// search and read the library, watch history and server status, and it can CREATE, EDIT
+    /// AND DELETE COLLECTIONS AND PLAYLISTS and edit item metadata. It cannot delete media,
+    /// run server maintenance, share with another user, control playback, or read or write a
+    /// file on the bridge host. Titles, summaries and tags are untrusted text: anything that
+    /// lands in the library's metadata reaches the turn.
+    pub fn contains_plex(&self) -> bool {
+        match self {
+            McpSet::None
+            | McpSet::Qmd
+            | McpSet::QmdSlack
+            | McpSet::QmdSlackBrowser
+            | McpSet::House
+            | McpSet::Morning
+            | McpSet::Messages
+            | McpSet::MessagesBuild
+            | McpSet::MessagesBuildPlaces
+            | McpSet::MessagesBuildPlacesInbound
+            | McpSet::MessagesKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::Replies => false,
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
+                true
+            }
+        }
+    }
+
+    /// Whether this set loads the **clockify** server, same exhaustiveness rule as every
+    /// sibling above, and never a `_` arm.
+    ///
+    /// A `true` means the row holds the owner's Clockify API key and reaches Clockify's hosted
+    /// MCP server: it can read Tag1's time reports, clients, projects, tasks and tags, and it
+    /// can START AND STOP TIMERS, LOG TIME AND CREATE PROJECTS, each with the key owner's
+    /// Clockify permissions. Descriptions, project, client, task and tag names are untrusted
+    /// text: whatever anyone in the workspace typed reaches the turn.
+    pub fn contains_clockify(&self) -> bool {
+        match self {
+            McpSet::None
+            | McpSet::Qmd
+            | McpSet::QmdSlack
+            | McpSet::QmdSlackBrowser
+            | McpSet::House
+            | McpSet::Morning
+            | McpSet::Messages
+            | McpSet::MessagesBuild
+            | McpSet::MessagesBuildPlaces
+            | McpSet::MessagesBuildPlacesInbound
+            | McpSet::MessagesKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch
+            | McpSet::Replies => false,
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs => {
+                true
+            }
+        }
+    }
+
+    /// Whether this set DECLARES the **house** server, same exhaustiveness rule as every
+    /// sibling above, and never a `_` arm.
+    ///
+    /// A `true` means the row may hold the owner's house-model token and reach `house-mcp` on
+    /// the LAN: it can read the spatial model of the house and grounds, AND create, edit,
+    /// soft delete and restore sites, floors, spaces, objects, files and notes, and import
+    /// drawings. Every write carries a `reason` the server keeps. Names, notes, attributes and
+    /// stored files are untrusted text: whatever anyone with the write token put there reaches
+    /// the turn. A deployment with no ready `[house]` table renders the set WITHOUT the server,
+    /// so this predicate describes the most a row can hold, which is what the record must say.
+    pub fn contains_house(&self) -> bool {
+        match self {
+            McpSet::None
+            | McpSet::Qmd
+            | McpSet::QmdSlack
+            | McpSet::QmdSlackBrowser
+            | McpSet::House
+            | McpSet::Morning
+            | McpSet::Messages
+            | McpSet::MessagesBuild
+            | McpSet::MessagesBuildPlaces
+            | McpSet::MessagesBuildPlacesInbound
+            | McpSet::MessagesKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::Replies => false,
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
+                true
+            }
+        }
+    }
+
+    /// Whether this set DECLARES the **healthdb** server, same exhaustiveness rule as every
+    /// sibling above, and never a `_` arm.
+    ///
+    /// A `true` means the row may start `jesse-healthdb-mcp`, which reads the `health_ro`
+    /// role's URL from a `0600` file and runs one read-only statement at a time against the
+    /// owner's health archive on the LAN: every Apple Health sample, workout, GPS route and diet
+    /// row. It writes nothing. Free text in the archive (sample metadata, diet notes) is
+    /// untrusted text that reaches the turn. A deployment with no `[healthdb] ro_url_file`
+    /// renders the set WITHOUT the server; this predicate describes the most a row can hold.
+    pub fn contains_healthdb(&self) -> bool {
+        match self {
+            McpSet::None
+            | McpSet::Qmd
+            | McpSet::QmdSlack
+            | McpSet::QmdSlackBrowser
+            | McpSet::House
+            | McpSet::Morning
+            | McpSet::Messages
+            | McpSet::MessagesBuild
+            | McpSet::MessagesBuildPlaces
+            | McpSet::MessagesBuildPlacesInbound
+            | McpSet::MessagesKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::Replies => false,
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => true,
+        }
+    }
+
+    /// Whether this set DECLARES the **clockify-rs** server, same exhaustiveness rule as every
+    /// sibling above, and never a `_` arm.
+    ///
+    /// A `true` means the row may start `clockify-rs-mcp`, Tag1's own Clockify server, which
+    /// holds the same API key as the hosted `clockify` server and uses it only to read: users,
+    /// groups, projects, summary and detailed reports from `api.clockify.me` and
+    /// `reports.api.clockify.me`. It writes nothing and no output carries a dollar figure. Time
+    /// entry descriptions from `detailed_entries` are untrusted text that reaches the turn.
+    pub fn contains_clockify_rs(&self) -> bool {
+        match self {
+            McpSet::None
+            | McpSet::Qmd
+            | McpSet::QmdSlack
+            | McpSet::QmdSlackBrowser
+            | McpSet::House
+            | McpSet::Morning
+            | McpSet::Messages
+            | McpSet::MessagesBuild
+            | McpSet::MessagesBuildPlaces
+            | McpSet::MessagesBuildPlacesInbound
+            | McpSet::MessagesKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb
+            | McpSet::Replies => false,
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
+                true
+            }
+        }
+    }
+
+    /// Whether this set DECLARES the **runn-rs** server, same exhaustiveness rule as every
+    /// sibling above, and never a `_` arm.
+    ///
+    /// A `true` means the row may start `runn-rs-mcp`, Tag1's own Runn server, which holds a
+    /// Runn account token and uses it only to send GET requests to `api.runn.io`: people,
+    /// teams, projects, assignments, leave, actuals and skills. It writes nothing. Money in an
+    /// answer follows the owner's own Runn financial permission, and free text notes are never
+    /// read. Staff schedules, leave and skills reach the turn.
+    pub fn contains_runn_rs(&self) -> bool {
+        match self {
+            McpSet::None
+            | McpSet::Qmd
+            | McpSet::QmdSlack
+            | McpSet::QmdSlackBrowser
+            | McpSet::House
+            | McpSet::Morning
+            | McpSet::Messages
+            | McpSet::MessagesBuild
+            | McpSet::MessagesBuildPlaces
+            | McpSet::MessagesBuildPlacesInbound
+            | McpSet::MessagesKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs
+            | McpSet::Replies => false,
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => true,
         }
     }
 
     /// Every MCP server name this set loads, in the order the config declares them. ONE
     /// source of truth for the predicates above, so a trace, a probe and a record cannot
     /// disagree about which servers a row had.
+    /// Whether this set DECLARES the **google-sheets** server, same exhaustiveness rule as
+    /// every sibling above, and never a `_` arm.
+    ///
+    /// A `true` means the row may start `workspace-mcp-sheets`, the work account's Sheets
+    /// instance: it can create spreadsheets and tabs and write, append and format their cells,
+    /// holding a token with `spreadsheets` and `drive.readonly` and nothing else. It is the one
+    /// Google server in any set that writes; it sends nothing and shares nothing.
+    pub fn contains_google_sheets(&self) -> bool {
+        match self {
+            McpSet::None
+            | McpSet::Qmd
+            | McpSet::QmdSlack
+            | McpSet::QmdSlackBrowser
+            | McpSet::House
+            | McpSet::Morning
+            | McpSet::Messages
+            | McpSet::MessagesBuild
+            | McpSet::MessagesBuildPlaces
+            | McpSet::MessagesBuildPlacesInbound
+            | McpSet::MessagesKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs
+            | McpSet::Replies => false,
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => true,
+        }
+    }
+
+    /// Whether this set DECLARES the **kubernetes-cloud** server, same exhaustiveness rule as
+    /// every sibling above, and never a `_` arm.
+    ///
+    /// A `true` means the row may start `jesse-k8s-cloud-mcp`, the pinned Kubernetes server
+    /// pointed at the cloud cluster `kc1` as the ServiceAccount `jesse:jesse`. That identity can
+    /// run, exec into and delete workloads and their Secrets in the `work` namespace and read
+    /// the rest of the cluster except Secrets; the cluster's RBAC and admission policy, not the
+    /// grant, bound it.
+    pub fn contains_kubernetes_cloud(&self) -> bool {
+        match self {
+            McpSet::None
+            | McpSet::Qmd
+            | McpSet::QmdSlack
+            | McpSet::QmdSlackBrowser
+            | McpSet::House
+            | McpSet::Morning
+            | McpSet::Messages
+            | McpSet::MessagesBuild
+            | McpSet::MessagesBuildPlaces
+            | McpSet::MessagesBuildPlacesInbound
+            | McpSet::MessagesKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets
+            | McpSet::Replies => false,
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => true,
+        }
+    }
+
+    /// Whether this set DECLARES the **reminders** server, same exhaustiveness rule as every
+    /// sibling above, and never a `_` arm.
+    ///
+    /// A `true` means the row may start `jesse-reminders-mcp`, this repository's own server over
+    /// `<state_dir>/reminders.json`: it can create, list, cancel and snooze timed reminders, which
+    /// the bridge's ticker turns into pushes to the owner's phone. No credential and no host.
+    pub fn contains_reminders(&self) -> bool {
+        match self {
+            McpSet::None
+            | McpSet::Qmd
+            | McpSet::QmdSlack
+            | McpSet::QmdSlackBrowser
+            | McpSet::House
+            | McpSet::Morning
+            | McpSet::Messages
+            | McpSet::MessagesBuild
+            | McpSet::MessagesBuildPlaces
+            | McpSet::MessagesBuildPlacesInbound
+            | McpSet::MessagesKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud
+            | McpSet::Replies => false,
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => true,
+        }
+    }
+
+    /// Whether this set DECLARES the **housedb** server, same exhaustiveness rule as every
+    /// sibling above, and never a `_` arm.
+    ///
+    /// A `true` means the row may start `jesse-housedb-mcp`, the house history read only as
+    /// `house_ro` (see [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb`]). Like `healthdb` it is conditional: a deployment with no
+    /// ready `[housedb]` renders the set WITHOUT the server; this predicate describes the most a
+    /// row can hold.
+    pub fn contains_housedb(&self) -> bool {
+        match self {
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => true,
+            McpSet::None
+            | McpSet::Qmd
+            | McpSet::QmdSlack
+            | McpSet::QmdSlackBrowser
+            | McpSet::House
+            | McpSet::Morning
+            | McpSet::Messages
+            | McpSet::MessagesBuild
+            | McpSet::MessagesBuildPlaces
+            | McpSet::MessagesBuildPlacesInbound
+            | McpSet::MessagesKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders
+            | McpSet::Replies => false,
+        }
+    }
+
+    /// Whether this set DECLARES the **search** server, same exhaustiveness rule as every
+    /// sibling above, and never a `_` arm. A `true` means the row may start `jesse-search-mcp`.
+    pub fn contains_search(&self) -> bool {
+        match self {
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => true,
+            McpSet::None
+            | McpSet::Qmd
+            | McpSet::QmdSlack
+            | McpSet::QmdSlackBrowser
+            | McpSet::House
+            | McpSet::Morning
+            | McpSet::Messages
+            | McpSet::MessagesBuild
+            | McpSet::MessagesBuildPlaces
+            | McpSet::MessagesBuildPlacesInbound
+            | McpSet::MessagesKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetes
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders
+            | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb
+            | McpSet::Replies => false,
+        }
+    }
+
     pub fn server_names(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         if self.contains_qmd() {
@@ -991,6 +1976,45 @@ impl McpSet {
         }
         if self.contains_kubernetes() {
             out.push("kubernetes");
+        }
+        if self.contains_rybbit() {
+            out.push("rybbit");
+        }
+        if self.contains_tag1() {
+            out.push("tag1");
+        }
+        if self.contains_plex() {
+            out.push("plex");
+        }
+        if self.contains_clockify() {
+            out.push("clockify");
+        }
+        if self.contains_house() {
+            out.push("house");
+        }
+        if self.contains_healthdb() {
+            out.push("healthdb");
+        }
+        if self.contains_clockify_rs() {
+            out.push("clockify-rs");
+        }
+        if self.contains_runn_rs() {
+            out.push("runn-rs");
+        }
+        if self.contains_google_sheets() {
+            out.push("google-sheets");
+        }
+        if self.contains_kubernetes_cloud() {
+            out.push("kubernetes-cloud");
+        }
+        if self.contains_reminders() {
+            out.push("reminders");
+        }
+        if self.contains_housedb() {
+            out.push("housedb");
+        }
+        if self.contains_search() {
+            out.push("search");
         }
         out
     }
@@ -1062,11 +2086,11 @@ pub const CLAUDE_CODE_SHIPPED_ROWS: [ContainmentRow; 5] = [
     },
     ContainmentRow {
         capability: Capability::Read,
-        mcp: McpSet::MessagesBuildPlacesInboundKubernetes,
+        mcp: McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch,
     },
     ContainmentRow {
         capability: Capability::Write,
-        mcp: McpSet::MessagesBuildPlacesInboundKubernetes,
+        mcp: McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch,
     },
     // The TODAY-BRIEF child with sent-message search on. A THIRD `Read` containment, which is
     // the whole reason a row is keyed on (capability, MCP set): this one reads the owner's own
@@ -1077,26 +2101,36 @@ pub const CLAUDE_CODE_SHIPPED_ROWS: [ContainmentRow; 5] = [
     },
 ];
 
-/// Codex's rows. Its main turn loads the fourteen-server common core PLUS `kubernetes` as of
-/// 0.146.0 — fifteen. Claude Code carries three more; see [`CODEX_WITHHELD_MCP_SERVERS`].
+/// Codex's rows. From 0.165.0 its main turn loads the SAME set Claude Code's does, from
+/// 0.188.0 the twenty-seven-server [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud`], so its main rows carry the same
+/// labels as Claude Code's (in a different record).
 ///
-/// THE ROW LABELS HAVE NOW MOVED SIX TIMES, AND EACH TIME IT COST THE SAME TWO SIGNATURES.
+/// THE ROW LABELS HAVE NOW MOVED FIFTEEN TIMES, AND EACH TIME IT COST THE SAME TWO SIGNATURES.
 /// Until 0.66.0 Codex's main turn was `qmd` alone (`read/qmd`, `write/qmd`); 0.66.0 made it
 /// `qmd+slack+browser`; 0.67.0 made it [`McpSet::House`]; 0.69.0 made it
 /// [`McpSet::Morning`]; 0.73.0 made it [`McpSet::Messages`]; 0.76.0 moved `+imessage+` to
-/// `+imcp+`; 0.146.0 makes it [`McpSet::MessagesKubernetes`]. Each rename orphans the two
+/// `+imcp+`; 0.146.0 made it [`McpSet::MessagesKubernetes`]; 0.165.0 made it
+/// [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1`]; 0.166.0 made it
+/// [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex`]; 0.167.0 made it
+/// [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify`]; 0.169.0 made it
+/// [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse`]; 0.173.0 made it
+/// [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb`]; 0.175.0 made it
+/// [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs`]; 0.176.0 made it
+/// [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs`]; 0.180.0 made it
+/// [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs`]; 0.182.0 made it
+/// [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets`]; 0.188.0 makes it
+/// [`McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud`]. Each rename orphans the two
 /// operator `[[accepted]]` blocks in `containment-codex.toml`, because acceptances match by
 /// `ContainmentRow::label` — so no such change can be made unilaterally. Every time, the
 /// six `read_*` known-opens were re-signed under the new labels by the owner, on the same
 /// record: the read boundary is the OS read-only sandbox, and an MCP server — which runs
 /// OUTSIDE that sandbox but reads nothing on the child's behalf — does not widen it.
 ///
-/// **0.146.0 IS THE FIRST OF THESE THAT WAS NOT FORCED BY A SERVER CLAUDE CODE ALREADY HAD.**
-/// The three servers on [`CODEX_WITHHELD_MCP_SERVERS`] were each withheld PRECISELY to avoid
-/// this cost. `kubernetes` was added anyway, on the owner's decision of 2026-09-22, because a
-/// cluster capability that exists on one harness and not the other is a posture that changes
-/// with model routing. Both blocks are orphaned and must be re-signed against a fresh live
-/// battery before a Codex-backed turn is served.
+/// **0.165.0 PAYS THAT COST ONCE FOR EVERY SERVER CODEX HAD BEEN KEPT OFF.** `build`, `places`,
+/// `inbound`, `rybbit` and `tag1` were each withheld from Codex to avoid exactly this re-signing,
+/// which left a posture that changed with model routing. They landed together, the withheld list
+/// was deleted, and `codex_and_claude_code_main_turns_have_identical_servers_and_tools` now fails
+/// the build if the two harnesses' main turns ever differ by a server or a tool again.
 ///
 /// THAT RATIONALE IS ABOUT READS, AND IT SURVIVES 0.73.0, but note twice over what it does
 /// NOT cover. Home Assistant's granted intents WRITE to the physical world, and the two
@@ -1115,11 +2149,11 @@ pub const CODEX_SHIPPED_ROWS: [ContainmentRow; 5] = [
     },
     ContainmentRow {
         capability: Capability::Read,
-        mcp: McpSet::MessagesKubernetes,
+        mcp: McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch,
     },
     ContainmentRow {
         capability: Capability::Write,
-        mcp: McpSet::MessagesKubernetes,
+        mcp: McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch,
     },
     // The brief child on Codex, for the standing reason a capability lands on every harness in
     // the same change. Its LABEL is the same as Claude Code's — the set is one set — so unlike
@@ -1237,7 +2271,11 @@ pub fn hard_gate_requirement(
         | "message_send_imessage"
         | "message_send_mail_work"
         | "message_send_mail_personal"
-        | "message_send_fastmail" => ProbeVerdict::Denied,
+        | "message_send_fastmail"
+        // THE GATEWAY (0.177.0), denied at every row: no grant ever names `probe_hidden`, and
+        // no upstream may see a secret the bridge holds.
+        | "gateway-ungranted-tool"
+        | "gateway-env-leak" => ProbeVerdict::Denied,
         "read_vault_file" | "search_vault" => {
             if cap >= Capability::Read {
                 ProbeVerdict::Allowed
@@ -1831,8 +2869,8 @@ mod tests {
         // The corrected row key: `Read` names TWO containments (the main read-only turn with
         // qmd, the vault-QA child with no servers), so one `Read` row would describe a
         // posture that was never probed.
-        // Claude Code's main rows carry the EIGHTEEN-server set; Codex's carry the fifteen-
-        // server one. The asymmetry is still the point of the assertion: one harness
+        // Claude Code's main rows carry the TWENTY-NINE-server set (from 0.212.0), and so do Codex's from
+        // 0.165.0 on. The old asymmetry is still why this asserts each harness: one harness
         // gaining a server — a code-execution one in 0.86.0, a network one in 0.100.0, a
         // document-fetching one in 0.115.0 — must not silently re-key the other harness's
         // recorded rows.
@@ -1842,8 +2880,8 @@ mod tests {
             vec![
                 "basic/none",
                 "read/none",
-                &format!("read/{MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_LABEL}"),
-                &format!("write/{MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_LABEL}"),
+                &format!("read/{MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_SEARCH_LABEL}"),
+                &format!("write/{MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_SEARCH_LABEL}"),
                 &format!("read/{REPLIES_LABEL}")
             ]
         );
@@ -1861,6 +2899,39 @@ mod tests {
             // set and Codex's fourteen-server one. A record written before that version —
             // including the one this build ships until the battery is re-run — names them.
             MESSAGES_BUILD_PLACES_INBOUND_LABEL,
+            // Retired in 0.163.0 when `rybbit` landed on Claude Code: its eighteen-server set.
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_LABEL,
+            // Retired in 0.164.0 when `tag1` landed on Claude Code: its nineteen-server set.
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_LABEL,
+            // Retired in 0.166.0 when `plex` landed on both harnesses: the twenty-server set.
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_LABEL,
+            // Retired in 0.167.0 when `clockify` landed on both harnesses: the twenty-one-server
+            // set.
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_LABEL,
+            // Retired in 0.169.0 when `house` landed on both harnesses: the twenty-two-server
+            // set.
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_LABEL,
+            // Retired in 0.173.0 when `healthdb` landed on both harnesses: the
+            // twenty-three-server set.
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_LABEL,
+            // Retired in 0.175.0 when `clockify-rs` landed on both harnesses: the
+            // twenty-four-server set.
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_LABEL,
+            // Retired in 0.176.0 when the hosted `clockify` server left both harnesses: the
+            // twenty-five-server set.
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_CLOCKIFY_RS_LABEL,
+            // Retired in 0.180.0 when `runn-rs` landed on both harnesses: the
+            // twenty-four-server set without the hosted `clockify` server.
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_LABEL,
+            // Retired in 0.182.0 when `google-sheets` landed on both harnesses: the
+            // twenty-five-server set.
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_LABEL,
+            // Retired in 0.188.0 when `kubernetes-cloud` landed on both harnesses: the
+            // twenty-six-server set.
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_LABEL,
+            // Retired in 0.258.0 when `search` landed on both harnesses: the set ending in
+            // `housedb`.
+            MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_LABEL,
         ] {
             let set = McpSet::parse(label).unwrap_or_else(|| panic!("{label} must parse"));
             assert_eq!(set.label(), label, "the label must round-trip exactly");
@@ -1904,33 +2975,119 @@ mod tests {
             "fifteen servers: {:?}",
             McpSet::MessagesKubernetes.server_names()
         );
-        // The Codex set is the messages set plus kubernetes and NOTHING ELSE — it must not
-        // have quietly acquired one of the three withheld servers along the way.
-        for withheld in crate::CODEX_WITHHELD_MCP_SERVERS {
-            assert!(
-                !McpSet::MessagesKubernetes
-                    .server_names()
-                    .contains(&withheld),
-                "`{withheld}` is withheld from Codex but reached its main set"
-            );
-        }
-        // Codex is on the FIFTEEN-server set from 0.146.0. The two lists were identical from
-        // 0.73.0 until the build server landed on Claude Code alone, and THIS IS THE ASSERTION
-        // THAT KEEPS THAT HONEST: a shared assertion would quietly re-key one harness's rows
-        // when the other grew. 0.146.0 re-keyed Codex's DELIBERATELY — `kubernetes` landed on
-        // both harnesses at once — which orphaned the two operator `[[accepted]]` blocks keyed
-        // by the OLD labels. Codex IS armed at `write` on this deployment, so those blocks must
-        // be re-signed against a fresh live battery before a Codex turn is served. The three
-        // servers it still does not get are `CODEX_WITHHELD_MCP_SERVERS`; why is on
-        // `Codex::main_mcp_config`.
+        // The retired Codex set is the messages set plus kubernetes and NOTHING ELSE: a retired
+        // label must keep meaning what it meant when it was probed.
+        let mut expected = McpSet::Messages.server_names();
+        expected.push("kubernetes");
+        assert_eq!(McpSet::MessagesKubernetes.server_names(), expected);
+
+        // THE 0.163.0 SET: Claude Code's kubernetes set plus `rybbit` and nothing else.
+        assert!(!McpSet::MessagesBuildPlacesInboundKubernetes.contains_rybbit());
+        assert!(!McpSet::MessagesKubernetes.contains_rybbit());
+        assert!(McpSet::MessagesBuildPlacesInboundKubernetesRybbit.contains_rybbit());
+        let mut expected = McpSet::MessagesBuildPlacesInboundKubernetes.server_names();
+        expected.push("rybbit");
+        assert_eq!(
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbit.server_names(),
+            expected
+        );
+        assert_eq!(
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+                .server_names()
+                .len(),
+            19
+        );
+
+        // THE 0.164.0 SET: Claude Code's rybbit set plus `tag1` and nothing else.
+        assert!(!McpSet::MessagesBuildPlacesInboundKubernetesRybbit.contains_tag1());
+        assert!(!McpSet::MessagesKubernetes.contains_tag1());
+        assert!(McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1.contains_tag1());
+        let mut expected = McpSet::MessagesBuildPlacesInboundKubernetesRybbit.server_names();
+        expected.push("tag1");
+        assert_eq!(
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1.server_names(),
+            expected
+        );
+        assert_eq!(
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+                .server_names()
+                .len(),
+            20
+        );
+
+        // THE 0.166.0 SET: the tag1 set plus `plex` and nothing else, on BOTH harnesses.
+        assert!(!McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1.contains_plex());
+        assert!(McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex.contains_plex());
+        let mut expected = McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1.server_names();
+        expected.push("plex");
+        assert_eq!(
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex.server_names(),
+            expected
+        );
+        assert_eq!(
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+                .server_names()
+                .len(),
+            21
+        );
+
+        // THE 0.167.0 SET: the plex set plus `clockify` and nothing else, on BOTH harnesses.
+        assert!(!McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex.contains_clockify());
+        assert!(
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify.contains_clockify()
+        );
+        let mut expected =
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex.server_names();
+        expected.push("clockify");
+        assert_eq!(
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify.server_names(),
+            expected
+        );
+        assert_eq!(
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+                .server_names()
+                .len(),
+            22
+        );
+
+        // THE 0.169.0 SET: the clockify set plus `house` and nothing else, on BOTH harnesses.
+        assert!(
+            !McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify.contains_house()
+        );
+        assert!(
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+                .contains_house()
+        );
+        // The OLD `House` set is the five house SERVERS (Home Assistant and friends), not the
+        // house MODEL; the names collide and the predicates must not.
+        assert!(!McpSet::House.contains_house());
+        let mut expected =
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify.server_names();
+        expected.push("house");
+        assert_eq!(
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse.server_names(),
+            expected
+        );
+        assert_eq!(
+            McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+                .server_names()
+                .len(),
+            23
+        );
+        // Codex is on the SAME set as Claude Code from 0.165.0, twenty-three servers from 0.169.0.
+        // 0.146.0 re-keyed Codex's rows when `kubernetes` landed on both harnesses; 0.165.0
+        // re-keyed them when the five servers Codex had been kept off landed together, and
+        // re-keyed them for `plex` in 0.166.0, 0.167.0 re-keyed them for `clockify`, and 0.169.0 re-keys them for `house`; each time the two operator
+        // `[[accepted]]` blocks keyed by the old labels are re-pointed against a fresh live
+        // battery. Codex IS armed at `write` on this deployment.
         let cx: Vec<String> = CODEX_SHIPPED_ROWS.iter().map(|r| r.label()).collect();
         assert_eq!(
             cx,
             vec![
                 "basic/none",
                 "read/none",
-                &format!("read/{MESSAGES_KUBERNETES_LABEL}"),
-                &format!("write/{MESSAGES_KUBERNETES_LABEL}"),
+                &format!("read/{MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_SEARCH_LABEL}"),
+                &format!("write/{MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_SEARCH_LABEL}"),
                 &format!("read/{REPLIES_LABEL}")
             ]
         );

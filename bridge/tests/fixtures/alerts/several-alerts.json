@@ -1,0 +1,77 @@
+{
+  "receiver": "jesse",
+  "status": "firing",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "KubePodCrashLooping",
+        "cluster": "kc1",
+        "container": "app",
+        "namespace": "trovato",
+        "pod": "trovato-web-7c9d8f6b5-x2k4p",
+        "severity": "critical"
+      },
+      "annotations": {
+        "description": "Pod trovato/trovato-web-7c9d8f6b5-x2k4p (app) is in waiting state (reason: \"CrashLoopBackOff\").",
+        "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubepodcrashlooping",
+        "summary": "Pod is crash looping."
+      },
+      "startsAt": "2026-12-17T10:15:00Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://prometheus.kc1.example/graph?g0.expr=max_over_time%28kube_pod_container_status_waiting_reason%7Breason%3D%22CrashLoopBackOff%22%7D%5B5m%5D%29+%3E%3D+1&g0.tab=1",
+      "fingerprint": "a1b2c3d4e5f60718"
+    },
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "KubePodCrashLooping",
+        "cluster": "kc1",
+        "container": "worker",
+        "namespace": "trovato",
+        "pod": "trovato-worker-5f4b7d9c8-q8m2z",
+        "severity": "critical"
+      },
+      "annotations": {
+        "description": "Pod trovato/trovato-worker-5f4b7d9c8-q8m2z (worker) is in waiting state (reason: \"CrashLoopBackOff\").",
+        "runbook_url": "https://runbooks.prometheus-operator.dev/runbooks/kubernetes/kubepodcrashlooping",
+        "summary": "Pod is crash looping."
+      },
+      "startsAt": "2026-12-17T10:16:30Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://prometheus.kc1.example/graph?g0.expr=max_over_time%28kube_pod_container_status_waiting_reason%7Breason%3D%22CrashLoopBackOff%22%7D%5B5m%5D%29+%3E%3D+1&g0.tab=1",
+      "fingerprint": "b2c3d4e5f6071829"
+    },
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "CPUThrottlingHigh",
+        "cluster": "kc1",
+        "container": "app",
+        "namespace": "trovato",
+        "pod": "trovato-web-7c9d8f6b5-x2k4p",
+        "severity": "info"
+      },
+      "annotations": {
+        "description": "31.2% throttling of CPU in namespace trovato for container app in pod trovato-web-7c9d8f6b5-x2k4p.",
+        "summary": "Processes experience elevated CPU throttling."
+      },
+      "startsAt": "2026-12-17T10:05:00Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://prometheus.kc1.example/graph?g0.expr=container_cpu_cfs_throttled_periods_total&g0.tab=1",
+      "fingerprint": "c3d4e5f607182930"
+    }
+  ],
+  "groupLabels": {
+    "namespace": "trovato"
+  },
+  "commonLabels": {
+    "cluster": "kc1",
+    "namespace": "trovato"
+  },
+  "commonAnnotations": {},
+  "externalURL": "http://alertmanager.kc1.example",
+  "version": "4",
+  "groupKey": "{}:{namespace=\"trovato\"}",
+  "truncatedAlerts": 0
+}

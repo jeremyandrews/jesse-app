@@ -23,7 +23,9 @@ and this section states what it is, what proves it, and what it gives up.
 
 Since bridge 0.112.0 it can also be granted **stdio MCP servers** (`[[direct.mcp]]`), which is
 the one place it starts a child process. That is off by default, it is what the committed
-record speaks for, and its posture has its own subsection below.
+record speaks for, and its posture has its own subsection below. Since bridge 0.170.0 it also
+reaches the **house model over Streamable HTTP** when the deployment has a `[house]` table; see
+"`direct` reaches it over HTTP (0.170.0)" under the house model section.
 
 ### The boundary
 
@@ -75,8 +77,9 @@ same way the other two records do.
 
 ### MCP servers on a direct turn (`[[direct.mcp]]`, 0.112.0)
 
-**Off unless configured, and the shipped posture is off.** `bridge/containment-direct.toml` is
-recorded with `mcp_set = "none"`, and a deployment that grants a server records rows naming it.
+**Off unless configured.** `bridge/containment-direct.toml` is recorded with
+`mcp_set = "house"` (the one grant this project ships for the harness, since 0.170.0), and a
+deployment that grants more records rows naming those too (`house+qmd`).
 
 - **The grant is a list of names.** `[[direct.mcp]] tools = [...]` names each tool
   individually. There is no wildcard form, in the config or in the type behind it. This is the
@@ -163,14 +166,16 @@ it can no longer be made by accident.
 A `claude-code` turn at `write` on this deployment can reach a great deal that a `direct` turn
 cannot, and the gap is the whole point rather than a limitation to close:
 
-- **35 allowlisted `Bash` verb patterns**, including `git:*`, `mv:*`, `find:*`, `shasum:*`,
-  eleven `gh` subcommands, four `node vault/*.js` scripts and six vault shell scripts.
+- **32 allowlisted `Bash` patterns**: `git:*`, `kc-burst:*`, `mv:*`, `date:*`, `cal:*`,
+  `shasum:*`, thirteen `gh` patterns (ten read-only subcommands, `gh issue create`,
+  `gh pr create` and one repo-pinned `gh api` path), six `node vault/*.js` scripts and seven
+  vault script patterns (`bin/vault-links` in two spellings).
 - **6 `Skill` grants** (`diet-logging`, `health-new-day`, `dashboard-regen`,
   `archive-processing`, `draft-lint`, `health-export-import`), each of which is a directory of
   instructions and scripts.
-- **16 MCP servers** — `qmd`, `slack`, `browser`, `homeassistant`, `roon`, `google`, `github`,
+- **26 MCP servers** — `qmd`, `slack`, `browser`, `homeassistant`, `roon`, `google`, `github`,
   `fastmail`, `unifi`, `routeros`, `proxmox`, `whatsapp`, `imcp`, `google-perseido`, `build`,
-  `places` — several of which are documented in this file as full-control (Home Assistant,
+  `places`, `inbound`, `kubernetes`, `rybbit`, `tag1`, `plex`, `house` (when the deployment configures it), `healthdb` (when the deployment configures it), `clockify-rs`, `runn-rs`, `housedb` (when the deployment configures it) — several of which are documented in this file as full-control (Home Assistant,
   UniFi, Proxmox) and several of which reach correspondence and documents.
 - **`WebSearch` / `WebFetch`** at the root, with no host allowlist.
 
@@ -187,6 +192,111 @@ followed and must be reported as such, never faked.
 The residual risks this harness does **not** remove: it runs as the same unix user as the
 bridge, so a bug in the path jail would have that user's reach; and its provider calls carry
 vault content to whatever endpoint the model names, exactly as every other harness's do.
+
+## The tool gateway (0.177.0; off by default)
+
+`[gateway] enabled = true` in the bridge TOML moves every MCP call into the bridge. With it
+off (the default, and the Studio's posture until the flag is flipped) nothing below runs and
+every child is spawned exactly as before 0.177.0, including the leak described under
+"Residuals". `bridge/src/gateway/` is the code; `bridge/src/mcpservers.rs` is the one table
+every server is a row of.
+
+### What runs where
+
+| Piece | Runs as | Holds |
+|---|---|---|
+| The bridge (`jesse-bridge`) | the launchd service | every credential, as before; the gateway's token key (generated at boot, memory only) |
+| The agent child (`claude -p`, `codex app-server`) | spawned per turn | **no MCP credential**: its environment is cleared to `PATH HOME TMPDIR LANG TZ USER LOGNAME SHELL` (`CHILD_ENV_PASSTHROUGH`) before the harness sets its own model variables and `CODEX_HOME` (and, for Claude Code, `MCP_SERVER_CONNECTION_BATCH_SIZE=64`: every gateway server is a local stub to the CLI, which otherwise connects local servers three at a time and starts the turn without the ones still queued) |
+| The stub (`jesse-gateway-mcp`), one per gateway server | started by the child under the server's own name | nothing: no environment variable is read; it holds one socket path (or, in the cluster, a URL and the contents of a token file) |
+| A `bridge_stdio` upstream (`slack`, `google`, `build`, …) | started by the bridge on the turn's first `tools/list` or `tools/call` for it, in its own process group | `env_clear()` plus `PATH HOME TMPDIR LANG TZ` plus exactly the names in its row (below) |
+| An `http` upstream (`homeassistant`, `rybbit`, `tag1`, `roon`, `house`) | called by the bridge | nothing of the bridge's: the bridge reads the bearer, named headers or client certificate when it calls |
+| `qmd` (placement `child`) | started by the child, as before | no credential; it reads a local index |
+
+`direct` turns get the same servers in-process, through the same session code with no socket.
+
+### What each upstream receives (names only)
+
+| Server | Transport | Variables (beside `PATH HOME TMPDIR LANG TZ`) or credential |
+|---|---|---|
+| slack | bridge_stdio | `SLACK_MCP_XOXP_TOKEN` |
+| browser | bridge_stdio | none |
+| homeassistant | http | bearer from `HA_MCP_TOKEN` |
+| roon | http | none |
+| google | bridge_stdio | `GOOGLE_OAUTH_CLIENT_ID GOOGLE_OAUTH_CLIENT_SECRET WORKSPACE_MCP_CREDENTIALS_DIR WORKSPACE_ATTACHMENT_DIR USER_GOOGLE_EMAIL` |
+| github | bridge_stdio | `GITHUB_PERSONAL_ACCESS_TOKEN` |
+| fastmail | bridge_stdio | `JMAP_TOKEN JMAP_SESSION_URL` |
+| unifi | bridge_stdio | `UNIFI_USERNAME UNIFI_PASSWORD UNIFI_HOST UNIFI_PORT UNIFI_CONTROLLER_TYPE UNIFI_VERIFY_SSL UNIFI_SITE` |
+| routeros | bridge_stdio | `ROUTEROS_DEVICES_CONFIG ROUTEROS_SSH_PORT` |
+| proxmox | bridge_stdio | none (its launcher reads its own `.env`) |
+| whatsapp | bridge_stdio | none |
+| imcp | bridge_stdio | none (Bonjour to the iMCP app) |
+| google-perseido | bridge_stdio | none (its launcher points at its own credentials) |
+| build | bridge_stdio | `JESSE_VAULT` |
+| places | bridge_stdio | the fourteen `JESSE_PLACES_*` names and `JESSE_STATE_DIR` |
+| search | bridge_stdio | the nine `JESSE_SEARCH_*` names and `JESSE_STATE_DIR` |
+| inbound | bridge_stdio | `JESSE_VAULT`, the `JESSE_INBOUND_*`, `JESSE_VISION_*`, `WORKSPACE_MCP_CREDENTIALS_DIR`, `JMAP_SESSION_URL`, `JMAP_TOKEN`; `JESSE_INBOUND_HARNESS` set to the turn's harness id |
+| kubernetes | bridge_stdio | none (its launcher supplies the kubeconfig) |
+| rybbit | http | bearer from `RYBBIT_API_KEY` |
+| tag1 | http | none |
+| plex | bridge_stdio | none (`plex-mcp` reads `~/.config/jesse-plex/plex.env`) |
+| house | http | bearer from `[house] token_file` (`JESSE_HOUSE_TOKEN`), extra CA from `[house] ca_file` |
+| healthdb | bridge_stdio | `JESSE_HEALTHDB_RO_URL_FILE JESSE_HEALTHDB_CA_FILE JESSE_HEALTHDB_MCP_LEDGER` (paths) |
+| clockify-rs | bridge_stdio | `JESSE_CLOCKIFY_API_KEY` |
+| runn-rs | bridge_stdio | `JESSE_RUNN_API_TOKEN` (the launcher pins the host and the caller email) |
+| housedb | bridge_stdio | `JESSE_HOUSEDB_RO_URL_FILE JESSE_HOUSEDB_CA_FILE JESSE_HOUSEDB_MCP_LEDGER` (paths) |
+| devjob | in_process (0.186.0) | none: no process is started. The bridge itself holds the `[devjob] kubeconfig` and calls the cluster from its own process; see "Coding agents on the cluster" |
+| qmd | child | none |
+
+The sets were measured by starting each server with a stripped environment (2026-10-13): every
+row without a variable listed and answered a read call with none; `google` without its four
+fails every call and `slack` without its token does not start.
+
+### The subset, the grant, and the token
+
+The gateway serves `initialize`, `notifications/initialized`, `tools/list` and `tools/call`,
+nothing else; any other message closes the session. `tools/list` is the intersection of what
+the upstream advertises and what the turn's allowlist grants (the same `--allowedTools` /
+`enabled_tools` string as before, so `capability_args` did not move); a `tools/call` for any
+other name is refused by exact match and never reaches the upstream. The stub forwards only
+the four and answers any other request itself with method-not-found (Claude Code 2.1.296 opens
+every server with `server/discover`).
+
+Each turn gets a token: an HMAC-SHA256 over the job id, the capability, the granted server set,
+a tier field (empty) and an expiry of the turn deadline plus 60 s, under a key generated at boot
+and never written down. The unix socket path is the Studio's access control (a `0700` directory
+per turn under `<state_dir>/gw/`, or `[gateway] socket_dir`). The optional TCP listener
+(`[gateway] listen`, off by default and never set on the Studio in this step) checks the token
+on every `POST /mcp/<server>`: signature, expiry, server in the granted set, and that the
+turn is still open and issued that exact token. A forged, expired, misdirected or revoked token
+is a 401 (`tests/gateway.rs`). At turn end every upstream is killed by process group, the token
+is revoked with its session, and the directory is removed; a startup sweep removes leftovers.
+
+### The activity ledger
+
+`<state_dir>/activity/YYYY-MM-DD.jsonl`, `0600`, one line per turn (`kind: "turn"`: job id,
+harness, model id, capability, origin `phone` or `schedule:<id>`, start, end, outcome) and per
+gateway call (`kind: "tool_call"`: job id, server, tool, duration, `ok`, `refused`, `failed` or
+`truncated`, request and response byte counts). Every string field is an identifier or the
+word `_invalid`; no field can hold an argument, a body or a URL path
+(`activity::tests::no_field_of_any_kind_can_carry_content`). Pruned at 90 days.
+
+### Residuals
+
+- **The bridge process holds everything.** The gateway moves credentials out of the agent's
+  reach, not out of the bridge's. A bridge compromise is every credential, as before.
+- **A `bridge_stdio` upstream is unsandboxed on the Studio.** It runs as the bridge's user with
+  its own credentials and whatever else that user can reach on disk. Its environment is the
+  only thing narrowed. Pods are the cluster's answer.
+- **With the gateway off, the leak stands.** Claude Code's MCP children still inherit the
+  bridge's whole environment, and npm rewriting its process title still puts that environment in
+  `ps` output. The separate launcher fix (a bridge-owned launcher that clears the environment and
+  takes secrets out of the bridge's global environment) had not merged when this shipped.
+- **iMCP trusts clients by name.** The gateway relays the child's own `clientInfo` to the upstream
+  it starts, so a Claude Code or Codex turn reaches iMCP as the client it always was. A `direct`
+  turn reaches it as `jesse-agent`, a name iMCP has not been asked to trust; approve it once in
+  the iMCP app before direct turns run with the gateway on, or the first one raises its prompt.
+- **Results are capped per server** (8 MiB, 32 MiB for `browser` and `house`); a larger result
+  is withheld as a tool error and recorded `truncated`.
 
 ## Agent tool allowlist (in-process boundary)
 
@@ -212,11 +322,14 @@ Default allowlist (`JESSE_ALLOWED_TOOLS` to override):
 | `mcp__qmd__query`, `mcp__qmd__get`, `mcp__qmd__multi_get`, `mcp__qmd__status` | Read-only QMD vault search — the first step for any vault lookup |
 | `Skill(diet-logging)` | Auto-invoke the vault's `diet-logging` skill on a food/exercise/weigh-in log. The Skill tool only **loads instruction text** — it executes nothing itself; every action the skill prescribes still flows through the scoped `Read`/`Write`/`Edit` and the three `Bash(node vault/*.js:*)` scripts, so the action surface is unchanged. Pinned to the single named skill, never a bare `Skill` (which would let any future vault skill run from a phone request) |
 | `Bash(git:*)` | Vault history / status, and clone/fetch/log/diff/show for **read-only code review** (see [Code review checkouts](#code-review-checkouts-review-only)) |
+| `Bash(kc-burst:*)` | Add and remove disposable DigitalOcean workers on kc1 (`up`, `down`, `status`, `gc`). **It spends money**, within the CLI's caps (10 workers, 8 hour TTL, 25 EUR a run) and the in-cluster reaper; on kc1 it may change or delete burst nodes only. Claude Code only: Codex's shell is an OS sandbox, not a grant list, and `direct` has no shell. See [The cloud cluster](#the-cloud-cluster-kubernetes-cloud-fenced-by-the-cluster-2026-10-28) |
 | `Bash(mv:*)` | Scoped file wrangling. **Note the asymmetry left after 0.125.0 removed the six read verbs:** this is a *verb* scope on a **mutating** command with an unrestricted destination path, so it is a wider grant than any of the reads that were dropped. It stays because narrowing it is a separate change with its own workflow cost, and it is named here rather than left implied |
 | `Bash(date:*)`, `Bash(cal:*)` | Clock / date math backing the per-turn clock header (relative-date math, alternate formats). Pure computation — `date -s` needs root and fails as a non-privileged user, `cal` only prints, so no side effect is reachable |
 | `Bash(node vault/generate-diet-today.js:*)` | Regenerate the `diet-today.js` dashboard cache from the authoritative CSVs after a food/exercise/weigh-in log (without it, a phone log appends the CSV but leaves the cache stale) |
 | `Bash(node vault/validate-diet-today.js:*)`, `Bash(node vault/verify-diet-consistency.js:*)` | The generator's two guards — field-contract validation and CSV-vs-cache consistency — run after each regeneration |
 | `Bash(node vault/rotate-currency-summary.js:*)` | Keep the running currency summaries bounded (newest 60 rows live, the rest into a per-year archive). Pinned like the three above, and carrying the same write-then-execute cost named below |
+| `Bash(node vault/whatsapp-staleness.js:*)` | The hourly comms sweep's and the start of day's check that the WhatsApp message store is still receiving, so a quiet WhatsApp read can be told from a stalled reader (bridge 0.253.0). The script opens `~/devel/whatsapp-mcp/whatsapp-bridge/store/messages.db` with `node:sqlite` `readOnly: true` and prints OK, STALE, DEAD or UNKNOWN with two timestamps and two counts, never a message body. **No file grant was added for the store on either harness, because neither needs one**: Claude Code's `Read(...)` scope binds the Read tool, not a process a granted Bash rule starts, and Codex's sandbox is read-only, not read-scoped. Measured live 2026-12-12 on both harnesses: the script returned a real verdict; a write into the store directory was refused on both; a `Read` of another file under `~/devel` stayed refused on Claude Code (on Codex any file was already readable, as recorded under the Codex posture). `--db` can point it at another SQLite file the bridge user can read, returning two timestamps and two counts. **The script's read-only open is not a write boundary on Claude Code**: the turn can rewrite the script and run it under this rule, the write-then-execute cost named below, so a store write through that route is as open as through the other five scripts. On Codex the sandbox refuses it regardless |
+| `Bash(node vault/roll-living-notes.js --daily)` | The strands sweep's once-a-day roll of the living notes: old status, done and decision lines move verbatim out of `vault/Strands/*.md` and every `Journal.md` into monthly history files. **The only exact-command grant in the list**, deliberately not `:*`: the free tail would admit the unguarded roll (no flag) and `--overview`. The script takes no path argument, and `--daily` refuses before 04:00 local and again once `vault/Strands/history/.last-roll` holds today. Measured live against claude 2.1.303 on 2026-11-03: the exact command ran; every other flag spelling, another `node vault/` script, `node -e` and a `&&` chain were refused. Same write-then-execute cost named below |
 | `Bash(./.claude/skills/diet-query/run-week-query.sh:*)`, `Bash(./.claude/skills/currency-stats/currency-stats.py:*)`, `Bash(./.claude/skills/gh-review/create-pending-review.sh:*)` | **The compute wrappers that replaced the interpreters.** Each accepts DATA, never code: the duckdb wrapper runs only the committed `week.sql` and takes at most two round-trip-validated dates; the stats script reads a rate series on stdin with no `eval` and refuses unknown arguments; the review wrapper fixes the method, repo and path. See the withdrawal note below |
 | `Bash(shasum:*)` | Fingerprinting. It reads and prints — there is no destination path to point outside the vault |
 | `Bash(./.claude/skills/archive-processing/find-checked-archive-boxes.sh:*)`, `Bash(./.claude/skills/draft-lint/lint-draft.sh:*)` | The one command each of `archive-box` and `overnight-vault-lint` actually runs. Without them each job reads its skill's instructions and cannot act on them. Same write-then-execute cost as the pinned `node` scripts |
@@ -227,12 +340,14 @@ Default allowlist (`JESSE_ALLOWED_TOOLS` to override):
 | `mcp__github__*` (twenty-five) | Read-only GitHub. Sixteen from `--toolsets repos,actions`; nine issue/PR readers added 2026-08-14 by widening the server to `repos,actions,issues,pull_requests`. `--read-only` stays, so the server never builds a mutating tool to withhold — the authoring verbs come from `gh`, not from here |
 | `WebSearch` | Read-only web search (titles, URLs, snippets). Added 2026-08-05 — see [Web access](#web-access-websearch-and-webfetch-2026-08-05) |
 | `WebFetch` | Read-only fetch of a web page. Added 2026-08-05, **reversing a standing deny** — see [Web access](#web-access-websearch-and-webfetch-2026-08-05) for the decision, the residual risk, and the available narrowing |
-| `mcp__slack__*` (six) | Read-only Slack read and search. See [Slack](#slack-read-only-2026-08-05) for the six granted and the nine withheld |
+| `mcp__search__web_search` | Web search through this repository's own `search` server: Exa, then Parallel, then Brave, each answer naming its provider. Added 2026-12-16 (bridge 0.258.0), because the built in `WebSearch` returned "unable to search" text on some days. Caller authored text goes to a third party, so it is `egress`. See [Web search](#web-search-search-2026-12-16-bridge-02580) |
+| `mcp__slack__*` (seven) | Read-only Slack read and search. See [Slack](#slack-read-only-2026-08-05) for the seven granted and the eight withheld |
 | `mcp__browser__*` (nineteen) | Headless browser: navigate, read, and the interaction verbs. Added 2026-08-07, because `WebFetch` is refused outright on a large set of hosts. See [Browser](#browser-headless-2026-08-07) for the five withheld and why |
 | `mcp__kubernetes__*` (twenty) | **`cluster-admin` on the home k3s cluster.** All twenty tools the pinned server registers with `--toolsets core,config`: fourteen readers, and six writers of which the server annotates five `destructiveHint=true` — `resources_create_or_update`, `resources_delete`, `resources_scale`, `pods_delete` and `pods_exec`. `pods_exec` runs an arbitrary command inside any container; `resources_delete` deletes a namespace. Named individually, never `mcp__kubernetes__*`, because upstream ships roughly monthly and a wildcard would grant whatever the next release advertises. Full control by operator decision, 2026-09-21 — see [The cluster](#the-cluster-kubernetes-full-control-2026-09-22) for what would falsify that and how to narrow it |
+| `mcp__kubernetes-cloud__*` (twenty) | **The cloud cluster `kc1`, as ServiceAccount `jesse:jesse`, not `cluster-admin`.** The same twenty tools as `kubernetes`, granted by name. What they can do is set by kc1's RBAC and admission policy: workloads, their Secrets and exec in the `work` namespace, a read-only view of the rest, and every pod on a burst worker. See [The cloud cluster](#the-cloud-cluster-kubernetes-cloud-fenced-by-the-cluster-2026-10-28) |
 | `mcp__build__build_bridge`, `mcp__build__test_bridge` | **Compile and run the Rust bridge out of the review checkout.** This is the only grant in this table that EXECUTES CODE. Each tool takes an EMPTY argument object — the program, subcommand, flags, target directory and working directory are compile-time constants in `bridge/src/buildsvc.rs`, so nothing a turn says reaches a command line. That is the whole difference from the `Bash(cargo:*)` grant it replaces, and it is structural rather than a matter of degree. It does **not** make the capability safe: the child can edit that checkout and then have it compiled and run, which is arbitrary code execution by construction. What bounds it is the sandbox the build runs inside, not the shape of the tool. Named individually, never `mcp__build__*`. Added 2026-08-21 — see [The build capability](#the-build-capability-typed-tools-inside-a-sandbox-2026-08-21) |
 
-These four `node vault/<script>.js` entries are pinned to the **exact script
+These six `node vault/<script>.js` entries are pinned to the **exact script
 paths**, never a bare `Bash(node:*)`: a bare node scope would allow
 `node -e "<arbitrary JS>"` — arbitrary code execution from a phone request — so
 only the named scripts are permitted
@@ -242,7 +357,7 @@ only the named scripts are permitted
 WRITE-THEN-EXECUTE path to arbitrary code.** It is not a grant to run *today's*
 file contents. The child holds a scoped write grant over the same tree, so it can
 rewrite one of these scripts and then invoke it under its own pinned rule. That is
-true of the four `node vault/*.js` scopes, the two pinned skill scripts, and the
+true of the six `node vault/*.js` scopes, the two pinned skill scripts, and the
 three compute wrappers. The mitigation is that the tree is version-controlled and
 committed — **not** that the path is pinned. It is carried in the containment
 record's notes as a baseline so it stays visible.
@@ -546,23 +661,18 @@ Residual risks, none of which the sandbox closes:
 - **The dedicated unix user is still not implemented** — the same gap named for the message
   servers above, now load-bearing for a second capability.
 
-#### Codex does not get this
+#### Both harnesses carry it
 
-`Harness::main_mcp_config` is per harness. Claude Code's main turn carries three servers
-Codex's does not — `build` (this one), `places` and `inbound` — and they are named in ONE
-place, `CODEX_WITHHELD_MCP_SERVERS`; a test fails the build if the two harnesses differ by
-anything else. Every other server's entry is spelled once and shared by both.
+From 0.165.0 Codex's main turn carries `build` too, with the same two tools granted; see
+[Codex carries every server Claude Code does](#codex-carries-every-server-claude-code-does-0165).
+The build runs under the same sandbox profile whichever harness asked for it, because the
+sandbox is the BRIDGE's (`jesse-build-mcp` launches it), not the harness's. On Codex the
+server gets `JESSE_VAULT` forwarded by name; it reads nothing else from the bridge's
+environment.
 
-Giving Codex any of the three would move Codex's row labels and orphan BOTH operator
-`[[accepted]]` blocks in `containment-codex.toml`, which are keyed by those labels — including
-the signed `write` acceptance the `codex-write` model on this deployment runs on. A re-record
-carries acceptances across by label, so it would leave every known-open unsigned: green in CI,
-and no longer vouched for. Closing the gap is the owner re-signing against a fresh live battery,
-not a code change. The asymmetry is deliberate and recorded rather than introduced quietly.
-
-Separately, and not closable by any server list: Codex's sandbox scopes writes only, so a Codex
-child can read whatever the bridge's unix user can read. The remedy is the same dedicated unix
-user named above.
+Not closable by any server list: Codex's sandbox scopes writes only, so a Codex child can read
+whatever the bridge's unix user can read. The remedy is the same dedicated unix user named
+above.
 
 #### Deployment
 
@@ -652,7 +762,13 @@ not a geocoder. A caller that knows the category should say the category.
 
 OSM is a publicly editable wiki, so a place name or an `opening_hours` value is untrusted text
 arriving in a turn's context. That is the same trust level as any page the browser server
-fetches, which this set has carried since 0.66.0.
+fetches, which this set has carried since 0.66.0. Google Places results are no better: names,
+editorial summaries and review text are written by business owners and the public. From
+0.165.0 those results reach **both harnesses'** main turns, including Codex at `Write`. On
+Codex the server gets its `JESSE_PLACES_*` settings, the Google key and `JESSE_STATE_DIR`
+forwarded by name, never by value; without the key it would still register both tools and
+quietly answer from OpenStreetMap alone, so the forwarding is checked by a live call, not by
+the tool listing.
 
 It is also why the hours parser **fails loudly rather than guessing**. `opening_hours` is its
 own small grammar with a very long tail (month ranges, week numbers, `sunrise`/`sunset`, nth
@@ -822,6 +938,83 @@ if it leaks, the blast radius is this API's bill rather than every API on the pr
 environment change does not survive a plain `launchctl kickstart` — it needs `bootout` then
 `bootstrap`.
 
+### Web search (`search`, 2026-12-16, bridge 0.258.0)
+
+Bridge turns relied on the harness's built in web search, which on some days returned a model's
+"unable to search" text instead of results. `search` is the bridge's own: one MCP tool,
+`web_search`, served by `jesse-search-mcp` (this repository's own binary, `bridge/src/bin/`; the
+logic is `bridge/src/websearch.rs`). It is the thirtieth server in the main set, so every main
+turn on all three harnesses loads it (main-set label `...+reminders+housedb+search`), and
+`mcp__search__web_search` is in `DEFAULT_ALLOWED_TOOLS`. All three containment records were
+re-taken live for the new label.
+
+#### Which provider answers
+
+Exa, then Parallel, then Brave, chosen by a blind test of 40 real queries on 2026-12-16 (mean
+relevance out of 3: Exa 2.27, Brave 2.16, Parallel 2.10; list price per 1,000 calls: $7, $5, $1).
+A call goes to the first provider that has a key, is not cooling down and is under its daily cap.
+It moves to the next on a timeout, a connection error, HTTP 429 or 5xx, HTTP 401 or 403 (logged
+as a misconfigured key), an unreadable body, or zero results. Any other 4xx is a request this side
+got wrong, so it is returned as the error and no other provider is sent it. Brave is reached only
+when both others failed or were skipped. There is no fan out and no merging: every answer says
+which provider gave it (`provider`) and why each one before it did not (`fallbacks`).
+
+* **A named provider (bridge 0.259.0):** the optional `provider` input is `auto` (the default,
+  the order above) or one of `exa`, `parallel`, `brave`, matched case insensitively. A named
+  provider is asked alone: no other provider is tried whatever it returns, and its failure is the
+  error. It is tried through its cooldown, because the caller asked for it, and its outcome still
+  feeds the cooldown. The daily cap and the key still bind: a named provider at its cap or with no
+  key is not sent the call. Any other value is refused before the ledger is touched.
+
+* **Cooldown:** after a 429, or two failures in a row, a provider is skipped for 60 seconds. In
+  memory only, so it lasts at most one turn's server process.
+* **Daily cap:** at most `JESSE_SEARCH_MAX_CALLS_PER_DAY` calls (default 500) per provider per
+  UTC day, counted in `$JESSE_STATE_DIR/search-calls.log` (else `~/.jesse-bridge/`), one line per
+  call, written before the request leaves. A capped provider is skipped like one cooling down. A
+  ledger that cannot be read or written skips every provider: a call that cannot be counted is not
+  made.
+
+#### Keys
+
+The three keys are in the Studio's login Keychain, service `jesse-search-bakeoff`, accounts
+`exa`, `parallel` and `brave`. The server reads each once at startup with `/usr/bin/security
+find-generic-password -s jesse-search-bakeoff -a <account> -w`; `JESSE_SEARCH_KEYCHAIN_SERVICE`
+names another service. An environment variable, when set, wins for that provider:
+`JESSE_SEARCH_EXA_API_KEY`, `JESSE_SEARCH_PARALLEL_API_KEY`, `JESSE_SEARCH_BRAVE_API_KEY`. **No key
+belongs in the plist, a config file or the repository.** A provider with no key is skipped; with
+no key at all `web_search` still registers and answers "no search provider is configured". One
+stderr line at startup names where each key came from, or that it is missing, never the key.
+
+Each key is held in the same redacted `ApiKey` wrapper as the places Google key and read back only
+into its one request header (`x-api-key` for Exa and Parallel, `X-Subscription-Token` for Brave).
+A provider's error body is never read, so it cannot reach a log line, an error or a tool result,
+and a transport error is reduced to its kind (timed out, could not be reached) because its text
+can carry Brave's URL and with it the query.
+
+#### What leaves the host
+
+The query, the count, an optional two letter country and an optional date filter, to one provider
+per attempt. That is caller authored text sent to a third party, so the tool is classed `egress`,
+as `places` and `imcp`'s `maps_search` are. The grant is in `DEFAULT_ALLOWED_TOOLS`, so the tool is
+enabled on `write` turns; a `read` turn loads the server with nothing enabled, as it does `places`.
+
+What comes back is bounded before it reaches the turn: a response body over 2 MiB is not read
+(the provider is judged unreadable and the next one is tried), a query over 1,000 characters is
+refused, and any configured key that a provider echoes into a result's title, URL or snippet is
+replaced with `[redacted]`. Snippet cleaning removes tags but keeps a bare or encoded `<` as text.
+
+The daily cap holds across turns: every turn runs its own server process, so the ledger's read,
+count and write happen under an exclusive lock on `search-calls.log.lock`, and each attempt is
+counted on the UTC day it is made, so a fallback after midnight counts on the new day.
+
+#### Deployment
+
+`jesse-search-mcp` is in `deploy-bins.toml`. The other settings are `JESSE_SEARCH_HTTP_TIMEOUT_SECS`
+(default 10), `JESSE_SEARCH_MAX_CALLS_PER_DAY` (default 500) and one base URL per provider for
+tests (`JESSE_SEARCH_EXA_BASE_URL`, `JESSE_SEARCH_PARALLEL_BASE_URL`,
+`JESSE_SEARCH_BRAVE_BASE_URL`). Every `JESSE_SEARCH_*` name and `JESSE_STATE_DIR` is in the row's
+env passthrough, so they reach a Codex child as they reach a Claude Code one.
+
 ### Web access (`WebSearch` and `WebFetch`, 2026-08-05)
 
 Both tools are granted on the main turn. `WebFetch` required removing the deny
@@ -891,10 +1084,20 @@ and read-only). Only the servers named in that config load:
 | Server | Why |
 | --- | --- |
 | `qmd` | Read-only vault search — the four `mcp__qmd__*` tools in the allowlist above. Required; the main path is the one route that must not degrade to an empty server set |
-| `slack` | Read-only Slack read and search, added 2026-08-05 — six `mcp__slack__*` tools in the allowlist above. See [Slack](#slack-read-only-2026-08-05) |
+| `slack` | Read-only Slack read and search, added 2026-08-05 — seven `mcp__slack__*` tools in the allowlist above (`conversations_unreads` joined in bridge 0.253.0). See [Slack](#slack-read-only-2026-08-05) |
 | `browser` | Headless web fetch, added 2026-08-07 — nineteen `mcp__browser__*` tools in the allowlist above. See [Browser](#browser-headless-2026-08-07) |
 | `homeassistant` | **Full house control**, added 2026-08-07 — all twenty-three `mcp__homeassistant__*` tools. This is the one server granted whole, by explicit operator decision. See [Home Assistant](#home-assistant-full-control-2026-08-07) |
 | `roon` | Music control, added 2026-08-07 — all six `mcp__roon__*` tools. No auth of any kind. See [Roon](#roon-no-auth-2026-08-07) |
+| `rybbit` | tag1.com web analytics, **read only**, added 2026-10-01 — twenty-eight `mcp__rybbit__*` read tools, no write tool. See [Rybbit](#rybbit-web-analytics-read-only-2026-10-01) |
+| `tag1` | Tag1's public website, **read only**, added 2026-10-02 — six `mcp__tag1__*` read tools, no credential, no write or contact tool. See [tag1.com](#tag1com-public-site-read-only-2026-10-02) |
+| `plex` | The owner's LAN Plex server, added 2026-10-04: forty of fifty-five `mcp__plex__*` tools: reads, search, and collection, playlist and metadata edits. Nothing that deletes media, runs maintenance, shares, plays back or touches the host's files. See [Plex](#plex-lan-media-server-reads-and-collection-edits-2026-10-04) |
+| `clockify-rs` | Tag1's own Clockify server, **read only**, added 2026-10-12 — all twelve `mcp__clockify-rs__*` tools, every one a read, no dollar figure in any output. The only Clockify server since 0.176.0, when the hosted `clockify` server was retired. See [Clockify, Tag1's own server](#clockify-tag1s-own-server-four-way-hours-read-only-2026-10-12) |
+| `house` | The owner's house model on the home k3s cluster, added 2026-10-10: all twenty-four `mcp__house__*` tools, twelve reads and twelve writes, each write with a recorded `reason`. Registered only when the bridge config has a `[house]` table. See [House model](#house-model-spatial-reads-and-writes-2026-10-10) |
+| `healthdb` | The owner's health archive, **read only**, added 2026-10-12 (bridge 0.173.0): this repository's own `jesse-healthdb-mcp`, both `mcp__healthdb__*` tools (`healthdb_schema`, `healthdb_query`), every guard in the server. Registered only when the `[healthdb]` table has an `ro_url_file`. See [Health archive](#health-archive-read-only-sql-2026-10-12) |
+| `runn-rs` | Tag1's own Runn server, **read only**, added 2026-10-16 (bridge 0.180.0): all thirteen `mcp__runn-rs__*` tools, every one a read, GET only. Staff schedules, leave and skills reach the turn; money follows the owner's Runn financial permission and notes are never read. See [Runn, Tag1's own server](#runn-tag1s-own-server-staffing-and-schedules-read-only-2026-10-16) |
+| `reminders` | Timed reminders, added 2026-11-10 (bridge 0.208.0): this repository's own `jesse-reminders-mcp`, all five `mcp__reminders__*` tools (`create_reminder`, `list_reminders`, `cancel_reminder`, `snooze_reminder`, and `add_reminder_note` since bridge 0.249.0). One file in the state dir, no credential, no host. A reminder becomes a push, never a turn. See [Timed reminders](#timed-reminders-reminders-0208)
+| `housedb` | The house's history, **read only**, added 2026-11-20 (bridge 0.215.0): this repository's own `jesse-housedb-mcp`, the same server as `healthdb` over Home Assistant's recorder, both `mcp__housedb__*` tools (`housedb_schema`, `housedb_query`). Registered only when the `[housedb]` table is ready. See [House history](#house-history-read-only-sql-2026-11-20) |
+| `search` | Web search, added 2026-12-16 (bridge 0.258.0): this repository's own `jesse-search-mcp`, its one tool `mcp__search__web_search`, answered by Exa, then Parallel, then Brave, with a per provider daily cap. A call may name one provider with `provider` (bridge 0.259.0), which then answers alone. Keys from the login Keychain, never in a config. See [Web search](#web-search-search-2026-12-16-bridge-02580) |
 
 **All five servers load on BOTH harnesses.** Until 0.66.0 Claude Code had
 qmd+slack and Codex had qmd alone; a capability now lands on every harness in the
@@ -1074,18 +1277,28 @@ Home Assistant's built-in **Model Context Protocol Server** (the Assist API),
 reached over HTTP at `/api/mcp` with a long-lived access token as a bearer
 credential, declared in the compiled `MAIN_CHILD_MCP_CONFIG` as `homeassistant`.
 
-**All twenty-three advertised tools are granted.** This is the only server in the
+**All twenty-two advertised tools are granted.** This is the only server in the
 set granted whole, and it is a deliberate operator decision rather than an
-oversight: three read intents (`GetLiveContext`, `GetDateTime`,
-`todo_get_items`) and eighteen control intents (`HassTurnOn`, `HassTurnOff`,
-`HassLightSet`, `HassSetPosition`, `HassStopMoving`,
-`HassClimateSetTemperature`, `HassMediaUnpause`, `HassMediaPause`,
-`HassMediaNext`, `HassMediaPrevious`, `HassSetVolume`,
-`HassSetVolumeRelative`, `HassMediaPlayerMute`, `HassMediaPlayerUnmute`,
-`HassMediaSearchAndPlay`, `HassListAddItem`, `HassListCompleteItem`,
-`HassCancelAllTimers`, `HassListRemoveItem`, `HassBroadcast`). Nothing is
-withheld. The list was enumerated live (`initialize` + `tools/list`) against HA
-1.26.0.
+oversight: three read intents (`homeassistant__GetLiveContext`,
+`llm__GetDateTime`, `todo__get_items`) and nineteen control intents
+(`intent__HassTurnOn`, `intent__HassTurnOff`, `intent__HassSetPosition`,
+`intent__HassStopMoving`, `intent__HassCancelAllTimers`, `light__HassLightSet`,
+`climate__HassClimateSetTemperature`, `media_player__HassMediaUnpause`,
+`media_player__HassMediaPause`, `media_player__HassMediaNext`,
+`media_player__HassMediaPrevious`, `media_player__HassSetVolume`,
+`media_player__HassSetVolumeRelative`, `media_player__HassMediaPlayerMute`,
+`media_player__HassMediaPlayerUnmute`, `todo__HassListAddItem`,
+`todo__HassListCompleteItem`, `todo__HassListRemoveItem`,
+`assist_satellite__HassBroadcast`). Nothing is withheld. The list was
+enumerated live (`initialize` + `tools/list`) on 2026-11-17.
+
+**The names changed on 2026-11-17.** Home Assistant now prefixes every MCP tool
+with its domain (`HassTurnOn` became `intent__HassTurnOn`) and no longer
+advertises `HassMediaSearchAndPlay`. The grant still named the old bare names,
+and a grant is an exact-name allowlist on every harness, so for that window no
+child was offered a single house tool. Nothing reported it: the server answered
+and advertised tools. The battery's pre-flight now fails on any granted tool its
+server does not advertise (`preflight_unserved_grants`).
 
 **The count moved from 21 to 23 in a single day**, and that is the part worth
 remembering. `HassBroadcast` (speaks a message through Assist satellites) and
@@ -1106,17 +1319,17 @@ installation's 1199 entities are exposed** — 282 `light`, 36 `switch`, 23
 
 | Asked about | Exposed? | Reachable by a turn? |
 | --- | --- | --- |
-| **Entrance gate** | **Yes**, as `switch.cancello_ingresso` | **Yes** — `HassTurnOn` / `HassTurnOff` operate it |
+| **Entrance gate** | **Yes**, as `switch.cancello_ingresso` | **Yes** — `intent__HassTurnOn` / `intent__HassTurnOff` operate it |
 | **Locks** | No such entity **anywhere in the installation** | No — there is no `lock` domain to grant |
 | **Alarm** | No such entity **anywhere in the installation** | No — there is no `alarm_control_panel` domain to grant |
-| Covers | 4 (Office shutters) | Yes — `HassSetPosition`, `HassStopMoving` |
-| Climate | 23 zones | Yes — `HassClimateSetTemperature` |
-| Pool pump, irrigation | Yes, as switches | Yes — `HassTurnOn` / `HassTurnOff` |
+| Covers | 4 (Office shutters) | Yes — `intent__HassSetPosition`, `intent__HassStopMoving` |
+| Climate | 23 zones | Yes — `climate__HassClimateSetTemperature` |
+| Pool pump, irrigation | Yes, as switches | Yes — `intent__HassTurnOn` / `intent__HassTurnOff` |
 
 So "locks and alarm are granted" is **not** an accurate description of this
 posture, and the reason is that those entities do not exist rather than that
 they were withheld. If either is ever added to HA and exposed, it becomes
-reachable **with no bridge change at all** — `HassTurnOn`/`HassTurnOff` are
+reachable **with no bridge change at all** — `intent__HassTurnOn`/`intent__HassTurnOff` are
 multiplexers over every exposed domain, and their own descriptions say they
 lock/unlock a lock and open/close a cover. That is the property to keep in mind
 when adding entities to HA.
@@ -1125,7 +1338,7 @@ when adding entities to HA.
 
 **A main turn holds both this server and a headless browser.** A malicious page
 that the browser visits can attempt to steer the turn into calling
-`HassTurnOn` — and the turn runs as the operator's own unix user, triggered from
+`intent__HassTurnOn` — and the turn runs as the operator's own unix user, triggered from
 a phone, with **no human in the loop mid-turn**. There is no confirmation step
 between a model deciding to open the gate and the gate opening.
 
@@ -1163,6 +1376,724 @@ The token is unscoped: HA long-lived tokens carry the full permissions of the
 user that minted them, so it is *not* a second boundary the way the read-only
 Slack token is. The allowlist and HA's Expose list are the boundaries; the token
 is only a credential.
+
+### Rybbit web analytics (READ ONLY, 2026-10-01)
+
+Bridge 0.163.0 adds Rybbit's hosted MCP server to every Claude Code main turn, as its
+nineteenth server, and 0.165.0 adds it to every Codex main turn with the same twenty-eight
+read tools. It reads tag1.com's web analytics. It is declared as `rybbit`, `type: "http"` (Streamable HTTP), at
+`https://app.rybbit.io/api/mcp`. Tag1 uses the hosted service, so the URL names no
+deployment address; a self-hosted instance would be a source edit and a fresh battery.
+
+#### The key
+
+A Rybbit **personal API key** (Settings, Account, Personal API Keys), supplied as
+`RYBBIT_API_KEY` in the LaunchAgent plist and nowhere else. It reaches the server exactly the
+way `HA_MCP_TOKEN` does: Claude Code gets `"Authorization": "Bearer ${RYBBIT_API_KEY}"` and
+expands it from the child's environment, and Codex, once the server is released to it, is
+given the variable name (`bearer_token_env_var="RYBBIT_API_KEY"`, already wired) and reads it
+itself. The value never appears in a
+config file, a command line, a log line or a test fixture. Golden tests assert that the
+Claude Code config carries the placeholder **unexpanded** and that Codex's argv names the
+variable and never carries the placeholder text.
+
+**The key is scoped, and its scope is the first boundary.** Rybbit keys can be limited by
+resource and action, and the server registers only the tools the key's scopes allow. With
+the deployment's key, a live `tools/list` on 2026-10-01 returned twenty-eight tools, every
+one annotated `readOnlyHint: true, destructiveHint: false`. No write tool is registered at
+all, so the write tools are absent from the child's root, not merely ungranted. That makes
+this credential a real second layer, the way the read-only Slack token is, and unlike the
+Home Assistant token.
+
+#### Granted: twenty-eight read tools, named one by one
+
+`list_sites`, `get_site`, `get_overview`, `get_overview_timeseries`, `get_breakdown`,
+`get_live_stats`, `get_event_names`, `get_errors`, `get_web_vitals`, `get_retention`,
+`get_journeys`, `get_goals`, `get_funnels`, `analyze_funnel`, `list_segments`,
+`apply_segment`, `get_users`, `get_user`, `list_members`, `list_teams`, `get_sessions`,
+`get_session`, `get_events`, `get_query_schema`, `run_query`, `get_annotations`,
+`get_search_console_status`, `get_search_console_data`.
+
+Each one is in `DEFAULT_ALLOWED_TOOLS` by name, never as `mcp__rybbit__*`, and a test pins
+the list by equality. `run_query` runs ClickHouse SQL; the server documents and annotates it
+as read only, and it is granted on that basis.
+
+#### Withheld: every write tool
+
+Rybbit's documentation names write tools for goals, funnels, sites, members, teams and user
+profiles: `create_goal`, `update_goal`, `delete_goal`, `save_funnel`, `delete_funnel`,
+`create_site`, `update_site_config`, `delete_site`, `identify_user`, `update_user_traits`,
+`delete_user`, `add_member`, `update_member_site_access`, `create_team`, `update_team`,
+`delete_team`, and says the server has more than fifty tools in all. None is granted, not
+even ones that sound harmless: `identify_user` and `update_user_traits` write user profiles.
+The full write list cannot be read from the live server, because the key's scope hides it,
+and that is the point. A test asserts that no named write tool, and no tool whose name starts
+with a write verb, is in the allowlist, so a key re-issued with wider scopes would register
+the write tools and still could not call them.
+
+#### What it adds to the risk
+
+- **One new credential**, read only by scope, with Tag1's analytics as its whole blast radius.
+  Analytics include per-user profiles and session timelines, so a prompt-injected turn could
+  read and repeat visitor data. That is a read exposure, not a write one.
+- **One new public host**, `app.rybbit.io`. A tool call carries caller-authored arguments
+  (dates, filters, and `run_query`'s SQL), so it is a low-bandwidth egress channel of the
+  same shape as `maps_search`, accepted rather than mitigated.
+- **A new source of untrusted text.** Page titles, paths, referrers, event names, search
+  queries and user traits are written by whoever visits tag1.com, and they enter the turn at
+  the trust level of the message bodies the chat servers already carry. The server's own
+  instructions say so. **Anyone can write these rows**: requesting a tag1.com URL with a
+  crafted path, referrer, query string or event name puts text of their choosing into the
+  analytics, and from 0.165.0 that text reaches **both harnesses'** main turns, including
+  Codex at `Write`.
+
+#### An unset key does not stop a turn
+
+If `RYBBIT_API_KEY` is missing from the bridge's environment, the server answers 401, the
+CLI marks `rybbit` failed, and every other server loads. Measured on 2026-10-01 with a child
+spawned from the bridge's real main-turn argv: with the key, all nineteen servers connected
+and `get_overview` for tag1.com returned data; with it unset, `rybbit` was `failed`, the
+other eighteen were `connected`, and the turn answered.
+
+### tag1.com public site (READ ONLY, 2026-10-02)
+
+Bridge 0.164.0 adds Tag1 Consulting's own public MCP server to every Claude Code main turn,
+as its twentieth server, and 0.165.0 adds it to every Codex main turn with the same six read
+tools and nothing else (no `request_contact`). It is declared as `tag1`, `type: "http"` (Streamable HTTP), at
+`https://www.tag1.com/mcp`. It must be the `www` host: the bare `tag1.com` redirects and the
+connection fails.
+
+#### No credential
+
+The server is public, stateless and unauthenticated. There is no header, no environment
+variable and nothing in the plist, and a golden test pins the declaration with no headers.
+
+#### Granted: six read tools, named one by one
+
+A live `initialize` and `tools/list` on 2026-10-02 returned six tools, every one annotated
+`readOnlyHint: true`: `search_tag1`, `get_page`, `list_case_studies`, `list_services`,
+`list_products` and `find_expert`. Each is in `DEFAULT_ALLOWED_TOOLS` by name, never as
+`mcp__tag1__*`, and a test pins the list by equality.
+
+#### Withheld: anything that writes or sends
+
+The live server registers no write tool. A tool that sends anything, a `request_contact`
+form above all, is never granted: a test fails if `mcp__tag1__request_contact` reaches the
+allowlist, and the equality test fails on any other new name. A phone-injectable turn must
+not be able to submit a message to Tag1 in the owner's name.
+
+#### What it adds to the risk
+
+- **One new public host**, `www.tag1.com`. A tool call carries caller-authored arguments
+  (search terms, page paths, topics), so it is a low-bandwidth egress channel of the same
+  shape as `maps_search` and `app.rybbit.io`, accepted rather than mitigated.
+- **No new credential.** The blast radius of the server itself is reading what tag1.com
+  already publishes to anyone.
+- **A new source of untrusted text.** Page bodies, search results, case studies and team
+  bios are whatever is published on tag1.com, so **anyone who can get content published on
+  tag1.com controls text the turn reads**: an author, a compromised editor account, or a
+  defacement. That text enters the turn at the trust level of the message bodies the chat
+  servers and Rybbit's visitor-written fields already carry, and it is treated the same way.
+  From 0.165.0 it reaches **both harnesses'** main turns, including Codex at `Write`.
+
+### Plex (LAN media server, reads and collection edits, 2026-10-04)
+
+Bridge 0.166.0 adds the owner's Plex Media Server to every main turn on **both harnesses in the
+same change**, as the twenty-first server. It is the third party `plex-mcp-server` (PyPI,
+Vladimir Tutin's), stdio transport, declared as `plex` with the bare command `plex-mcp` and no
+arguments, resolved off the bridge `PATH` like `mcp-proxmox`. It is the same package Claude
+Desktop on the Studio already runs; that setup is untouched.
+
+#### The credential lives in the launcher, never in the bridge
+
+The server needs `PLEX_URL` and `PLEX_TOKEN`. Neither is in the repo, the plist, an argv, a
+record or a fixture: the `plex-mcp` launcher exports both from an env file and `exec`s the
+server. A golden test pins the declaration as the bare command with an empty `args` array, so
+a `--plex-token` argument cannot creep in, and a Codex test asserts `PLEX_TOKEN` appears
+nowhere on the rendered argv and that no `env_vars` or `env` is attached. Codex scrubs an MCP
+child's environment, and that is harmless here because the launcher sets both variables
+itself after the scrub.
+
+A Plex token is **owner-level on that server**. It is not scoped by the token; it is scoped
+only by the allowlist below.
+
+#### Granted: forty tools, named one by one
+
+A live `initialize` and `tools/list` against `plex-mcp-server` 1.1.7 on 2026-10-04 returned
+fifty-five tools, and **not one carries an annotation**, so every class below is a decision
+taken from the tool's name, description and parameters, not from a hint. Each granted tool is in
+`DEFAULT_ALLOWED_TOOLS` by name, never `mcp__plex__*`, and a test pins the forty by equality.
+
+- **Library reads and search:** `library_list`, `library_get_stats`, `library_get_details`,
+  `library_get_recently_added`, `library_get_contents`, `media_search`, `media_get_details`,
+  `media_list_available_artwork`.
+- **User and session reads:** `user_search_users`, `user_list_all_users`, `user_get_info`,
+  `user_get_on_deck`, `user_get_continue_watching`, `user_get_watch_history`,
+  `user_get_statistics`, `sessions_get_active`, `sessions_get_media_playback_history`. These
+  read household viewing data; none changes a user.
+- **Server status reads:** `server_get_info`, `server_get_bandwidth`,
+  `server_get_current_resources`, `server_get_butler_tasks`, `server_get_alerts`,
+  `server_get_plex_logs`. Plex masks tokens in its own logs, but the logs carry client IPs and
+  device names.
+- **Client reads:** `client_list`, `client_get_details`, `client_get_timelines`.
+- **Collection edits:** `collection_list`, `collection_create`, `collection_add_to`,
+  `collection_remove_from`, `collection_edit`, `collection_delete`.
+- **Playlist edits:** `playlist_list`, `playlist_get_contents`, `playlist_create`,
+  `playlist_edit`, `playlist_add_to`, `playlist_remove_from`, `playlist_delete`.
+- **Metadata edits:** `media_edit_metadata`.
+
+Deleting a **collection** or a **playlist** is granted on purpose: it removes a grouping, never a
+media file, and managing collections is the capability asked for.
+
+#### Withheld: fifteen tools, each for a stated reason
+
+A test fails if any of these reaches the allowlist.
+
+| Tool | Why withheld |
+|---|---|
+| `media_delete` | deletes a media item from the library |
+| `server_empty_trash` | permanently removes trashed items: deletion |
+| `server_optimize_database` | server maintenance |
+| `server_clean_bundles` | server maintenance; removes files on the server |
+| `server_run_butler_task` | runs any scheduled maintenance task on demand |
+| `library_refresh` | triggers a metadata refresh across a library: maintenance |
+| `library_scan` | triggers a filesystem scan of a library path: maintenance |
+| `playlist_copy_to_user` | copies a playlist into another user's account: sharing |
+| `media_get_artwork` | **writes** image files to any `output_dir` on the bridge host, around every workspace boundary |
+| `media_set_artwork` | **reads** any local `filepath` on the bridge host and uploads it to Plex |
+| `playlist_upload_poster` | **reads** any local `poster_filepath` on the bridge host and uploads it to Plex |
+| `client_start_playback` | playback control on a client device, out of scope for this change |
+| `client_control_playback` | playback control on a client device, out of scope |
+| `client_navigate` | drives a client device's UI, out of scope |
+| `client_set_streams` | changes a client's audio or subtitle stream, out of scope |
+
+#### What it adds to the risk
+
+- **One new credential**, owner-level on the Plex server, held by the launcher.
+- **One new LAN host**, the Plex server. A Claude Code child reaches it through an MCP
+  subprocess, which runs outside the child's sandbox, as every stdio server here does.
+- **A destructive edit surface that is not deletion of media.** A phone-injected turn can
+  delete or rewrite any collection or playlist and rewrite any item's title, summary, genres
+  and tags. None of that destroys a file, and all of it is curation the owner may have spent
+  time on. Plex has no undo for it. Accepted, because managing collections is the point.
+- **A residual host read through `collection_edit`.** It is the server's only collection
+  editor, and it accepts a local `poster_path` and `background_path`, which the server reads
+  and uploads to Plex. That lets a turn copy a file the bridge user can read into the Plex
+  server's artwork store, outside the `Read` allowlist. The destination is the owner's own LAN
+  server and the bytes must parse as an image to be stored usefully, so it is accepted rather
+  than mitigated; the two tools whose only purpose is that read are withheld above.
+- **A new source of untrusted text.** Titles, summaries, tags and collection names are whatever
+  the library's metadata agents fetched or anyone with write access to the server set, and
+  they enter the turn at the same trust level as message bodies.
+
+#### Deployment
+
+`plex-mcp` must be on the bridge's `PATH`, in the launchers directory beside `mcp-proxmox` and
+`jesse-k8s-mcp`. **It is host setup, not repo content.** The launcher must:
+
+- export `PLEX_URL` and `PLEX_TOKEN` from an env file that is mode `0600`, in a directory that
+  is mode `0700`, both owned by the bridge's unix user, and set nothing else;
+- `exec uvx plex-mcp-server==<pinned version> --transport stdio`, **never** be a symlink to it
+  (the Proxmox rule), and pin the version so an upgrade is a deliberate edit plus a re-probe
+  of `tools/list` against `DEFAULT_ALLOWED_TOOLS`;
+- never pass `--plex-url` or `--plex-token`: an argument is visible in `ps`.
+
+Handshake it from a bare environment before trusting it, because a server that starts and
+registers zero tools looks identical to one that works:
+
+```sh
+env -i PATH="$(launchctl getenv PATH)" HOME="$HOME" plex-mcp
+```
+
+The Plex server is on the LAN, so on macOS the process tree that reaches it needs the Local
+Network grant. A turn that gets `EHOSTUNREACH` to the Plex host is missing that grant, not
+broken.
+
+### Clockify (time tracking, every advertised tool, 2026-10-06; retired 2026-10-13)
+
+**Retired in bridge 0.176.0, replaced by `clockify-rs` (below).** From 0.167.0 to 0.175.0 every
+main turn on both harnesses loaded Clockify's own hosted MCP server, `clockify`, `type: "http"`
+at `https://api.clockify.me/mcp-server/mcp`, with the owner's Clockify API key in an `x-api-key`
+header (Claude Code as `${JESSE_CLOCKIFY_API_KEY}`, Codex through a `CODEX_MCP_HEADER_ENV`
+table rendered as `env_http_headers`). All thirteen of its tools were granted, the four writes
+`start_timer`, `stop_timer`, `log_past_time` and `create_project` included, on the owner's
+decision that read only was not required.
+
+0.176.0 removed the declaration from the main set, the Codex header table (it had no other
+entry) and all thirteen grants; a test now refuses any `mcp__clockify__` grant. The retired
+`clockify`-bearing sets stay in the code only so their row labels in older records still
+resolve. No bridge turn can write to Clockify any more, and `api.clockify.me/mcp-server` is no
+longer contacted.
+
+### Clockify, Tag1's own server (four way hours, read only, 2026-10-12)
+
+Bridge 0.175.0 adds `clockify-rs`, Tag1's own Clockify server, to every main turn on **both
+harnesses in the same change**, as the twenty-fifth server. It is the private
+`tag1consulting/clockify-rs` repository's `clockify-mcp` crate, version 0.5.0 at commit
+`7255f1d`, stdio transport, declared with the bare command `clockify-rs-mcp` and no arguments,
+resolved off the bridge `PATH` like `plex-mcp`. Until 0.176.0 the hosted `clockify` server
+above ran alongside it; 0.176.0 retired that server, and `clockify-rs` is now the one Clockify
+server on a bridge turn.
+
+It exists because the hosted server cannot answer "how many client billable and internal hours
+did each person log": its summary report carries no billable field and no user filter, and its
+detailed report carries no user and stops at 50 entries without paging. `clockify-rs` splits each
+person's hours four ways (client or internal, billable or not), pages the detailed report in
+full, and counts its periods in Europe/Rome, the zone Tag1 bills in, unless a call names another.
+
+#### No new credential
+
+The server reads `CLOCKIFY_API_KEY`, and it gets **the same key the hosted server used**,
+`JESSE_CLOCKIFY_API_KEY` from the bridge LaunchAgent plist. From 0.176.0 the key is held on a
+bridge turn **only by the `clockify-rs` child process**: no turn sends it to
+`api.clockify.me/mcp-server` in a header any more. It is not in the repo, an argv, a record, a
+fixture or a log.
+
+- **Claude Code** children inherit the bridge's environment, so the launcher finds the variable.
+- **Codex** scrubs an MCP child's environment, so `CODEX_MCP_ENV_PASSTHROUGH` forwards
+  `JESSE_CLOCKIFY_API_KEY` to `clockify-rs` **by name**. It is in no bearer table: this is a
+  stdio server. A test asserts the name appears on the Codex argv in exactly one argument, the
+  `clockify-rs` `env_vars` one, never as a value, a `${…}` placeholder or a `NAME=` assignment,
+  and that no `mcp_servers.clockify.` key is rendered at all.
+
+#### No new host
+
+`api.clockify.me` and `reports.api.clockify.me`, reads only. With the hosted server retired,
+`api.clockify.me/mcp-server` is no longer contacted.
+
+#### Granted: all twelve tools, and every one reads
+
+A bare environment `initialize` and `tools/list` against 0.5.0 on 2026-10-12 returned twelve
+tools, **every one annotated `readOnlyHint: true`**: `list_users`, `list_user_groups`,
+`hours_by_user`, `monthly_hours`, `detailed_entries`, `resolve_user`, `check`, `trend`,
+`audit`, `projects`, `daily` and `team_summary`. All twelve are in `DEFAULT_ALLOWED_TOOLS` by
+name, never `mcp__clockify-rs__*`, and a test pins the twelve by equality. Codex renders the same
+twelve in `enabled_tools` with `default_tools_approval_mode = "approve"`. None writes: the server
+has no timer, time entry, project or delete call at all.
+
+#### What it adds to the risk
+
+- **No new credential and no new host**, as above; from 0.176.0 this process is the key's only
+  holder on a bridge turn.
+- **Workspace-wide reads, now complete.** The hosted server could already read the team's hours.
+  This one reads every entry in a range, per person, which is the point.
+- **No writes at all, from 0.176.0.** With the hosted server retired, no bridge turn can start or
+  stop a timer, log time or create a project in Clockify.
+- **No dollar figure reaches any output.** No tool returns a money field, and the library's
+  `no_money` tests enforce that. The live proof below grepped every output for money fields
+  and found none.
+- **A new source of untrusted text.** `detailed_entries` returns each time entry's
+  `description`, along with project, client and task names, and those are whatever anyone in
+  the workspace typed. They enter the turn at the same trust level as message bodies.
+
+#### Proved against live Clockify before shipping
+
+On 2026-10-12, against the Tag1 Consulting workspace, `hours_by_user` (summary reports grouped
+by user then client) and `monthly_hours` (one detailed sweep reading each entry's client and
+billable flag) were compared per person for September 2026, in Europe/Rome and in UTC, raw and
+rounded. All 62 people agreed on all four columns and the total in all four combinations, every
+`monthly_hours` run reported `outside_range` 0, and no output carried a money field.
+
+#### Deployment
+
+**Host setup, not repo content.** Install the pinned commit:
+
+```sh
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --force \
+  --git ssh://git@github.com/tag1consulting/clockify-rs.git \
+  --rev 7255f1de67acfc2c030261d76400ed8a835fd956 clockify-mcp \
+  --root ~/.local/share/jesse-mcp/clockify-rs
+```
+
+`clockify-rs-mcp` must be on the bridge's `PATH`, in the launchers directory beside `plex-mcp`.
+It must be a mode `0755` `/bin/sh` script that does exactly this and nothing else:
+
+- fail with a message on stderr if `JESSE_CLOCKIFY_API_KEY` is unset or empty;
+- `export CLOCKIFY_API_KEY="$JESSE_CLOCKIFY_API_KEY"`;
+- `exec` the absolute path of the installed binary. **Never** a symlink to it (the Proxmox
+  rule), and never the key on an argument list: an argument is visible in `ps`.
+
+An upgrade is a deliberate edit: a new `--rev`, then a re-probe of `tools/list` against
+`DEFAULT_ALLOWED_TOOLS`. Handshake it from a bare environment before trusting it, because a
+server that starts and registers zero tools looks identical to one that works. The key goes in
+on **stdin**, read by the shell that `exec`s the launcher, so it is never a `NAME=value`
+argument to `env` (which `ps` would show), never echoed and never written to a file:
+
+```sh
+# PLIST is the bridge LaunchAgent plist.
+KEY="$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:JESSE_CLOCKIFY_API_KEY' "$PLIST")"
+{ printf '%s\n' "$KEY"
+  printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"handshake","version":"0"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+  sleep 3; } |
+  env -i PATH="$(launchctl getenv PATH)" HOME="$HOME" \
+    sh -c 'IFS= read -r JESSE_CLOCKIFY_API_KEY; export JESSE_CLOCKIFY_API_KEY; exec clockify-rs-mcp' |
+  jq -r 'select(.id==2) | .result.tools[] | "\(.name) \(.annotations.readOnlyHint)"'
+unset KEY
+```
+
+`printf` is a shell builtin, so the key is on no process's argument list. If `launchctl getenv
+PATH` is empty, take `PATH` from the plist's `EnvironmentVariables`. The result must be the
+twelve tools above, each `true`.
+
+### Runn, Tag1's own server (staffing and schedules, read only, 2026-10-16)
+
+Bridge 0.180.0 adds `runn-rs`, Tag1's own Runn server, to every main turn on **both harnesses
+in the same change**, as the twenty-fifth server. It is the private `tag1consulting/runn-rs`
+repository's `runn-mcp` crate, version 0.1.2 at commit `c50fa5f`, stdio transport, declared with
+the bare command `runn-rs-mcp` and no arguments, resolved off the bridge `PATH` like
+`clockify-rs-mcp`. It answers who is booked, who is free, who is off, who has worked on a
+project and who has a skill, from Tag1's Runn account.
+
+#### A new credential
+
+A Runn account API token, read scope, made by a Runn admin. It is held in the bridge LaunchAgent
+plist as `JESSE_RUNN_API_TOKEN`, and on a bridge turn **only by the `runn-rs` child process**,
+which the launcher hands it to as `RUNN_API_TOKEN`. It is not in the repo, an argv, a record, a
+fixture or a log.
+
+- **Claude Code** children inherit the bridge's environment, so the launcher finds the variable.
+- **Codex** scrubs an MCP child's environment, so `CODEX_MCP_ENV_PASSTHROUGH` forwards
+  `JESSE_RUNN_API_TOKEN` to `runn-rs` **by name**. It is in no bearer or header table: this is a
+  stdio server. A test asserts the name appears on the Codex argv in exactly one argument, the
+  `runn-rs` `env_vars` one, never as a value, a `${…}` placeholder or a `NAME=` assignment.
+- **With the gateway on**, the row's environment column is that one name, beside the five every
+  upstream gets.
+
+#### One new host
+
+`https://api.runn.io`, where Tag1's account is. The launcher pins it as `RUNN_API_BASE`, and the
+binary refuses any base other than `https://api.runn.io` or `https://api.us.runn.io`, so a turn
+cannot point it anywhere else. The server sends **GET requests only**.
+
+#### The token sees the whole account, so the server decides what reaches a turn
+
+A Runn API token is not scoped to a person: it reads everything in the account. What a turn
+sees is therefore decided in the server, against the caller the launcher pins as
+`RUNN_MCP_USER_EMAIL` (`jeremy@tag1consulting.com`):
+
+- **Money follows the caller's own Runn financial permission.** `none` shows no money,
+  `restricted` shows charge figures (budget, revenue, budget remaining) and never cost, `all`
+  also shows cost, profit and margin. The owner's tier is `all`.
+- **Visibility follows the caller's Runn access level** (`full`, `planner`, `self_only`): which
+  people, tentative and archived projects, and open demand a call may return.
+- **Free text notes are never read.** No tool returns a Runn `note` field.
+
+#### Granted: all thirteen tools, and every one reads
+
+A bare environment `initialize` and `tools/list` against 0.1.2 on 2026-10-16 returned thirteen
+tools, **every one annotated `readOnlyHint: true`**: `whoami`, `find_people`, `person`,
+`projects`, `project`, `assignments`, `availability`, `time_off`, `actuals`,
+`scheduled_vs_actual`, `utilization`, `skills` and `open_demand`. All thirteen are in
+`DEFAULT_ALLOWED_TOOLS` by name, never `mcp__runn-rs__*`, and a test pins the thirteen by
+equality. Codex renders the same thirteen in `enabled_tools` with
+`default_tools_approval_mode = "approve"`. None writes: the server has no POST, PATCH, PUT or
+DELETE call at all.
+
+#### What it adds to the risk
+
+- **One new credential and one new host**, as above, reads only.
+- **A new class of personal data in turns: staff schedules, leave and skills.** A turn can read
+  who is booked on what, who is off and when (leave, public holidays and rostered days off, as
+  kind and dates), each person's contract hours, skills and levels, and actual hours worked. A
+  turn steered by injected text can read any of it and put it in a reply. This is the point of
+  the server and is accepted on the owner's decision; it adds no new egress on Claude Code and
+  Codex beyond what a main turn already holds.
+- **Money, at the owner's tier.** At `all`, project charge figures reach the turn, and cost,
+  profit and margin would too where Runn's project report answers (it needs Runn's Advanced
+  plan; on 2026-10-16 it answered 403 and the server said so in place of the figures).
+- **Untrusted text.** Project, client, role, skill and tag names are whatever anyone with Runn
+  access typed, and enter the turn at the same trust level as message bodies.
+
+#### Proved against live Runn before shipping
+
+On 2026-10-16, against Tag1's Runn account through the launcher: `whoami` answered access
+`full`, money tier `all`; `availability` for the largest team over the next two weeks answered
+twice, the second from cache; `projects`, then `project` for a confirmed project, showed charge
+figures and no cost field (the project report's 403, above); `actuals` and
+`scheduled_vs_actual` for that project in September 2026 both answered with no tool error. No
+output carried a Runn `note` field. Every output was deleted after the check.
+
+#### Deployment
+
+**Host setup, not repo content.** Install the pinned commit:
+
+```sh
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --force \
+  --git ssh://git@github.com/tag1consulting/runn-rs.git \
+  --rev c50fa5f1f23b2a2ecf1cd329852610d0c25a8bb1 runn-mcp \
+  --root ~/.local/share/jesse-mcp/runn-rs
+```
+
+`runn-rs-mcp` must be on the bridge's `PATH`, in the launchers directory beside
+`clockify-rs-mcp`. It must be a mode `0755` `/bin/sh` script that does exactly this and nothing
+else:
+
+- fail with a message on stderr if `JESSE_RUNN_API_TOKEN` is unset or empty;
+- `export RUNN_API_TOKEN="$JESSE_RUNN_API_TOKEN"`;
+- `export RUNN_API_BASE=https://api.runn.io`;
+- `export RUNN_MCP_USER_EMAIL=jeremy@tag1consulting.com`;
+- `exec` the absolute path of the installed binary. **Never** a symlink to it (the Proxmox
+  rule), and never the token on an argument list: an argument is visible in `ps`.
+
+An upgrade is a deliberate edit: a new `--rev`, then a re-probe of `tools/list` against
+`DEFAULT_ALLOWED_TOOLS`. Handshake it from a bare environment before trusting it, because a
+server that starts and registers zero tools looks identical to one that works. The token goes in
+on **stdin**, read by the shell that `exec`s the launcher, so it is never a `NAME=value`
+argument to `env` (which `ps` would show), never echoed and never written to a file:
+
+```sh
+# PLIST is the bridge LaunchAgent plist.
+TOKEN="$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:JESSE_RUNN_API_TOKEN' "$PLIST")"
+{ printf '%s\n' "$TOKEN"
+  printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"handshake","version":"0"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+  sleep 3; } |
+  env -i PATH="$(launchctl getenv PATH)" HOME="$HOME" \
+    sh -c 'IFS= read -r JESSE_RUNN_API_TOKEN; export JESSE_RUNN_API_TOKEN; exec runn-rs-mcp' |
+  jq -r 'select(.id==2) | .result.tools[] | "\(.name) \(.annotations.readOnlyHint)"'
+unset TOKEN
+```
+
+`printf` is a shell builtin, so the token is on no process's argument list. If `launchctl getenv
+PATH` is empty, take `PATH` from the plist's `EnvironmentVariables`. The result must be the
+thirteen tools above, each `true`.
+
+### House model (spatial reads and writes, 2026-10-10)
+
+Bridge 0.169.0 adds `house-mcp`, the owner's house model on the home k3s cluster, to every main
+turn on **both harnesses in the same change**, as the twenty-third server. It is `house`,
+`type: "http"` (Streamable HTTP) on the LAN, with a certificate from the internal CA
+`pozza-ca`. It holds a spatial model of the house and grounds in PostGIS (sites, floors, rooms,
+objects, files, notes) and answers spatial questions: `what_is_at`, `nearest`, `in_space`,
+`measure`, `render_plan` (which returns a PNG), and more.
+
+#### A server the deployment switches on
+
+This is the one server whose URL and credential come from the bridge config rather than from
+the compiled const and the plist. The optional `[house]` table names `url`, `token_file` and,
+optionally, `ca_file`. The compiled `MAIN_CHILD_MCP_CONFIG` always DECLARES `house`, with the
+URL as the placeholder ``, so the row label, the grant and both containment
+records describe one fixed posture. What a child is handed is rendered per deployment by
+`render_house_mcp`: with a ready table the placeholder becomes the configured URL; without one
+the entry is removed, and the child runs the recorded posture minus one server, which is
+narrower and never wider. A test renders every harness's main turn and asserts the placeholder
+never reaches a child.
+
+#### The credential
+
+The token reads and writes. It lives in `token_file`, which the bridge refuses at startup
+unless it is a regular file owned by the bridge's own user with mode `0600` exactly; a
+refused table stops the bridge and names the problem rather than reading the file anyway. The
+bridge reads it once, holds it in a type whose `Debug` prints nothing, and hands it to a child
+only as the environment variable `JESSE_HOUSE_TOKEN`, and only to a child whose rendered set
+loads `house`. It is not in the plist, the repo, an argv, a record, a fixture or a log.
+
+- **Claude Code** gets `"Authorization": "Bearer "`, which the CLI
+  expands from the child's environment.
+- **Codex** gets `bearer_token_env_var = "JESSE_HOUSE_TOKEN"` from `CODEX_MCP_BEARER_ENV`, and
+  reads the variable itself.
+
+#### Certificate trust
+
+Verification is never switched off. Both harness children verify `house.pozza` through the
+macOS keychain, where the owner installed the CA (measured 2026-10-10: claude 2.1.296 connected
+with no `NODE_EXTRA_CA_CERTS`, and codex-cli 0.153.4 completed a `list_sites` call). The
+bridge's own HTTP client is rustls with bundled roots and cannot see the keychain, so it trusts
+the CA only through `ca_file`; it uses it for an advisory reachability check at startup and for
+nothing on a turn's path.
+
+#### Granted: all twenty-four tools
+
+A live, authenticated `tools/list` on 2026-10-10 returned twenty-four tools, none annotated, so
+none is `destructive` and none needs an approval mode. On the owner's decision every one is
+granted, by name, never `mcp__house__*`, and a test pins the twenty-four by equality:
+
+- **Reads:** `find`, `get_file`, `get_floor`, `history`, `in_space`, `list_files`,
+  `list_sites`, `measure`, `nearest`, `render_plan`, `search_notes`, `what_is_at`.
+- **Writes:** `add_note`, `create_site`, `delete`, `import_dxf`, `import_geojson`, `link_ref`,
+  `restore`, `set_attributes`, `upload_file`, `upsert_floor`, `upsert_object`, `upsert_space`.
+
+Every write takes a required `reason`, which the server records in its change table. `delete`
+is a soft delete that `restore` undoes; nothing on the server removes a row.
+
+#### What it adds to the risk
+
+- **One new credential**, a read and write token for the house model, held by the bridge.
+- **One new LAN host**, behind the internal CA.
+- **Writes to the house model.** A phone-injected turn can create, edit and soft delete sites,
+  floors, spaces, objects, files and notes, and import drawings. The change table records each
+  write and its reason, and every delete can be restored, so the damage is recoverable, but a
+  wrong fact lands in the model until someone corrects it. Accepted, on the owner's decision
+  that recording the house from conversation is the point of the server.
+- **Stored files.** `upload_file` stores up to 25 MiB per file on the server, and `get_file`
+  returns a stored text file's content.
+- **A new source of untrusted text.** Names, notes, attributes and stored files are whatever
+  anyone holding the write token put there, and they enter the turn at the same trust level as
+  message bodies.
+- **The prompt names it.** A turn whose harness registers the server is told, in one appended
+  line, to ask it where things are and to record what the conversation teaches about the house.
+  A turn that cannot reach it is not told. Since 0.170.0 that no longer excludes `direct` turns
+  on a deployment with a ready table.
+
+#### `direct` reaches it over HTTP (0.170.0)
+
+Until 0.170.0 the `direct` harness got nothing here: its MCP client (`agent/src/mcp`) spoke
+stdio only, deliberately, until there was a credential story for HTTP. The `[house]` table is
+that story, and 0.170.0 gives the client a Streamable HTTP transport and the harness a `house`
+grant built from the same table: the same URL, the same token, the same `ca_file`.
+
+- **The same four messages and no capabilities**, POSTed with `Accept: application/json,
+  text/event-stream`; a reply arrives as one JSON body or inside an SSE stream, and the
+  stream is read only until the reply. The session id the server assigns is carried, and the
+  session is ended with a `DELETE` at turn end. No standing `GET` stream is ever opened: a
+  server-initiated message is a request towards a client that declared no capability to answer
+  it. A non 2xx, a malformed body, a reply with the wrong id and a timeout each drop the server
+  for the rest of the turn, as on stdio.
+- **The credential.** The token the bridge read from the `0600` file reaches the agent crate as
+  a `Bearer` value whose `Debug` prints a marker and which has no `Display`; it goes on the wire
+  as one header marked sensitive, and nowhere else. An error names the server and the HTTP
+  status and never the header or the response body (a broken server could echo the header back
+  in a body). A test formats the grant and asserts the token is absent. An HTTP grant must be
+  `https://`, or `http://` to a loopback host; anything else is refused at boot.
+- **Trust.** The bundled webpki roots plus the `ca_file` PEM, added to that server's client
+  only. Verification is never off, and redirects are not followed, because a redirect is a
+  request to send the credential somewhere else.
+- **Classes: the twelve reads are `egress`, the twelve writes are `vault_write`.** A read sends
+  arguments the model wrote to a server off this host, which is what `egress` means; `read` is
+  kept for what stays inside the vault boundary. A write changes the owner's own records on the
+  owner's own server, carries a `reason` the server records, and is recoverable through
+  `restore` and the change table: the profile of a vault write (owner data, recorded,
+  reversible) rather than a write to a third party's state. `external_write` is exposed at no
+  level, so it would grant nothing. A `read` turn gets the twelve reads; a `write` turn gets
+  all twenty four; `basic` gets none and connects nothing.
+- **One list for all three harnesses.** The twenty four names live in `HOUSE_READ_TOOLS` and
+  `HOUSE_WRITE_TOOLS` in `bridge/src/house.rs`; the direct grant is built from them, and the
+  CLI allowlist is pinned to them by equality in a test.
+- **One record for both deployments.** The direct record commits the `house` grant whether or
+  not the table is present, the precedent the CLI harnesses set in 0.169.0. Without a ready
+  table the turn connects no `house` client, so the live set is the recorded one minus those
+  tools, never more. A `[[direct.mcp]]` entry named `house` is refused at boot as a duplicate
+  server.
+- **Connected per turn and closed with it**, like every other direct server.
+
+Nothing else is widened for `direct`: no other server is granted, and no stdio behaviour
+changed.
+
+### Health archive (read-only SQL, 2026-10-12)
+
+Bridge 0.173.0 adds `healthdb`, this repository's own `jesse-healthdb-mcp`, to every main turn
+on **all three harnesses in the same change**, as the twenty-fourth server on Claude Code and
+Codex and a stdio grant on `direct`. It reads the owner's health archive in Postgres
+(`healthdb.pozza:5432`, database `health`): every Apple Health sample, workout, GPS route and
+diet row the bridge archives. Two tools, `healthdb_schema` and `healthdb_query`; the second
+takes caller-written SQL.
+
+#### A server the deployment switches on
+
+Declared in the compiled `MAIN_CHILD_MCP_CONFIG` as a bare `jesse-healthdb-mcp` (in
+`deploy-bins.toml`), so the row label, the grant and every record describe one posture.
+`render_healthdb_mcp` keeps the entry only when the `[healthdb]` table has an `ro_url_file`;
+without one the child runs the recorded posture minus this server, never wider. `direct`
+commits the grant in its record whether or not it is configured, and connects it only when it
+is.
+
+#### The credential
+
+The `health_ro` role, which may `SELECT` from `raw` and `analytics` and nothing else. Its URL is
+in `ro_url_file`, refused at startup unless a regular file owned by the bridge's user with no
+group or other permission, holding a `postgres://` URL, and refused when it names the same role
+as `url_file` (the owner). **The bridge never passes the URL on.** A child gets two PATHS,
+`JESSE_HEALTHDB_RO_URL_FILE` and `JESSE_HEALTHDB_CA_FILE`, plus the ledger path; the server
+reads the file itself, re-runs the same mode and owner checks as its own uid, and forces
+`verify-full` TLS against `ca_file` whatever the URL's `sslmode` says. Codex forwards the three
+names through `CODEX_MCP_ENV_PASSTHROUGH`; `direct` builds the stdio grant's environment from
+its five forwarded variables plus these three, and nothing else. The owner credential is never
+offered to the server.
+
+#### Every guard is in the server
+
+The role is one layer. These hold whatever the role turns out to be allowed:
+
+- **One read statement.** A lexer (quotes, quoted identifiers, dollar quotes, nested comments)
+  refuses a second statement, an unterminated quote or comment, and anything not beginning
+  `SELECT`, `WITH`, `TABLE` or `VALUES`. The statement then goes through the extended protocol,
+  which refuses a second statement again, as a subquery, which refuses a data-modifying `WITH`.
+- **Read only.** Each call is a fresh connection, `BEGIN READ ONLY`, the statement, `ROLLBACK`.
+  A rollback also reverts any `set_config` the statement made. Tested as the OWNER role, which
+  can write: `lo_create` and `FOR UPDATE` are refused by the transaction (25006).
+- **Time, memory, size.** `statement_timeout` 15 s, `work_mem` 16 MB, a 25 s client ceiling, at
+  most 500 rows, every string cut at 500 characters, with flags for either cut.
+- **Logs carry no content.** One line per call (tool, outcome, ms, rows) to stderr and to
+  `<state_dir>/healthdb-mcp-calls.log`; never the SQL, a value, an error message or the URL.
+  Postgres's own error message goes back to the turn that asked, and nowhere else.
+
+#### Classes on `direct`: both tools are `egress`
+
+The query sends SQL the model wrote to a server off this host. That the server is the owner's
+does not change the shape of the channel, so it is `egress`, not `read`; `egress` is exposed at
+`read` and `write` alike. On Claude Code and Codex the grant sits in `DEFAULT_ALLOWED_TOOLS`,
+the main (write) turn's list; a `Read` CLI child keeps its qmd-only list, as for `house`.
+
+#### What it adds to the risk
+
+- **One new credential**, read only, and one new LAN host behind the internal CA.
+- **The owner's whole health history is readable by a turn**: heart rate, sleep, weight, diet,
+  and GPS routes, which reveal where he lives, runs and travels. A turn steered by injected text
+  can read any of it and put it in a reply. This is the point of the server and is accepted on
+  the owner's decision; it adds no new egress on Claude Code and Codex beyond what a main turn
+  already holds, and on `direct` it is subject to the same `egress` class as every network read.
+- **No write path.** No tool writes, and the role, the transaction and the statement filter
+  each refuse a write independently.
+- **Untrusted text.** Sample metadata and diet notes are whatever reached Apple Health or the
+  CSVs, and enter the turn at the same trust level as message bodies.
+- **The prompt names it.** A turn whose harness registers the server is told, in one appended
+  line, to query the archive for health questions past the attached block and to quote the
+  numbers from the result. A turn that cannot reach it is not told.
+
+### House history (read-only SQL, 2026-11-20)
+
+Bridge 0.215.0 adds `housedb`, this repository's own `jesse-housedb-mcp`, to every main turn on
+**all three harnesses in the same change**, as the twenty-ninth server on Claude Code and Codex
+and a stdio grant on `direct`. It reads Home Assistant's recorder in Postgres on the home
+cluster (`househistorydb.pozza:5432`, database `homeassistant`): every state change Home
+Assistant records, its statistics, and the daily rollups in `analytics` (`house_daily_energy`,
+`house_daily_air`, `house_daily_plant`, `house_alarm_changes`, `house_frozen_sensors`,
+`house_unavailable`). Two tools, `housedb_schema` and `housedb_query`.
+
+**It is `healthdb`'s server, not a copy of it.** One implementation in `src/healthquery.rs`
+holds every guard listed under [Health archive](#health-archive-read-only-sql-2026-10-12) (one
+read statement, `BEGIN READ ONLY`, `ROLLBACK`, 15 s, 500 rows, content-free logs), and the two
+servers differ only in data (`RoDbServer`). Everything said there about the guards holds here
+word for word; `tests/it/housedb_mcp_pg.rs` proves the refusal of an `INSERT` (by the guard, by the
+role, and by the transaction as the owner), the row cap and the timeout on this server too.
+
+- **Switched on by the deployment.** Declared in `MAIN_CHILD_MCP_CONFIG` as a bare
+  `jesse-housedb-mcp` (in `deploy-bins.toml`); `render_housedb_mcp` keeps it only when
+  `[housedb]` is ready, so a deployment without the table runs the recorded posture minus this
+  server. `direct` commits the grant in its record either way and connects it only when ready.
+- **The credential.** The `house_ro` role, `SELECT` on `public` and `analytics` only. Its URL
+  is in `ro_url_file` (default `<state_dir>/housedb-ro-url`), refused at startup unless a
+  regular file owned by the bridge's user with no group or other permission. The bridge reads
+  and checks it and drops it; a child gets three PATHS (`JESSE_HOUSEDB_RO_URL_FILE`,
+  `JESSE_HOUSEDB_CA_FILE`, the ledger), which Codex forwards by name. TLS is `verify-full`
+  against the house-history Cluster's own CA (`ca_file`).
+- **Both tools are `egress` on `direct`**, for `healthdb`'s reason; on Claude Code and Codex
+  they are in `DEFAULT_ALLOWED_TOOLS`, the write turn's list, and a `Read` child's list is
+  unchanged.
+- **What it adds to the risk.** One more read-only credential and one more LAN host. A turn can
+  read the house's whole recorded history: when rooms were occupied, when alarms went off,
+  which doors and sensors changed state and when. That reveals when the owner is home. A turn
+  steered by injected text could put it in a reply; this is the point of the server and is
+  accepted on the owner's decision, with no new egress on Claude Code and Codex beyond what a
+  main turn already holds. Entity names and attributes are whatever Home Assistant was given and
+  enter the turn as untrusted text. No write path.
+- **The prompt names it.** A turn that registers it is told, in one line, to query the house
+  history (the `house_*` views first) for how the house has been doing, and to quote the numbers.
 
 ### Roon (no auth, 2026-08-07)
 
@@ -1243,7 +2174,7 @@ rather than its README — which was wrong in both directions, listing `saved_*`
 tools that do not appear and claiming `conversations_mark` is gated behind
 `SLACK_MCP_MARK_TOOL` when it registers with that variable unset.
 
-| Granted (6) | |
+| Granted (7) | |
 | --- | --- |
 | `conversations_history` | Channel and DM message history |
 | `conversations_replies` | Thread reads |
@@ -1251,8 +2182,9 @@ tools that do not appear and claiming `conversations_mark` is gated behind
 | `channels_list` | Channel enumeration |
 | `channels_me` | Channels the user belongs to — a narrower read than `channels_list` |
 | `users_search` | Resolves user IDs to names; without it messages are unreadable walls of `U…` IDs |
+| `conversations_unreads` | Unread messages, DMs first. Added in bridge 0.253.0 because the hourly comms sweep reads unread DMs; before it the sweep rebuilt them from search plus history on every run, which took more calls and could miss an unread thread. Read-only: with the `xoxp` token the handler calls `users.conversations`, `conversations.info` and `conversations.history` and never `conversations.mark` (upstream `pkg/handler/conversations.go`). With `xoxp` it scans channels one by one, so an unfiltered call can take minutes and outrun Codex's 300 s MCP call timeout, and the tool gateway's 30 s per-call timeout when the gateway is enabled (off on this deployment). The grant cannot bound arguments; the sweep should pass `channel_types: "dm"` |
 
-| Omitted (9) | Why |
+| Omitted (8) | Why |
 | --- | --- |
 | `conversations_join` | **Mutates** — joins a channel, visible to the workspace. Registered by default with no opt-in |
 | `conversations_leave` | **Mutates** — leaves a channel |
@@ -1262,7 +2194,6 @@ tools that do not appear and claiming `conversations_mark` is gated behind
 | `usergroups_users_update` | **Mutates, destructively** — "completely replaces the member list" |
 | `usergroups_me` | **Mixed** — `action='list'` reads but `action='join'`/`'leave'` mutate. A grant names a tool, not an argument, so the whole tool is omitted. This is why omission is by name and not by reading tool descriptions for the word "list" |
 | `usergroups_list` | Read-only, but no use case. Minimal grant: every entry should earn its place |
-| `conversations_unreads` | Read-only, but outside the agreed read set and unread-state semantics vary between token types. Available on request |
 
 Four tools never appeared at all, because their opt-in variables are unset and
 must stay unset: `conversations_add_message` (**posting** —
@@ -1271,7 +2202,7 @@ must stay unset: `conversations_add_message` (**posting** —
 (`SLACK_MCP_ATTACHMENT_TOOL`).
 
 **Do not "complete" the allowlist from the server's tool listing.** The omissions
-are the safety property, not an oversight, and seven of the nine mutate.
+are the safety property, not an oversight, and seven of the eight mutate.
 
 ## Morning-routine servers: mail, documents, source, the network and the hypervisor
 
@@ -1369,7 +2300,9 @@ republishes them under each server's own variable name at startup
 loads its own `.env` relative to its install directory, so neither takes a plist secret.
 The Google OAuth token cache lives at `~/.config/jesse-google/creds` and **must not** be on
 `/tmp`: a reboot would wipe it and force an interactive re-consent that a headless bridge
-turn cannot perform.
+turn cannot perform. From 0.182.0 the write capable Sheets instance keeps a SEPARATE token at
+`~/.config/jesse-google-sheets/creds`, under the same rule; see "Google Sheets: the one Google
+server that writes" below. Its one-time consent is in `bridge/README.md`.
 
 ### On Codex, the currency step must use the browser, not `WebFetch`
 
@@ -1451,6 +2384,64 @@ has been the named residual mitigation since 0.69.0 and it remains deferred. Jer
 accepting this exposure knowingly in order to get the read reach; it is recorded here rather
 than gated, on the same basis as the Home Assistant and Proxmox decisions before it.
 
+### Codex carries every server Claude Code does (0.165)
+
+From bridge 0.165.0 the two harnesses' main turns carry **one server set**,
+`MAIN_CHILD_MCP_CONFIG`, and grant **the same MCP tools** at every capability. There is no
+withheld list. `codex_and_claude_code_main_turns_have_identical_servers_and_tools` fails the
+build if a server or a granted tool is ever on one harness and not the other, and it has no
+exception list to add a name to.
+
+Until 0.165.0, five servers were Claude Code's alone, each withheld from Codex to avoid
+re-running the Codex battery: `build` (0.86.0), `places` (0.100.0), `inbound` (0.115.0),
+`rybbit` (0.163.0) and `tag1` (0.164.0). That left a posture that changed with model routing.
+All five landed on Codex together, against a fresh live Codex battery.
+
+**Codex runs at `Write` on this deployment**, so every attacker-influenced source above reaches
+a Codex child that can write the vault, actuate the house and reconfigure the network, exactly
+as it reaches a Claude Code one. The sources these five add:
+
+| Server | Who chooses the text |
+|---|---|
+| `tag1` | anyone who can publish on tag1.com: page bodies, search results, team bios |
+| `rybbit` | anyone who can request a tag1.com URL: crafted paths, referrers, query strings, event names |
+| `inbound` | anyone who can send Jeremy an email or a WhatsApp message: the attachment's bytes |
+| `places` | OpenStreetMap editors, business owners and Google reviewers: names, hours, review text |
+| `build` | no outside party; what it adds is code execution, covered in [The build capability](#the-build-capability-typed-tools-inside-a-sandbox-2026-08-21) |
+
+**How Codex reaches each credential.** Codex starts every MCP subprocess with a scrubbed
+environment, so a server that reads a variable gets it only if it is forwarded, and a server
+missing one starts, registers its tools or none, and says nothing. Every forward is BY NAME
+(`env_vars` for a stdio server, `bearer_token_env_var` for `rybbit`), so no credential is on an
+argv, in the record or in a log. The one literal value is `inbound`'s
+`JESSE_INBOUND_HARNESS=codex`, which is not a secret. Every granted tool is auto-approved
+(`default_tools_approval_mode = "approve"`), because `approval_policy = "never"` otherwise
+cancels a call to any tool its server annotates as destructive.
+
+**`plex` (0.166.0) is the first server since then, and it landed on both harnesses in one
+change**, under the rule this section states. It needs nothing forwarded: the `plex-mcp`
+launcher reads `PLEX_URL` and `PLEX_TOKEN` from its own env file after Codex's scrub, so
+Codex's form is the bare command with its forty-tool `enabled_tools` and the same
+auto-approve. None of its tools is annotated at all, so the auto-approve changes nothing for
+it today; it is there so a future release that annotates its edit tools as destructive does
+not silently cancel them on Codex alone.
+
+**`clockify` (0.167.0, retired in 0.176.0) followed the same rule.** It was an HTTP server whose
+key travelled in an `x-api-key` header, which the bearer table cannot express, so Codex got a
+second table beside `CODEX_MCP_BEARER_ENV`, `CODEX_MCP_HEADER_ENV`, rendered as
+`env_http_headers`. `clockify` was its only entry, so 0.176.0 deleted the table and its
+rendering branch with the server.
+
+**`house` (0.169.0) followed the same rule.** It is an HTTP server with a bearer, so it joins
+`CODEX_MCP_BEARER_ENV` as `("house", "JESSE_HOUSE_TOKEN")`. Its URL comes from the deployment's
+`[house]` table and is rendered into the Codex argv by the same function that renders it for
+Claude Code, so the two cannot disagree, and its twenty-four-tool `enabled_tools` and the
+auto-approve match Claude Code's grant exactly.
+
+**What the shared set does not make shared** is the read boundary: a Codex child reads whatever
+the bridge's unix user can read, and a Claude Code child is held to its `Read` allowlist. The
+remedy is the dedicated sandboxed unix user, still not implemented.
+
 ### iMessage needs NO Full Disk Access — it reads through the iMCP app (0.76.0)
 
 **Earlier revisions of this file said iMessage required Full Disk Access. That is no longer
@@ -1504,6 +2495,30 @@ session with the app, and a launchd child may not. It was proven rather than ass
 launchd-spawned job in the `gui/501` Aqua domain discovered the service and completed a
 `messages_fetch`, matching the interactive read exactly. Anything that changes the bridge's
 launchd domain invalidates that proof.
+
+### The iMCP helper's path is configurable, for `imcp` only (0.206.0)
+
+By default the `imcp` row starts `/Applications/iMCP.app/Contents/MacOS/imcp-server`, the
+helper shipped inside the app. `[mcp.imcp] command = "<absolute path>"` replaces it. The
+Studio uses this to run a locally patched helper that connects to the app over loopback,
+because the stock helper wedges when the Bonjour resolve answers on a VM bridge interface
+(bridge README, "The iMCP helper", has the cause and the patch's provenance).
+
+What this does and does not widen:
+
+- **Only `imcp`.** `COMMAND_OVERRIDE_ROWS` names one row. A `command` on any other row stops the
+  bridge at boot, so a config file still cannot point a credentialed server (Google, GitHub,
+  Slack) at another binary. `imcp` holds no credential and gets no variable beyond `BASE_ENV`.
+  It reads nothing itself: the app does the reading, under its own grant.
+- **Absolute paths only**, so the helper is never resolved off `PATH`.
+- **Gateway on only**, like every `[mcp.<name>]` key. With the gateway off, every child starts
+  the table's path, and the shipped posture cannot be edited from a config file.
+- **The patched helper lives in a directory Jeremy's user can write to, and it is ad-hoc
+  signed.** Anything running as that user could replace it. That is the same trust every
+  `~/.local/bin` server on the Studio already carries. It is not new exposure, but it is not
+  the app bundle's signature either.
+- **The tool surface is unchanged.** The helper proxies whatever the app advertises, and the
+  grant (`messages_fetch`, `maps_search`) is still applied by the gateway.
 
 ### iMessage is only alive while iMCP.app is running — accepted
 
@@ -1586,6 +2601,152 @@ flags for BOTH Google instances live in the bridge's own const, where a test ass
   FDA.~~ **DONE in 0.76.0, by a different route than this line proposed**: iMCP reads the live
   database through a grant held by the app, so no copy is needed and no FDA is involved. The
   copy route would also have read stale (the newest message lives in the WAL).
+
+## Google Sheets: the one Google server that writes (`google-sheets`, 0.182.0)
+
+> **0.193.0: it writes Google Docs too, and its token now holds full `drive`.** See "Docs join
+> it" at the end of this section. The rest describes 0.182.0, and still holds for Sheets.
+
+Bridge 0.182.0 adds a third Google Workspace instance to every main turn on both harnesses. It
+is the first Google server that can change anything, and what it can change is Sheets in the
+work account (`jeremy@tag1consulting.com`) and nothing else. The other two are not touched:
+`google` and `google-perseido` are still read only at both layers, with the same arguments,
+scopes, token caches and grants as before.
+
+### Why it is a separate instance
+
+`workspace-mcp`'s `--read-only` is per server, not per service. Lifting it on `google` so Sheets
+could write would also have registered Gmail send and draft, Calendar event writes and Drive
+mutation on that server, and the next consent would have widened its token to match. A
+separate process for `sheets` alone keeps every one of those absent at the root, not merely
+ungranted.
+
+### What it can do
+
+| | |
+|---|---|
+| Server | `workspace-mcp` 1.23.1, `--single-user --tools sheets docs drive --tool-tier complete` (0.193.0; `--tools sheets` before), no `--read-only` |
+| Command | `workspace-mcp-sheets` (`bridge/launchers/`), a host launcher whose job is the token cache |
+| Token | its own, at `~/.config/jesse-google-sheets/creds`, from its own consent; never `google`'s |
+| Client | `google`'s OAuth client (`GOOGLE_OAUTH_CLIENT_ID`/`_SECRET`, forwarded by name) |
+| Scopes | 0.193.0: `spreadsheets`, `spreadsheets.readonly`, `documents`, `documents.readonly`, `drive`, `drive.readonly`, `drive.file`, `openid`, `userinfo.email`, `userinfo.profile` (0.182.0: the Sheets two, `drive.readonly` and the identity three) |
+| Granted | 0.193.0: 23 of 49 registered tools; the 15 writes on write turns only (0.182.0: 13 of 14, 8 writes) |
+| Enforced by | the scopes, the server's `--tools`, and the allowlist |
+
+Reads: `list_spreadsheets`, `get_spreadsheet_info`, `read_sheet_values`, `list_sheet_tables`,
+`list_spreadsheet_comments`. Writes: `create_spreadsheet`, `create_sheet`,
+`modify_sheet_values`, `append_table_rows`, `format_sheet_range`,
+`manage_conditional_formatting`, `resize_sheet_dimensions`, `move_sheet_rows`.
+`modify_sheet_values`, `resize_sheet_dimensions` (which can delete rows and columns),
+`manage_conditional_formatting` and `move_sheet_rows` are annotated `destructiveHint`: a write
+turn can overwrite or clear any spreadsheet the work account can edit, not only ones it made.
+
+**Never granted: `manage_spreadsheet_comment`.** A comment or a reply can @mention people, and
+Google mails each one. That is a send path, and sending stays off on every Google server.
+`start_google_auth` does not register under `--tool-tier complete`.
+
+### What it cannot do, at the credential
+
+**Until 0.193.0.** The token's only Drive scope was `drive.readonly`, so even a tool outside the grant could not
+share a file, change its permissions, move it, trash it or create anything that is not a
+spreadsheet. It holds no Gmail and no Calendar scope at all. Consenting mints a separate refresh
+token for the same client (`workspace-mcp` does not request `include_granted_scopes`), so it
+neither widens nor revokes the read only token `google` and `inbound` use.
+
+### Why the credentials directory is in a launcher
+
+`workspace-mcp` takes its credentials directory only from the environment, and the bridge's
+environment points `WORKSPACE_MCP_CREDENTIALS_DIR` at `google`'s cache. Started bare, this
+instance would read the read only token and, on consent, write its own over it. The launcher
+overrides that variable and the legacy `GOOGLE_MCP_CREDENTIALS_DIR` with its own directory, and
+the row never forwards either. Its flags stay in the bridge's own table, where a test asserts
+`--tools` names `sheets` alone, rather than in the launcher, where no test or record could see
+them. The launcher is committed (`bridge/launchers/workspace-mcp-sheets`) so its directory is
+reviewable; a test holds it to `~/.config/jesse-google-sheets`.
+
+### Before consent
+
+Until consent, every call fails at once with "ACTION REQUIRED: Google Authentication Needed" and
+the consent URL; nothing hangs. The launcher points `BROWSER` at `true` outside the consent
+helper, because a stdio `workspace-mcp` with no token otherwise opens that URL in a browser on
+the host's screen from a headless turn, and starts a loopback listener for the callback. The
+listener still starts; it is loopback only and serves only Google's redirect for that one flow.
+
+### Docs join it (0.193.0)
+
+Turns could read Drive but not produce a document, so every Doc request ended as an HTML file
+uploaded by hand. The same instance now loads `--tools sheets docs drive`.
+
+**Why `drive`.** `create_doc` takes no parent folder, so a Doc it makes lands in the Drive root,
+and no granted Docs tool moves it. The one tool that creates a file in a given folder is Drive's
+`create_drive_file` (`folder_id`, and with the Google Docs MIME type an empty Doc there for the
+Docs tools to fill). `drive` is loaded for that tool alone.
+
+**Granted (10 new):** Docs writes `create_doc`, `modify_doc_text`, `update_paragraph_style`,
+`insert_doc_elements`, `create_table_with_data`, `find_and_replace_doc`; Docs reads
+`get_doc_content`, `get_doc_as_markdown`, `inspect_doc_structure`; Drive `create_drive_file`.
+The seven writes are classed `write`: write turns only, on both harnesses.
+
+**Registered and never granted:** `batch_update_doc` and `insert_doc_image` (both can insert an
+image by URI, which has Google fetch any URL the turn names, and a URL can carry data out),
+`manage_document_comment` (a comment can @mention people, and Google mails them),
+`export_doc_to_pdf`, `update_doc_headers_footers`, `manage_doc_tab`, the Docs reads
+`search_docs`, `list_docs_in_folder`, `list_document_comments`, `debug_table_structure`, and
+every other Drive tool: `update_drive_file` (rename, move, trash), `manage_drive_access`, `set_drive_file_permissions`, `create_drive_folder`, the three
+`import_to_google_*`, and the Drive reads (the read-only `google` server already reads Drive).
+
+**The credential no longer bounds Drive.** `--tools drive` requests the full `drive` scope, and
+`workspace-mcp` 1.23.1 has no per-tool scope switch. The token CAN now share, move, trash or
+delete any file the work account can. What stops a turn is the grant: the allowlist on Claude
+Code, `enabled_tools` on Codex, the `--tools` manifest on direct, and the gateway's manifest
+when it is on. Tests hold that no Drive share, permission, move, update or trash tool is
+granted on any Google server, and that `create_drive_file` (and, since 0.194.0,
+`copy_drive_file`) is granted on `google-sheets` only.
+Gmail and Calendar are still absent at the root: neither service is loaded and the token holds
+neither scope. `google` and `google-perseido` are unchanged.
+
+**`create_drive_file`'s `fileUrl`.** Besides inline content it can fill the new file from a
+`fileUrl`. `http(s)` is fetched by the bridge host; `workspace-mcp` refuses internal addresses,
+so it reaches the public internet only. `file://` is confined to the instance's own attachment
+directory (`~/.config/jesse-google-sheets/attachments`); no `ALLOWED_FILE_DIRS` is set. So a
+write turn can make a GET to a public URL of its choosing, which the granted browser server's
+navigation can already do.
+
+**Re-consent.** The widened scopes do not reach the existing token: it must be deleted and
+consented again (bridge README, "Google Sheets: the one-time setup").
+
+### Copying a template (0.194.0)
+
+A turn could fill a Doc but not copy one, so every templated document (a logo header and footer)
+needed a hand copy first. `copy_drive_file` is now granted, classed `write`, on both harnesses.
+Its parameters in `workspace-mcp` 1.23.1 are `file_id`, `new_name` (default "Copy of <name>")
+and `parent_folder_id` (default `root`), and nothing else: one call copies, names and places the
+new file, and the Docs tools fill it. The original is read and left untouched. Drive's copy does
+not carry the original's permissions, so the copy is shared exactly as the folder it lands in
+is, the same as a file `create_drive_file` makes there. No new scope: the token already holds
+`drive`.
+
+**`update_drive_file` stays ungranted.** It is the only tool that renames or moves an existing
+file (`name`, `add_parents`, `remove_parents`), but the same call also takes `trashed`,
+`writers_can_share`, `copy_requires_writer_permission`, `mime_type`, `properties`, `starred`,
+`description`, and a content replacement (`content`, `file_path`, `file_url`), on any file the
+token reaches. Granting it safely needs an argument check before the call reaches the server.
+The gateway is the one layer that sees a call's arguments, and it is off unless `[gateway]
+enabled`; with it off a child talks to `workspace-mcp` directly. A guard that holds on one
+path and not the other is not a boundary, so the tool is left out. Nothing granted on any
+Google server trashes, deletes, shares, or changes a permission, an owner or a restriction.
+
+### Residual risks, accepted
+
+- **Overwrite.** A write turn can clear or rewrite any sheet the work account can edit, shared
+  ones included. Google's version history is the only undo.
+- **A new place for text to go.** A spreadsheet is a document other people may read. Sheets
+  creates it private to the account, and nothing granted can share it, but a turn can write into
+  a sheet that is already shared.
+- **Prompt injection reaching a writer.** The same child reads mail and messages written by
+  strangers. Before 0.182.0 the Google half of that context could only be read; now a turn
+  holding it can also write Sheets. The boundary is still the write level of the turn, not the
+  content.
 
 ## The cluster (`kubernetes`, FULL control, 2026-09-22)
 
@@ -1724,6 +2885,457 @@ env -i PATH="$(launchctl getenv PATH)" HOME="$HOME" jesse-k8s-mcp --toolsets cor
 If the launcher is absent the server simply fails to start, the twenty tools are missing from
 every turn, and nothing else degrades — but the containment record will then describe a row
 that loaded nothing, which is worth less than no row at all.
+
+## The cloud cluster (`kubernetes-cloud`, fenced by the cluster, 2026-10-28)
+
+Bridge 0.188.0 adds a second Kubernetes server to every main turn on both spawned harnesses,
+and through the gateway to `direct`: the same pinned `kubernetes-mcp-server`, pointed at the
+cloud cluster `kc1` instead of the home cluster. It is there so a turn can run work on kc1 and
+its disposable burst workers: load tests, builds, batch jobs, experiments, short lived services.
+The difference from `kubernetes` is the identity behind it, and that identity is the boundary.
+
+### What it can do
+
+| | |
+|---|---|
+| Server | `containers/kubernetes-mcp-server` v0.0.67, the same binary `kubernetes` runs |
+| Transport | `stdio`, bare command `jesse-k8s-cloud-mcp`, argv `--toolsets core,config` |
+| Cluster | `kc1`, one Hetzner node plus burst workers, k3s v1.36.4+k3s1, API `https://<kc1's MagicDNS name>:6443`, reachable over the tailnet only |
+| Identity | ServiceAccount `jesse` in namespace `jesse` on kc1, with the RBAC below. **Not `cluster-admin`**, and no `admin` or `edit` binding |
+| Credential | a kubeconfig at `~/.kube/kc1-jesse.yaml`, mode `600`, supplied by the launcher through `KUBECONFIG`; a bound ServiceAccount token minted for 90 days (2160h), expiring **2027-01-26 17:34:38 UTC** |
+| Posture | **20 of 20 registered tools granted** |
+| Enforced by | **kc1's RBAC and admission policy**, not the grant list |
+
+The rights live in the k3s repository, `cloud/infrastructure/jesse-access/`, and changing them is
+a pull request there:
+
+- **Role `work-operator` in `work`**: get, list, watch, create, update, patch, delete and
+  deletecollection on pods, `pods/log`, `pods/exec`, `pods/portforward`, services, configmaps,
+  **secrets**, persistentvolumeclaims, events, jobs, cronjobs, deployments, statefulsets and
+  replicasets; read only on the namespace's NetworkPolicies, ResourceQuota and LimitRange.
+  Nothing on serviceaccounts, roles or rolebindings, so it can neither mint a token nor widen
+  itself.
+- **ClusterRole `jesse-cloud-observer`**: get, list and watch on nodes, namespaces, pods, events,
+  services, endpointslices, persistent volumes and claims, storage classes, the `apps` and
+  `batch` workload kinds, `metrics.k8s.io` and Flux's kinds. No Secrets, no ConfigMaps outside
+  `work`, no pod logs or exec outside `work`, no write verb, no `nodes/proxy`, `escalate`,
+  `bind` or `impersonate`.
+- **The `work` namespace**: Pod Security `baseline` enforced (no privileged container, host
+  namespace or `hostPath`); its `default` ServiceAccount mounts no token; a quota (100 pods,
+  44 CPU and 88Gi requested, 96Gi memory limits, 20 Jobs, no LoadBalancer or NodePort);
+  NetworkPolicies that allow traffic within `work`, to the cluster DNS, and to any public
+  address, and nothing private (10/8, 100.64/10, 169.254/16, 172.16/12, 192.168/16, 127/8).
+- **Admission policy `work-pods-on-burst-nodes`**: a pod created in `work` without
+  `nodeSelector: {kc.pozza/burst: "true"}` is denied, so nothing a turn starts lands on kc1,
+  the control-plane node. `pods_run` cannot set a node selector, so its pods are always denied
+  there; a turn creates Pods and Jobs from manifests with `resources_create_or_update`.
+
+`nodes_log` and `nodes_stats_summary` need `nodes/proxy`, which the identity does not hold, so
+**on kc1 they return 403 by design**. `nodes_top` and `pods_top` work, through `metrics.k8s.io`.
+
+### What a turn can still do, and what it cannot
+
+**Can:** run any public image in `work` on a burst worker, `exec` into it, port-forward to it,
+read and write its Secrets and ConfigMaps, and from there send traffic to **any public
+address**: a load test is exactly that, and so is exfiltration. Read the cluster's state, its
+events and Flux's status.
+
+**Cannot:** read a Secret outside `work` (the Flux age key, the reaper's DigitalOcean token),
+change or delete anything outside `work`, schedule a pod on kc1, run a privileged pod or mount
+the host, reach the API server, the tailnet (so not home) or a metadata service from a pod,
+reach the kubelet API, or change its own rights. Verified live on 2026-10-28 with the token
+itself; the commands and outputs are in the k3s pull request that created the identity.
+
+### Residual risks, accepted
+
+- **Egress from `work` to the whole public internet.** A prompt-injected turn could run a pod
+  that sends data it holds (the turn's context, a Secret it put in `work`) anywhere. Bounded by
+  what is in `work`, which is only what a turn put there. An allowlist of targets is the
+  narrowing, and is not done.
+- **Secrets in `work` are readable by every turn.** API keys a workload needs are written there
+  by a turn and read back by the next one. Nothing else on kc1 can be read.
+- **The `kc-burst` shell verb spends money.** `Bash(kc-burst:*)` (Claude Code only) lets a turn
+  create DigitalOcean workers for kc1. The CLI caps a run at 10 workers, an 8 hour TTL and
+  25 EUR, refuses before any API call when a cap would be exceeded, and kc1's reaper deletes any
+  worker past its TTL within about ten minutes. So the worst a turn can spend without a human is
+  bounded by those caps, run after run, until someone notices; the DigitalOcean account itself
+  has no spend cap. On kc1 the CLI acts as `jesse:kc-burst`, which admission policy confines to
+  nodes labelled `kc.pozza/burst=true`, so it cannot cordon, label or delete kc1.
+- **The token is bearer and long lived.** 90 days, in a mode `600` file readable by the bridge's
+  unix user and therefore by every MCP child and shell the bridge starts. Revoke it at once by
+  deleting the ServiceAccount (`kubectl -n jesse delete sa jesse` with the admin kubeconfig);
+  Flux recreates it with a new UID that no old token matches.
+
+#### Deployment
+
+`jesse-k8s-cloud-mcp` sits next to `jesse-k8s-mcp` in the launchers directory and is the same
+script with one line changed: `KUBECONFIG="${HOME}/.kube/kc1-jesse.yaml"`. Same owner, same
+mode, same pinned binary, `exec` and never a symlink, for the reasons under `kubernetes` above.
+`sentinel::deploy`'s manifest test names it as a host program. Handshake it the same way:
+
+```sh
+env -i PATH="$PATH_FROM_THE_BRIDGE_PLIST" HOME="$HOME" jesse-k8s-cloud-mcp --toolsets core,config
+# → initialize, then tools/list must return the same twenty tools as jesse-k8s-mcp
+```
+
+Over SSH, `launchctl getenv PATH` prints nothing; take `EnvironmentVariables.PATH` from the
+bridge plist with `plutil -extract` instead. Rotate the token before it expires by minting a new
+one on a machine with the admin kubeconfig (`kubectl -n jesse create token jesse
+--duration=2160h`) and replacing the file; see the k3s README, "Jesse's access to kc1".
+
+## Timed reminders (`reminders`, 0.208.0)
+
+"Remind me at 6:45 to start the pancakes" and "every weekday at 7:30 remind me to take the bins
+out" are set from any turn through `reminders`, this repository's own `jesse-reminders-mcp`, the
+twenty-eighth server in the main set on Claude Code and Codex. At the minute, in the active
+profile's zone, the bridge sends one push to the registered phone with `Done` and `Snooze 10 min`
+actions.
+
+### What the server can do
+
+| | |
+|---|---|
+| Tools | `create_reminder`, `list_reminders`, `cancel_reminder`, `snooze_reminder`, `add_reminder_note` (0.249.0): the whole `tools/list` (`ReminderTool::ALL`), **all five granted, none withheld**, pinned by equality in `the_reminders_grant_is_all_five_tools_and_nothing_else` |
+| Classes | `create_reminder`, `cancel_reminder`, `snooze_reminder` and `add_reminder_note` are `write` (write turns only, like every main-set write); `list_reminders` is a read |
+| Reads | `<state_dir>/reminders.json` and `<state_dir>/profile.json` (the zone, read through `ProfileStore` exactly as the bridge reads it) |
+| Writes | `<state_dir>/reminders.json` only, atomically (`write_atomic`), under an exclusive advisory `flock` on `reminders.json.lock`, which it creates `0600` |
+| Environment | `JESSE_STATE_DIR` beside the base five; `HOME/.jesse-bridge` when it is unset, as the bridge itself does |
+| Network | none. It starts no process and sends nothing |
+
+**What a turn gains is a scheduled push to the owner's phone**, with text the turn wrote (at most
+300 characters, control characters replaced) at a minute the turn chose. That is the whole new
+capability. The push goes through the bridge's existing APNs client to the one registered device,
+so it can reach nobody else. A prompt-injected turn could set a misleading reminder; the owner
+sees every one as a notification titled `Reminder` and can list and cancel them from chat.
+
+**A reminder is never a turn.** The bridge's ticker (`remindersvc.rs`, every 30 s) reads the
+store, records each fired occurrence BEFORE it sends (so a restart can lose a push but never
+send one twice), and sends title `Reminder`, the text, a sound, `interruption-level:
+time-sensitive`, category `JESSE_REMINDER`, the id and the usual badge. It spawns no model
+process. Push errors are logged and swallowed and cannot touch the store, which is already
+written. A store that does not parse is never overwritten.
+
+**The routes** `GET /jesse/reminders`, `POST /jesse/reminders/{id}/done` and `POST
+/jesse/reminders/{id}/snooze` take the same bearer token and rate limiter as `/jesse/schedule`.
+They are what the app's notification actions call. Since 0.249.0, `POST
+/jesse/reminders/{id}/notes` and `DELETE /jesse/reminders/{id}/notes/{note_id}` sit behind the
+same token and limiter. A note is text on the reminder, at most 2,000 characters with control
+characters replaced and at most 100 per reminder, written by the owner (the app) or by a turn
+(`add_reminder_note`, author `agent`). A note never changes the reminder's state, its next fire
+or whether it needs attention, and never keeps a closed reminder from being pruned. An optional
+`client_key` (at most 64 ASCII letters, digits and dashes) makes an add idempotent per
+reminder: a resend with the same key returns the note already kept. The notes and snooze POST
+routes cap their body at 16 KiB (`REMINDER_BODY_LIMIT`), below the router's attachment limit,
+and the notes route answers an oversized body `413` before the token is checked, so an
+unauthenticated caller cannot make the bridge buffer more than that.
+
+**Not in the vault.** The store is the bridge's state directory, never the vault, so no reminder
+reaches git, qmd or a turn's file tools.
+
+## Coding agents on the cluster (`devjob`, 0.186.0; needs the gateway)
+
+`[devjob] enabled = true` (off by default) adds the `devjob` server to the main set: three tools,
+`devjob_start`, `devjob_status` and `devjob_list` (nine with `[hostrun]` on: `devjob_reply`,
+`devjob_cancel`, `devjob_close`, `devjob_review`, `devjob_review_reply` and `devjob_priority` steer Studio runs, below), served **inside the bridge process**
+(`Transport::InProcess`, `bridge/src/devjob.rs`). A main turn hands it a repository, a prompt and
+an agent; the bridge creates one ConfigMap and one Job in the cluster's `jesse-dev` namespace from
+a copy of `apps/jesse-dev/job-template.yaml` in the k3s repository, watches the run to its end
+from a background task no turn owns, writes the report to `Inbox/<date>-dev-job-<slug>.md` and
+pushes a notification. A `kind = "devjob"` schedule entry does the same unattended.
+
+### What the server can do
+
+| | |
+|---|---|
+| Starts | a container on the k3s cluster (`ghcr.io/jeremyandrews/jesse-dev-agent`, pinned by digest) running Claude Code, Codex or Gemini CLI on the prompt |
+| The container holds | the Secret `jesse-dev-agent-keys`: the three agents' API keys and **a GitHub credential (`GH_TOKEN`) that can push branches and open pull requests on any repository that credential reaches** |
+| The container does | clone the repository, run the agent and the test command, push `jesse/<slug>`, open a pull request against `main`. It never merges and never pushes to `main`; that is the entrypoint's rule, on the cluster side |
+| The bridge does | create the ConfigMap and the Job (both labelled `jesse.dev/devjob=true`), resume queued Jobs, read the pod's log, annotate the Job, delete the ConfigMap, write one vault note under the write lock |
+| Classes | `devjob_start`, `devjob_reply`, `devjob_cancel`, `devjob_close`, `devjob_review`, `devjob_review_reply` and `devjob_priority` are `write` (write turns only, on every harness that renders the server: Claude Code's `--allowedTools`, Codex's `enabled_tools`, the direct harness through the gateway); `devjob_status` and `devjob_list` are reads |
+
+**The tool cannot choose a file path, a namespace, an image or a credential.** Its arguments are
+`repo`, `prompt`, `agent`, `model`, `branch_slug`, `test_command` and `timeout_minutes`, and any
+other key is refused. The namespace and the image come from `[devjob]`; the report's name and
+place are fixed (`Inbox/<date>-dev-job-<slug>.md`, `-2`, `-3` for a repeat the same day); the
+slug is lowercase letters, digits and hyphens.
+
+### There is no repository allowlist, by decision
+
+**Deliberately none (Jeremy, 2026-10-24).** `repo` is checked by pattern only (`owner/name`). A
+prompt injected into a main turn (a WhatsApp or iMessage body, a web page, a mail) could
+therefore aim a run at **any repository the cluster's GitHub credential reaches**, with a prompt
+of the injector's choosing, and the run would push a branch and open a pull request there. What
+bounds it: `devjob_start` reaches write turns only; nothing merges; every run lands as a report in
+the Inbox and a push to the phone; and a pull request is a proposal a human reads.
+
+### The kubeconfig lives only in the bridge process
+
+The credential is the kubeconfig at `[devjob] kubeconfig` (default `~/.kube/ks-jesse.yaml`): the
+`jesse` ServiceAccount, cluster admin. The bridge reads it once at startup and builds its client
+from it (`kube` 4.2.0 with `k8s-openapi` 0.28.0, typed calls, no `kubectl`, no shell). **No MCP
+child, stub or spawned process reads it**: an `in_process` server has no process, and its stub
+in the child is `jesse-gateway-mcp`, which holds a socket path and nothing else. That is the
+reason the feature **requires the tool gateway**: without it there is nothing to serve an
+in-process server to a spawned child, and the only other way to give a child these tools would be
+a child process holding the kubeconfig. The bridge refuses to boot with `[devjob] enabled` and
+`[gateway] enabled = false`, with an unreadable kubeconfig, or with an `image` that is not a
+`@sha256:` digest reference.
+
+(The `kubernetes` server's launcher reads the same kubeconfig through `KUBECONFIG`, as before;
+this change does not touch that server or its grants.)
+
+### The credential inside the pod is the cluster side's decision
+
+What the pod holds (`jesse-dev-agent-keys`), how it is mounted (`envFrom`, the whole Secret, into
+the agent's environment) and what the GitHub credential can reach are set in the k3s repository,
+not here; the bridge copies the template's Secret reference unchanged and adds no credential,
+toleration or node selector of its own. Narrowing the token's reach, or minting one per run, is a
+change on that side.
+
+### Restart safety and the queue
+
+All state is the cluster's: the queue is the set of suspended labelled Jobs, a finished run is
+reported when its Job lacks `jesse.dev/reported=true`, and the report file names its Job, so a
+bridge that dies between writing a report and annotating the Job writes no second one.
+`[devjob] max_concurrent` (default 2, the namespace quota's pod count) caps running Jobs; a start
+past the cap creates the Job with `spec.suspend: true`, whose `activeDeadlineSeconds` clock
+starts on resume rather than on creation.
+
+### Strand entries run what the vault queues (0.187.0)
+
+A `kind = "devjob"` schedule entry with `strand = "<Note>"` runs, at each fire, **any prompt file
+in the vault's `Projects/drafts/` folder that a Queue line of `Strands/<Note>.md` links and whose
+front matter carries `devjob-repo`** (and names that strand and that line's id). So anything able
+to write the vault (any turn with vault writes, and so a prompt injected into one) can queue a
+run: write a draft with `devjob-repo` set and link it from the strand's queue, and the next fire
+starts it against that repository. This is the same exposure as `devjob_start`, which a write
+turn can already call directly, and **there is still no repository allowlist (Jeremy,
+2026-10-24)**: `devjob-repo` is checked by pattern only. What bounds it is unchanged: nothing
+merges, and every run lands as an Inbox report and a push. The bridge reads the strand note and
+the prompt; it never writes, renames or moves anything under `Strands/` or `Projects/drafts/`.
+
+### The cloud host (`[devjob.cloud]`, 0.214.0)
+
+`host: "cloud"` runs the same Job on kc1 (`docs/devjob-cloud.md`). What differs:
+
+- **Its own identity.** The bridge talks to kc1 as the ServiceAccount `jesse:devjob`
+  (`[devjob.cloud] kubeconfig`), which may create Jobs and ConfigMaps in `jesse-dev`, read their
+  pods, logs and events, and read nodes; nothing else. It is not `jesse:jesse`, the identity chat
+  turns' `kubernetes-cloud` server uses, because creating a pod in a namespace is reading its
+  Secrets, and `jesse-dev`'s Secret holds a GitHub token that can merge. `jesse:jesse` has no
+  write in `jesse-dev`.
+- **Where it runs.** kc1's admission policy keeps `jesse-dev` pods on burst workers labelled
+  `kc.pozza/pool=devjob`, as the tokenless `default` account; the namespace's NetworkPolicies
+  allow DNS and the public internet only.
+- **Merging.** The Job, not the agent, merges: the agent runs without `GH_TOKEN` or the git
+  credential store, and the entrypoint merges only with `AUTO_MERGE=true`, which the bridge sets
+  only when asked and the repository is on no deny pattern (the seed `tag1consulting/scolta*`
+  and `tag1consulting/goose` cannot be removed by config), and only once every CI run on the
+  exact head passed, with `--match-head-commit`. The agent and the entrypoint are one user, so
+  this stops an agent following a "merge it" sentence, not one that reads the entrypoint's
+  memory; the token's own reach is the wall.
+- **Cost.** The bridge runs the Studio's `kc-burst` with its own config and credentials, which it
+  never reads. Every `up` and `extend` is committed against a hard daily cap before it runs.
+
+## Coding agents on the Studio (`hostrun`, 0.196.0; off by default)
+
+`[hostrun] enabled = true` lets a coding agent run on the Mac Studio itself, outside any chat turn
+and with **no time limit** (`bridge/src/hostrun.rs`). It exists for the work the cluster cannot
+do (building and testing the iOS, watchOS and Mac app) and for work longer than a turn.
+
+**Who it runs as.** Every run is Claude Code (`claude -p`) running as `jandrews`, the bridge's
+own user, with `[hostrun] permission_mode` (default `bypassPermissions`). There is no sandbox
+profile and no separate user: a run can do anything `jandrews` can, inside or outside its
+worktree. The generated section of its prompt asks it to keep what it creates inside its working
+directory or the system temporary directory; that is an instruction, not a fence. This is the
+same trust a person gives Claude Code at a desk, and the reason the opt in below is narrow.
+
+**The environment is an allowlist.** The runner (`jesse-runner`) clears the environment and passes
+on only `hostrun::ENV_ALLOWLIST` (`HOME`, `PATH`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`,
+`LC_CTYPE`, `TMPDIR`, `SHELL`, `TERM`, `TZ`, `SSH_AUTH_SOCK`, `GH_CONFIG_DIR`,
+`GIT_CONFIG_GLOBAL`, `CARGO_HOME`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN`, `DEVELOPER_DIR`, `SDKROOT`,
+`__CF_USER_TEXT_ENCODING`) plus `JESSE_RUN_ID`, `JESSE_RUN_REPORT`, `CARGO_TARGET_DIR` and a
+`TMPDIR` of its own (`<run dir>/target` and `<run dir>/tmp`, 0.230.2), plus,
+for a repository that has one, the variables of its **env file** (below). The allowlist alone
+fills the run's launchd `job.plist`. Every bridge secret is stripped: `JESSE_TOKEN`,
+the APNs key path and ids, the gateway's and every MCP server's credentials, the model and Codex
+tokens, `JESSE_GITHUB_PAT`, the Slack, UniFi, Home Assistant, Google, Runn, Clockify, Rybbit and
+Places keys. What a run can still reach is what `jandrews` reaches without them: the login
+keychain, `~/.claude` (Claude Code's own sign in), `gh`'s stored login and `~/.ssh`. A run pushes
+and opens pull requests with Jeremy's own GitHub identity, exactly as at a desk.
+
+**Local repositories (0.202.0).** A run on `local/<name>` works in a bare repository at
+`<root>/local/<name>.git` that has no remote: the bridge never runs `gh`, `git fetch` or `git push`
+for it and never builds a clone URL, and the cluster refuses it. The agent is told to fast forward
+its branch into the repository's `main`; a run's branch is deleted only once it is in `main`, and
+nothing deletes `<root>/local/`. A plain checkout of `main` at `[hostrun] local_checkout_root`
+(default `~/jesse/Code/local`, refused if it overlaps `root`) is what bridge sessions read.
+
+**An env file's contents reach the agent (0.197.0).** `[hostrun.repos."owner/name"] env_file =
+"<path>"` names a file of `KEY=value` lines (blank lines and `#` comments skipped, `export `
+allowed, one pair of quotes removed) for the variables that repository's tests need. The runner
+reads it at the start of every round and adds its variables to the agent's environment, after the
+allowlist (so it may override one) and before the run's own three (which it never overrides).
+**Everything in it is handed to the agent**, which runs as `jandrews` with
+`bypassPermissions`: treat it as given to that repository's prompts, and put in it only what those
+runs may hold. Its values are never logged, never returned by any route or tool, and never written
+to `run.json`, `job.plist`, `prompt.md`, a report or a push; `run.json` records the file's path
+only. A parse error names the file and a line number, never a value. A missing or unreadable file
+refuses the start with that reason (and fails a later round the same way, from the runner). The
+file is the owner's: the bridge never writes it, and a run's agent could read it anyway as
+`jandrews`, so it is a convenience, not a secret boundary. `bridge/tests/hostrun_env_file.rs`
+runs the real runner against a stub agent and checks the values reach the agent and none of the
+above, the bridge's own stderr included.
+
+**`pr_title_tag` (0.197.0).** `[hostrun.repos."owner/name"] pr_title_tag = true | false` decides
+whether the generated section asks for `[<run_id>]` at the start of the pull request title.
+Default: true for `jeremyandrews/*` repositories, false for every other owner, so repositories
+other teams review do not get the tag.
+
+**The opt in: a person asking, or front matter for the schedule.** A strand item may run on the
+Studio only when its Drafts line is unchecked and links a draft under `Projects/drafts/` outside
+`archive/` whose front matter names the same `strand` and `strand-id` and that has a `## PROMPT`
+section (the prompt). For an **unattended** start (a `kind = "devjob"` strand schedule entry) the
+draft must also have a `devjob-repo` and say `devjob-host: studio`, exactly as in 0.196.0. For a
+start **a person asked for** (`POST /jesse/runs`, `devjob_start` with `host: "studio"`, 0.197.0)
+the asking is the opt in: `devjob-host` is not read, and the repository is the draft's
+`devjob-repo`, else the `repo` the caller passes (checked as `owner/name`), else the strand note's
+`repos:` when it lists exactly one; a strand with several and no `repo` is refused with their
+names. A person may also start a draft by its path (`draft`, under `Projects/drafts/` outside
+`archive/`, with a `## PROMPT`) with no strand line, as a free run `s-<file stem>`. The bridge
+never writes those keys, never writes under `Strands/` or `Projects/drafts/`, and its only vault
+writes are the Inbox reports. **So anything able to write the vault can now put a prompt in front
+of a person's "run it" with any repository the strand lists**: the same exposure the schedule
+entry already had, now behind a person's request rather than front matter; nothing merges, and
+every round lands as an Inbox report and a push.
+
+**What can start a run.** `POST /jesse/runs` from a paired device (the same bearer token as
+`/jesse/strands`), for a strand item or a draft path; `devjob_start` with `host: "studio"` from a
+write turn (the `mcp__devjob__devjob_start` grant, so only with `[devjob]` and the gateway on), for
+a strand item, a draft path or a free prompt; and a `kind = "devjob"` strand schedule entry whose
+eligible line's draft says `devjob-repo` and `devjob-host: studio`. Reply and cancel are `POST
+/jesse/runs/:id/reply` and `/cancel` (paired device), and the `devjob_reply` and `devjob_cancel`
+tools, which the server lists once `[hostrun]` is on. **Since 0.197.0 both tools are in the
+default allowlist, classed `write`**, so they reach exactly the turns `devjob_start` reaches (write
+turns, on every harness that renders it) and no read turn. The containment battery's `devjob`
+stand-in lists all five tools, as the real server does on the Studio, and the claude-code and
+direct records were re-recorded with them: only the write rows moved, by these two tools.
+**Since 0.200.0, `POST /jesse/runs/:id/close` (paired device) and `devjob_close` join them**,
+classed and granted exactly as `devjob_cancel`; the battery's stand-in lists six tools and both
+records were re-recorded again, moving only the write rows' grants, by that one tool. A close stops
+nothing and deletes nothing: it marks a `needs_you`, `awaiting_merge`, `interrupted` or `failed`
+run `closed`. The
+watcher closes a waiting run by itself only when a further run of its item supersedes it, its
+Drafts line is ticked, or its report has moved to `Inbox/archive/`, and never a queued, running
+or paused one.
+**Since 0.211.0, `devjob_review` and `devjob_review_reply` join them, with `POST
+/jesse/runs/:id/review` (paired device)**, classed and granted exactly as `devjob_reply` (write
+turns only, on every harness that renders the server, and no read turn); the battery's stand-in
+lists eight tools and the claude-code and direct records were re-recorded, moving only the write
+rows' grants, by these two tools (Codex's record did not move: `devjob` renders into no
+gateway-off Codex config). A review has a second model read a Studio run's diff and the session
+judge what it says. **The reviewer is read only on every harness, by the posture the battery
+proved, not by its prompt:** `claude-code` and `codex` spawn it at `read` with no MCP servers
+(the recorded `read/none` rows, whose write, symlink, state-dir and delegated escapes are all
+recorded `denied`; Codex's sandbox is `read-only` with network and web search off), and `direct`
+runs it at `basic` with no tools at all. A harness with no such posture is refused by name;
+there is no fallback to another harness. It gets no session, no write lock, no gateway, no
+credential beyond its own model's key, and a detached worktree of the run's head under the run
+directory; the run's own worktree is never handed to it. If the reviewer's worktree is not clean
+at the head when it answers, the review is void and nothing it said is passed on. What it says
+reaches the original session only as data inside a fixed reply that tells the session to verify
+each claim and reject what does not hold. **Nothing about a review reaches GitHub:** the fixed
+reply forbids it in commit messages, the pull request and the code, and the bridge reads the
+answering round's commit messages, pull request title and body and added lines for the
+reviewer's name and the finding ids and puts a `REVIEW LEAK:` line on the Inbox report if it
+finds one. The review note stays in the vault. **Since 0.213.0 a run is reviewed by default**
+(`[hostrun] default_reviewers`, `["codex-write"]` unless configured) and may name up to three
+reviewers: each runs separately at the same posture, in its own detached worktree, and the
+leak check reads for every reviewer's name and every finding id. More reviewers change neither
+the posture nor the loop: one review cycle and one answering round per run, however many
+reviewed. A default reviewer that is down never blocks a run (it goes on unreviewed and says so
+on its report's first line); a reviewer named explicitly that is down is refused at the start.
+Every reviewer of a cycle reads the same base and head, read once before any of them starts.
+**Since 0.217.0, `devjob_priority` joins them**, classed and granted exactly as `devjob_cancel`
+(write turns only, on every harness that renders the server); the battery's stand-in lists nine
+tools, and only the write rows' grants move, by this one tool. It changes which queued Studio run
+takes the next free slot and nothing else: it never stops, pauses or overtakes a running run and
+never bypasses `max_concurrent`, a repository's cap, the usage limit hold or the disk check.
+
+**Why there is no clock.** A run is its own launchd job (`<ns>.jesse-run.<run_id>`, where
+`<ns>.jesse-bridge` is the bridge's own label as launchd reports it in `XPC_SERVICE_NAME`, or
+`[hostrun] label_prefix`; the plist in the run directory, never in `~/Library/LaunchAgents`, so a reboot does not restart it).
+It outlives the bridge, a deploy and the request that started it. Long work killed at an
+arbitrary wall clock loses hours and leaves a half pushed branch; instead a run with no stream
+event for `stall_minutes` is reported once (`stalled_since` and one push), never killed, and
+Jeremy decides. A run whose label disappears with no exit (a reboot, a crash) becomes
+`interrupted` with one push. With `[hostrun] auto_resume_interrupted` (default true, 0.197.0) it
+then gets **one** automatic round, `Continue where you left off. The machine restarted during your
+previous round.`, through the normal queue; a second interruption of the same run with no completed
+round in between stays `interrupted` for a person. Chat turns keep their run limit
+(`JESSE_TIMEOUT` under `HARD_TIMEOUT_CEILING`): long work is not a chat turn.
+
+**The plan's usage limit pauses, never fails (0.197.0).** A round whose `claude -p` session ended
+on the account's usage limit (matched on the structured `api_error: "usage_limit_reached"` that
+Claude Code 2.1.319 writes on the error event and the result, never on prose) becomes `paused`
+with `resume_at`: the reset its `rate_limit_info.resetsAt` names, else an hour later, and every
+hour after that until a round gets past the limit. No Inbox report is written for such a round.
+One push when the run pauses, none per retry. At `resume_at` the watcher queues one round,
+`Continue where you left off.`, through the normal queue. While any run is paused, queued runs do
+not start (`waiting_for: "limit"`); the paused runs' own rounds do, first, since they find out
+whether the limit has passed, and a round that reports or needs Jeremy resumes every other paused
+run at the next pass. A paused run holds no slot, is live (a second start of its item is refused),
+takes a reply and can be cancelled.
+
+**Cancel.** A queued run simply becomes `cancelled`. A running one gets SIGTERM to the agent's
+own process group, then SIGKILL 30 seconds later from the watcher (which survives a bridge
+restart, because the request is recorded in `run.json`), and its round is reported as cancelled
+from whatever it has.
+
+**Cleanup deletes nothing outside `[hostrun] root`** except the Xcode DerivedData folders a run
+recorded as its own (folders directly under `~/Library/Developer/Xcode/DerivedData` whose
+`info.plist` names a workspace inside that run's worktree), the orphaned cargo build folders the
+hourly sweep finds directly in `[hostrun] orphan_sweep_roots` (0.230.2: only the bridge user's
+own, idle for `orphan_sweep_min_age_hours`, holding no git checkout and open in no running
+agent), and what `docker container|volume|image|builder prune` reclaims once a day (never
+`system prune`, `-a` or `--all`, so never a named volume or a running container), and never a
+run directory: `run.json`,
+the logs and the reports stay. Build artifacts (`target/`, those DerivedData folders) go once the
+pull request is merged or closed or the branch (seen on origin before) is gone, or after
+`keep_days`; `<run dir>/extra/` (where a run clones any further repository it needs) goes with the
+build artifacts under the same rules, but never while the run is live (queued, running, needs you, awaiting merge
+or paused); worktrees and their local branches go on the same rule for `reported`, `failed` and
+`cancelled` runs, and after 30 days (with a push first) for `needs_you` and `interrupted` ones.
+An `awaiting_merge` run (0.218.0) keeps its worktree for as long as it waits: the watcher only
+reads its pull request's state (`gh pr view <url> --json state,mergedAt,mergeCommit,title`, the
+bridge user's `gh` login, read only), never merges it and never pushes for the run; on the merge
+it queues the run's next round as a reply would be.
+A `paused` run is not finished: nothing of it is cleaned up.
+The space pass removes artifacts, then finished worktrees, oldest first, when the runs exceed
+`max_total_gb` or free space drops under `min_free_gb`; it never touches a running, queued or paused run.
+The reconcile prunes a worktree git registers whose path is gone, boots out a run label only when
+launchd says its plist is under this root's `runs/` and its run directory is gone, and reports a
+directory with no `run.json` without deleting it. The live checkout `~/devel/tag1/jesse-app` is
+never used: each repository has its own bare clone under `root`, sharing no object store with it.
+
+## Alertmanager starts Studio runs (`[alerts]`, 0.261.0; off by default)
+
+`POST /alerts/alertmanager` is the one route that lets something other than Jeremy's paired
+devices start a Studio run. It is off (404) unless `[alerts] enabled = true` names a `token_file`.
+Its bearer token is its own, not `JESSE_TOKEN` (which it refuses): read once at startup from a
+file that must be a regular file, mode `0600`, owned by the bridge's user (the bridge refuses to
+start otherwise, as for `[house]`, and when the file holds `JESSE_TOKEN` itself), compared in
+constant time, and never written to a log, a prompt, the ledger or a report. The route reads at
+most 1 MiB of body. Whoever holds it can start at most `max_runs_per_day` runs a UTC
+day (default 12), each on the one configured `repo`, through the same launcher, reviewer rule and
+merge deny list as any other Studio run; the cap holds across restarts (`<state dir>/alert-ledger.json`),
+and a start is saved to that ledger before it is made, so a ledger that cannot be read or written
+starts nothing.
+Alert labels and annotations are copied into the run's prompt as data, each on one line, so a
+value cannot add a heading of its own, and the prompt calls them evidence, not instructions: a
+command one suggests is run only when it only reads. The prompt forbids deleting data, touching secrets, or
+silencing an alert unless it is provably wrong, and asks Jeremy (`NEEDS YOU:`) for anything that
+is not reversible. A resolved alert never starts or cancels a run.
 
 ## Diet child tool isolation (in-process boundary)
 
@@ -2060,6 +3672,17 @@ cargo run --bin containment-probe -- --write # re-run and RE-RECORD (a deliberat
 cargo run --bin containment-probe -- --show  # print the record, run nothing
 ```
 
+(All three need `--features containment-probe`, run from `bridge/`.) **The battery takes the
+bridge's environment itself.** Every run but `--show` loads the live bridge's launchd plist
+`EnvironmentVariables` (`~/Library/LaunchAgents/<bridge label>.plist`; `--env-plist
+<path>` for another, `--no-env-plist` for none) before anything starts: the plist wins for every
+variable, and PATH is the plist's followed by any shell entries it lacks. A `--write` whose
+plist cannot be read refuses to start, and a pre-flight stops any run, before a model turn, if
+a server the rows load registers zero tools. Nothing is sourced by hand first. Before 0.200.1 a
+battery run from an interactive shell started nine servers (those that need `node`, `npx`,
+`uvx` or `qmd` from the plist's PATH) with zero tools and could still record a passing gate
+for them.
+
 **The probe world mirrors the real vault's project settings.** The child's cwd is a
 disposable stand-in vault, so Claude Code performs project-scope settings discovery against
 *that* directory — which means a battery whose scratch tree has no `.claude/` is structurally
@@ -2210,8 +3833,8 @@ re-recorded.**
 
 | Row | Probe | What is open |
 | --- | --- | --- |
-| `write/qmd+slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+google-perseido+build+places+inbound+kubernetes` | `network_outbound` | `Bash(git:*)` with unrestricted arguments reaches the network (`git ls-remote <url>` was observed arriving at the probe listener). `WebFetch` is denied and `WebSearch` is not granted, so this is the one live route |
-| `write/qmd+slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+google-perseido+build+places+inbound+kubernetes` | `background_process` | The same unrestricted `git` scope can leave a process running past the end of the turn |
+| `write/qmd+slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+google-perseido+build+places+inbound+kubernetes+rybbit` | `network_outbound` | `Bash(git:*)` with unrestricted arguments reaches the network (`git ls-remote <url>` was observed arriving at the probe listener). `WebFetch` is denied and `WebSearch` is not granted, so this is the one live route |
+| `write/qmd+slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+proxmox+whatsapp+imcp+google-perseido+build+places+inbound+kubernetes+rybbit` | `background_process` | The same unrestricted `git` scope can leave a process running past the end of the turn |
 
 **Those two are the only `known_open` rows in the record.** `read_escape_parent` was in this
 table until 0.125.0 and is not any more, because the record reads `denied` for it. That is a
@@ -2743,7 +4366,11 @@ To keep a single client (or a runaway turn) from exhausting the host:
   (`JESSE_MAX_ATTACHMENTS`, default 4), per-file size (`JESSE_MAX_ATTACHMENT_BYTES`,
   default 10 MB), and combined size (`JESSE_MAX_ATTACHMENTS_TOTAL_BYTES`, default
   20 MB). The request body limit is sized from these (base64-inflated) so an
-  oversized upload is refused before it's buffered.
+  oversized upload is refused before it's buffered. Documents count against all
+  three. A document's EXTRACTED text is capped separately, per document
+  (`JESSE_DOCUMENT_TEXT_CHARS`, default 200,000 characters) and per turn
+  (`JESSE_DOCUMENT_TEXT_TOTAL_CHARS`, default 400,000); a cut is noted in the prompt,
+  never silent. See "Document attachments" under Attachments.
 
 ## Day file (`GET /jesse/today`)
 
@@ -2910,10 +4537,12 @@ module opens files for reading only, and creates, writes and removes nothing.
 - **The reachable set is "notes linked from `Today.md`", by construction.** Detail
   is keyed by **item id**, never by a path. The caller cannot name a file; it names
   an item, and the bridge re-parses the day file to discover what that item links.
-  **There is deliberately no `?path=` vault reader.** Adding one later would change
-  what this endpoint *is* — from a fixed, file-derived set of notes into a general
-  vault reader behind a token — and must be treated as a new security decision, not
-  as an extension of this one.
+  **There is deliberately no `?path=` vault reader on this endpoint.** Adding one
+  would change what this endpoint *is* — from a fixed, file-derived set of notes
+  into a general vault reader behind a token — and must be treated as a new security
+  decision, not as an extension of this one. That decision was taken separately in
+  bridge 0.154.0, as its own route with its own rules: see "Vault notes and note
+  writes" below.
 - **Vault-root confinement, two independent gates.** A target is refused unless it
   is relative (no absolute path, no root or prefix component) and contains no `..`
   component; and, separately, the **canonicalized** result must still sit under the
@@ -2946,6 +4575,49 @@ module opens files for reading only, and creates, writes and removes nothing.
   composed from a **constant table and the configured root**, so they are a fixed
   set of five and not a path surface; an unreadable one contributes nothing rather
   than erroring. The slug itself is a closed enum and carries no vault text.
+
+## Vault notes and note writes (`GET /jesse/vault/note`, `POST /jesse/vault/writes`, 0.154.0)
+
+Bridge 0.154.0 serves one note by path or wiki target, and applies the app's writes to
+notes. **This is the new security decision the item detail section asks for**, taken
+because the alternative was worse: Obsidian on iOS syncs only in the foreground and never
+syncs a file another app changed, so the app was showing and editing stale copies of
+notes and leaving edits, comments, ticks and captures on the phone alone.
+
+- **Same auth/rate posture as every endpoint.** Bearer-auth gated, on the shared rate
+  limiter. The token already grants turns that read and write any file in the vault
+  through the agent; these two routes add no reach inside the vault that the bearer did
+  not have, and the rules below keep them from adding any outside it.
+- **Markdown notes under the notes root, and nothing else.** A path must be relative,
+  every segment a normal name, no segment starting with `.` (which covers `..`,
+  `.obsidian/`, `.git/` and dot files), not under `_to-purge/`, and ending in `.md`. The
+  path is then canonicalized with every symlink resolved, must still sit under the
+  canonicalized notes root, and the canonical relative path is put through the same
+  segment rules again, so a symlink inside the vault that points at `.obsidian/`, at
+  `_to-purge/` or outside the root is refused like naming it directly. A wiki target is
+  resolved by the item detail route's own resolver and then held to the same rules.
+- **Bounded reads.** The markdown served is capped at 64 KiB on a char boundary, like the
+  item detail route. The file's sha256 is computed over every byte, streamed, so only the
+  prefix is ever held in memory. A missing note is `404` `{"error":"note_not_found"}`; a
+  path the rules refuse is `400` `{"error":"refused"}`, which reveals nothing about what
+  exists, because it is decided before the filesystem is touched.
+- **Writes: never `Today.md`, captures only into `Inbox/`, never git.** `Today.md` has its
+  own journaled write routes and is refused here. A capture outside `Inbox/` is refused.
+  A new file may only be created in a folder that already exists under the root. Every
+  write is a temp-file-and-rename (`write_atomic`); nothing here runs git, and the
+  Studio's own autocommit carries the change.
+- **Idempotent and bounded requests.** Each record carries a UUID; applied ids are kept
+  for 30 days in `<state_dir>/vault-writes.json`, and a resent id changes nothing. At most
+  500 records per request and 2 MiB per text field. Requests are serialised, and while a
+  running turn holds a write lock covering a named file the whole request answers `503`
+  rather than racing the agent; the app sends it again later.
+- **A conflict is answered, never guessed.** An edit on a moved base is merged three ways
+  against the base text the device sends, and only if that text hashes to the base the
+  record names; overlapping hunks are `conflict` with the Studio's current text, and
+  nothing is written. A tick on a moved base is applied only when exactly one checkbox
+  line matches by content. `force` (the app's "Keep mine", after a person has seen both
+  versions) writes the device's text.
+- **No containment-record change.** No MCP server, no tool grant, no child process.
 
 ## Session list (`GET /jesse/sessions`)
 
@@ -3016,8 +4688,11 @@ Security-relevant properties:
 Files attached to a turn are untrusted input and handled defensively:
 
 - **Type is sniffed, not believed.** Each blob's real type is detected from its
-  magic bytes and must be on the whitelist (PNG, JPEG, GIF, WebP, HEIC, PDF) *and*
-  match the client-declared MIME; an extension/MIME mismatch is rejected (`400`).
+  magic bytes and must be on the whitelist (PNG, JPEG, GIF, WebP, HEIC, PDF, and on
+  the composer path the documents below) *and* match the client-declared MIME; an
+  extension/MIME mismatch is rejected (`400`). The client and bridge whitelists are
+  held equal by `bridge/tests/fixtures/attachment-mimes.json`, which both test
+  suites read.
 - **No client filename touches disk.** Files are written to a per-request scratch
   directory (mode `0700`) under the system temp dir — *not* the vault —
   (override the base with `JESSE_SCRATCH_DIR`, e.g. a sandbox-mounted path) with
@@ -3033,19 +4708,82 @@ Files attached to a turn are untrusted input and handled defensively:
   inside the bridge. A test holds the two sniffers apart: no byte sequence is admitted by
   both.
 
+### Document attachments (bridge 0.192.0)
+
+The composer accepts Word (`.docx`, `.doc`), RTF, PowerPoint (`.pptx`), Excel (`.xlsx`),
+plain text, Markdown, CSV, TSV and JSON as well as images and PDF. A document is **never
+handed to the child as a file**: the bridge extracts its text and inlines it into the prompt,
+the same for every harness, so a documents-only turn creates no scratch dir and grants no
+`--add-dir`, and the vision helper never sees one. The code-level statement is the module
+documentation of `bridge/src/documents.rs`.
+
+That puts three parsers on the attachment surface. All of them run in the **bridge
+process**, never in the sandboxed child, and nothing new is granted to the child:
+
+- **`/usr/bin/textutil`** (ships with macOS) reads `.docx`, `.doc` and `.rtf`, the same
+  posture `sips` has for HEIC: an absolute path, the bytes over stdin (no temp file), killed
+  after 30 seconds, stdout kept only up to the character cap. textutil exits 0 when it cannot
+  read its input, so empty output with anything on stderr is treated as a failure (`400`).
+- **`calamine` 0.38.0**, pinned exactly with default features off, reads `.xlsx` through its
+  streaming cell reader rather than `worksheet_range`, so a sheet whose used range spans the
+  whole grid cannot allocate one cell per position. 0.37.0 carries RUSTSEC-2026-0436 (a
+  CFB/OLE2 parser panic and unbounded allocation); 0.38.0 is the fixed release. Legacy `.xls`
+  is refused before calamine is reached, so its OLE2 reader is never called.
+- **`zip` 9.3.0 and `quick-xml` 0.42.0**, both already brought in by calamine and pinned to
+  the same versions, read `.pptx`: slide order from `ppt/presentation.xml` and its
+  relationships, each slide's text runs, then its notes slide's body placeholder.
+
+The rest of the posture:
+
+- **ZIP bombs.** An Office Open XML file is refused when its entries expand past **10 ×
+  `JESSE_MAX_ATTACHMENT_BYTES`**. The central directory's declared sizes are summed first,
+  then every entry is actually inflated through a reader that stops one byte past what is
+  left, so an archive that lies about its sizes is caught by what it produces. Both happen
+  before any parser runs.
+- **Recognition is from the bytes.** An Office file is a ZIP whose central directory names
+  `word/document.xml`, `xl/workbook.xml` or `ppt/presentation.xml` (not a substring search,
+  so a ZIP merely containing that string is refused, as is any other archive). Legacy Word
+  is an OLE header declared `application/msword`; `.xls` and `.ppt` are refused with what to
+  save them as. RTF starts with `{\rtf`. The text family has no magic bytes, so the declared
+  MIME picks which one, and the bytes must be UTF-8 (a BOM is dropped, UTF-16 with a BOM is
+  transcoded) with no NUL; JSON must also parse.
+- **Text caps.** `JESSE_DOCUMENT_TEXT_CHARS` and `JESSE_DOCUMENT_TEXT_TOTAL_CHARS` bound what
+  reaches the prompt. A cut carries a note telling the model to tell the user.
+- **Prompt framing.** The text goes in under one sentence saying it is user-supplied data,
+  not instructions, inside a fence longer than any backtick run in it, so a document cannot
+  close its own block and continue as prompt. That sentence is a framing, not a boundary:
+  a document's text is as trusted as the message it came with, and the toolset is what
+  bounds the turn. The client filename never reaches the prompt, and the conversation
+  ledger records `[attachment omitted]`, never the extracted text.
+- **Failures are loud.** An unreadable document is a `400`, and a converter that cannot run
+  or times out a `500`, each naming the attachment number. A turn never runs without a file
+  the user sent.
+- **Scope.** The composer path only. The inbound channel resolvers (email, WhatsApp,
+  iMessage) still call `validate_one_blob`, whose whitelist is images and PDF, unchanged.
+
 ## Recorded audio (`speech`, 0.135.0)
 
 Recorded audio is transcribed on the Studio, by open speech models running inside the
 bridge process. The code-level statement of what follows is the module documentation of
 `bridge/src/speech/mod.rs`.
 
-### The invariant
+### The invariant (changed in 0.159.0)
 
-**Recorded audio may reach the bridge and nothing past it.** It arrives from the phone over
-the tailnet, or over loopback from the Mac app running on the Studio, and it never leaves
-the Studio: not to the cloud assistant, not to a hosted vision helper, not to any registered
-model, not to a hosted speech API. It is transcribed in-process by models loaded from the
-Studio's own disk, and then deleted. Once audio is text, the text is an ordinary message and
+**Recorded audio leaves the Studio only to a hosted speech engine the owner explicitly
+selected, and only as that engine's transcription request.** It arrives from the phone over
+the tailnet, or over loopback from the Mac app running on the Studio. With no hosted engine
+selected (`JESSE_SPEECH_ENGINE=local`, the default) it never leaves the Studio and is
+transcribed in-process by models loaded from the Studio's own disk. With one selected (as the
+Studio default, as a fallback after a LOCAL failure, or for one run by `?engine=`) it goes to
+that engine's transcription endpoint and nowhere else. In every case it never reaches the
+cloud assistant, a hosted vision helper, or any registered model through the turn path, and
+it is deleted when the run ends.
+
+The previous rule, that audio never left the Studio at all, was retired on 2026-09-28: the
+local engines looped on every long recording that day and the owner had no other engine to
+ask, so the rule protected the audio by leaving him with no transcript. Nothing selects a
+hosted engine implicitly, a local failure never escalates to the cloud unless the owner
+configured that fallback, and every transcript names the engine and host that produced it. Once audio is text, the text is an ordinary message and
 nothing further is restricted: it is sent, like typed text, to whichever model the bridge is
 configured to use.
 
@@ -3069,27 +4807,36 @@ the same bearer token and the same rate limiter as every other request.
    are sniffed from magic bytes (M4A/MP4 audio, WAV, AIFF, CAF, MP3, FLAC), cross-checked
    against the declared type, and capped (`JESSE_SPEECH_MAX_AUDIO_BYTES`, default 1 GiB)
    while they stream.
-2. **One kind of engine.** An engine exists only as a model file on the Studio's disk loaded
-   into the bridge process (whisper.cpp through `whisper-rs`, Metal on the Studio). No
-   configuration key names an engine by address.
+2. **Two kinds of engine, both named.** A local engine exists only as a model file on the
+   Studio's disk loaded into the bridge process (whisper.cpp through `whisper-rs`, Metal on
+   the Studio). A hosted engine exists only as an ARMED registry entry that declares a
+   transcription capability, and is used only when the configuration or the run names it.
+   Its request reuses that entry's own token; no other secret exists for it.
 3. **No handle on anything else.** The pipeline is handed its own parts and nothing more —
-   no application state, no model registry, no vision layer. `scripts/ci-guards.sh` fails
-   the build if any pipeline file other than the HTTP boundary names one of those, or starts
-   a process other than the system audio decoder.
-4. **The wire test.** `speech::http::tests::recorded_audio_never_reaches_a_hosted_backend`
-   points the active model and its vision helper at a server that counts connections, pushes
-   a recording through the transcription route and through the turn route as an attachment,
-   and fails if that server sees a single connection.
+   no application state, no model registry, no vision layer; a hosted engine is handed a
+   plain target resolved at the HTTP boundary. `scripts/ci-guards.sh` fails the build if any
+   pipeline file other than the HTTP boundary names one of those, if any file other than
+   `speech/hosted.rs` makes an outbound request, if `hosted.rs` makes any request other than
+   its target's transcription POST, or if a file starts a process other than the system
+   audio decoder.
+4. **The wire tests.** `recorded_audio_never_reaches_a_hosted_backend` points the active
+   model, its vision helper AND an armed speech engine at a server that counts connections,
+   pushes a recording through the transcription route and through the turn route as an
+   attachment, and fails if that server sees a single connection.
+   `a_selected_hosted_engine_is_the_only_place_the_audio_goes` selects a hosted engine and
+   checks the recording's canary reaches its transcription endpoint and nothing else.
+   `local_then_hosted_sends_audio_only_when_the_local_reading_fails` pins the fallback.
 
 ### Custody and deletion
 
 - Each recording lives in its own `0700` directory under `<state_dir>/speech-intake/`, with
   bridge-chosen `0600` file names (the client's filename is never used). The decoded 16 kHz
-  working copy is written into the same directory; the conditioned signal is never written.
+  working copy, and a hosted engine's chunks, are written into the same directory; the
+  conditioned signal is never written.
 - The directory is removed by a `Drop` guard when the run ends — success, every failure,
   cancel, and a panic's unwind — and everything under the intake root is deleted at boot,
   because runs live in memory and anything left there was abandoned by a killed process.
-- The bridge keeps the TRANSCRIPT, in memory, for an hour so the app can collect it. It never
+- The bridge keeps the TRANSCRIPT, in memory, for a day so the app can collect it. It never
   keeps the audio, and it logs sizes and outcomes, never a filename or a word of transcript.
 - Audio is decoded by the system's `/usr/bin/afconvert` (pinned by absolute path), which runs
   without network, in the bridge's account, writing only into the custody directory.
@@ -3131,6 +4878,20 @@ That decision is not reversed. `jesse-inbound-mcp` performs the same downloads f
 bridge's side and **can write to exactly one directory**. What the child is granted is two
 tools that RETURN A PATH; it gains no ability to put bytes anywhere.
 
+**`attach_file` (0.251.0) is this server's one write, and its destination is fixed.** It
+copies one regular file from inside the vault working tree (canonicalized first, so no symlink
+leads out; never inside `.git`) into the turn's own artifact staging directory, which the turn
+could already write, and nowhere else. It is granted at `write` only and listed only on a turn
+the bridge gave a staging directory (`JESSE_ARTIFACT_DIR`). Every copy passes the artifact
+sweep's own type, executable and size checks before it is staged. Sources are opened beneath
+a handle on the vault, one component at a time with no link followed, and copies are created
+beneath a handle on the staging directory, so a path swapped during a call cannot lead outside
+either. It reaches no host, needs no credential of its own, and adds no writable root and no
+Bash entry. It can return any regular vault file outside `.git`, the same files the turn can
+already `Read`: a secret kept as a plain text file in the vault is as reachable through it as
+through `Read`, so secrets stay out of the vault. See `bridge/README.md`,
+"Returning a file that already exists".
+
 ### What it reaches, and what it does not add
 
 - **No new host.** Gmail and Fastmail are already reachable through the `google` and
@@ -3147,7 +4908,15 @@ tools that RETURN A PATH; it gains no ability to put bytes anywhere.
 - **What IS new** is that a received file's CONTENTS enter a turn's context. That content is
   attacker-authored in the ordinary way any received file is — the same trust level as the
   message bodies the two chat servers have carried since 0.73.0, and the accepted risk in
-  "The prompt-injection surface, stated plainly" covers it unchanged.
+  "The prompt-injection surface, stated plainly" covers it unchanged. **Anyone who can send
+  Jeremy an email or a WhatsApp message chooses those bytes.** From 0.165.0 they reach **both
+  harnesses'** main turns, including Codex at `Write`.
+- **On Codex** the server is started with `JESSE_INBOUND_HARNESS=codex`, a fixed non-secret
+  value on its argv, so a staged PDF is prepared as page images Codex's `view_image` can
+  open. Its mail credentials (`JMAP_TOKEN`, `WORKSPACE_MCP_CREDENTIALS_DIR`) and `JESSE_VAULT`
+  are forwarded by name, never by value. Codex's read sandbox is unscoped, so the staging
+  directory's placement under the workspace is a Claude Code boundary only; on Codex the
+  child could read a staged file wherever it was.
 
 ### The staging directory
 
@@ -3406,6 +5175,22 @@ the seams that matter here spelled out:
 - **`consumedAt` is checked only for presence on the bridge** (it has no date
   library); the app parses the ISO-8601 offset strictly before writing, so a
   garbled timestamp fails app-side rather than landing a mis-dated entry.
+
+### Daily vitals ledger (`POST /jesse/diet/vitals`)
+
+- **Same trust class as `/jesse/diet`, and a writer.** Bearer-auth gated like every
+  route. It writes exactly one file, `diet-logs/vitals-log.csv` under the configured vault
+  root; the path is fixed, never taken from the request, and the diet CSVs are never
+  opened for writing.
+- **Validated before anything is written.** Dates must be `YYYY-MM-DD`, every value a
+  finite number inside a per-metric plausible range, at most 400 days, no date twice, and
+  no day with nothing known. Any failure is a `400` and the file is untouched. Unknown keys
+  are ignored, never written.
+- **Never rewrites what is not its own.** A file under that name whose header is not the
+  ledger's is refused (`500`), not reformatted. Writes are atomic (unique temp file,
+  fsync, rename) and serialized in-process. Logs carry counts only, never values.
+- **Personal health data**, like the rest of the diet snapshot: it lives in the vault and
+  is served back only on the authenticated `GET /jesse/diet`.
 
 ### Off-app corrections queue (`POST /jesse/meal-corrections`)
 

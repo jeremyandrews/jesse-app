@@ -1,4 +1,7 @@
-# Jesse Bridge (Rust)
+| `JESSE_SPEECH_ENGINE` | `local` | `hosted:<id>` sends every recording to that hosted engine; `local,hosted:<id>` reads locally and sends it there only when the local reading fails. A value naming an engine that is not armed refuses uploads (503) and is warned about at startup |
+| `JESSE_SPEECH_SECOND_ENGINE` | `local` | `hosted:<id>` makes that engine the second reading |
+| `JESSE_MODEL_<X>_TRANSCRIPTION` | on where declared | `off` withdraws a built-in entry's capability; `_TRANSCRIPTION_MODEL` and `_TRANSCRIPTION_BASE_URL` move its speech slug and host |
+ Optional `engine=local|hosted:<id>|local,hosted:<id>` and `second_engine=local|hosted:<id>` override the configured engines for this run; an id that is not an armed transcription engine is a `400` naming the choices.| `GET /jesse/speech` | Whether this bridge transcribes, the tier, each model's role and install state, `engines` (the Studio, then every armed hosted engine: `id`, `label`, `host`, `model`, `wire`) and `default_engine`. Never a token. |# Jesse Bridge (Rust)
 
 Turns "Ask Jesse" / "Tell Jesse" requests from the phone into headless Claude
 Code runs against the vault. **Cowork is not scriptable; Claude Code is**, and it
@@ -71,6 +74,31 @@ export JESSE_ADVERTISE_HOST="your-host.tailnet.ts.net"
 
 A clean `cargo build --release` is the gate — if it doesn't compile, it isn't done.
 
+### Under launchd: the open files limit
+
+launchd starts an agent with a soft open files limit of **256**, and a gateway-on turn costs the
+bridge 132 descriptors on macOS and 158 on Linux (27 servers, 0.258.0; a socket, a connection and an upstream's pipes
+per server; measured by `tests/gateway_fds.rs`), so two turns at once ran out (`EMFILE`, 0.189.0). The bridge raises
+its own soft limit to the hard limit at startup, capped at 8192, logs one line saying so, and
+reports the limit as `open_files_limit` on authenticated `/health`; the plist keys below are the
+backstop for a bridge that cannot. Put them in the bridge's LaunchAgent beside its
+`EnvironmentVariables`:
+
+```xml
+<key>SoftResourceLimits</key>
+<dict>
+    <key>NumberOfFiles</key>
+    <integer>8192</integer>
+</dict>
+<key>HardResourceLimits</key>
+<dict>
+    <key>NumberOfFiles</key>
+    <integer>8192</integer>
+</dict>
+```
+
+A plist change takes effect only on `launchctl bootout` + `bootstrap`, not `kickstart -k`.
+
 ## Source layout
 
 The crate is a small library (`src/lib.rs`) plus a wiring-only binary
@@ -97,9 +125,14 @@ change lives in one focused module:
 | `schedule` | the `[[schedule]]` config: parse, validate (per-entry disable vs. startup error), and DST-correct next-fire / catch-up resolution. Pure — no clock of its own |
 | `schedstate` | the scheduler's persisted per-job record (`<state-dir>/schedule.json`): last due/fire/completion, outcome, reason, duration, job id |
 | `strands` (namespaced) | the `Strands/` status notes: the line based parser, the one audit function (every finding code), the sort, the nightly report renderer and writer, and the two `/jesse/strands` routes. See "The Strands board" below |
+| `strandticks` (namespaced) | a ticked strand step starting one agent turn: the 20 second scan of `Strands/`, the once-only ledger, and `POST /jesse/strands/:slug/ticks`. See "The Strands board" below |
+| `vaultnotes` (namespaced) | `GET /jesse/vault/note`: one note by `path` or wiki `target`, with the sha256 of the whole file as its ETag, so the app opens the Studio's copy whenever the phone's Obsidian folder is behind. Owns the path rules (`.md` under the notes root, no dot segments, no `_to-purge/`, canonical path confined). See SECURITY.md |
+| `vaultwrites` (namespaced) | `POST /jesse/vault/writes`: every write the app makes to a note (edit, tick, untick, capture), applied in order against the current file: three way merge by line (`diffy`), ticks found by content, captures deduplicated, conflicts answered with the current text. Applied ids in `<state_dir>/vault-writes.json` for 30 days. Never `Today.md`, never git |
 | `scheduler` | the tick task, the `SchedulerClock` (the one instant + zone every calendar decision reads), chain execution under the one-scheduled-turn-at-a-time lock, single flight, the `expect_output` contract, the pushes, hot reload, and the `/jesse/schedule` routes |
 | `containment` | the containment RECORD: the `(capability, MCP set)` rows, the verdict/scoring rules, and the committed file's TOML shape (`bridge/containment.toml`). Always compiled — the startup gate reads it |
 | `probe` | the LIVE battery behind it: the adversarial probes, their ground-truth checks, the scratch worlds and the runner. Behind the `containment-probe` feature, so none of it is compiled into the serving binary; run by the `containment-probe` bin |
+| `capmap` | the capability map (`bridge/capability-map.toml`): its parse, the one-row-per-grant check, the harness reach derived from the code, and the `capability_args` golden. See "Capability map" below |
+| `toolusage` | the `tool-usage` audit: the timing log joined against the map, and its text and JSON report. Run by the `tool-usage` bin |
 
 Unit tests live in each module's `#[cfg(test)]`; the `app()`-router tests are a
 `tests/` integration target. `scripts/ci-guards.sh` scans **all** `bridge/src`
@@ -284,17 +317,27 @@ retry behavior) is exactly what it was.
 
 #### `timing` — where the turn's time went
 
-Every turn writes one JSON line to `<state_dir>/turn-timings.jsonl` (pruned to 7 days at
-startup) and serves it back here:
+Every turn writes one JSON line to `<state_dir>/turn-timings.jsonl` (pruned to 30 days at
+startup since 0.168.0; it was 7) and serves it back here:
 
 ```json
-{ "v": 1, "job_id": "…", "started_at": "2026-08-12T09:00:00Z",
+{ "v": 2, "job_id": "…", "started_at": "2026-08-12T09:00:00Z",
   "ended_at": "2026-08-12T10:30:00Z", "elapsed_ms": 5400000, "status": "failed",
-  "tool_calls": 37, "tools": [ { "tool": "Read", "ms": 812 }, … ] }
+  "tool_calls": 37, "harness": "claude-code", "model": "opus",
+  "tools": [ { "tool": "Read", "ms": 812, "outcome": "ok" }, … ] }
 ```
 
-Content-free — tool names, counts and durations, never the question or the answer. This is
-what makes the next slow turn diagnosable in one command:
+Content-free: tool names, counts, durations, the harness and model registry ids, and a
+per-call `outcome` of `ok`, `error` or `refused`; never the question, the answer, a tool
+argument, a tool result or a path. A field-walk test fails on any field nobody has
+classified. `harness`, `model` and `outcome` are schema 2 (0.168.0) and are omitted when
+absent, so a version 1 record still parses. `outcome` is filled only where the adapter
+already sees it: Claude Code from each `tool_result`'s `is_error` and the result line's
+`permission_denials` (a refusal wins over the error result it also produces), Codex from a
+completed tool item's `status` (`completed`, `failed`, `declined`), direct from the agent
+loop's own per-call trace. A Codex call its sandbox refuses emits no item, only a stderr
+line with no id, so it has no entry to annotate. This is what makes the next slow turn
+diagnosable in one command:
 
 ```bash
 jq 'select(.elapsed_ms > 600000)' ~/.jesse-bridge/turn-timings.jsonl
@@ -503,7 +546,7 @@ record, so `Harness::capability_args` records the **manifest** (`["--tools", "a,
 and the startup gate compares that by the same strict equality it uses for the other two.
 
 Since 0.112.0 it can also be granted **stdio MCP servers** (`[[direct.mcp]]`), which is the one
-place it starts a child process. Off by default and off in the shipped record. Each granted
+place it starts a child process. Off by default; the shipped record grants only `house` (0.170.0, Streamable HTTP, below). Each granted
 tool is named individually — there is no wildcard form — and appears as
 `mcp__<server>__<tool>`, so the granted names join the `--tools` token above and **a grant
 change costs a record change**: add a server and the bridge refuses to start until the battery
@@ -642,6 +685,1084 @@ against `$CODEX_HOME` or `~/.codex`. Fireworks has no balance API, so that scope
 never remaining credit; a billing bucket reported with no cost is estimated from its tokens and
 the model's price deck, and the spend is marked `estimated`.
 
+### Per account Claude usage in the vault (`jesse-claude-usage`, 0.179.0)
+
+`GET /jesse/usage` knows only the bridge's own login, and only in memory. Each Mac can be on a
+different Claude account (`/login` is per machine), so a separate binary records every Mac's
+current login in the vault, where a scheduled agent turn can read all of them. It is not part
+of the bridge, is never deployed with it, and calls no model.
+
+`jesse-claude-usage snap --vault <path> [--host <name>] [--dry-run]` reads the login exactly as
+the quota reader does, then asks `GET /api/oauth/profile` (who: email, organization, plan) and
+`GET /api/oauth/usage` (the 5 hour and 7 day windows, plus any model scoped 7 day window) once
+each, concurrently. If the profile does not answer, identity comes from `~/.claude.json`'s
+`oauthAccount`. It rewrites `<vault>/Knowledge/Reference/Claude-Usage/<host>.md` whole (temp file
+and rename): frontmatter naming the host and current account, a **Latest per account** table
+with one row per (account, organization), and a **History** table of the last 72 readings.
+`--host` defaults to the lowercased `LocalHostName`; `--dry-run` prints the file instead.
+
+It never stores, prints or refreshes a token. An expired login is recorded as `login expired`
+and makes no request; a 429 is recorded as `rate limited` and is not retried; every failure is
+recorded as a class, never a body. Exit 0 whenever the file was written, 1 when it was not, 2 on
+a usage error.
+
+`scripts/install-claude-usage.sh` builds it into `~/.local/bin`, renders
+`bridge/launchd/com.jesse.claude-usage.plist` into `~/Library/LaunchAgents/` with that user's
+paths, and bootstraps it: it runs at load and hourly, logging to
+`~/Library/Logs/jesse-claude-usage.log`. Run it on each Mac; it never touches the bridge's own
+plist or binary.
+
+### The house model (`[house]`, 0.169.0)
+
+`house-mcp`, on the home k3s cluster, holds a spatial model of the house and grounds and answers
+spatial questions (`what_is_at`, `nearest`, `in_space`, `measure`, `render_plan`, and more). With
+an optional `[house]` table in `jesse.local.toml` the bridge registers it as the `house` server
+on every Claude Code and Codex main turn, all twenty-four tools granted, writes included:
+
+```toml
+[house]
+url = "https://house.pozza/mcp"
+token_file = "/path/to/house-token"   # 0600, owned by the bridge user
+ca_file = "/path/to/pozza-ca.crt"     # optional, the bridge's own client
+```
+
+- **Absent table:** the server is not registered, and every main turn's `--mcp-config` is byte
+  for byte the twenty-two-server set. The containment row is still the twenty-three-server one;
+  a deployment without the table runs it minus one server.
+- **Present and wrong** (no `url`, not `https://`, a token file that is not `0600` or not owned
+  by the bridge user, an unreadable `ca_file`): the bridge refuses to start and names it.
+- **The token** is read once at start and reaches a child only as `JESSE_HOUSE_TOKEN`, on a
+  child whose set loads `house`. It is never in the plist, an argv or a log.
+- **Certificates:** `claude` and `codex` verify the internal CA through the macOS keychain. The
+  bridge's own client cannot see the keychain and uses `ca_file` for one advisory
+  `initialize` at startup (`house model reachable at …`, or a WARNING).
+- **`direct`** (0.170.0) connects it over Streamable HTTP from the same table: same URL, same
+  token (as a bearer that never prints), and `ca_file` as one extra trust root for that client
+  only. Reads are `egress` and writes `vault_write`, so a `read` turn gets the twelve reads and a
+  `write` turn all twenty four. The direct record (`containment-direct.toml`, rows
+  `mcp:house`) commits the grant whether or not the table is present, so one record boots both.
+- **The prompt:** a turn whose harness registers the server gets one appended line telling it to
+  ask `house` where things are and to record what the conversation teaches about the house.
+
+To run a battery with the server registered, point `JESSE_CONFIG` at a config with the table:
+the battery renders each child exactly as the bridge does, so without it the battery records
+the row minus `house`. See [SECURITY.md](../SECURITY.md#house-model-spatial-reads-and-writes-2026-10-10).
+
+### The tool gateway (`[gateway]`, 0.177.0)
+
+Off by default. With it on, the bridge brokers every MCP call and a child holds no MCP
+credential; SECURITY.md has the posture and the per-server table, `src/gateway/` the code and
+`src/mcpservers.rs` the server table everything is derived from.
+
+```toml
+[gateway]
+enabled = true                 # default false: every child exactly as before 0.177.0
+# listen = "0.0.0.0:7443"      # the token-checked TCP listener; OFF unless set
+# child_url = "http://bridge.jesse:7443"   # hand children a URL and a token file, not a socket
+# socket_dir = "/tmp/jesse-gw" # when <state_dir>/gw would make a socket path over 103 bytes
+# stub = "/path/to/jesse-gateway-mcp"      # default: beside the bridge binary, then PATH
+
+# Per-deployment row overrides, read only while the gateway is on.
+[mcp.slack]
+transport = "http"
+url = "http://slack-mcp.jesse:8080/mcp"
+bearer_env = "SLACK_ADAPTER_TOKEN"
+# header_env = { "x-api-key" = "SOME_VAR" }   # or a named header
+# client_cert = "mac"                          # or mutual TLS, from [gateway.client_certs.mac]
+```
+
+- **Rollback** is `enabled = false` and a restart. The flag changes no `capability_args`, so no
+  containment record moves with it.
+- **A missing stub is fatal** when the flag is on (`validate_gateway`), as is an override that
+  does not resolve. `GET /health` reports `gateway: "on"|"off"` and, when on,
+  `gateway_upstreams`: each server's transport, placement and whether it can be reached.
+- **Per turn** the bridge mints a token, binds `<socket_dir>/<job_id>/<server>.sock` (dir
+  `0700`), rewrites the child's `--mcp-config` (or Codex `-c mcp_servers.*`) so each gateway
+  server is `jesse-gateway-mcp --upstream <name> --socket <path>`, and clears the child's
+  environment. A Claude Code child also gets `MCP_SERVER_CONNECTION_BATCH_SIZE=64`: every stub
+  is a local server to the CLI, which connects those three at a time by default and starts the
+  turn without the ones still waiting. Upstreams start lazily, in their own process groups; at turn end they are killed
+  by group and the directory is removed.
+- **The TCP listener** routes `POST /mcp/<server>` (Streamable HTTP, JSON responses) by the turn
+  token in `Authorization: Bearer`. It exists for the cluster, where turn pods cannot share a
+  socket with the bridge; the Studio does not set it.
+- **`jesse-mcp-http-adapter`** runs one third-party stdio server and serves it over Streamable
+  HTTP: `--listen`, `--name`, `--bearer-env` (required on every request), `--allow-tool`
+  (repeatable; nothing else is listed or callable), `--pass-env` (repeatable; the child's whole
+  environment), `--max-result-bytes`, then `-- <command> [args…]`. It is how a vendor server
+  becomes a pod; point a row at it with an `[mcp.<name>]` override.
+- **The activity ledger** is `<state_dir>/activity/YYYY-MM-DD.jsonl`: one content-free line per
+  turn and per gateway call, kept 90 days.
+
+### The iMCP helper (`[mcp.imcp] command`, 0.206.0)
+
+The `imcp` row starts `/Applications/iMCP.app/Contents/MacOS/imcp-server`, the helper inside
+the installed app. A deployment can run another build of the helper instead:
+
+```toml
+[mcp.imcp]
+command = "/opt/imcp/imcp-server"   # an absolute path; imcp only
+```
+
+The gateway resolves every upstream through `resolve_row`, so the path reaches every place the
+helper is started: a Claude Code, Codex or `direct` turn's `imcp` upstream, the containment
+battery's probe children, and its pre-flight. Like every `[mcp.<name>]` key it is read only while
+the gateway is on. With the gateway off, children start the table's path. `imcp` is the only row
+whose command can be configured (`COMMAND_OVERRIDE_ROWS`), and the path must be absolute: a
+relative path, or a `command` on any other row, stops the bridge at boot. Without the key,
+nothing changes.
+
+**Why a patched helper exists.** The stock helper (iMCP 1.4.1) browses `_mcp._tcp` and then
+connects to the browsed *service* endpoint, so Network.framework resolves the service and
+connects on whichever interface mDNSResponder answers on. On the Studio that answer is an
+OrbStack VM bridge (`bridge104`, ifindex 48, address `192.168.117.0`). The scoped connect
+there fails with `EADDRNOTAVAIL`. The Bonjour resolver then waits for another answer that never
+comes, and the helper, which has no connect deadline, stays in `.preparing` and never answers
+`initialize`. Measured 2026-11-15: stock 0 of 26 starts answered within 5 s; the patched helper
+answered 26 of 26, `tools/list` in 62–128 ms. The patch pins the connection to loopback; the
+app always runs on the same Mac.
+
+**Provenance of the patched helper:**
+
+- Repository: `https://github.com/mattt/iMCP`, tag `1.4.1` (`b84f266`), which matches the
+  installed app's `CFBundleShortVersionString` 1.4.1.
+- Local branch `jesse-local-resolve` (not published upstream), two commits:
+  `919ba3b` "Connect to the iMCP app over loopback, not the resolved Bonjour interface" and
+  `e8c2dc7` "Build with Swift 6.4: capture self weakly in the outer state handlers" (1.4.1 does
+  not compile under Swift 6.4 without it; no behaviour change).
+- Built with Xcode 27.2: `xcodebuild -project iMCP.xcodeproj -target imcp-server -configuration
+  Release CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= build`, ad-hoc signed.
+  The 2026-11-15 build's SHA-256 is
+  `ede97943536fe9c8ddbd959d9cac1b674695575234206c291ce4557d63e01ede`.
+- The behavioural change, in `CLI/main.swift`'s `MCPService.run()`:
+
+```diff
++                let connectionParameters = parameters.copy()
++                connectionParameters.requiredInterfaceType = .loopback
++
+                 // Create the proxy
+                 let proxy = StdioProxy(
+                     endpoint: endpoint,
+-                    parameters: parameters,
++                    parameters: connectionParameters,
+```
+
+The app still advertises over Bonjour, and the helper still browses for it and takes the port
+from the service, so an app restart on a new port is still found. Only the interface the
+connection uses is fixed.
+
+### Coding agents on the cluster (`[devjob]`, 0.186.0)
+
+A main turn can start a coding agent on the k3s cluster with one tool call and get a job name
+back in seconds. The bridge, never the agent, holds the cluster credential: it creates the Job,
+watches it to its end from a background task no turn owns, writes the report into the vault and
+pushes a notification. `src/devjob.rs` is the code; SECURITY.md § "Coding agents on the cluster"
+has the posture.
+
+**It works only with the tool gateway on.** The server is `in_process` (no process, no socket of
+its own), and only the gateway can hand an in-process server to a spawned child: with
+`[gateway] enabled = false` the row renders into no child's config and the bridge refuses to boot
+with `[devjob] enabled = true`.
+
+```toml
+[gateway]
+enabled = true
+
+[devjob]
+enabled = true                              # default false
+kubeconfig = "~/.kube/ks-jesse.yaml"        # the default; read by the bridge process only
+# namespace = "jesse-dev"                   # the default
+# image = "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:90c3d190…"  # default: the pinned digest
+# max_concurrent = 2                        # the default: the namespace quota's two pods
+# default_agent = "claude"                  # claude | codex | gemini
+# pace_five_hour_pct = 85                   # pacing (0.237.0): no new start at or above this
+# pace_seven_day_pct = 95                   # share of a Claude account's window, until it resets
+# overflow_agents = ["codex", "kimi"]       # 0.238.0: who takes a held Studio run; [] turns it off
+# agent_idle_minutes = 45                   # 0.255.0: a cluster Job's idle watchdog; 0 turns it off, at most 1440
+```
+
+**Boot refusals, by name:** `enabled` without `[gateway] enabled`; a kubeconfig that cannot be
+read or parsed; an `image` that is not `<repository>@sha256:<64 hex>`. The default image is
+`apps/jesse-dev/job-template.yaml`'s `:latest` as it resolved on 2026-10-24 (the same digest as
+`:20260924`).
+
+**The three tools**, all three named one by one in `DEFAULT_ALLOWED_TOOLS`, so both spawned
+harnesses (and `direct`, through the gateway) get them on a write turn:
+
+| Tool | Class | Arguments | Returns |
+|---|---|---|---|
+| `devjob_start` | write | `repo` (`owner/name`), `prompt` (≤ 64 KiB), `branch_slug` (lowercase letters, digits, hyphens, ≤ 60), optional `agent` (`claude`, `codex`, `gemini`), `model` (the agent's own model id), `test_command` (≤ 1 KiB), `timeout_minutes` (on the cluster 720, both default and cap, since 0.255.0, so a run that names none gets the most the cluster allows; with `host: "cloud"`, `[devjob.cloud] max_timeout_minutes`; refused with `host: "studio"`, which has no clock) | the job name, whether it is queued, and `timeout_note` naming any reduction |
+| `devjob_status` | read | `job_name` | phase (`queued`, `pending`, `running`, `finished`), why it is waiting (queued behind the cap, or the scheduler's reason, e.g. a taint), elapsed, the last 40 log lines, the parsed report once finished |
+| `devjob_list` | read | none | running, queued, and the last 20 finished |
+
+Any other argument is refused: the tool cannot name a namespace, an image, a path or a
+credential. There is no repository allowlist, by decision; see SECURITY.md.
+
+**The Job** is the k3s template field for field (`tests/fixtures/devjob/job-template.b8b6c00.json`
+holds the template at the commit it was read from, and a unit test holds `build_job` to it): the
+pinned image, its security context, resources, volumes and Secret reference, no scheduling of
+its own, `ttlSecondsAfterFinished = 172800`, `AGENT_TIMEOUT_SECONDS` from `timeout_minutes` and
+`activeDeadlineSeconds` twice that (86400 for the default 720 minutes; the template's own 14400 is
+for its two hours of agent time), and one addition of the bridge's own, `IDLE_WATCHDOG_SECONDS` from `[devjob]
+agent_idle_minutes` (0.255.0, default 45, 0 off), the entrypoint's idle watchdog a cloud Job
+already had. The cluster's nodes are permanent, so the 12 hour cap is the only wall clock a
+cluster run has; it is room for a long build, not an estimate, and a run that hangs is the
+watchdog's to end (an image older than 2026-11-30, such as the default pinned digest, has no
+watchdog and ignores the variable). Objects are
+named `agent-<slug>-<5 chars>` and `prompt-<slug>-<5 chars>` and labelled `jesse.dev/devjob=true`
+and `jesse.dev/slug=<slug>`.
+
+**The queue.** A start while `max_concurrent` Jobs are running (or while any is already queued)
+creates the Job with `spec.suspend: true`; when a running one finishes, the oldest suspended Job
+is resumed. Kubernetes starts a suspended Job's deadline on resume, whereas a Job whose pod the
+quota refuses would wait with its clock running.
+
+**The report** is written when a run ends, through the bridge's atomic writer and under the write
+lock, to `Inbox/<YYYY-MM-DD>-dev-job-<slug>.md` in the notes directory (`-2`, `-3`, … for a
+second run with the same slug the same day). It holds a heading, the spec with the prompt in a
+fenced block, the report block as a table, the pull request as a link, the agent's final message
+and the last 200 log lines. The block is parsed only between the last `JESSE-DEV-REPORT` and
+`JESSE-DEV-REPORT-END` lines; a log with no end marker is written as a failure with its tail. Then
+a push: the title is the outcome (`Pull request opened`, `No changes`, `Failed`), the body the
+slug and the wall time. A scheduled run is pushed by the scheduler instead, under its `notify`.
+Afterwards the Job is annotated `jesse.dev/reported=true` and the ConfigMap is deleted.
+
+**Restart safety.** Everything is read back from the cluster on every pass: running Jobs are
+followed again, the queue is the set of suspended Jobs, and a finished Job without the annotation
+is reported. The report names its Job, so a restart between writing it and annotating the Job
+does not write a second one.
+
+**The cloud host (`[devjob.cloud]`, 0.214.0).** `devjob_start` with `host: "cloud"` runs the
+same kind of Job on kc1, in namespace `jesse-dev`, two at a time, on DigitalOcean burst workers
+the bridge starts (`kc-burst up 1 --label kc.pozza/pool=devjob`) when a cloud run waits and stops
+once idle, under a daily cost cap that gates starts only: a run is started only when its worst
+case fits beside the day's spend and the reserve of the runs already going, and a started run is
+always extended to its deadline, so spend stays within the cap, and passes it only when runs
+already going outgrow it, by at most their reserve (0.235.0). A
+cloud run is launched like a Studio run (strand and
+item, a draft, or a free prompt), is reported to `Inbox/<date>-run-<run_id>.md`, appears in
+`devjob_status`, `devjob_list` (under `cloud`) and `devjob_cancel`, and merges its pull request
+only when asked (`merge`, or `devjob-merge: true` in the draft), once every CI run on its exact
+head is green, and never for a repository on the deny list. Only a draft that says
+`devjob-host: cloud` or `any` may go; a queued Studio run whose draft says `any` starts on
+whichever of a Studio slot and a cloud slot frees first. The design, the failure modes and every
+key are in `docs/devjob-cloud.md`; `src/devjob/cloud.rs` is the code.
+
+**Cloud pools (0.242.0).** The cloud may run any number of named pools on kc1, each its own
+namespace, its own Secret (so its own Claude account), slots, usage limit hold and daily cost cap.
+`[devjob.cloud]` is pool `main`; each `[devjob.cloud.pools.<name>]` overlays it, with one new key,
+`secret` (default `jesse-dev-agent-keys`). `host: "cloud"` places a run on the eligible pool with
+the most free slots; `host: "cloud:<pool>"` pins it to one. With only `[devjob.cloud]` the Job,
+placement, ledger and messages are unchanged; the tools' JSON gains `pool` keys only. To add pool `b` (namespace `jesse-dev-b`, Secret `jesse-dev-agent-keys`, 2 slots, its
+own cap), in this order: merge the k3s change that declares `jesse-dev-b`, then seal the new
+account's Secret there and let Flux apply it, then add the table, then restart:
+
+```toml
+[devjob.cloud.pools.b]
+namespace = "jesse-dev-b"
+secret = "jesse-dev-agent-keys"
+max_concurrent = 2
+daily_cost_cap_eur = 4.0
+```
+
+The table never comes before the namespace: a pool whose namespace is missing stops every cloud
+pass until it exists. The rules and the rest are in `docs/devjob-cloud.md`, "Cloud pools";
+`src/devjob/cloud/pools.rs` is the code.
+
+**A pool reserved for land rounds (0.262.0).** `land_rounds_only = true` in one
+`[devjob.cloud.pools.<name>]` table reserves that pool for rounds that finish work on an open
+pull request: an automatic land round, or a reply or continuation of a run with an open pull
+request. A new run never takes its slots, even when they are the only free ones, and
+`host: "cloud:<pool>"` naming it is refused at start. Rounds may still use any other pool; each
+pass offers the reserved pool first, so a queued round takes its free slot ahead of new runs of
+any priority. Only a pool table may set it (on `[devjob.cloud]` it refuses to boot); absent or
+`false` changes nothing. While it is on, every `cloud.pools` line of `devjob_list` has a
+`trial`: jobs and rounds started, median and longest round wait, and the reserved pool's idle
+slot minutes, over the last 24 hours and since the key was turned on. Details in
+`docs/devjob-cloud.md`, "A pool reserved for land rounds".
+
+**A land round only lands (0.263.0).** `[devjob] land_round_agent_minutes` (default 60) is an
+automatic land round's agent time limit, stamped on the round when it is queued, on the cloud (the
+Job's CI waits and merge stay outside it) and on the Studio (the watcher stops the agent). A land
+round that runs out of it, or whose agent starts a line of its report with `needs a normal round`,
+hands its work to a normal round (`auto: "handoff"`, waiting by the run's own priority, any pool
+but a `land_rounds_only` one), queued at once with one push that says why; a cloud land round's
+Job is never continued. The cap of 4 still counts only land rounds. Details
+in `docs/devjob-cloud.md`, "A land round only lands".
+
+**A red main holds runs at CI (0.264.0).** For every repository with a queued, running or landing
+run the watcher reads its default branch's check runs every 10 minutes (`main-health.json` under
+the runs root; pending keeps the last state, unreadable counts as green). A pull request red only
+on checks `main` fails too waits (`main red: <checks>`, outside the land round cap) and gets its
+land round as soon as `main` is green on them. Every round that starts while `main` is red is told
+so; a report ending with the line `Blocked by main red: <checks>` makes the run wait queued (`waiting_for`
+`main red <repo>`, not Needs me, one push) until `main` is green, then its next round starts at its
+own priority. Within a priority the queue puts runs that name a failing test or its file last and
+runs that name the fix first. `devjob_list` has `main_health`. `[devjob] main_red_hold = false`
+turns it off. Details in `docs/devjob-cloud.md`, "A red main holds runs at CI".
+
+**`timeout_minutes` has its own, usually higher, cap: `max_timeout_minutes` (default 1275 since
+0.255.0, was 555; not the cluster's 720).** The Job's own deadline is the agent timeout plus a 30 minute finish
+allowance (the entrypoint's rebase, test command, push and pull request after the agent exits)
+plus the merge path's full wait, not the cluster's twice-the-timeout rule — a worker cannot live
+past `worker_life_minutes` (default 1440, the ceiling `MAX_WORKER_LIFE_MINUTES`: kc-burst's own
+`max_ttl` and the reaper's `--max-age`), so doubling would already not fit one. The same deadline
+is also passed to the agent container as `JOB_DEADLINE_SECONDS`, so the entrypoint knows its real
+wall-clock budget. `CloudSettings::problems` refuses a config where that sum, plus a 15 minute
+boot allowance, would exceed `worker_life_minutes`. That check is on the *configured* value only;
+live, `CloudSettings::effective_worker_life_minutes` and `effective_max_timeout_minutes` cap both
+further at whatever `[devjob.cloud] kc_burst_config` (kc-burst's own config, read once at boot for
+its `max_ttl`) actually allows, so a worker that still only lives 12 hours (kc-burst's live config
+until it says `max_ttl = "24h"`) never gets promised a 1275 minute run. A queued Job is resumed only onto an idle ready worker whose remaining life (the
+effective `worker_life_minutes` minus its age) covers its own deadline; otherwise it stays queued
+for a fresh worker. A reduced `timeout_minutes` is named in the reply's `timeout_note`, on both
+hosts.
+
+```toml
+[devjob.cloud]
+enabled = true                                   # default false; needs [devjob] enabled
+kubeconfig = "~/.kube/kc1-devjob.yaml"           # the default: the jesse:devjob ServiceAccount
+# image_pin = "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:<amd64 digest>"  # 0.247.0: optional; the
+#                                                # image channel picks the newest smoke tested build
+#                                                # (docs/devjob-cloud.md, "The image channel");
+#                                                # `image` is ignored with one warning
+# max_concurrent = 2
+# daily_cost_cap_eur = 5.0                      # gates starts; a started run is always extended
+# idle_minutes = 10
+# agent_idle_minutes = 45                        # the entrypoint's idle watchdog; 0 turns it off
+# max_timeout_minutes = 1275                     # the cloud's timeout_minutes cap; unset, what worker_life_minutes fits
+# worker_life_minutes = 1440                     # the burst system's own ceiling; raise that first to go higher
+# kc_burst_config = "~/.config/kc-burst/config.toml"  # read once at boot for its live max_ttl
+# max_continuations = 3                          # a capped run's chain length; 0 turns it off
+# overflow_agents = ["codex", "kimi"]            # 0.239.0: who takes a held cloud run; default [devjob]'s
+# credential_retry_minutes = 60                  # an agent whose cloud credential failed sits out this long
+# merge_deny = []                                # added to tag1consulting/scolta* and tag1consulting/goose
+# burst_size = "g-4vcpu-16gb"                    # one worker per cloud run
+# job_memory_gi = 14                             # the pod's memory limit; size it to burst_size
+# job_memory_request_gi = 12
+# job_cpu = 4                                    # the CPU limit; CARGO_BUILD_JOBS is the agent's share
+# job_cpu_request = 3
+# services = true                                # Postgres 16 + Redis 7 sidecars; false = one container
+```
+
+**The cloud Job's size comes from config (0.219.0).** Its memory and CPU, request and limit, are
+`job_memory_request_gi` / `job_memory_gi` and `job_cpu_request` / `job_cpu`, sized by default
+for the 16 GB, 4 vCPU `g-4vcpu-16gb` worker (absent keys follow `burst_size`, so an 8 GB worker
+keeps the former 6 / 7 Gi), and a pod anti-affinity keeps one cloud Job per worker; `CARGO_BUILD_JOBS` is the agent's CPU limit rounded down: `job_cpu`
+with `services = false`, `job_cpu` less the sidecars' 750m otherwise (3 on the default 4). A cloud run's
+`timeout_minutes` is capped at `max_timeout_minutes` (0.219.0's `max_agent_minutes` still reads
+as it), not the cluster's 240. A pod killed for
+memory is reported as `killed at the N Gi memory limit (OOMKilled)`.
+
+**The cloud Job's work disk is 300Gi (0.241.0).** The `work` `emptyDir` holding the checkout,
+cargo's target directory and registry and npm's cache has a `sizeLimit` of `CLOUD_WORK_DISK`,
+300Gi (was 60Gi, which evicted long trovato runs): the Job has its worker's roughly 394 GB of
+local disk to itself. It is a cap that reserves nothing; the 20Gi `ephemeral-storage` request is
+what the namespace quota counts. A run whose last pod the kubelet evicted for that disk (its agent
+exited 137 or 143, and the pod's `Evicted` event, or its own status once the event has expired
+(an hour, by Kubernetes' default), names the `work` volume) leads its report and its push with
+`EVICTED: work disk over <limit>`.
+
+**Every cloud pod runs Postgres 16 and Redis 7 beside the agent (0.223.0).** Two native sidecars
+(`initContainers` with `restartPolicy: Always`), started and probed before the agent, non-root,
+on the pod's loopback only, give the agent trovato CI's
+`DATABASE_URL=postgres://trovato:trovato@localhost:5432/trovato_test` and
+`REDIS_URL=redis://127.0.0.1:6379`. Their fixed sizes (Postgres 512Mi / 1Gi, 0.5 CPU; Redis
+128Mi / 256Mi, 0.25 CPU) come out of the agent's, so the pod's total, and the quota, are
+unchanged; `CARGO_BUILD_JOBS` follows the agent's CPU limit. The bridge refuses to boot when
+that leaves the agent under 2 Gi or 1 CPU. `services = false` keeps the single-container pod.
+The k3s Job template should mirror this. See `docs/devjob-cloud.md`, "Postgres and Redis beside
+the agent".
+
+**A capped run continues automatically, as `<run_id>-c2`, `-c3`, and so on (0.225.0).** When the
+agent hits `AGENT_TIMEOUT_SECONDS`, the entrypoint pushes a last checkpoint to `jesse/<slug>-wip`
+and fails the Job. `DevJobs::finalize` reads that ref back, decides whether to continue
+(`continuation_decision`: not cancelled, not killed for memory, no pull request yet, it did stop
+at its time limit, no `NEEDS YOU`, a usable checkpoint, under `max_continuations`, and real
+progress since the last link), and, if so, creates the next link through the same
+`create_cloud_run` path (suspended; the slots, the worker life check and the daily cost cap all
+apply unchanged) on a new worker, with `RUN_ID` (and so the pull request's title) staying the
+chain's first run, `CONTINUATION` naming the link, and the prompt's own `### Continuation`
+section pointing at the checkpoint. The capped link's own report names the checkpoint and the
+run it continues as, or why it did not; each continuation's report has a `## Chain` section
+listing every earlier link. `max_continuations` (default 3) caps the chain's length; `0` turns
+continuations off. `terminationGracePeriodSeconds` is now 120s
+(`cloud::CHECKPOINT_GRACE_SECS`), not Kubernetes' default 30s, so the entrypoint's SIGTERM
+checkpoint push and its report have time to finish before Kubernetes kills the pod. See
+`docs/devjob-cloud.md`, "Continuing a capped run".
+
+**A cloud run finishes or fails fast, with its log (0.234.0).** A worker a released Job is pinned
+to is never stopped as idle; a resumed Job's worker extensions are paid when it is resumed, so the
+daily cap never reaps a running Job's worker; a Job whose pinned worker is gone anyway is ended
+within minutes, its failure `its worker <node> is gone`; each cloud pod's whole log is kept in
+its run record as `<root>/runs/<run_id>/agent-<pod>.log` while it runs, and a report whose pod is
+gone shows its end; and `agent_idle_minutes` (default 45) is the entrypoint's idle watchdog, which
+ends a run with no output, no new checkpoint and an idle process tree for that long as `failed`,
+`idle 45 min`, its process tree in the report. See `docs/devjob-cloud.md`, "A run that stops
+making progress".
+
+**The containment battery** registers a stand-in `devjob` (the same three tools, every call
+refused) when it runs with a config that sets `[gateway] enabled` and `[devjob] enabled`, so the
+gateway-on record names the server without a probe ever creating a Job:
+
+```bash
+JESSE_CONFIG=/path/to/a-copy-with-gateway-and-devjob.toml \
+  cargo run --features containment-probe --bin containment-probe -- --harness claude-code --write
+```
+
+**The live test** runs one real Job (`claude`, "Read README.md and make no changes." against
+`jeremyandrews/k3s`) and is skipped when the kubeconfig is absent:
+
+```bash
+cargo test --features devjob-live --test devjob_live -- --nocapture
+```
+
+### Coding agents on the Studio (`[hostrun]`, 0.196.0)
+
+`[hostrun] enabled = true` runs Claude Code on the Mac Studio itself, with no time limit, in its
+own git worktree (`src/hostrun.rs`; the trust model is in SECURITY.md). A run starts from
+`POST /jesse/runs` (`{ strand, item_id, repo?, again? }` or `{ draft, repo?, again? }`), from
+`devjob_start` with `host: "studio"`, or from a strand schedule entry whose draft says
+`devjob-repo` and `devjob-host: studio`.
+
+```toml
+[hostrun]
+enabled = true
+# root = "~/jesse-runs"                  # runs, bare clones, local repositories, locks
+# local_checkout_root = "~/jesse/Code/local"   # readable checkouts of local repositories (0.202.0)
+# max_concurrent = 3
+# max_per_repo = 1
+# stall_minutes = 60
+# permission_mode = "bypassPermissions"
+# keep_days = 7
+# min_free_gb = 100
+# max_total_gb = 300
+# auto_resume_interrupted = true
+# orphan_sweep_roots = ["/private/tmp", "<$TMPDIR>"]   # [] turns the sweep off (0.230.2)
+# orphan_sweep_min_age_hours = 6
+# docker_prune = true
+# [hostrun.repos."owner/name"]
+# max_concurrent = 2
+# env_file = "~/.config/jesse/owner-name.env"
+# pr_title_tag = true
+```
+
+**Unsaved work is never deleted (0.230.1).** Cleanup removes a finished run's worktrees (when
+its pull request is merged or closed, or past `keep_days`; a paused or waiting run's after 30
+days and a warning), and the disk cap removes them when free space is under `min_free_gb`. Every
+one of those removals now follows the same rules:
+
+- **Every worktree in the run directory.** Not only `runs/<ID>/worktree`, but every git worktree
+  of the run's repository whose path is under `runs/<ID>/`, such as one an agent made for its next
+  pull request (`runs/<ID>/wt4`).
+- **Checked first.** Before a worktree goes, git is asked what in it exists nowhere else:
+  uncommitted or untracked files (`git status --porcelain`, so `.gitignore`d build output does not
+  count), and commits that no remote branch and no `refs/jesse/saved/*` ref contains. A branch
+  tip that is exactly the head of one of origin's pull requests (`refs/pull/<n>/head`, which
+  GitHub keeps after a squash merge deletes the branch) is on origin too. A git error counts as
+  unsaved.
+- **Saved first.** Anything found is saved without touching the worktree's index or files: a
+  snapshot commit `[<run_id>] wip snapshot <time>` on top of `HEAD`, made in a copy of the index,
+  when there are uncommitted changes, else `HEAD` itself. A GitHub repository gets it pushed to
+  `jesse/<branch>-wip` with a plain push (a new ref or a fast forward; when the ref has moved
+  elsewhere, to `jesse/<branch>-wip-<unix seconds>`; never a force push). A local repository
+  keeps it under `refs/jesse/saved/<run_id>/<unix seconds>`. The bridge also writes that local
+  ref once the work is safe, and records the save in `run.json` (`saved_refs`, and
+  `cleanup.saved_ref` for the last removal's).
+- **Kept when saving fails.** With no network or a refused push, nothing is removed and the log
+  says why. The disk cap skips such a worktree and moves on to the next; if free space is still
+  under the floor at the end, one push says `Disk low: <N> run worktrees hold unsaved work and
+  were kept: <run ids>`. Build output still goes first, worktrees next, `extra/` last.
+- **Saved when a run stops.** When a Studio run's round ends (reported, failed, needs you,
+  interrupted, paused for the usage limit, and every other way), every worktree in its directory
+  with unsaved work is saved the same way. Its report ends with `Its work is saved on <ref> at
+  <sha>.`, the line a cloud report uses, or with why a save failed; a failed save never holds up
+  the status change.
+- **Continue resumes from it.** A reply to a run whose worktree is gone restores it on its branch
+  from the newest of: `origin/<branch>`, `origin/jesse/<branch>-wip*`,
+  `refs/jesse/saved/<run_id>/*`, the record's `saved_refs` and a local branch cleanup kept. Saved
+  work is used over `origin/<branch>` only when it is built on it, so a branch pushed since is
+  never set aside for an older snapshot. A snapshot of uncommitted work comes back as the top
+  commit, and the reply's text tells the agent: `Your previous worktree was removed; it was
+  restored from <ref>. The top commit is a snapshot of uncommitted work: review it and fold it
+  into proper commits.` Only when none of those exists is the reply refused, naming every place
+  it looked.
+
+**A run cleans up its own disk (0.230.2).** Each Studio run gets one build folder and one temp
+folder, both inside its run directory, and the bridge removes build output without a person:
+
+- **One build folder and one temp folder.** The agent runs with `CARGO_TARGET_DIR=<run
+  dir>/target` and `TMPDIR=<run dir>/tmp` (made before it starts), unless the draft's front matter
+  names its own (`CARGO_TARGET_DIR: /abs/path`, `TMPDIR: /abs/path`, recorded in `run.json` as
+  `agent_env`) or the repository's `env_file` sets them. Its prompt says: `Build into
+  $CARGO_TARGET_DIR and use $TMPDIR for scratch; do not create other target folders or write
+  build output to /tmp.`
+- **Build output goes when the run stops.** When a round ends `reported`, `failed`, `interrupted`
+  or `needs_you`, after its unsaved work is saved, the bridge removes every `target` and
+  `target-*` folder directly in the run directory, its `tmp/`, and every cargo build folder (a
+  folder whose `CACHEDIR.TAG` starts with cargo's `Signature: 8a477f597d28d172789f06886806bc55`)
+  up to four levels down. Inside a git worktree only its `target*` folders that git ignores and
+tracks nothing in go (0.231.1); a
+  worktree, a `.git` and any source are never touched, and no symlink is followed. A `paused` run
+  keeps its build output for the next round. The bytes freed are added to `run.json`
+  (`cleanup.build_freed_bytes`) and the report ends with `Build output removed: <size>.`
+- **One build folder while it runs.** At the hourly cleanup, a running run loses every cargo
+  build folder in its run directory but its `CARGO_TARGET_DIR` that nothing wrote to in the last
+  30 minutes (0.231.1: a lone one too, when its `CARGO_TARGET_DIR` is elsewhere).
+- **Orphans in the temp folders.** At the hourly cleanup the bridge looks at each folder directly
+  in `/private/tmp` and in its own user's `$TMPDIR` (`orphan_sweep_roots`). One goes only when all
+  hold: it is a folder of the bridge's user; it is, or directly holds, a cargo build folder;
+  nothing in it was written in the last 6 hours (`orphan_sweep_min_age_hours`); it is not a git
+  checkout and holds none two levels down; and no running run's agent has it open (`lsof` over
+  the agents' process groups; when that cannot be checked, it stays). Only its build output goes
+  (0.231.1): the folder itself when it is a cargo build folder, else the cargo build folders
+  directly in it, never what lies beside them (a scratch project's source stays) and never a git
+  checkout at any depth; a folder left empty goes too. Each removal is logged with its size.
+  `orphan_sweep_roots = []` turns the sweep off; a root inside `[hostrun] root` is refused.
+- **Docker, once a day.** When `docker` is on `PATH` and `docker info` answers, the bridge runs
+  `docker container prune -f --filter until=24h`, `docker volume prune -f` (only on a Docker 23 or
+  later server, where it removes unused anonymous volumes and leaves named ones; skipped on an
+  older one), `docker image prune -f` (dangling images only) and `docker builder prune -f --filter
+  until=72h`, and logs each `Total reclaimed space:`. Never `docker system prune`, never `-a` or
+  `--all`, never a running container or a named volume. The time of the last prune is kept in
+  `<root>/docker-prune.json`. `docker_prune = false` turns it off.
+- **Under disk pressure.** When the space pass runs (free space under `min_free_gb` or the runs
+  over `max_total_gb`), it runs the orphan sweep and the Docker prune first, then build output,
+  worktrees and `extra/` as before. The sweep and the prune run outside the service's lock
+  (0.231.1), so no start, reply or cancel waits on `lsof` or Docker. The `Disk low` and `Runs waiting for disk` pushes name what
+  each step freed, and `GET /jesse/runs` shows it under `disk.last_space_pass.freed_by`.
+
+**Which repository.** The draft's `devjob-repo`, else the caller's `repo`, else the strand's one
+`repos:` entry. A strand listing several repositories needs `repo`.
+
+**Priority (0.217.0).** A queued run carries one of four levels: `low`, `normal` (the default),
+`high` or `urgent`, stored by name in `run.json` as `priority` (written only when not `normal`,
+so a record from an older bridge, with no field, reads as `normal` and nothing is migrated).
+
+- **Setting it at launch.** `devjob_start` with `host: "studio"` or `host: "cloud"` and
+  `priority`, or a draft whose front matter says `devjob-priority: high`. The argument wins over
+  the draft; with neither the run is `normal`. Any other value is refused, naming the four, never
+  read as `normal`. A cloud run waits in this same queue (0.226.0), so a cloud slot takes cloud
+  runs by this same order (`docs/devjob-cloud.md`, "One queue"). The cluster refuses
+  `priority`: its own queue starts runs in the order asked.
+  `POST /jesse/runs` takes no `priority` yet; the draft's key still applies there and to a
+  strand schedule entry.
+- **Changing it while queued.** `devjob_priority { run_id, priority }` changes a `queued` run
+  (whatever it waits for: a slot, its repository, the disk or the usage limit), appends
+  `{ at, from, to }` to the run's `priority_changes`, and runs the queue pass once. A run that is
+  running, paused, reviewing, finished, closed or cancelled is refused with its status.
+- **The order.** The queue pass sorts queued runs by: the watcher's own resumed rounds first (a
+  run the usage limit or a restart stopped gets its slot back first), then priority, highest
+  first, then the order of the wait (`queued_at`, else `created_at`), then the run id. With every
+  run `normal` this is exactly the order before 0.217.0. A free cloud slot taking a
+  `devjob-host: any` run (`docs/devjob-cloud.md`) takes them in the same order.
+- **Never preempts.** Priority only decides which eligible queued run takes a free slot. It never
+  stops, pauses or overtakes a running run, and never bypasses `max_concurrent`, a repository's
+  cap, the usage limit hold or the disk check. Each run is still checked on its own, so an
+  `urgent` run whose repository is at its cap waits (`waiting_for: "repo <owner/name>"`) and a
+  `normal` run in an idle repository takes the free slot.
+- **Showing it.** `devjob_status` and every run in `devjob_list` carry `priority`. The list's
+  Studio `active` gives the running, paused and reviewing runs first, newest first, then the
+  queued runs in the order the queue pass considers them, each with `queue_position`, its place
+  (from 1) among its repository's queued runs. Within a repository that is the start order; across
+  repositories the caps still decide, so a run whose repository is full waits whatever its place,
+  and the first queued run listed is not always the next to start. Reports, pushes and the app are
+  unchanged.
+
+**The usage limit: the pause, and pacing (0.237.0).** Two holds keep the Studio off an exhausted
+Claude account, and their words differ so neither lifts the other.
+
+- **The pause** (reactive). A round the account refuses (`hostrun/stream.rs` `usage_limit`)
+  ends `paused` with `resume_at` the reset; one **Run paused** push. While any run is paused the
+  queue starts nothing new (`waiting_for: "limit"`); at `resume_at` the paused run gets one
+  round, and a round that gets past the limit resumes every other paused run.
+- **Pacing** (before the limit). Before the queue starts a run or a round, and before a review
+  by a model on the `claude-code` harness, the bridge reads the Studio's Claude login's windows
+  (the same usage store `GET /jesse/usage` and `claude-usage` use). When `five_hour` is at or
+  above `[devjob] pace_five_hour_pct` (default 85) or `seven_day` at or above
+  `pace_seven_day_pct` (default 95), nothing new starts on that account until the window's
+  `resetsAt`: a queued run stays `queued` with `waiting_for: "limit (pacing)"` and `resume_at`
+  the reset, and such a review stays `reviewing`. A round or review already running is never
+  stopped. Reviews by other models are not paced. One **Runs paced** push when the hold begins
+  (`<account> at <n>% of its 5 hour window, starting again at <local time>`).
+- **Freshness.** A reading older than 10 minutes is refreshed with one usage request before a
+  start, at most one request per account per 5 minutes, none while nothing waits to start, and
+  none during a hold (a window's use only grows until its reset). Usage that cannot be read (an
+  error, a rate limit, an expired login) holds nothing: work starts as before, and the log says
+  once an hour that pacing is blind.
+- **Release.** At the reset the gate asks once more; held runs wait as usual again and start
+  under the slot, repository and cost rules. A `devjob_reply` on a held run, or a `devjob_start`
+  with `again`, starts it at once (Jeremy overriding the pace); the reply adds no round. One
+  **Runs resumed** push (`<n> held run(s) are back in the queue`) when held work starts again after any
+  limit hold: pacing, the pause, or the cloud's hold (`docs/devjob-cloud.md`).
+
+| The run | `status` | `waiting_for` | `resume_at` |
+| --- | --- | --- | --- |
+| Paused by the account's refusal | `paused` | none | the reset |
+| Queued while a run is paused | `queued` | `limit` | none |
+| Queued while pacing holds the account | `queued` | `limit (pacing)` | the reset |
+
+**Who writes the code: the author, and overflow (0.238.0, `src/hostrun/author.rs`).** A Studio
+run records the agent that authors it: `claude` (the Studio's own Claude Code login, as every run
+was before), `codex` (`codex exec` on the bridge's Codex login) or `kimi` (Claude Code pointed at
+Fireworks' `/v1/messages` with the `kimi` entry's base URL, key and model, exactly as the Kimi
+reviewer runs).
+
+- **Asking for one.** `devjob_start` with `host: "studio"` takes `agent`: `claude`, `codex`,
+  `kimi` or `any` (`gemini` is refused on the Studio; it runs on the cluster only). A draft may
+  say the same as `devjob-agent:`. The start wins over the draft; with neither, `any`. A draft
+  that must stay on Claude says `devjob-agent: claude`.
+- **Overflow.** An `any` run starts on Claude as before. When it would wait only because Claude is
+  held (a run is paused for the usage limit, or pacing holds the account), the queue starts it on
+  the first healthy agent of `[devjob] overflow_agents` (default `["codex", "kimi"]`; `[]` turns
+  overflow off). Healthy is the reviewer's own check of the agent's registry entry (`codex-write`
+  for Codex, `kimi` for Kimi). With none healthy the run waits exactly as a Claude run does. Slots,
+  per repository caps, priority, disk and the cost cap apply unchanged.
+- **Picked again at every round (0.243.0).** An `any` run's author is picked at the start of
+  every round, not only its first (a reply, a review's answer, a limit hold's resume): Claude
+  whenever Claude is not held; else the round's current author while it is a healthy overflow
+  agent; else the first healthy agent of `overflow_agents`; else the round waits for Claude as
+  before. A run that names `claude`, `codex` or `kimi` keeps that agent for life. The switch
+  happens only between rounds, never mid round. The worktree, the branch and its saved work
+  carry the run across; no session crosses agents: the new author starts a fresh session (Claude
+  or Kimi) or thread (Codex) given the first prompt, the last round's report and the reply
+  (`fresh_round_text`, the hold sentence handled as for a Codex run with no thread). Each round
+  records its author (`rounds[].author`) and, when it differs from the previous round's, why
+  (`rounds[].author_reason`: `Claude free again`, or what held Claude); the run's `author`,
+  `author_launch` and `overflow` are the latest round's, so `overflow` is set only while the run
+  is on an overflow agent. **Run started on Codex** (or Kimi) is pushed at the first start only.
+  A paused Claude run resumes on Claude: its resume is the limit hold's probe. A Codex or Kimi
+  round is never paused for Claude's limit, never lifts it, and never waits on pacing. Messages to
+  a running Codex round wait for its next round (it has no steer hook).
+- **How each runs.** Same worktree, branch, prompt, report contract (`JESSE_RUN_REPORT`),
+  checkpointing and rounds as a Claude run, and the same git hooks against attribution. Codex runs
+  `codex -C <worktree> <posture> <model args> exec --json -` (or `exec resume --json <thread> -`)
+  with its own `CODEX_HOME` in the run directory, seeded with a copy of the bridge's Codex login
+  each round as the reviewer's home is, and removed when the round ends (and never reused once
+  the bridge's login is gone); under `permission_mode = "bypassPermissions"` (the default) it
+  runs unsandboxed like the Claude run, under `plan` in the `read-only` sandbox, otherwise in
+  `workspace-write` writable at the run directory and the repository's git directory, network
+  on. A `codex-write` entry on its own provider is refused as an author rather than run on the
+  login with another model. Kimi's key goes to the round's
+  launchd job only and the job file is rewritten without it once launchd has read it; it is never
+  in `run.json`, a log or a report.
+- **Who reviews.** An author never reviews its own run. A Codex run is reviewed by Claude
+  (`opus`) when Claude is not held, else by Kimi; a Kimi run by Codex. A default reviewer that is
+  the author is replaced at the first start (recorded as a substitution); a start or draft that
+  names the author itself as reviewer is refused, and an `any` run that names Codex as reviewer
+  overflows to Kimi. The same holds later: `devjob_review` refuses the author, and a review time
+  fallback never picks it. The start review's reviewers are picked again when it opens, against
+  the author of the round that made the head under review, each standing for the reviewer the
+  run asked for (0.243.0); a review already handed off
+  when the author changes stands, and its answer round goes to the new author.
+- **Visibility.** `devjob_list` and `devjob_status` carry `agent` (asked), `author` (`null`
+  while an `any` run waits) and `author_model` for every run, and `overflow` when it applies;
+  a Codex or Kimi run's Runs JSON and Inbox front matter add `author:`, `author-model:` and `overflow:` (a Claude run's are unchanged; `devjob_list` and `devjob_status` name the author of every run). A run that
+  starts on Codex or Kimi pushes **Run started on Codex** (or Kimi): `<run> started on Codex
+  (<model>)`, with `: Claude is paced (…) until <time>` or `: Claude is paused for the usage
+  limit` for an overflow.
+- **The cloud (0.239.0).** A cloud run chooses its author and overflows the same way, on the
+  cloud's own hold and pacing and the cluster's credentials: see "Who writes the code" in
+  `docs/devjob-cloud.md`.
+
+**Local repositories (0.202.0).** `local/<name>` (the name follows the `owner/name` rules) is a
+repository that exists only on the Studio: a bare repository at `<root>/local/<name>.git` with no
+remote, created on a run's first round with one empty commit `init` on `main` by `Jesse Bridge`.
+Its runs branch from its `main` with no fetch; the agent is told there is no push, no pull request
+and no CI, and to fast forward its branch into `main` once its checks pass. `gh` is never asked
+about it. On the Studio, where nothing names a repository, a run falls back to one instead of
+refusing: a strand item, or a draft of a strand, whose strand lists no repos uses
+`local/<strand slug, lowercased>`; a loose draft with no `devjob-repo` and no `repo` uses
+`local/scratch`; a free prompt (`devjob_start` with `host: "studio"`, `prompt` and `branch_slug`
+and no `repo`) uses `local/<branch_slug>`. `local/<name>` written in `devjob-repo`, `repo` or a
+strand's `repos:` is used as written. The cluster refuses a local repository and a start with no
+repository: `local repositories run only on the Studio (host: "studio")`.
+
+Its Inbox report ends with `Repository: local/<name> (Studio only)`, the branch, and `main` at its
+commit. After each finished round `<local_checkout_root>/<name>` is brought up to date: a plain
+clone of `main` on first use, then `git pull --ff-only` (a failure is logged and the run goes on).
+That is where a bridge session reads the work; it cannot read the run root. A run's branch is
+deleted with its worktree only once it is merged into the repository's `main`, and is restored
+from the local branch for a reply. Cleanup, reconcile and the disk cap never delete
+`<root>/local/`.
+
+**The Work view's fields (0.203.0, `src/hostrun/work.rs`).** All derived on read; nothing is
+written to a note.
+
+- Every run served (`GET /jesse/runs`, `GET /jesse/runs/:id`, a reply's and a cancel's answer)
+  carries `title` (its Drafts line's title, else its prompt's H1 without its leading id, else its
+  branch as words, never its run id), `last_line` (the last non blank line of the readable log,
+  at most 200 characters, or `null`) and `report_line` (the first line of its newest report, or
+  `null`).
+- Every `drafts[]` item of `GET /jesse/strands` carries `title`, `startable` and
+  `startable_reason`. A line's title is its text without the id, any `(waits on: …)` and the
+  wiki links it ends on, Markdown stripped, the words before the first `": "`, cut at 57
+  characters on a word with `…`. `startable` is `studio_runnable` and: not under `### Later`, no
+  `(waits on: …)`, the draft says `devjob-host: studio`, and no live run of the step.
+- `GET /jesse/work/last-look` answers `{ "last_look": "<RFC 3339>" | null }`;
+  `POST /jesse/work/last-look` sets it to now. One value for every device, in
+  `<state_dir>/work-last-look.json`, behind the paired device token.
+- `POST /jesse/runs/:id/reply` with exactly `Continue where you left off.` on a `needs_you` run is
+  refused with 409: the run asked a question, and an empty continue would answer it blind.
+
+**A message to a running run (0.230.0, `src/hostrun/mailbox.rs`).** `devjob_reply` (and
+`POST /jesse/runs/:id/reply`) on a `running` run does not wait for the round to end. The text
+becomes one message in the run's mailbox, `<run dir>/mailbox/<UTC time>-<id>.json`, and one
+entry in `run.json`'s `messages` (`id`, `text`, `queued_at`, `delivered_at`, `channel`, `round`,
+`carried_to_round`). The answer says "queued for delivery after the agent's current tool call".
+A Claude or Kimi round also gets `BASH_MAX_TIMEOUT_MS` (24 hours) and `BASH_DEFAULT_TIMEOUT_MS`
+(60 minutes) unless the repository's env file sets them (0.255.0, `runner::round_env`): Claude
+Code otherwise stops any one shell command at 10 minutes, and a Studio run has no wall clock of
+its own, so a long `cargo clippy` or test suite ran out mid build and the run shipped
+unverified. A quiet run is still only reported (`stalled_since`), never killed. Codex names each
+command's timeout itself and gets neither.
+The runner gives the agent `JESSE_RUN_MAILBOX` and a settings file of the run's own,
+`<run dir>/agent-settings.json`: the attribution settings plus one `PostToolUse` hook on every
+tool, `jesse-hook steer`. After each tool call the hook claims every undelivered message (it
+creates `<id>.claim` exclusively, so parallel tool calls never deliver a message twice), prints
+it as `hookSpecificOutput.additionalContext`, and only then writes `<id>.delivered` with the
+time. A hook killed between the claim and the mark leaves the message undelivered, so it is
+carried into the next round: a crash can repeat a message, never lose one. Claude Code 2.1.331 adds
+that context to the model's next turn (checked live). Each message reads `Message from Jeremy
+while you were running:`, the text, then `Act on this now; it overrides the prompt where they
+conflict.` The tool call itself is never interrupted. The run takes messages this way only when
+`jesse-hook` sits beside the runner; otherwise the answer is "queued for the next round only".
+Two messages sent in the same millisecond keep their order: `queued_at` strictly increases
+within a run. The watcher, and `devjob_status`, read the
+markers into `delivered_at`.
+
+Nothing is lost. A message still undelivered when its round ends (a report, a failure, an
+interruption, a pause, the start of a review) is named in that round's report under
+`UNDELIVERED MESSAGES:`, which leads the report and its push unless the first line is `NEEDS
+YOU:` or `AWAITING MERGE:`. It also goes at the head of the next round's text, whoever queues
+that round (a reply, the automatic restart, the usage limit's resume, a review's hand off, a
+merge), and leaves the mailbox. Every other status takes a reply exactly as before. A run never
+messaged has no `messages` key; its argv differs only in the `--settings` path, and its
+environment only by `JESSE_RUN_MAILBOX`. A cloud run uses the same hook and the same message
+format; see `docs/devjob-cloud.md`.
+
+**Waiting for Jeremy's merge (0.218.0).** A run reaches Jeremy mid work with the first line of its
+report: `NEEDS YOU: <question>` makes it `needs_you` and pushes `Run <id> needs you`, and it
+continues when he replies. When the only thing left is Jeremy merging a pull request the run may not
+merge itself (`jeremyandrews/k3s`, Goose, Scolta), the run ends its turn, once CI is green on that
+pull request's head, with the first line `AWAITING MERGE: https://github.com/<owner>/<repo>/pull/<n>`
+(every run's prompt says so, after the `NEEDS YOU:` rule).
+
+- The run becomes `awaiting_merge`, keeping its worktree and session, and records `merge_wait`
+  (`url`, `owner`, `repo`, `number`, `title`, `since`, `last_check_at`, `last_push_at`, and once
+  over `ended` and `ended_at`; absent on every other run). A query or fragment after the number
+  (`?diff=split`, `#issuecomment-…`) is dropped.
+- Each pass of the watcher starts a check, on its own task, for every such run not read in the
+  last 5 minutes and with no check still in flight: `gh pr view <url> --json
+  state,mergedAt,mergeCommit,title` as the bridge user. The pass never waits for a check, so a
+  `gh` that hangs holds up only that run's watch. The first check sends the one push, `Merge
+  needed`, body `<run_id> (<strand ID>): <pull request title>` then the URL, through the usual
+  notifier, unless the pull request is already merged or closed by then; while it stays open a
+  fresh push goes out once a day. Merged, with its merge time and commit: the run's next round is
+  queued exactly as a reply is, in the same session, with `Jeremy merged <url> at <mergedAt UTC>
+  as <merge commit SHA>. Continue from the next step.` (`auto: "merge"`), and the queue is pumped,
+  so the caps and the usage limit hold apply as to any reply. Merged but GitHub has not given the
+  time or the commit yet: asked again at the next check. Closed without merging: the run is
+  `needs_you`, with one push. A read that fails is logged and asked again at the next check and
+  never changes the run. There is no cap on the wait.
+- A reply treats an `awaiting_merge` run as a `needs_you` one. Since 0.233.0 `devjob_close`,
+  its route and an archive refuse it (409) naming its pull request unless they pass
+  `force: true` (`?force=true` on the archive route). The app passes it only after Jeremy
+  confirms archiving a run it shows awaiting merge; `Archive all finished`, and an Archive of a
+  row the app last saw in another status, never do. A reply and a forced close or archive each
+  end the wait; cancel refuses it as it refuses a `needs_you` run, and so does an empty
+  `Continue where you left off.` (the run waits for a merge; a blind continue would carry on as
+  if it had happened). No automatic close settles it since 0.233.0: not a ticked Drafts line,
+  not a later run of the item, and not moving its Inbox report to `Inbox/archive/` (which never
+  did). It counts in `needs_me` and in a strand's `runs_needs_you`, and its worktree is never
+  removed while it waits.
+- `AWAITING MERGE:` with no GitHub pull request URL on that line is read as `NEEDS YOU:`.
+  The bridge only reads the pull request: it never merges it and never pushes for the run.
+
+**The board row's phrases (0.205.0, `src/hostrun/work/row.rs`).** Three more fields on every
+strand of `GET /jesse/strands`, derived on read from what the note already says, so a Work board
+row can say what a project is about and what is the owner's to do. No model call, nothing written
+back, `null` when the note gives nothing usable. Design and rules: `docs/ho5-work-board-rows.md`.
+
+- `headline`: the lead clause of `**Now:**` in plain words (Markdown, parentheticals and PR
+  numbers gone; a bare build number such as `(213)` kept). The sentence naming today's date wins
+  (its weekday and date dropped, its time kept), else the first of more than one word that is not
+  a `No …` remark or a lone verb. A clause opening on step ids is reworded around the step's title
+  (`GO123 merged` → `Merged: arm64 Chromium fallback chain`), or the quoted name after its colon.
+  Branch names, machine short names (`ks1`), paths, commit hashes and other ids are dropped; a run
+  of ids reads `N drafts`; `Jeremy` reads `you`.
+- `your_action`: the first action of a `you:` `**Waiting on:**`: the first gate (cut at `; `), its
+  first sentence, a lead in (`for S23, Part 0:`) and a tail (`, which …`, `, and …`, `, then …`,
+  `boarded …`) dropped. A gate opening on a step's possessive id is that step, from its whole text;
+  leading `-ing` verbs read as instructions; `whether …` reads `decide whether …`; a branch reads as
+  its kind (`on the release branch`). A gate that is a remark about the note (`… of yours`, `… only
+  you can have`, `… is yours to run`) gives way to the first queued line (with the remark's verb).
+  The case is kept as written. `null` for any gate that is not `you:`.
+- `next_title`: the first queued Drafts line, named from its whole text (its first clause; a one
+  or two word label keeps the first clause of its tail), scrubbed as above.
+
+**How a run leaves "Needs me" (0.233.0).** The watcher's pass closes a settled run by itself
+(`closed_reason` says which rule), in one scan of the run records:
+
+- its Drafts line is ticked (`item ticked`): a `needs_you`, `interrupted` or `failed` run, never
+  an `awaiting_merge` one (since 0.233.0);
+- a later run of the same strand item exists (`superseded by <run_id>`), whatever that run's
+  status: a `needs_you`, `interrupted` or `failed` run, never an `awaiting_merge` one (nor when
+  the later run starts with `again`). A free prompt or a draft started with `strand` and
+  `item_id` beside it counts as a run of that item, so a continuation under a new branch slug
+  settles the run it continues. Like a second start of the line it is refused while the item
+  has a live run, unless it passes `again`, and refused when the line is ticked;
+- every report it wrote has moved to `Inbox/archive/` (`report archived`): a `needs_you`,
+  `interrupted` or `failed` run, never an `awaiting_merge` one. Filing the "merge needed" report
+  does not merge the pull request; only the merge watch or Jeremy settles that run. A round
+  that ends without a report (an interrupted round always does; a failed one refused before it
+  ran may) adds nothing to check, so the reports of the rounds before it are what count.
+
+Nothing else closes a run: no rule by age, and never a queued, running, paused or reviewing run.
+`devjob_close` refuses an `awaiting_merge` run without `force: true`.
+
+**Archiving (0.204.0).** A flag on `run.json`, never a move or a delete: the run's directory, log
+and reports stay where they are.
+
+- `archived_at` (RFC 3339) and `archived_reason` on the record, absent until a run is archived and
+  after an unarchive; older records read unchanged.
+- `POST /jesse/runs/:id/archive` (paired device token) refuses a `queued`, `running` or `paused`
+  run with 409 naming its status; a `needs_you` or `interrupted` run is closed first (`closed_reason`
+  `archived by Jeremy`), and an `awaiting_merge` one only with `?force=true`. `POST /jesse/runs/:id/unarchive` clears both fields and nothing else. Both
+  are idempotent and silent (no push, no turn), and answer the run as `GET /jesse/runs/:id` does.
+- `GET /jesse/runs` leaves archived runs out; `?archived=only` serves only them, newest archived
+  first; `?archived=all` serves both. `counts` gains `needs_me` (`needs_you`, `interrupted`,
+  `failed`), `moving` (`queued`, `running`, `paused`), `finished` (everything else not archived)
+  and `archived`, over the whole store in the same scan. A run a reply puts back to work shows in
+  the list again while it is moving or waiting, even with `archived_at` still set.
+- The watcher pass, after closing settled runs, archives every `reported`, `cancelled` or `closed`
+  run not already archived when its Drafts line is ticked (`item ticked`), every report has moved
+  to `Inbox/archive/` (`report archived`), or its last status change is more than
+  `AUTO_ARCHIVE_AFTER_DAYS` (14) days old (`finished over 14 days ago`). Never a `needs_you`,
+  `interrupted` or `failed` run. A run unarchived by hand is left alone until the bridge restarts,
+  so an Undo is not taken back by the next pass.
+
+**A second model reviews a run (0.211.0, `src/hostrun/review.rs`; on by default since 0.213.0).**
+Every Studio run is checked by a model in the registry before it finishes, unless it says not
+to, and the session that did the work judges what that model said.
+
+- **Who reviews.** Resolved when the run is created, in this order: `none` (the string, or
+  `["none"]`) means no review; an explicit id or list, from the start's `reviewer` or else the
+  draft's `devjob-reviewer:`, is used exactly, in its order; otherwise `[hostrun]
+  default_reviewers` applies, which defaults in code to `["codex-write"]` (no config edit needed;
+  `default_reviewers = []` turns the default off for the whole bridge). At most 3 reviewers a
+  run; a repeated one, `none` beside an id, and both `reviewer` and `reviewers` at once are
+  refused.
+- **Starting a run.** `devjob_start` with `host: "studio"` and optionally `reviewer` (one model
+  id, a list of up to three, or `"none"`; `reviewers` is the list spelling) and `review_focus` (at
+  most 4 KiB), `POST /jesse/runs` with the same keys, or a draft whose front matter says
+  `devjob-reviewer: <id>`, `devjob-reviewer: [<id>, <id>]` (or a block list, one `- <id>` a
+  line) or `devjob-reviewer: none`. A reviewer named explicitly is checked before anything is
+  created: a model the registry does not know, one not configured, one marked unhealthy, or one
+  whose harness cannot give it a read only posture is refused, naming why. **A default reviewer
+  that cannot review does not refuse the run**: it is replaced by a fallback (below), and with
+  no fallback that can review it stays the run's reviewer (since 0.240.0; before, the run went on
+  unreviewed), so its review fails at review time and the run asks Jeremy (below). The run
+  records `reviewers`, `reviewers_source` (`explicit`, `default`, `fallback` or `none`) and any
+  `substituted`; `reviewers_skipped` is only on records from before 0.240.0.
+- **Every change is reviewed (0.240.0).** A start that would leave a run with no reviewer is
+  refused, on the Studio and the cloud, for every repository that is not `local/`: `none`
+  (`reviewer "none" is refused for <repo>: every change to a repository with pull requests is
+  reviewed. Leave reviewer unset for the default, or name one.`) and a start whose resolution
+  leaves no reviewer at all (`no reviewer for <repo>: every change to a repository with pull
+  requests is reviewed, and [hostrun] default_reviewers is empty. Name a reviewer, or set
+  default_reviewers.`). A `local/` repository may still run with `none`. A run whose author is
+  its only reviewer's own model, with no stand in, keeps that reviewer: its review fails (an
+  author never reviews its own run), is retried by a fallback, and asks Jeremy if none can.
+- **A fallback for a down default (0.231.0).** `[hostrun] fallback_reviewers` is a list of
+  registry ids, defaulting in code to `["kimi"]` (`fallback_reviewers = []` means no fallback,
+  the behaviour before 0.231.0). A reviewer that came from `default_reviewers` and is unknown or
+  unhealthy, when the run is created or when its review is about to run, is replaced by the
+  first fallback that can review and is not already on the run: each down default its own,
+  never a duplicate, never more than 3. A reviewer the start or the draft named is never
+  replaced (refused at the start if down, failed at review time, as before), and `none` is still
+  no review. The run's `reviewers_source` becomes `fallback`, `reviewers` (and `reviewer` /
+  `reviewer_label`, still plain strings) name the ids actually used, and `substituted` lists
+  `{ from, to, reason }` for each; the hand off tells the session, and the final report's first
+  line is `REVIEWED BY FALLBACK: <to> (default <from> unavailable: <reason>)` (each one, joined
+  with `; `; after `PARTLY REVIEWED:` when that applies). A fallback that is then down or fails
+  names the default it stood in for. Selection only: a fallback runs at the same read only
+  posture as any reviewer, in the same one cycle with one answering round, and the leak check
+  looks for its id and label. `kimi` is the default fallback because a Codex outage does not
+  reach it: it reviews through the Claude Code harness against Fireworks' `/v1/messages`, with
+  its own key (`JESSE_MODEL_KIMI_AUTH_TOKEN`) and its own health probe, and shares no harness,
+  credential, route or probe with `codex-write`. Cloud runs resolve the same way; the cluster
+  is still never reviewed.
+- **The review and merge paragraph (0.240.0).** `[devjob] workflow_repos` (default eleven
+  repositories, `review::DEFAULT_WORKFLOW_REPOS`: the Trovato family, `netgraspd`, `argus`,
+  `jesse-app`, `tag1consulting/jesse-pro` and `tag1consulting/jesse`; `[]` turns it off) names the repositories whose prompts end with the standing **Review and merge
+  (standing).** paragraph and one line on who merges: on the Studio, always; on the cloud, only
+  when the Job may merge at green. A prompt that already carries the paragraph is left alone.
+- **The cluster** has no review path: a cluster `devjob_start` never gets the default (no
+  refusal, no review), `reviewer: "none"` changes nothing there, and a reviewer by name (and
+  `review_focus`) is refused as before.
+- **The rounds.** Every round before the hand off is served one sentence, once (GitHub: `Get CI
+  green on the head commit of any pull request you open, and leave it open as a draft: do not
+  merge it and do not mark it ready, whatever the paragraph above says. Then write your report as
+  usual: a further round will follow before you finish.`; local: commit on the branch, do not
+  merge into `main` yet). The review starts at the end of the first round that left work (commits
+  beyond the base), whether it ended `reported`, `needs_you` or `awaiting_merge` (0.240.0; before,
+  only `reported`, so a run that asked a question with its work done was never reviewed). A
+  `reported` or `awaiting_merge` round's report is kept in the run directory but not written to
+  the Inbox and pushes nothing; the run goes to `reviewing`. A `needs_you` round is reported and
+  pushed at once, and its review runs in the background. **No merge before the review is
+  answered:** a reply that comes before the hand off is held in `pending_reply` (the reply's
+  `delivery`, from the tool and from `POST /jesse/runs/:id/reply`, says so) and goes in one round with the findings, the reply first; a reply after
+  the findings landed goes at once with them. On the cloud a held further round runs as
+  `REVIEW=continue-hold`, which clears `AUTO_MERGE`, so no Job merges before the answer. The review runs, its note is written,
+  and the run's next round (same session, as a reply would) is the fixed hand off: verify each
+  finding, accept, reject or partial, fix only what holds with a regression test, rerun the
+  verification, push, then finish (mark ready, and merge only if the original prompt said to;
+  local: merge into `main`). That answering round's report is the one Inbox report and the one
+  push, with a link to the review note. Exactly one review cycle per reviewed run: later rounds are
+  not reviewed again.
+- **Several reviewers, one cycle.** With more than one reviewer the cycle's range (base, head and
+  diff) is read once, then every review runs at once on it, each in its own detached read only
+  worktree at that head (`review-<n>`), each with the same prompt,
+  schema, retry and timeout, and each writes its own note. Their reviews are tagged `A`, `B`, `C`
+  and every finding id is shown with its tag (`A.F1`, `B.F1`) in the notes, the hand off and the
+  verdict table, so ids are unique across the hand off. Once every review has answered or failed
+  the run gets **one** hand off carrying every finding, one block per reviewer (`## Block A:
+  Codex (codex-write)`; the reviewers are named in the hand off only), and exactly one answering
+  round, never one per reviewer. If every review failed the run asks Jeremy as below; if some
+  failed, the rest are handed off and the final report's first line is `PARTLY REVIEWED: <id>:
+  <reason>` (each failed one, joined with `; `).
+- **When the review cannot run** (the reviewer down, a timeout, the hang catcher, an answer that
+  fails the schema twice, a reviewer that changed its worktree), a failed start review is retried
+  once by the first `fallback_reviewers` entry that can review and is not on the cycle; the hand
+  off names it as `<to> (<from> failed: <reason>)`. If the retry fails too, or there is none, the
+  run is never handed off unreviewed (0.240.0; before, it was, with `UNREVIEWED:`): it goes
+  `needs_you`, nothing is queued and nothing merges, and its report (and push `Run <id> needs
+  you`) opens `NEEDS YOU: the review of this run could not run (<reason>). Nothing was merged.
+  Reply to run the review again.` A reply runs the review again and goes with its findings. The
+  bridge writes `PARTLY REVIEWED:` from its own record, and a `REVIEW LEAK:` line goes right
+  after it, never above it. `UNREVIEWED:` is still written for a run recorded before 0.240.0.
+- **The hang catcher (0.240.0).** Each review call is bounded by `review_timeout_minutes` (below),
+  and each review as a whole by 30 minutes from when it was asked for (its `requested_at`, so a
+  restart does not reset it; reading the range counts): a review with no answer by then is ended, its
+  `review-<n>` worktree removed, the log says `jesse-bridge: hostrun <run_id> REVIEW <n> TIMED OUT
+  after 30 minutes`, and it fails with `no review after 30 minutes (hang catcher)`, then is
+  retried as above.
+- **After the fact.** `devjob_review { run_id, reviewer?, focus?, auto_reply? }` or `POST
+  /jesse/runs/:id/review` (paired device token) reviews a finished Studio run's commits;
+  `reviewer` is one id or a list of up to three (`reviewers` on the tool), which run as one cycle
+  with one hand off. With no reviewer named (since 0.231.0) `default_reviewers` apply, each down
+  one replaced by its fallback exactly as at a start, so re-reviewing an unreviewed run while
+  Codex is down gets Kimi; with no default, or a down default and no fallback, it is refused
+  naming why. Refused
+  with the reason for a run that is not a Studio run, one queued or running, one with no commits
+  beyond its base, an unknown or unhealthy reviewer, and while another review of that run is
+  running or waiting. `auto_reply` (default true) hands off at once; false writes the note,
+  pushes `Run <id> reviewed`, and waits for `devjob_review_reply { run_id }`, which sends the
+  same fixed reply.
+- **How the reviewer runs.** Through its own harness (`claude-code` and `codex` at `read`, with no
+  MCP servers; `direct` at `basic`, with no tools), with no session, no write lock and no secret
+  beyond its own model's key, in a detached worktree of the run's head under the run directory
+  (`review-<n>`). The run's own worktree is never touched. It is given the diff from the merge
+  base with `main` to the head (cut at 192 KiB), the prompt's task section and the focus, and
+  checks the diff from eight angles (`correctness`, `performance`, `security`, `kiss`,
+  `maintainability`, `scope`, `tests`, `docs`). It answers one JSON object: findings `F1…`,
+  each with an angle, severity `bug`, `risk` or `nit`, file, line, claim, evidence and what
+  would prove it wrong; `angles`, an object with exactly the eight keys, each one sentence
+  (not blank, not a placeholder) on what it checked, naming the finding ids or saying it found
+  nothing; and a summary. An invalid answer is retried once; each raw answer is kept as
+  `review-<n>-answer-<k>.txt`. If its worktree is not clean at the head afterwards, the review
+  is void. `[hostrun] review_timeout_minutes` (default 30) bounds each reviewer call; the hang
+  catcher bounds the whole review.
+- **The note** is `Inbox/<date>-run-<run_id>-review-<n>.md`, front matter `run`, `review`,
+  `reviewer`, `reviewer-label`, `repo`, `branch`, `head`, `base`, `findings`, then the summary,
+  the findings and `## Angles checked`, one line per angle. The hand off carries the findings
+  only.
+  It moves to `Inbox/archive/` when the answering round's report is written, or when its run is
+  closed or archived with the review never handed off. It is not a round report: a run's
+  `report archived` close and archive look at its round reports only.
+- **The leak check.** After the answering round the bridge reads the round's commit messages, the
+  pull request's title and body and the diff's added lines for every reviewer's id and label
+  (the ones whose review failed too),
+  every finding id (as given, `F1`, and as shown, `A.F1`) and the words `reviewer`, `code
+  review` and `review finding`. A hit puts a
+  `REVIEW LEAK: …` line at the top of that Inbox report; it blocks nothing.
+- **In the JSON.** Every run carries `reviewers` (the ids, in order; `[]` when none) and
+  `reviewers_source` (`explicit`, `default` or `none`; a record from before 0.213.0 serves what it
+  must have been). A reviewed run carries `reviewer` (the first reviewer's id) and
+  `reviewer_label` (every label joined with ` + `, `Codex + GLM 5`), as strings exactly as
+  before, `review_focus`, status
+  `reviewing` while its review runs (counted as `moving`), and `reviews[]`: `n`, `reviewer`,
+  `reviewer_label`, `origin` (`start` or `request`), `status` (`running`, `ready`, `handed_off`,
+  `answered`, `failed`, `dropped`), `head`, `base`, `path` (where the note is now), `findings`
+  (a count), `error`, `answer_round`, `requested_at`, `finished_at`, `leaks`, and since 0.240.0
+  `retry_of` / `retried_by` (the review a fallback retried, and the retry) and `no_retry` (why a
+  failed review could not be retried). A run with no review serves no `reviews` key. A reply held
+  for the review is `pending_reply` until its round is queued.
+
+### Alertmanager alerts start Studio runs (`[alerts]`, 0.261.0)
+
+`POST /alerts/alertmanager` takes Alertmanager's webhook (JSON, version 4) and starts one Studio
+fix run for each new firing alert (`src/alerts.rs`). It answers `200 {"accepted": <n>}` at once
+and does the work after answering. Off by default: with no `[alerts]` table, with `enabled` not
+true, or with no `token_file`, the route answers `404` and nothing else changes.
+
+- **Auth**: `Authorization: Bearer <token>`, the token read once at startup from `token_file`
+  (one line, mode `0600`, owned by the bridge's user; anything else stops the bridge at startup,
+  as `[house]` does, and so does a file that holds the app's `JESSE_TOKEN`). The app's token is
+  refused here. The token is never logged and never reaches a prompt, the ledger or a report. A
+  body over 1 MiB is refused with `413`.
+- **The run**: the same launcher `devjob_start` with `host: "studio"` uses, as a free prompt with
+  no strand, on `repo`, `branch_slug` `alert-<alertname in kebab case>-<8 hex of the key>`,
+  priority `high` for `critical` and `normal` otherwise, `origin` `alert` (the slug is at most
+  50 characters, so every further run id of a key stays a valid one). The prompt is
+  rendered from `src/alerts/run-prompt.md` with the alert's labels, annotations (summary,
+  description, runbook), status, start and end, generator URL, and the cluster that sent it (its
+  `cluster` label, else the host of Alertmanager's `externalURL`). Its report starts with
+  `FIXED`, `FIX PR <url>`, `NO ACTION NEEDED` or `NEEDS YOU:`. Every value from the webhook is
+  put on one line and cut at 2,000 characters (300, with at most 40 labels and annotations
+  listed, when the prompt would otherwise pass the launcher's 64 KiB), and the prompt treats it
+  as evidence: a command it suggests is run only when it only reads. The Inbox report and the push
+  (`Run s-alert-<alertname>-<hash> <outcome>`) are the launcher's own. `[hostrun]` must be on
+  unless `dry_run` is set.
+- **Dedup**: the key is the alertname plus the `instance`, `name`, `namespace`, `pod` and
+  `cluster` labels that are present. A key gets no run while its last run is live (queued,
+  running, waiting on Jeremy, paused, being reviewed), none within `cooldown_minutes` of its last,
+  and a repeat notification of a firing already handled (same `startsAt`) is not a new firing. A
+  key that fired 3 or more times in 7 days gets a run marked `recurring`, which may start inside
+  the cooldown, once a day at most.
+- **Cap**: past `max_runs_per_day` runs in a UTC day, an alert is recorded and not started, and
+  one push a day (`Alert runs capped`) says so. A capped firing is looked at again on its next
+  notification.
+- **Resolved** alerts never start a run. When the key's run is still queued and the resolution
+  is of the firing that run was started for (or a later one), the resolution time is appended to
+  its prompt, once per run; a run that started is never cancelled.
+- **Ledger**: `<state dir>/alert-ledger.json` (`alert-ledger-dry-run.json` with `dry_run`, so
+  simulated runs never hold back real ones), so a restart resets nothing. A start is recorded
+  and saved before it is made: a ledger that cannot be read or written starts nothing. One that
+  cannot be parsed is kept beside it as `alert-ledger.json.corrupt-<ms>` and an empty one is
+  used. A key not seen for 30 days is dropped unless its cooldown is still running or its last
+  run is live; a firing that never ends keeps its identity, so its resends stay repeats.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Turns the route on (with `token_file`). |
+| `token_file` | none | The bearer token's file. None: the route answers 404. |
+| `cooldown_minutes` | `360` | No new run for a key within this long of its last. |
+| `max_runs_per_day` | `12` | Alert runs per UTC day; past it, recorded and one push. |
+| `min_severity` | `warning` | `warning` or `critical`. `info` and `none` never start a run; no `severity` label reads as `warning`. |
+| `repo` | `jeremyandrews/k3s` | The run's repository, where a configuration fix goes as a pull request. |
+| `ignore` | `[]` | Alert names that never start a run. |
+| `dry_run` | `false` | Write each prompt to `<state dir>/alert-dry-runs/<slug>.md` instead of starting a run, with a ledger of its own. |
+
+```bash
+curl -s -X POST http://127.0.0.1:8765/alerts/alertmanager \
+  -H "Authorization: Bearer $(cat ~/.jesse-bridge/alert-token)" \
+  -H "Content-Type: application/json" \
+  --data @bridge/tests/fixtures/alerts/seedbox-firing.json
+# → {"accepted":1}
+```
+
 ### How `claude` is run
 
 The bridge runs the turn as:
@@ -770,10 +1891,11 @@ Frames are `event:`/`data:` pairs; each `data:` is a one-line JSON object:
 
 | `event:` | `data:` | Meaning |
 |---|---|---|
-| `reset` | `{"text":"…"}` | **Replace** the shown text with this. Sent first (replay of text-so-far) and to re-sync after a lag. |
+| `reset` | `{"text":"…"}`, plus `"narration":"…","answer":"…"` once something was narrated | **Replace** the shown text with this. Sent first (replay of text-so-far) and to re-sync after a lag. `text` is always the whole buffer; `narration` and `answer` split it at the last tool call. |
 | `delta` | `{"text":"…"}` | **Append** this chunk. |
-| `activity` | `{"name":"Read"}` | Coarse tool-use hint ("reading the vault…"). |
-| `done` | `{"response":"…","session_id":"…"}` | Terminal: final authoritative text + session id. |
+| `activity` | `{"name":"Read"}` | Coarse tool-use hint ("reading the vault…"). Also the narration boundary: the text streamed since the previous tool call was narration. |
+| `narration` | `{"text":"…"}` | One whole block of narration a harness reports on its own channel (Codex commentary). Never part of the answer. |
+| `done` | `{"response":"…","session_id":"…","narration":"…"}` | Terminal: final authoritative answer + session id, and the narration apart from it (`null` when none). |
 | `error` | `{"error":"…"}` | Terminal: the turn failed. |
 | `cancelled` | `{}` | Terminal: the turn was cancelled (`POST /jesse/cancel`). Surfaced cleanly, not as an error. |
 
@@ -786,6 +1908,28 @@ Frames are `event:`/`data:` pairs; each `data:` is a one-line JSON object:
 - Unknown / expired id → **404**.
 
 `GET /jesse/result/:job_id` is untouched and remains the **poll fallback**.
+
+### Narration apart from the answer
+
+A turn streams everything the model says, including what it says on its way to a
+tool call ("Let me check the vault."). That text is **narration**: the reply carries
+it apart from the answer, in `narration` on the `done` frame and the poll result
+(persisted with the job), so the app can fold it away. `response` is the answer, the
+same text every client has always shown, so an older app is unaffected.
+
+The boundary is the one each harness reports, never the wording:
+
+- **claude-code**: text a `tool_use` block start closed is narration; `result` (the
+  last assistant message) is the answer. Hydration uses the transcript's own record
+  of the same boundary: an assistant line whose message `stop_reason` is `tool_use`
+  hydrates with `"narration": true`.
+- **direct**: the agent loop's answer is its last call's text; every earlier call's
+  text (each followed by a tool call) is narration.
+- **codex**: the `commentary` phase. Its deltas are still held back; each completed
+  commentary item goes out once as a `narration` frame.
+
+When the answer IS the whole streamed text (the empty-`result` fallback), the
+narration is already inside it and `narration` is `null`, so nothing shows twice.
 
 ### Design (broadcast + accumulate)
 
@@ -1004,7 +2148,8 @@ that names its zone is left alone — which also makes it safe to run twice.
 normalized JSON snapshot for the app's **Health** tab. Same bearer auth as
 `/jesse`. The vault agent regenerates these files (`diet-today.js` on every
 food/exercise/weigh-in log; the rest each morning and on weigh-ins) — the bridge
-only reads them; it never writes here.
+only reads them; it never writes here. (The one diet-logs file the bridge writes is the
+vitals ledger below, on the phone's behalf.)
 
 ```bash
 curl -s http://127.0.0.1:8765/jesse/diet \
@@ -1020,6 +2165,7 @@ Files read, all under `$JESSE_VAULT`:
 | `todo-list/diet-coach-notes.js` | `coach` | expected |
 | `todo-list/proposed-diet-today.js` | `proposed` | optional (frequently absent) |
 | `diet-logs/weight-log.csv` | `weightSeries` | expected |
+| `diet-logs/vitals-log.csv` | `vitalsSeries` | optional (missing until the phone first syncs; served as `[]`, not an error) |
 
 The three `.js` files (and the optional one) are **data-only JS literals** — zero
 or more leading `//` comment lines, then one `window.<NAME> = <object-or-array>;`
@@ -1069,6 +2215,246 @@ standing) and `tz` (the effective zone it was resolved in). `asOf` is unchanged 
   "errors": ["progress: json5 parse error at …"]
 }
 ```
+
+### Daily vitals ledger (`POST /jesse/diet/vitals`)
+
+The phone upserts whole days of what Apple Health measured into
+`$JESSE_VAULT/diet-logs/vitals-log.csv`, which `GET /jesse/diet` then serves as
+`vitalsSeries` (the last 120 dates, ascending, each object carrying `date` and only the
+metrics that day knows).
+
+```bash
+curl -s -X POST http://127.0.0.1:8765/jesse/diet/vitals \
+  -H "Authorization: Bearer $JESSE_TOKEN" -H "Content-Type: application/json" \
+  -d '{"days":[{"date":"2026-07-08","sleepMin":431,"deepMin":64,"restingHr":55,"hrv":94}]}'
+```
+
+Keys: `sleepMin`, `deepMin`, `remMin`, `awakeMin`, `restingHr`, `hrv` (SDNN, ms),
+`steps`, `activeKcal`, `respRate`, `wristTempC`; all optional, an absent one is an empty
+cell. A date already in the file is **replaced in place**; a new one is appended. Refused
+with `400` and nothing written: a malformed date, a value outside its plausible range, the
+same date twice, more than 400 days, or a day with no metric at all (the usual source of
+one is a failed HealthKit read, and writing it would blank a measured night). A file whose
+header is not the ledger's is never rewritten (`500`). Writes are atomic and serialized
+in-process. The diet CSVs are never touched.
+
+### Workout detail ledger (`workout_records` on `POST /jesse`, and `POST /jesse/diet/workouts`)
+
+The phone sends each workout its health block describes as a structured record
+(`workout_records`, a JSON array beside `health_context`; data, never prompt text). Before
+the model runs, the bridge upserts them into `$JESSE_VAULT/diet-logs/workout-detail.csv`
+(one row per workout, keyed by `Workout_UUID`, one column per figure; header
+`WORKOUT_DETAIL_HEADER` in `src/workoutdetail.rs`) and `workout-splits.csv`
+(`Workout_UUID,Kind,Index,Distance_m,Duration_s`). `Date` is the diet day (the start in
+the record's zone minus four hours) and joins to `exercise-log.csv` with `Start_Time`. A
+known workout's row is rewritten only when a figure changed, and a blank never erases a
+value; a request that changes nothing leaves both files byte-identical. A malformed or
+oversized `workout_records` is logged and ignored; the turn runs.
+
+The backfill posts the same records in pages of at most 50, starting no model turn:
+
+```bash
+curl -s -X POST http://127.0.0.1:8765/jesse/diet/workouts \
+  -H "Authorization: Bearer $JESSE_TOKEN" -H "Content-Type: application/json" \
+  -d '{"records":[{"schema_version":1,"workout_uuid":"6F1C2A4E-0000-4000-8000-000000000001",
+       "start":"2026-10-07T07:12:03+02:00","time_zone":"Europe/Rome","activity":"Run",
+       "duration_s":2894,"distance_m":7500,"avg_hr_bpm":150}]}'
+# {"status":"ok","written":1,"unchanged":0,"added":1,"replaced":0,"splits_written":0}
+```
+
+`400` and nothing written for a page that does not validate. The diet CSVs are never touched.
+
+### Patterns (`patterns` on the live snapshot)
+
+The live `GET /jesse/diet` response (not a `date=` one) carries `patterns`, computed once
+per request by `src/patterns.rs` from `food-log.csv`, `exercise-log.csv`, `weight-log.csv`
+and `vitals-log.csv`. Today's diet day is left out of every intake and training series
+because it is still being logged.
+
+- **A preregistered catalogue of 15 questions**, not a sweep: each names a driver, an
+  outcome, a lag, the direction a mechanism predicts and the smallest effect worth caring
+  about, in the outcome's units (0.5 lb, 20 min of sleep, 5 ms HRV, 2 bpm, 200 kcal, 5 g).
+- **Weight is a residual**: the morning weight minus the mean of the non-artifact weigh-ins
+  over the seven days before it; `Hydration_Artifact = true` mornings are excluded.
+- **Effects in units**: high arm minus low arm (a fixed threshold, or the driver's median),
+  a 95% interval from a moving block bootstrap (7-day blocks, 2,000 resamples, fixed seed,
+  so the same logs give the same report), Spearman rho as a secondary field, and
+  Benjamini-Hochberg across the catalogue at q = 0.10. At least 8 days per arm.
+- **Verdicts**: `finding` (interval excludes zero, passes the FDR cut, same sign in both
+  halves), `ruledOut` (interval inside plus or minus the meaningful effect), `watching`
+  (with `daysNeeded` or a `watchingReason`). Every question carries its own non-causal
+  `sentence` and a `short` form for the nav row.
+- **`energyAudit`**: over the 28 days ending on the last closed day, mean logged intake minus
+  logged exercise against the weight trend at 3,500 kcal per lb, giving an implied
+  maintenance with its interval; `withheld` with the reason when fewer than 21 of the 28
+  days have calories or there are fewer than 14 usable weigh-ins.
+
+A missing log is empty to the engine (its questions read "not enough days yet"), never an
+error.
+
+## Web search for turns: `jesse-search-mcp` (0.258.0)
+
+One MCP tool, `web_search`, from this repository's own `jesse-search-mcp` (the server named
+`search`; logic in `src/websearch.rs`). It answers from Exa when it can, Parallel when Exa cannot,
+and Brave only when both fail or are skipped, so Brave sees the least traffic. Every answer is a
+JSON envelope:
+
+```json
+{"provider": "parallel",
+ "fallbacks": [{"provider": "exa", "reason": "timed out after 10 seconds"}],
+ "results": [{"title": "...", "url": "https://...", "snippet": "at most 500 characters, no HTML", "published": "2026-12-14"}]}
+```
+
+Input: `query` (required), `count` (1 to 10, default 5), `country` (two letters; `IT` sets Exa's
+`userLocation`, Parallel's `advanced_settings.location` and Brave's `country`), `fresh_days`
+(Exa's `startPublishedDate`, Parallel's `source_policy.after_date`, Brave's `freshness` range).
+`provider` (0.259.0) is `auto` (the default: Exa, then Parallel, then Brave, as above) or `exa`,
+`parallel` or `brave`, matched case insensitively, to ask one engine directly, for example to
+compare engines or to avoid one answering poorly. A named provider is asked alone, with
+`fallbacks` empty: whatever stops it (no key, its daily cap, a failure) is the error, and nothing
+else is tried. It is asked even while cooling down; the cap and the key still bind. Any other
+value is refused before the ledger is touched.
+
+A 429 or two failures in a row skip a provider for 60 seconds; each provider is capped at
+`JESSE_SEARCH_MAX_CALLS_PER_DAY` calls a UTC day (default 500), counted in
+`<state dir>/search-calls.log`. Keys come from the login Keychain (service
+`jesse-search-bakeoff`, accounts `exa`, `parallel`, `brave`) unless `JESSE_SEARCH_*_API_KEY` is
+set. See SECURITY.md, "Web search", for every setting and for what never leaves the server.
+
+Registered on every main turn, chat and scheduled alike, on all three harnesses: the thirtieth
+server in `MAIN_CHILD_MCP_CONFIG` (main-set label `...+reminders+housedb+search`),
+`mcp__search__web_search` in `DEFAULT_ALLOWED_TOOLS` (so the tool is enabled at `write`, as
+`places`' are; a `read` turn loads the server with no tool enabled), the `JESSE_SEARCH_*` names
+forwarded by name on Codex, and `direct` reaching it through the gateway. A turn that loads it
+gets one prompt line (`WEBSEARCH_CAPABILITY`) telling it to search rather than answer current
+facts from memory.
+
+To check, after a deploy, which keys the server finds (it prints one line naming each source and
+then waits for MCP on stdin, so closing stdin ends it):
+
+```bash
+jesse-search-mcp </dev/null
+```
+
+## The health archive (`POST /jesse/health/ingest`, `[healthdb]`, 0.171.0)
+
+Off unless `jesse.local.toml` has a `[healthdb]` table (see `jesse.example.toml`). With it,
+the bridge keeps a lazy Postgres pool (at most 4 connections, TLS verify-full against
+`ca_file`), brings the `raw` schema's tables current from `migrations/healthdb/` on first
+connect, and serves:
+
+```bash
+curl -s -X POST http://127.0.0.1:8765/jesse/health/ingest \
+  -H "Authorization: Bearer $JESSE_TOKEN" -H "Content-Type: application/json" \
+  -d '{"schema":1,"kind":"quantity","type":"HKQuantityTypeIdentifierHeartRate",
+       "samples":[{"uuid":"6f1c2c1e-6a43-4c39-9a51-2b7b0e5d6c11","seq":0,
+       "start":"2026-10-09T08:59:00+02:00","end":"2026-10-09T08:59:05+02:00",
+       "value":142.0,"unit":"count/min","source":"com.apple.health.x","source_name":"Watch"}],
+       "deleted":[]}'
+```
+
+- **Kinds**: `quantity` (keyed `(uuid, seq)`, `seq` being a series point's index),
+  `category` (integer `value`, no `unit`), `workout` (its `events` replaced on every resend)
+  and `route` (one route per request, at most 100000 points, all replaced on a resend,
+  loaded with `COPY`).
+- **Limits**: 2000 samples and 8 MiB per request; a route request 16 MiB.
+- **One transaction per request.** `200 {"upserted": n, "deleted": n}` only after commit,
+  because the phone advances its HealthKit anchor on a 200. Every write is an upsert, so a
+  resend is harmless. `deleted` UUIDs remove every row of that kind (every `seq`, a
+  workout's events and a route's points by cascade) and leave a `raw.deleted_sample`
+  tombstone.
+- **Refusals**: `400 {"error": …}` for anything off contract (bad JSON, unknown kind, a
+  missing field, a non-finite number, `start` after `end`, a coordinate off the globe), and
+  nothing is written. Implausible values are stored: it is a raw archive. `413` too large,
+  `401` bad token, `503 {"error":"not_configured"}` without the table,
+  `503 {"error":"unavailable"}` when Postgres cannot be reached (a 5 s wait at most).
+- **Diet mirror** (`mirror_diet`, default on): every 10 minutes, each of `food-log.csv`,
+  `exercise-log.csv`, `weight-log.csv`, `vitals-log.csv`, `daily-targets.csv`,
+  `calorie-base.csv` and `day-styles.csv` whose sha256 changed is reloaded whole into
+  `raw.diet_row` (jsonb keyed by header, `date` from the `Date` column, null in a file
+  without one) in its own transaction. A row shorter than the header (written before the
+  header grew columns) keys the cells it has and leaves the rest absent; a row longer than
+  it fails the file. A file that does not parse is skipped, by name and line, and its
+  previous mirror kept.
+- **Per-day targets** (0.174.0): in the same pass, each `diet-logs/days/YYYY-MM-DD.js` whose
+  sha256 differs from its row is parsed (as `GET /jesse/diet` parses it) and upserted whole
+  into `raw.diet_day` (`date`, `sha256`, `data`, `loaded_at`), so a day's intake can be
+  compared with that day's own `targets`. A file whose `date` is not its name, or that does
+  not parse, is skipped by name and reason and its row kept. `vault/diet-today.js` is the row
+  for its own date only until `days/` holds that date's file; the archived file wins.
+- **Nothing content-bearing is logged**: lines name the kind, the HealthKit type and counts.
+  Counters (`healthdb_ingest_samples_total` by kind, `healthdb_ingest_errors_total` by
+  reason, `healthdb_diet_reload_total` by file) are under `healthdb.counters` on the
+  authenticated `GET /health`.
+
+The database tests in `tests/healthdb_pg.rs` run when `JESSE_TEST_PG_URL` names a server
+they may create databases on (CI provides a `postgres:16` service).
+
+### Reading it from a turn: `jesse-healthdb-mcp` (0.172.0)
+
+A stdio MCP server binary with two tools, `healthdb_schema` (every table and view in `raw` and
+`analytics` with columns, types and row counts, the sample types with units and date ranges,
+and a fixed guide) and `healthdb_query` (one read-only statement). It is started with two
+paths, `JESSE_HEALTHDB_RO_URL_FILE` and `JESSE_HEALTHDB_CA_FILE`
+(`HealthDbSettings::healthdb_mcp_env`, present only when `[healthdb]` has `ro_url_file`), and
+reads the `health_ro` URL itself with the same `0600` and owner checks; it never sees the
+owner's URL. Every guard is in the server (`src/healthquery.rs`), not only in the role: one
+statement beginning `SELECT`, `WITH`, `TABLE` or `VALUES` (a lexer refuses a second one and any
+unterminated quote or comment, and the extended protocol refuses it again), `BEGIN READ ONLY`
+with `statement_timeout` 15 s, `work_mem` 16 MB and `TimeZone` Europe/Rome, then `ROLLBACK`, on
+a fresh connection per call; the statement runs as a subquery under `LIMIT 501`, at most 500
+rows come back, every string is cut at 500 characters, and the reply flags either cut.
+Postgres's error message goes back to the turn and nowhere else.
+
+One content-free line per call (tool, outcome, ms, rows) goes to stderr and to
+`<state_dir>/healthdb-mcp-calls.log`, which `GET /health` tallies into `healthdb.counters` as
+`healthdb_mcp_query_total` and `healthdb_mcp_schema_total` by outcome (`ok`, `rejected`,
+`timeout`, `error`, `unavailable`).
+
+**Registered on all three harnesses since 0.173.0**, when `[healthdb]` has an `ro_url_file`:
+Claude Code and Codex main turns carry it as the twenty-fourth server (`healthdb` in
+`MAIN_CHILD_MCP_CONFIG`, kept or dropped by `render_child_mcp`), with both tools in
+`DEFAULT_ALLOWED_TOOLS`; Codex forwards the three path variables through
+`CODEX_MCP_ENV_PASSTHROUGH`; `direct` connects it as a stdio grant whose tools are `egress`.
+A turn that registers it is told, in one line, to query the archive for health questions past
+the attached block and to quote the numbers. The binary is in `deploy-bins.toml`. The tests
+are in `src/healthquery.rs` and `tests/healthdb_mcp_pg.rs`.
+
+## The house history (`[housedb]`, `jesse-housedb-mcp`, 0.215.0)
+
+The same read-only server over a second database: Home Assistant's recorder on the home
+cluster (database `homeassistant` on `househistorydb.pozza:5432`, role `house_ro`), with the
+daily rollups the cluster's hourly job keeps in `analytics`. Two tools, `housedb_schema` and
+`housedb_query`. **One implementation, two configurations**: `src/healthquery.rs` holds every
+guard, limit and the stdio transport (`serve_ro_db_stdio`), and each server is one
+`RoDbServer` value (`HEALTHDB` there, `HOUSEDB` in `src/housequery.rs`) naming its tools,
+descriptions, environment variables, ledger, guide and schema layout. `healthdb`'s tool names,
+descriptions, replies and stderr lines are unchanged, pinned by
+`the_healthdb_tool_list_is_unchanged_by_the_shared_server`.
+
+`housedb_schema` lists the `analytics.house_*` views first (`house_daily_energy`,
+`house_daily_air`, `house_daily_plant`, `house_alarm_changes`, `house_alarm_sensors`,
+`house_frozen_sensors`, `house_unavailable`), then the rest of `analytics`
+(`house_entity`), then the recorder tables in `public`, leaving out the `_house_*` tables behind
+the daily views; its description and guide tell the turn to prefer the views. Read only in two
+places, as `healthdb` is: the role, and the bridge (one statement, `BEGIN READ ONLY`, 15 s
+`statement_timeout`, at most 500 rows, `ROLLBACK`, a fresh connection per call).
+
+Configured by `[housedb]` in `jesse.local.toml` (see `jesse.example.toml`): `ro_url_file` and
+`ca_file`, defaulting to `<state_dir>/housedb-ro-url` and `<state_dir>/housedb-ca.crt`. Same
+`0600` and owner checks as `[healthdb]`; a refused table stops the bridge at startup. The
+server is started with `JESSE_HOUSEDB_RO_URL_FILE`, `JESSE_HOUSEDB_CA_FILE` and
+`JESSE_HOUSEDB_MCP_LEDGER` (paths), and its calls land in `<state_dir>/housedb-mcp-calls.log`,
+tallied under `housedb.counters` on `GET /health` as `housedb_mcp_query_total` and
+`housedb_mcp_schema_total`. The binary is in `deploy-bins.toml`. Tests:
+`src/housequery.rs`, `tests/it/housedb_mcp_pg.rs` (an `INSERT` refused, the row cap, the timeout,
+the schema order) and `tests/it/rodb_mcp_stdio.rs` (both built binaries' names and tools).
+
+Registered on every main turn, chat and scheduled alike, on all three harnesses wherever
+`healthdb` is, and only when `[housedb]` is ready: the twenty-ninth server in
+`MAIN_CHILD_MCP_CONFIG` (main-set label `...+reminders+housedb`), both tools in
+`DEFAULT_ALLOWED_TOOLS`, the three path variables forwarded by name on Codex, and an `egress`
+grant on `direct`. A turn that loads it gets one prompt line pointing it at the `house_*` views.
 
 ## Recent-workouts context (`health_context`)
 
@@ -1413,6 +2799,10 @@ curl -s http://127.0.0.1:8765/jesse/conversations \
   every hydrated user turn, so history and the list agree.
 - **`title`** comes from the [title store](#conversation-titles-post-jessetitle),
   keyed on the conversation id, or `null` if none was ever minted.
+- **`sent_for`** names what sent the conversation's opening turn when the owner did
+  not type it (`"Scheduled: archive box"`, `"Morning routine"`). Set once, from the
+  `sent_for` field of the `POST /jesse` that created the conversation (the scheduler
+  and strand ticks set it themselves), and omitted for a typed conversation.
 - **`favorite` / `archived`** and their `_updated_ms` clocks come from the flag
   store, keyed on the conversation id, defaulting to `false` / `0`. They are part of
   the serialized body, so flipping a flag changes the ETag and invalidates a cached
@@ -1493,6 +2883,9 @@ curl -s "http://127.0.0.1:8765/jesse/conversations/<conversation_id>/transcript"
   conversation and byte-identical across repeated hydrates, which is what lets a
   client merge history without duplicating a turn it already holds, including two
   genuinely identical messages, which a content hash would wrongly collapse.
+- **`narration`** is `true` on an assistant turn the model said on its way to a tool
+  call (see [Narration apart from the answer](#narration-apart-from-the-answer)), and
+  omitted otherwise.
 - **`404`** for an unknown `conversation_id`.
 - **`400`** for a malformed `conversation_id` (anything but a canonical lowercase
   UUID) or a malformed cursor. A bad cursor is deliberately an error rather than a
@@ -1625,6 +3018,42 @@ and the task abort a cancel performs, so a failed turn never leaves files in the
 tree. A **cancelled** turn is the one case that discards what it staged rather than
 sweeping it — the task is aborted before the sweep runs, which is what "stop" means.
 
+### Returning a file that already exists (`attach_file`, 0.251.0)
+
+The staging directory could only be filled by the agent's own `Write`, which takes text, so a
+finished PDF or image already in the vault could not come back: the Bash surface has no copy
+verb (and gains none, since `Bash(cp:*)` cannot constrain its source or destination), and
+`Bash(mv:*)` would move the only copy into a directory deleted at turn end.
+
+`mcp__inbound__attach_file` (on the bridge's own `jesse-inbound-mcp`) copies one file's bytes
+into the turn's staging directory, where the sweep above carries it unchanged. It takes
+`path` (relative to the turn's working directory, or absolute) and an optional `name`, the
+filename the phone shows (a plain filename; a taken name becomes `name (2).ext`).
+
+- **Source rule.** The path is canonicalized first (every symlink resolved), then must be
+  inside the vault working tree: the nearest directory at or above the working directory that
+  holds a `.git` (`~/jesse`, so `Code/` checkouts under it count), else the working directory.
+  Never inside any `.git` directory or `.jesse-artifacts/`, and only a regular file. The file
+  is opened beneath a handle on the vault, one component at a time with no link followed (and
+  non-blocking, so a FIFO cannot stall the server), and the copy is created with an exclusive
+  create beneath a handle on the staging directory: a path swapped mid-call fails the call
+  rather than leading outside, and an existing staging entry is never replaced or removed.
+- **Type and size rule.** The sweep's own `sniff_artifact`, `is_executable` and per-turn caps
+  (count, per file, turn total, counting what is already staged that the sweep would return).
+  A file the sweep would reject is refused up front, with the reason in the error.
+- **Where it is offered.** The bridge sets `JESSE_ARTIFACT_DIR` (the staging directory) and the
+  three resolved `JESSE_MAX_ARTIFACT*` caps on a turn that has a staging directory: on the
+  child's environment, which the CLI passes to the server it starts (Claude Code; Codex
+  forwards them by name through the `inbound` row's environment column), or in the gateway
+  turn's environment with the gateway on, where the staging variable is taken from the turn
+  and never from the deployment or the bridge's own environment. Without `JESSE_ARTIFACT_DIR`
+  the server does not list the tool, so where the channel degrades to off the tool is absent.
+  Granted at `write` only.
+- **What it does not change.** No Bash entry, no new writable root, no `--add-dir`. On the
+  spawned harnesses the prompt sentence that names the staging directory now ends: "To return
+  a file that already exists, call attach_file with its path instead of rewriting it." A
+  `direct` turn, which does not load `inbound`, is not told about it.
+
 ### On the wire
 
 `artifacts` rides as a third sidecar exactly where `directives` and `provenance` already
@@ -1680,15 +3109,18 @@ other store in the bridge already has.
 ## Recorded audio (`POST /jesse/transcriptions`, 0.135.0)
 
 A recording is transcribed ON THE STUDIO, by whisper.cpp models running inside this process
-(Metal on the Studio's GPU), and the audio is deleted when the run ends. The invariant, and
-how the code holds it, is in `src/speech/mod.rs` and in SECURITY.md → "Recorded audio":
-audio may reach the bridge and nothing past it; once it is text, it is an ordinary message.
+(Metal on the Studio's GPU), or, when the owner chooses one (0.159.0), by a HOSTED speech
+engine; the audio is deleted when the run ends. The invariant, and how the code holds it, is
+in `src/speech/mod.rs`: audio leaves the Studio only to a hosted speech engine the owner
+explicitly selected, only as that engine's transcription request, and never reaches a turn,
+a vision helper or a registered model through the turn path. With no hosted engine selected
+(the default) nothing leaves the machine. Once it is text, it is an ordinary message.
 
 ### The routes
 
 | Route | What it does |
 |---|---|
-| `POST /jesse/transcriptions?language=it&conditioning=auto&second_reading=auto` | The body IS the recording (not base64), streamed to disk. `Content-Type` declares it and must match the magic bytes: `audio/mp4` (M4A), `audio/wav`, `audio/aiff`, `audio/x-caf`, `audio/mpeg`, `audio/flac`. `202` with the run's first status. `413` past the cap, `503` when this bridge does not transcribe. |
+| `POST /jesse/transcriptions?language=it&conditioning=auto&second_reading=auto` | The body IS the recording (not base64), streamed to disk. `Content-Type` declares it and must match the magic bytes: `audio/mp4` (M4A), `audio/wav`, `audio/aiff`, `audio/x-caf`, `audio/mpeg`, `audio/flac`. `202` with the run's first status. `413` past the cap, `503` when this bridge does not transcribe. Optional `notify=1&conversation_id=<uuid>` asks for a completion push to the registered device when the run finishes or fails (ids and outcome only, never transcript text); the first status then carries `"notify": true` when a push will actually be sent (APNs configured and a device registered), `false` otherwise. |
 | `GET /jesse/transcriptions/{id}` | The run: `state` (`running`/`done`/`failed`/`cancelled`), `phase` (`queued`, `downloading_model`, `preparing`, `conditioning`, `transcribing`, `second_reading`, `reconciling`), `fraction`, the `engine` running, then `transcript`, `engines`, `disagreements`, `notes`, or `error.kind`. Kept an hour after it ends. Not rate-limited. |
 | `POST /jesse/transcriptions/{id}/cancel` | Stop the run. Its audio is deleted like every other ending. |
 | `GET /jesse/speech` | Whether this bridge transcribes, the tier, and each model's role and install state. |
@@ -1736,7 +3168,32 @@ days = ["sat"]
 | `JESSE_SPEECH_SECOND_READING` | on | `off` runs one engine and returns no disagreement list |
 | `JESSE_SPEECH_MAX_AUDIO_BYTES` | 1 GiB | per recording |
 | `JESSE_SPEECH_THREADS` | 8 | CPU threads beside the GPU |
-| `JESSE_SPEECH_RESULT_TTL_SECS` | 3600 | how long a finished transcript is kept for the app |
+| `JESSE_SPEECH_RESULT_TTL_SECS` | 86400 | how long a finished transcript is kept for the app (a day: the phone may collect it hours later, after a push or at its next launch) |
+
+### Hosted engines
+
+A registry entry is a speech engine when it declares a transcription capability AND is armed
+(its token is set). Built in: GLM, Kimi and Qwen declare Fireworks `whisper-v3-turbo` on
+`https://audio-turbo.us-virginia-1.direct.fireworks.ai/v1` (multipart
+`/audio/transcriptions`, timed segments); the three Gemini entries declare their own slug on
+Gemini's OpenAI-compatible chat surface (`input_audio`, text only). A `[[models]]` entry
+declares one with a sub-table:
+
+```toml
+[[models]]
+id = "openai"
+kind = "openai"
+base_url = "https://api.openai.com/v1"
+model = "<its chat model slug>"
+auth_token_env = "OPENAI_API_KEY"
+transcription = { model = "whisper-1" }   # wire = "audio_transcriptions" | "chat_input_audio",
+                                          # endpoint, max_chunk_bytes, max_chunk_secs, timestamps
+```
+
+The audio is chunked under the provider's caps (3 s overlap), staged in the run's custody
+directory, and stitched back by time. `jesse-transcribe <file> --engine hosted:<id>
+--env-plist <the bridge's launchd plist>` runs the same pipeline from
+a shell without the running bridge; `--list-engines` prints the choices.
 
 Building needs `cmake` on the PATH (whisper.cpp is compiled by `whisper-rs-sys`); the
 sentinel's deploy PATH includes `/opt/homebrew/bin`, so `brew install cmake` covers it.
@@ -1988,8 +3445,35 @@ PROFILE: home
 
 Both lines render in the **effective** zone, `until` included — telling someone in
 the UK their trip ends on the 8th because the host is in Italy is exactly the
-off-by-one this removes. On an `[profile].on_return` fire a third line follows:
+off-by-one this removes. On an `[profile].on_return` fire a `RETURN:` line comes last:
 `RETURN: first day back after 13 days away`.
+
+The full header, in order (each line's wording is a contract with the vault's prompts):
+
+```
+Current date/time: Friday, 2026-10-16 21:10 BST (UTC+01:00).
+PROFILE: home
+BRIDGE: 0.183.0 (1a2b3c4)
+HARNESS: claude-code, model opus, harness default, effort high
+SOURCE: mac (Jeremy's Mac Studio), voice
+LAST REPLY: 3h 25m ago
+RETURN: first day back after 13 days away
+```
+
+- `HARNESS:` names the harness and the registry id, then `version <v>` when the entry
+  declares one, `slug <model>` when the bridge was given the backend's slug (or
+  `harness default` when it was not), and `effort <value>` when the turn set one.
+- `SOURCE:` is `phone`, `ipad`, `watch`, `mac (<device>)`, `schedule <job id>`,
+  `strand tick`, or `app, device not reported` for a client that sent no valid
+  `client_kind`; then `, voice` and `, composed: <sent_for>` when they apply. The app
+  stamps `client_kind` (and, on the Mac only, `client_device`) on every turn; an
+  off-list kind is ignored and the name is cut to letters, digits, spaces and
+  `' . _ -` (48 characters), so nothing on the wire can start a header line. A client
+  can never claim a schedule or a strand tick: those come from a field no request sets.
+- `LAST REPLY:` is the gap since this conversation last replied (`under a minute`,
+  `<m>m`, `<h>h <m>m` under 48 hours, `<d>d <h>h` beyond), and is absent for a
+  conversation that has never replied.
+- The header never carries location.
 
 ### `client_tz`
 
@@ -2061,7 +3545,7 @@ the screen and the nightly file can never disagree.
 
 | Route | Returns |
 | --- | --- |
-| `GET /jesse/strands` | `{ generated_at, strands: [...], global_findings: [...], counts: { active, waiting, dormant } }`. Every note whose state is not `done`, sorted by `updated` descending, then title. Each strand carries `slug`, `title`, `group`, `state`, `updated`, `repos`, `now`, `waiting` (`{ text, jeremy }` or null), `next` (`{ id, text, link, waits_on }` or null), `counts` (`queue`, `later`, `running`, `done`) and its `findings` (`{ code, message, line }`). |
+| `GET /jesse/strands` | `{ generated_at, strands: [...], global_findings: [...], counts: { active, waiting, dormant, unstranded } }`. Every note whose state is not `done`, sorted by `updated` day descending, then the note file's last modification time descending, then title, so strands sharing a day list newest touch first. Each strand carries `slug`, `title`, `group`, `state`, `updated`, `repos`, `now`, `waiting` (`{ text, jeremy }` or null), `next` (`{ id, text, link, waits_on }` or null), `parent` (the slug of the live strand this one sits under, or null at the top level), `counts` (`queue`, `later`, `running`, `done`) and its `findings` (`{ code, message, line }`). |
 | `GET /jesse/strands/:slug` | `{ generated_at, markdown, strand }` for one note. `404` for an unknown slug, and for any slug carrying `/`, `\` or `..`, before a path is built. |
 
 Both take the bearer token and the shared limiter, and both carry a strong
@@ -2076,13 +3560,29 @@ for the day, never touches a Strands note, and never calls the network. No
 
 **Finding codes:** `PARSE`, `GROUP`, `STATE`, `UPDATED-INVALID`,
 `UPDATED-BEHIND`, `UPDATED-STALE` (active, over 14 days), `DORMANT-CANDIDATE`
-(active, over 90 days), `LINK-DEAD`, `QUEUE-ARCHIVED`, `RUNNING-SILENT` (over 3
-days, or undated), `CHECKED-NOT-MOVED`, `NO-NEXT`, `DUP-ID`, and the global
-`ORPHAN-DRAFT`, `UNOWNED-PROMPT` (both over `Projects/drafts/` and
-`Projects/Research/`, not their `archive/`), `TOO-MANY` (over 20 active) and
-`DONE-NOT-ARCHIVED`, plus `FORMAT-V1` (the note still uses the v1 layout) and
-`NOW-LONG` (a v2 note whose Now is over 280 characters). The grammar is documented on
-`strands::parse_strand`.
+(active, over 90 days), `ROLLUP-CANDIDATE` (not done, over 21 days; names the
+parent when there is one), `LINK-DEAD`, `QUEUE-ARCHIVED` (an open line links an
+archived prompt, a file whose name contains `prompt`; prompt links only, so a cited
+archived report raises nothing), `RUNNING-SILENT` (over 3 days, or undated),
+`CHECKED-NOT-MOVED`, `NO-NEXT`, `DUP-ID`, and the global `ORPHAN-DRAFT` and
+`UNOWNED-PROMPT` (both over `Projects/drafts/` and `Projects/Research/`, not their
+`archive/`) and `DONE-NOT-ARCHIVED`, plus `FORMAT-V1` (the note still uses the v1 layout) and
+`NOW-LONG` (a v2 note whose Now is over 280 characters), `PARENT-MISSING` (the note's
+`parent` bullet names a strand that is archived, done, missing or the note itself, so
+`parent` serves null and the strand sits at the top level), and the global `UNSTRANDED`
+(below). The grammar is documented on `strands::parse_strand`.
+
+**Today items and their strand.** Every item `GET /jesse/today` serves carries
+`strand: { slug, title }` or `null`, stamped in `hydrate()` beside the project rollup
+by `today::derive_strand` over the live notes (not `archive/`, not `state: done`): a
+link to `Strands/<slug>` wins; otherwise the strands whose notes link one of the
+item's wiki targets are candidates, ignoring the five `Dashboard/<Topic>` pages and
+`Today`; one candidate wins, several resolve to the one that descends from all the
+others through `parent`, or to `null`. Every open item outside a `Done` section whose
+strand is `null` is one global `UNSTRANDED` finding (the lead, then the first wiki
+target), counted in `counts.unstranded`. The route and the nightly file read the same
+hydrated Today snapshot, so the chip and the audit cannot disagree. A missing
+`Today.md` adds nothing; the vault side files each orphan by linking its strand.
 
 **Two layouts.** A note with `## Queue` is v1 (`## Queue` with `### Later`, `## Running`,
 `## Done`, `## Decisions`, `## Links`) and carries `FORMAT-V1` until it is moved. A note
@@ -2095,7 +3595,31 @@ above Later, and the four counts are read off the one list. v1 parsing goes once
 audit reports no `FORMAT-V1`.
 
 **Dry run.** `cargo run --example strands_audit -- ~/jesse/vault` prints the
-report the nightly writer would write, and writes nothing.
+report the nightly writer would write, and writes nothing. `--items` prints every
+Today item's lead with its derived strand instead, and `--parents` every live strand
+with the `parent` it serves, then each `PARENT-MISSING`.
+
+**A tick starts a turn.** A Queue, Later or Running line that becomes `[x]` starts one
+agent turn whose whole message is `Jeremy ticked <ID> in Strands/<Note>` (a `tell`, on the
+active model). The vault skill does the closing: archive the draft, move the line to Done,
+rewrite the status line, ask one question if it has to. The bridge never closes a step or
+edits a draft itself; the only strand note edit it applies is the app's own tick, written
+through `POST /jesse/vault/writes` exactly as the phone made it. Ticks arrive three ways and
+share one ledger, keyed on (note, step id):
+
+| Source | How it is seen |
+| --- | --- |
+| The note on this machine | `strandticks` re-parses `vault/Strands/*.md` every 20 seconds with the board's own parser. Covers a tick made in Obsidian here, and one Obsidian Sync carries in. |
+| The app's write outbox | `POST /jesse/vault/writes` with a `tick` or `untick` record for `Strands/<Note>.md`. Once the record is applied, `strandticks::report_app_tick` reports the step, the same call the route below makes. |
+| The app, to an older bridge | `POST /jesse/strands/:slug/ticks` with `{ "id": "P1", "checked": true }`, sent by the outbox only when the bridge has no write route. `202` with `{ "state" }`: `pending`, `cancelled` (an untick took back a pending tick), `already_fired`, `nothing`, or `done` (the step is already in Done here). `404` for an unknown note or step, or a slug carrying a path. |
+
+A tick settles for 90 seconds before its turn starts, and an untick inside that window
+(in the file or reported by the app) cancels it. A step fires once: fired steps are kept
+in `<state_dir>/strand-ticks.json` for 90 days, so a checked copy brought back by a sync
+merge or a restart is ignored. One tick turn runs at a time, so two ticks in one note are
+never two agents editing the same file. The first scan on a bridge with no ledger records
+every line already checked without firing. The turn is flagged for the completion push,
+so its reply arrives on the phone as a conversation that can be answered there.
 
 ## Scheduled turns (`[[schedule]]`, `GET /jesse/schedule`)
 
@@ -2265,6 +3789,112 @@ phone turn's `model` field takes: it backs only that turn and never touches the
 stored global default. Unset (every job today) uses the globally active model. A
 model that validated at load but is unhealthy at fire time is a **failure**, not a
 silent fall-back onto a different model.
+
+### Dev jobs on a schedule (`kind = "devjob"`)
+
+An entry with `kind = "devjob"` starts a coding agent on the cluster instead of a bridge turn,
+exactly as `devjob_start` does (it needs `[devjob] enabled`, and so the gateway):
+
+```toml
+[[schedule]]
+id = "nightly-deps"
+at = "02:10"
+kind = "devjob"
+repo = "jeremyandrews/k3s"
+agent = "claude"                     # claude | codex | gemini
+# model = "claude-sonnet-5-5"        # the DEV AGENT's model; see below
+branch_slug = "deps-{date}"          # the date tokens expand from the occurrence
+# test_command = "cargo test"
+# timeout = 120                      # minutes; default and cap 720 (the cluster's cap)
+prompt_file = "vault/prompts/scheduled/nightly-deps.md"   # read at fire time
+expect_output = ["Inbox/{date}-dev-job-*.md"]
+```
+
+- **The outcome** is `ran` or `failed` from the run's report, and `fired-no-output` when no Inbox
+  report lands within the run's own deadline (counted from when it leaves the queue) plus ten
+  minutes, so `expect_output` works unchanged with a pattern like the one above.
+- `after`, `after_on`, `days`, `profiles`, `notify`, `enabled` and `catch_up_secs` keep their
+  meaning. A devjob holds no working-tree lock: it works in its own clone on the cluster and its
+  one vault write takes the write lock.
+- **`model` here is the dev agent's model id and is NOT validated against the bridge's model
+  registry**: it names a model of the agent running in the pod, not a bridge backend. (On a turn
+  entry `model` is still checked against the registry.)
+- `prompt`, `mode`, `builtin` and `timeout_secs` are refused on a devjob entry, and `repo`,
+  `agent`, `branch_slug`, `test_command` and `timeout` are refused on a turn entry, by name.
+- `GET /jesse/schedule` reports `runs` (`turn`, `builtin`, `devjob`; `kind` stays head or
+  link) and the devjob's fields under `devjob`.
+
+#### Strand entries (`strand = "<Note>"`, 0.187.0)
+
+Work is queued in strand notes, and the next step changes every time one finishes, so a fixed
+`prompt_file` cannot follow it. A devjob entry with `strand` instead runs the strand's next step:
+
+```toml
+[[schedule]]
+id = "jesse-app-queue"
+at = "02:20"
+kind = "devjob"
+strand = "Jesse-App"            # Strands/Jesse-App.md
+# agent = "claude"              # defaults; the prompt's front matter overrides each
+# model = "claude-sonnet-5-5"
+# timeout = 120                 # minutes
+```
+
+At each fire the bridge reads `Strands/<Note>.md` fresh, walks its `## Drafts` Queue lines in
+file order (never `### Later`, running or `### Done` lines) and starts **the first eligible one**,
+at most one per fire, through the same start `devjob_start` uses (`src/strandjobs.rs`). A line is
+eligible when, in this order (a skip names the first that failed):
+
+1. it is an unchecked Queue line (above `### Later`, not `Launched YYYY-MM-DD.`) with an id that
+   can be a Kubernetes label value;
+2. it has no `(waits on: …)`;
+3. its link resolves to a file under `Projects/drafts/` with no `archive` segment;
+4. that file's front matter has `strand: <Note>` and `strand-id: <the line's id>`;
+5. that file's front matter has `devjob-repo: owner/name`. **This is the opt in**: a prompt
+   written for a person at a desk has none and is never run.
+
+A prompt opts in and tunes its run with front matter:
+
+```yaml
+---
+strand: Jesse-App
+strand-id: B3
+devjob-repo: jeremyandrews/jesse-app   # required
+devjob-agent: codex                    # optional: claude | codex | gemini
+devjob-model: gpt-5-codex              # optional
+devjob-test: cargo test                # optional: the test command
+devjob-timeout: 90                     # optional: minutes
+---
+```
+
+Each override is validated as `devjob_start` validates the same field, and a bad one makes that
+line ineligible with the key named. The prompt is the file's body without its front matter and
+without a trailing archive footer (a horizontal rule followed only by checkbox lines). The branch
+slug is `<note>-<id>-<YYYYMMDD>`, lowercased, cut from the left of the note part to fit 60.
+
+**The in-flight guard.** An eligible line is refused as `in flight`, and the walk goes on, while a
+Job labelled `jesse.dev/strand=<Note>` and `jesse.dev/strand-id=<ID>` exists in any phase
+(suspended included), or while a `*-dev-job-*.md` directly in `Inbox/` (not `Inbox/archive/`)
+names the step in its front matter.
+
+**The report** of a strand run adds `strand`, `strand-id` and `prompt` (the prompt's notes-root
+relative path) to its front matter, after the existing keys, and a Strand row to its Spec table.
+They are read back from the Job's labels and its `jesse.dev/prompt` annotation, so a restart
+mid-run reports them too. Reports from the tool and from fixed entries are unchanged.
+
+**Outcomes.** A fire that starts a run is recorded exactly as the fixed form. A fire with nothing
+eligible is `ran`, with no push and no vault write, and its reason names the first Queue line's
+id and the check it failed (`nothing eligible in strand Jesse-App: B3: in flight`), or `no queue
+lines`. A missing note, or one whose `state` is `done`, is `failed`.
+
+`repo`, `prompt_file`, `branch_slug`, `test_command`, `prompt`, `mode`, `builtin`, `timeout_secs`
+and `expect_output` are refused on a strand entry by name (a night with nothing eligible is
+normal, so an output pattern would report false failures), and `strand` is refused on a turn.
+`GET /jesse/schedule` shows `strand` under `devjob` and the prompt as `strand:<Note>`.
+
+**The bridge never writes a Strands note.** Its only vault write stays the dev job's Inbox
+report, so recording the launch and the outcome on the strand line is the vault's job: the
+morning routine reads the report and moves or blocks the line.
 
 ### Failure visibility
 
@@ -2529,11 +4159,12 @@ shipped child config is in the manifest, an error line per unresolvable server a
 bridge startup, and the `restart` phase's `mcp_servers_unresolved` gate, which
 rolls the deploy back.
 
-**One `jesse-*` command is deliberately NOT in the manifest**, since 0.146.0:
-`jesse-k8s-mcp` is a host launcher that pins a third-party binary's version and supplies
-its `KUBECONFIG`, on the same terms as `whatsapp-mcp` and `workspace-mcp-perseido`. It
-carries the prefix because it is this deployment's wrapper, not because it is this
-crate's target. The manifest test names it by hand in a `HOST_LAUNCHERS` list rather
+**Two `jesse-*` commands are deliberately NOT in the manifest**: since 0.146.0
+`jesse-k8s-mcp`, and since 0.188.0 its sibling for the cloud cluster, `jesse-k8s-cloud-mcp`.
+Each is a host launcher that pins a third-party binary's version and supplies its
+`KUBECONFIG`, on the same terms as `whatsapp-mcp` and `workspace-mcp-perseido`. They
+carry the prefix because they are this deployment's wrappers, not because they are this
+crate's targets. The manifest test names them by hand in its `HOST_PROVIDED` list rather
 than weakening its rule — skipping any command with no matching `src/bin/*.rs` would
 restore exactly the `jesse-places-mcp` failure above — so a new `jesse-*` server still
 fails the test until somebody states which of the two it is.
@@ -2665,8 +4296,9 @@ carrying a token that pairs nothing is worse than one carrying neither.
 | `JESSE_SENTINEL_GITHUB_API` | `https://api.github.com` | The API root. Configurable so the tests can point it at a loopback stand-in. |
 | `JESSE_SENTINEL_CI_JOB` | `bridge` | The CI job that must be green. Matched against the **display** name GitHub reports (an exact match, or the name followed by a space or `(`), because the jobs API does not return the workflow key. |
 | `JESSE_SENTINEL_DEPLOY_HEALTH_SECS` | `90` | How long a deploy waits for the restarted bridge, and a rollback for the old one. A slow host needs more; too little reads a slow boot as a failure and rolls it back. |
+| `JESSE_SENTINEL_CODESIGN_IDENTITY` | the first line of `<state dir>/codesign-identity`, else none | The code signing identity (a SHA-1 hash from `security find-identity -v -p codesigning`, or its full name) every deployed binary is signed with, after the build and before the swap. The bridge is signed as its launchd label (`JESSE_SENTINEL_LABEL_BRIDGE`) and every other binary as `<label>.<name>`, then checked with `codesign -v`; either failing fails the deploy with the old binaries still in place. **Without it a deploy keeps the linker's ad hoc signature**, so each build is a new app to macOS and its Local Network and Full Disk Access grants do not carry over. The file exists so the identity can be set without re-rendering the plist. |
 | `JESSE_SENTINEL_ADVERTISE_HOST` | the bridge's advertise host | Read by the **bridge**, for the QR. |
-| `JESSE_SENTINEL_<NAME>_BIN` | resolved from `PATH`, then well-known locations | Pins one external command (`LAUNCHCTL`, `TAILSCALE`, `GIT`, `DF`, `PGREP`, `QMD`, `NODE`, `CARGO`). Every command is resolved to an **absolute path once at startup**; a shim here is how the tests drive it. |
+| `JESSE_SENTINEL_<NAME>_BIN` | resolved from `PATH`, then well-known locations | Pins one external command (`LAUNCHCTL`, `TAILSCALE`, `GIT`, `DF`, `PGREP`, `QMD`, `NODE`, `CARGO`, `CODESIGN`). Every command is resolved to an **absolute path once at startup**; a shim here is how the tests drive it. |
 | `JESSE_APNS_*` | — | The bridge's five push variables, unchanged. |
 
 A missing binary, an unnamed label, an absent bridge token: each costs its own
@@ -3260,6 +4892,64 @@ line beyond counts.
 **Rollback.** `JESSE_CONTEXT_CARRY=off` restores byte-for-byte today's behavior: no
 ledger reads or writes, no `context.json`, no synthetic ids, no injected blocks.
 
+## Capability map (`capability-map.toml`) and the `tool-usage` audit
+
+`bridge/capability-map.toml` has one row per grant in `DEFAULT_ALLOWED_TOOLS`, keyed by the
+exact grant string (365 at 0.168.0: 4 file, 29 `Bash(...)`, 6 `Skill(...)`, 2 web, and 324
+MCP grants across 22 servers). Each row records:
+
+| Field | Meaning |
+|---|---|
+| `kind` | `file`, `bash`, `skill`, `web` or `mcp` |
+| `server` | the MCP server, for `mcp` rows |
+| `harnesses` | the harnesses the grant reaches today, derived from the code: Claude Code takes the whole allowlist; Codex takes only the `mcp__` entries, as each server's `enabled_tools`; direct takes MCP tools only from a deployment's `[[direct.mcp]]`, and the shipped posture grants none |
+| `placement` | where the capability lives after the move: `turn-pod`, `core`, `upstream-pod`, `mac-edge` or `drop` |
+| `dependency` | credential variable names (never values), LAN targets or macOS features, from the three Codex tables and each server's launcher or env file |
+| `workflows` | the skills, scheduled jobs and routines that use it |
+| `reason` | one sentence; `note` is optional |
+
+The map changes nothing at runtime: the allowlist is the boundary and the map describes it.
+`capmap::tests` keep it exact. Every grant has exactly one row and every row names a grant
+(a negative test removes a grant from a copy of the allowlist and watches the check fire);
+`kind` and `server` agree with the grant string; each row's `harnesses` equals what
+`harnesses_reaching` derives from the code under the shipped config; and the seeded
+placements hold. An MCP row that does not list all three harnesses is a parity defect,
+recorded rather than hidden: today every MCP row misses `direct`.
+
+The same tests pin every harness's `capability_args` for every shipped containment row to
+`bridge/golden/capability-args.json`, and that golden to the containment records' own
+`toolset_args`, so a change meant to describe the posture cannot move it by a byte.
+
+### `tool-usage`: which grants real turns used
+
+```bash
+cargo run --release --bin tool-usage -- --since 30            # text
+cargo run --release --bin tool-usage -- --since 30 --json     # the same data as JSON
+cargo run --release --bin tool-usage -- --since 7 --file /path/to/turn-timings.jsonl
+```
+
+A separate read-only binary, like `vaultqa-audit` and `shadow-audit`; the serving binary
+takes no subcommands. It reads `<state_dir>/turn-timings.jsonl` (`$JESSE_STATE_DIR`, else
+`~/.jesse-bridge`), counts calls and distinct turns per tool name over the window, joins
+them against the map compiled into it, and prints:
+
+- **containment findings** first: tool names called that no grant names;
+- **1. grants used**, with calls, turns, placement and any recorded outcomes;
+- **2. grants never used**, by server;
+- **3. trace names that match no grant**, each with its count, its harness when the record
+  names one, and why the call was possible: a Claude Code built-in the allowlist does not
+  gate (`builtin-ungated`, from the write row's observed root in `containment.toml`), a
+  default permission (`Write`, admitted by the `Edit(...)` rule), an MCP tool of a
+  configured server that no grant names (`outside-allowlist`), direct's own tools
+  (`harness-native`), or a name nobody has accounted for (`unknown`).
+
+What it can and cannot match: MCP and web grants match by exact name, and a file grant
+matches its bare tool name (`Read`). `Bash` and `Skill` are bare class names in the trace,
+so the 31 `Bash(...)` and 6 `Skill(...)` grants cannot be told apart; they are two class
+rows with their totals and are never reported as never used. Records from before 0.168.0
+carry no `harness` or `model` and are grouped as `unknown`. A 30-day, per-harness audit
+needs 30 days of records written by 0.168.0 or later.
+
 ## Containment battery (`containment-probe`)
 
 The tool allowlists, the root `--tools` sets and the strict MCP config are claims about
@@ -3285,6 +4975,60 @@ cargo test $F --test containment                        # the always-on consiste
 cargo test $F --test containment -- --ignored --nocapture   # the live gate
 cargo build --release                                   # the serving binary, with none of it
 ```
+
+**It runs in the bridge's own environment, with nothing sourced first (0.200.1).** Every run
+but `--show` reads the live bridge's LaunchAgent plist's `EnvironmentVariables`
+(`~/Library/LaunchAgents/<bridge label>.plist`, the label found as the battery's signing finds
+it, else the one `*.jesse-bridge.plist` there) before any harness or server starts, so a full
+battery from a plain shell, in `bridge/`, is one command:
+
+```bash
+cargo run --features containment-probe --bin containment-probe -- --write
+```
+
+The plist wins for every variable. PATH is the plist's PATH (the nvm node bin and
+`~/.local/bin`, where `qmd`, `node`, `npx` and `uvx` live) followed by any shell entries it
+lacks, so `~/.cargo/bin` still resolves. `--env-plist <path>` reads another plist;
+`--no-env-plist` keeps the shell's environment as is (CI and tests). If the plist is missing or
+unreadable, `--write` refuses to start and a run without it warns and goes on. One line names
+the plist, how many variables it took and PATH's first three entries; no other value is
+printed. Then a **pre-flight** starts every MCP server the chosen rows load, the way the gateway
+starts it, and stops the run before any model turn, naming them, if any registers zero tools.
+Before this, the battery used whatever environment its shell had: without the plist's PATH,
+qmd, github, google, google-perseido, imcp, proxmox, routeros, unifi and whatsapp started with
+zero tools, the run still finished, and `--write` recorded a posture the bridge never runs.
+No hand step exporting the plist's variables is needed, or wanted.
+
+**The battery signs itself (0.196.2).** macOS keys Local Network grants to a binary's code
+identity, and the linker gives every build a fresh ad hoc one, so each rebuild of
+`containment-probe` used to be a new app to the OS: its first connection to a LAN host failed
+with `No route to host (os error 65)` until someone approved it at the screen. With
+`[gateway] enabled`, the LAN MCP servers a row loads (`house` at `house.pozza`, among others)
+are called by the gateway inside `containment-probe` itself, not by `claude` or the
+`jesse-gateway-mcp` stub (which only relays over a unix socket), so that one binary is the one
+that needs a stable identity.
+
+Every run but `--show` therefore starts by checking its own executable against the
+deployment's signing identity, the sentinel's: `JESSE_SENTINEL_CODESIGN_IDENTITY`, else the
+first line of `~/.jesse-sentinel/codesign-identity`. The identifier is the sentinel's scheme
+for a non-bridge binary, `<bridge launchd label>.containment-probe` (the label from
+`JESSE_SENTINEL_LABEL_BRIDGE`, else from the sentinel's LaunchAgent plist), e.g.
+`com.example.jesse-bridge.containment-probe`, so it never shares the bridge's own grant. If
+the binary is not already signed that way, the probe signs a copy, verifies it (`codesign
+-v`), moves it over itself (and over cargo's `deps/` original, so the next `cargo run` stays
+signed) and re-executes once. `cargo run $F --bin containment-probe -- --sign` does only this
+step and exits.
+
+- **No identity configured:** one line says the battery runs ad hoc and LAN MCP servers may
+  fail Local Network; the run goes on as before.
+- **An identity that fails to sign or verify, or a `codesign` that takes over 60 s** (a
+  keychain waiting on a prompt): the run stops with that error before any probe.
+- **One time approval:** the first signed run that reaches a LAN host makes macOS ask. Approve
+  the `containment-probe` row in System Settings → Privacy & Security → Local Network. Later
+  rebuilds carry the same identity and identifier, so they keep the grant.
+- **If it is denied anyway,** the run's summary prints `LOCAL NETWORK DENIED`, naming each
+  server that failed with `os error 65` as a likely Local Network denial for this binary,
+  before any drift, so a lost server's tools are never read as a tool set change.
 
 Four rows, because a capability alone under-specifies a spawn: `basic/none` (the diet
 children and the title one-shot), `read/none` (the vault-QA and shadow children),
@@ -3340,6 +5084,135 @@ Building before the record passes leaves a binary at `target/release/jesse-bridg
 everything looks healthy until the next restart, and `KeepAlive` then makes the outage
 permanent rather than transient. This is not hypothetical; see `../SECURITY.md`
 § "Re-running it".
+
+## Google Sheets: the one-time setup (`google-sheets`, 0.182.0)
+
+`google-sheets` is a third `workspace-mcp` instance for the work account: Sheets and, since
+0.193.0, Docs (plus two Drive tools: `create_drive_file`, to put a new Doc in a named folder,
+and since 0.194.0 `copy_drive_file`, to copy a template Doc into a named folder under a new name),
+write capable, with its own token. `google` and `google-perseido` are untouched and stay read only.
+Why it is separate, and exactly what it can reach, is in `../SECURITY.md` § "Google Sheets: the
+one Google server that writes". One host check before deploying and one host step after, both
+on the bridge host, as the bridge's user.
+
+**1. The deploy installs the launcher; the host provides `workspace-mcp`.** The child config
+names the bare command `workspace-mcp-sheets`, the in-tree script
+`bridge/launchers/workspace-mcp-sheets`. Since 0.185.0 it is listed under `launchers` in
+`bridge/deploy-bins.toml`, so the deploy stages it beside the binaries, links
+`~/.local/bin/workspace-mcp-sheets` to it, and rolls it back with them. There is no install
+step. What the deploy cannot install is the program the launcher `exec`s, so check it is on
+the bridge's `PATH` (1.23.1 here, where `google` already runs from):
+
+```bash
+command -v workspace-mcp           # must print a path
+```
+
+That needs a sentinel built from 0.185.0 or later: an older sentinel reads `bins` and ignores
+`launchers`, so a deploy it runs still rolls back with `google-sheets (workspace-mcp-sheets)`
+unresolved. Reinstall it first (`scripts/install-sentinel.sh`) if it predates 0.185.0.
+
+**2. Consent once, AFTER deploying.** A headless turn cannot consent, so until this is done
+every `google-sheets` call fails at once with "ACTION REQUIRED: Google Authentication Needed"
+and the consent URL, and nothing hangs. In a terminal on the host:
+
+```bash
+bridge/launchers/consent-google-sheets jeremy@tag1consulting.com
+```
+
+It reads `JESSE_GOOGLE_CLIENT_ID` and `JESSE_GOOGLE_SECRET` from the bridge's LaunchAgent plist
+(the single `~/Library/LaunchAgents/*.jesse-bridge.plist`, or `JESSE_BRIDGE_PLIST`) without
+printing them, starts the launcher with the bridge's exact arguments, and opens Google's consent
+page in the browser. Sign in as the work account and approve. The scopes asked for (0.193.0)
+are exactly:
+
+- `https://www.googleapis.com/auth/spreadsheets` and `.../auth/spreadsheets.readonly`
+- `https://www.googleapis.com/auth/documents` and `.../auth/documents.readonly`
+- `https://www.googleapis.com/auth/drive`, `.../auth/drive.readonly` and `.../auth/drive.file`
+- `openid`, `https://www.googleapis.com/auth/userinfo.email` and `.../auth/userinfo.profile`
+
+In plain words: spreadsheets, Docs and all of Drive (see, edit, create, delete), plus name and
+email. Anything mentioning Gmail, Calendar, contacts or tasks means something is wrong, so stop. Full `drive` is what `--tools drive` requests;
+the grant, not the token, keeps every Drive tool but `create_drive_file` and `copy_drive_file`
+out of reach: no rename, move, trash, delete, share or permission tool (`update_drive_file`
+trashes, so it is not granted; `../SECURITY.md`, "Docs join it" and "Copying a template").
+Granting `copy_drive_file` in 0.194.0 needs no re-consent. If the browser
+does not open, the URL is printed; open it by hand.
+
+- **Where the token lands:** `~/.config/jesse-google-sheets/creds/jeremy@tag1consulting.com.json`
+  (directory mode `700`). Never `~/.config/jesse-google/creds`, which holds the read only token
+  `google` and `inbound` use, and which this step does not touch.
+- **How to confirm:** the same command ends with `OK: google-sheets is authorized …` after a
+  successful `list_spreadsheets` call. To check again later without ever starting consent:
+
+  ```bash
+  bridge/launchers/consent-google-sheets --verify jeremy@tag1consulting.com
+  ```
+
+  Exit `0` and a spreadsheet list mean authorized; exit `2` means not yet.
+- **Port:** the consent callback listens on `workspace-mcp`'s default loopback port, the one
+  `google`'s consent used. If it is busy, set `JESSE_GOOGLE_SHEETS_PORT` for the consent run
+  only, and only to a port the OAuth client accepts.
+- **Revoking:** delete the token file, and remove the grant in the Google account's third
+  party access page. The read only `google` token is a separate grant and survives both.
+
+**3. Re-consent after deploying 0.193.0 (scopes widened).** A token consented before 0.193.0
+holds only the Sheets scopes, and every Docs or Drive call fails on it. Delete it and consent
+again, then confirm:
+
+```bash
+rm ~/.config/jesse-google-sheets/creds/jeremy@tag1consulting.com.json
+bridge/launchers/consent-google-sheets jeremy@tag1consulting.com
+bridge/launchers/consent-google-sheets --verify jeremy@tag1consulting.com
+```
+
+The consent screen must list exactly the scopes in step 2. `--verify` checks with
+`list_spreadsheets`; a Docs call on the first write turn is the end-to-end check.
+
+## The cloud cluster: `kubernetes-cloud` (0.188.0)
+
+`kubernetes-cloud` is a second Kubernetes server on every main turn, for the cloud cluster `kc1`
+and its disposable burst workers. It is the same pinned `kubernetes-mcp-server` 0.0.67 that
+`kubernetes` runs, with the same `--toolsets core,config` and the same twenty tools granted by
+name. What differs is the cluster and the identity, and the identity is the boundary: kc1's RBAC
+and admission policy decide what each tool can do, not the grant list. The full posture is in
+`../SECURITY.md` § "The cloud cluster".
+
+| | `kubernetes` | `kubernetes-cloud` |
+|---|---|---|
+| Launcher (host setup) | `jesse-k8s-mcp` | `jesse-k8s-cloud-mcp` |
+| Cluster | home, `https://ks1.pozza:6443` | `kc1`, `https://<kc1's MagicDNS name>:6443` (tailnet only) |
+| Identity | ServiceAccount `jesse:jesse`, `cluster-admin` | ServiceAccount `jesse:jesse` on kc1: the `work` namespace plus a read-only view, no Secrets outside `work`, no `nodes/proxy` |
+| Credential | `~/.kube/ks-jesse.yaml`, mode 600 | `~/.kube/kc1-jesse.yaml`, mode 600, a 90-day bound token (expires 2027-01-26) |
+| Tools granted | 20 of 20 | 20 of 20; `nodes_log` and `nodes_stats_summary` return 403 by design |
+| Enforced by | nothing, by decision | kc1's RBAC and admission policy (k3s repo, `cloud/infrastructure/jesse-access/`) |
+
+**Workloads go in `work`, on burst workers.** Every pod there must carry
+`nodeSelector: {kc.pozza/burst: "true"}` and the toleration for `kc.pozza/burst=true:NoSchedule`,
+or admission refuses it. `pods_run` cannot set a node selector, so a turn creates Pods and Jobs
+from manifests with `resources_create_or_update`. With no burst worker up, an admitted pod waits
+in Pending until one joins.
+
+**The host launcher.** `~/.local/bin/jesse-k8s-cloud-mcp` is `jesse-k8s-mcp` with one line
+changed, `KUBECONFIG="${HOME}/.kube/kc1-jesse.yaml"`: same owner, mode and pinned binary, and it
+`exec`s rather than being a symlink. Like `jesse-k8s-mcp` it is not in `deploy-bins.toml`; the
+manifest test lists it as a host program. Handshake it from a bare environment after any change:
+
+```bash
+P=$(plutil -extract EnvironmentVariables.PATH raw ~/Library/LaunchAgents/*.jesse-bridge.plist)
+env -i PATH="$P" HOME="$HOME" jesse-k8s-cloud-mcp --toolsets core,config
+# initialize, then tools/list: the same twenty tools as jesse-k8s-mcp
+```
+
+**The token.** Minted with the admin kubeconfig on the laptop (`kubectl -n jesse create token jesse
+--duration=2160h`) and written straight to `~/.kube/kc1-jesse.yaml` on the Studio, never to the
+laptop's disk. Rotate it before 2027-01-26 the same way. Revoke it by deleting the ServiceAccount
+on kc1; see the k3s README, "Jesse's access to kc1".
+
+**`Bash(kc-burst:*)`.** The same release grants Claude Code the `kc-burst` CLI, which adds and
+removes paid DigitalOcean workers for kc1 within its own caps (10 workers, 8 hour TTL, 25 EUR a
+run). Codex's shell is not a grant list and `direct` has no shell, so neither changes. The CLI
+reads `~/.config/kc-burst/config.toml` and, on kc1, acts as `jesse:kc-burst` through
+`~/.kube/kc1-burst.yaml`.
 
 ## Shutting down a scratch or eval bridge: BY PID, NEVER BY PATH
 

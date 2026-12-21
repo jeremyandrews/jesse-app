@@ -6,26 +6,34 @@ use std::path::Path;
 
 use jesse_bridge::{
     app, binary_exists, bind_broker, build_apns, detect_binary_drift,
-    detect_unresolved_mcp_servers, env_string, env_truthy, export_mcp_server_env, harness_bin_env,
-    harness_default_bin, harnesses_in_use, is_bind_allowed, load_local_models,
-    manual_pairing_lines, open_inbound_staging, pairing_payload, prune_direct_state,
-    qr_env_tristate, search_scale, sentinel_advert, serve_broker, settings_permission_drift,
-    shadowing_direct_mcp_grants, show_qr_opt_in, show_token_opt_in, spawn_eviction_task,
-    spawn_scheduler, spawn_session_gc_task, start_health_prober, validate_model_config,
-    validate_today_brief_mcp, validate_vaultqa_mcp, AppState, Config, ConfigError, QrArt, Runner,
-    TokenVisibility, BINARY_DRIFT, CONTAINMENT_RECORDS, DIRECT_ID, INBOUND_DIR_NAME, SEARCH_SCALE,
-    SETTINGS_DRIFT, SHADOWING_GRANTS, UNRESOLVED_MCP,
+    detect_unresolved_mcp_servers, diet_logs_dir, diet_today_path, env_string, env_truthy,
+    export_mcp_server_env, harness_bin_env, harness_default_bin, harnesses_in_use, is_bind_allowed,
+    load_local_models, manual_pairing_lines, open_inbound_staging, pairing_payload, probe_house,
+    prune_direct_state, qr_env_tristate, search_scale, sentinel_advert, serve_broker,
+    settings_permission_drift, shadowing_direct_mcp_grants, show_qr_opt_in, show_token_opt_in,
+    spawn_diet_mirror, spawn_eviction_task, spawn_healthdb_migrations, spawn_scheduler,
+    spawn_session_gc_task, start_health_prober, validate_healthdb, validate_house,
+    validate_housedb, validate_model_config, validate_today_brief_mcp, validate_vaultqa_mcp,
+    AppState, Config, ConfigError, HealthDb, QrArt, Runner, TokenVisibility, BINARY_DRIFT,
+    CONTAINMENT_RECORDS, DIRECT_ID, INBOUND_DIR_NAME, SEARCH_SCALE, SETTINGS_DRIFT,
+    SHADOWING_GRANTS, UNRESOLVED_MCP,
 };
 
 #[tokio::main]
 async fn main() {
+    // THE OPEN FILES LIMIT, raised FIRST: before any listener is bound, any child spawned or any
+    // turn admitted, every one of which costs descriptors, and a gateway-on turn costs over a
+    // hundred. launchd's default soft limit of 256 is two turns. ADVISORY, never fatal: a bridge
+    // that cannot raise it serves at the limit it was given, and says so. See `nofile`.
+    raise_open_files_limit();
+
     // BEFORE any child spawns: republish the plist's `JESSE_*` credentials under the names
     // the MCP servers read, and supply their non-secret settings. Both harnesses depend on
     // this having already run — Claude Code because its subprocesses inherit this
     // environment, Codex because `env_vars` can only forward a variable that exists here.
     export_mcp_server_env();
 
-    let cfg = Config::from_env();
+    let mut cfg = Config::from_env();
 
     if cfg.token.is_empty() {
         eprintln!("JESSE_TOKEN is not set — refusing to start.");
@@ -60,6 +68,24 @@ async fn main() {
     // the child can. It is NOT held to a passing row — see `validate_vaultqa_mcp` for why the
     // two children are treated differently on purpose.
     errors.extend(validate_vaultqa_mcp(&cfg));
+    // …and the `[house]` table: present means it must be usable. A token file with the wrong
+    // mode or owner is refused here rather than read anyway. Absent is the default and fine.
+    errors.extend(validate_house(&cfg));
+    // …and the `[healthdb]` table, the same way: a URL file open to group or other, or a
+    // missing CA, refuses the boot by name. Absent is the default and fine.
+    errors.extend(validate_healthdb(&cfg));
+    // …and `[housedb]`: a URL file open to group or other, or a missing CA, stops the bridge.
+    errors.extend(validate_housedb(&cfg));
+    // …and the tool gateway: when `[gateway] enabled`, its stub must exist and every
+    // `[mcp.<name>]` override must resolve. Off is the default and checks nothing.
+    errors.extend(jesse_bridge::gateway::validate_gateway(&cfg));
+    // …and `[devjob]`: on, it needs the gateway (the kubeconfig must stay in this process), a
+    // kubeconfig it can read and an image pinned by digest. Off is the default and checks nothing.
+    errors.extend(jesse_bridge::devjob::validate_devjob(&cfg));
+    errors.extend(jesse_bridge::hostrun::validate_hostrun(&cfg));
+    // …and `[alerts]`: enabled, its token file must be the bridge's own at 0600, and its runs
+    // need `[hostrun]` unless it is a dry run. Off is the default and checks nothing.
+    errors.extend(jesse_bridge::alerts::validate_alerts(&cfg));
     // The `[concurrency]` table joins the SAME gate. A misspelled model id there is refused by
     // name rather than silently ignored — a config surface that quietly does nothing is the
     // failure mode this project keeps designing against.
@@ -126,6 +152,48 @@ async fn main() {
         }
     }
     let _ = SETTINGS_DRIFT.set(settings_grants);
+
+    // ADVISORY, never fatal: the house model, from the bridge's OWN HTTP client, in the
+    // background. A server that is down, or a CA or token that is wrong, is said once here
+    // rather than discovered by the first turn that needs it. See `probe_house`.
+    if let Some(house) = cfg.house.ready().cloned() {
+        tokio::spawn(async move {
+            match probe_house(&house).await {
+                Ok(server) => eprintln!(
+                    "jesse-bridge: house model reachable at {} ({server})",
+                    house.url
+                ),
+                Err(e) => eprintln!(
+                    "jesse-bridge: WARNING — the house model at {} did not answer an MCP \
+                     initialize from the bridge: {e}. Turns still register the server; check \
+                     the server, the token in {}, and `ca_file` (the bridge's own client \
+                     verifies the internal CA only through it).",
+                    house.url,
+                    house.token_file.display()
+                ),
+            }
+        });
+    }
+    // Whether `direct` turns get the house grant, said once. A refused table never gets here
+    // (the startup gate stops on it), so the two cases are a ready table and no table.
+    if cfg
+        .model_registry
+        .models
+        .iter()
+        .any(|m| m.harness == DIRECT_ID && m.configured)
+    {
+        match cfg.house.ready() {
+            Some(h) => eprintln!(
+                "jesse-bridge: direct turns connect the house model at {} over HTTP (reads at \
+                 read, writes at write)",
+                h.url
+            ),
+            None => eprintln!(
+                "jesse-bridge: direct turns get no house grant: this deployment has no [house] \
+                 table"
+            ),
+        }
+    }
 
     // ADVISORY, never fatal: does every stdio server in the config a child is actually
     // spawned with have a binary the child can execute?
@@ -331,12 +399,253 @@ async fn main() {
         std::process::exit(1);
     }
 
+    // CODING AGENTS ON THE CLUSTER. The client is built from the kubeconfig here, in this process,
+    // and registered as the gateway's `devjob` in-process server BEFORE the gateway is first built
+    // (it copies the registry then). Building the client connects to nothing, so a cluster that is
+    // down costs the runs, never the boot; a kubeconfig that configures no client refuses it.
+    // NO AI ATTRIBUTION: the git hooks and the Claude Code settings every child is pointed at,
+    // rewritten from this binary at every start, before anything can spawn. A bridge that
+    // cannot write them does not start: a child pointed at a missing hooks directory would run
+    // no hook at all, its repository's own included.
+    if let Some(dir) = cfg.state_dir.as_deref() {
+        match jesse_bridge::attribution::install(Path::new(dir)) {
+            Ok(hooks) => {
+                eprintln!("jesse-bridge: attribution hooks at {}", hooks.display());
+                jesse_bridge::attribution::set_global(hooks);
+            }
+            Err(e) => {
+                eprintln!(
+                    "jesse-bridge: refusing to start — could not write the attribution hooks \
+                     under {dir}: {e}"
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let devjobs = if cfg.devjob.enabled {
+        match jesse_bridge::devjob::DevJobs::connect(cfg.devjob.clone()).await {
+            Ok(d) => {
+                let d = std::sync::Arc::new(d);
+                cfg.gateway
+                    .in_process
+                    .0
+                    .insert(jesse_bridge::devjob::DEVJOB_SERVER.to_string(), d.clone());
+                let _ = cfg.devjob.service.0.set(d.clone());
+                eprintln!(
+                    "jesse-bridge: devjob ON (namespace {}, image {}, at most {} at once)",
+                    cfg.devjob.namespace, cfg.devjob.image, cfg.devjob.max_concurrent
+                );
+                // THE CLOUD HOST: dev jobs on kc1's burst workers, `host: "cloud"`. Its own
+                // client, namespace and watcher, started with the home cluster's.
+                if cfg.devjob.cloud.enabled {
+                    match jesse_bridge::devjob::DevJobs::connect_cloud(&cfg.devjob).await {
+                        Ok(c) => {
+                            d.attach_cloud(std::sync::Arc::new(c));
+                            // DJ61: a config that still names `image` boots, says once
+                            // that it is ignored, and runs what the image channel chooses.
+                            for w in cfg.devjob.cloud_pools.warnings() {
+                                eprintln!("jesse-bridge: WARNING devjob cloud: {w}");
+                            }
+                            let image_of = |s: &jesse_bridge::devjob::cloud::CloudSettings| match &s
+                                .image_pin
+                            {
+                                Some(p) => format!("pinned {p}"),
+                                None if s.image_auto => format!(
+                                    "the newest smoke tested {} build, polled every {} min",
+                                    s.image_repository, s.image_poll_minutes
+                                ),
+                                None => format!(
+                                    "the image channel's current {} build, not polled",
+                                    s.image_repository
+                                ),
+                            };
+                            eprintln!(
+                                "jesse-bridge: devjob cloud ON (namespace {}, image {}, at most {} at once, cap {:.2} EUR a day)",
+                                cfg.devjob.cloud.namespace,
+                                image_of(&cfg.devjob.cloud),
+                                cfg.devjob.cloud.max_concurrent,
+                                cfg.devjob.cloud.daily_cost_cap_eur
+                            );
+                            for p in cfg.devjob.cloud_pools.pools.iter().skip(1) {
+                                eprintln!(
+                                    "jesse-bridge: devjob cloud pool {} ON (namespace {}, Secret {}, image {}, at most {} at once, cap {:.2} EUR a day)",
+                                    p.name,
+                                    p.settings.namespace,
+                                    p.settings.secret,
+                                    image_of(&p.settings),
+                                    p.settings.max_concurrent,
+                                    p.settings.daily_cost_cap_eur
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("jesse-bridge: refusing to start — [devjob.cloud]: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                Some(d)
+            }
+            Err(e) => {
+                eprintln!("jesse-bridge: refusing to start — [devjob]: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    // CODING AGENTS ON THE STUDIO. All their state is on disk under `[hostrun] root`; the
+    // service is built here and registered beside the devjob server, so `devjob_start` can take
+    // `host: "studio"`. Runs are launchd jobs of their own and outlive this process.
+    let hostruns = if cfg.hostrun.enabled {
+        let h = std::sync::Arc::new(jesse_bridge::hostrun::HostRuns::production(
+            cfg.hostrun.clone(),
+            jesse_bridge::notes_root(&cfg),
+        ));
+        let _ = cfg.hostrun.service.0.set(h.clone());
+        if let Some(d) = &devjobs {
+            d.attach_studio(h.clone());
+        }
+        eprintln!(
+            "jesse-bridge: hostrun ON (root {}, at most {} at once, {} per repository, no clock)",
+            cfg.hostrun.root.display(),
+            cfg.hostrun.max_concurrent,
+            cfg.hostrun.max_per_repo
+        );
+        Some(h)
+    } else {
+        None
+    };
+
     let addr = format!("{}:{}", cfg.bind, cfg.port);
     let mut state = AppState::new(cfg);
     // Install the APNs client if push is configured (JESSE_APNS_* set and the key
     // loads). `None` leaves every push path a no-op — the bridge behaves exactly
     // as it did before. `build_apns` logs whether push is enabled or why it isn't.
     state.apns = build_apns();
+    // The dev-job watcher: a background task owned by no turn. It reports every run that finished
+    // while the bridge was down, recomputes the queue from the cluster, and then follows each run.
+    if let Some(d) = &devjobs {
+        d.attach(jesse_bridge::devjob::ReportSink {
+            notes_root: jesse_bridge::notes_root(&state.cfg),
+            broker: state.broker.clone(),
+            notifier: Some(std::sync::Arc::new(jesse_bridge::devjob::AppNotifier::of(
+                &state,
+            ))),
+        });
+        d.spawn_watcher();
+    }
+    // The Studio run watcher: reconciles at once, reports every round that finished while the
+    // bridge was down, then follows each run.
+    if let Some(h) = &hostruns {
+        h.attach(jesse_bridge::hostrun::RunSink {
+            broker: state.broker.clone(),
+            notifier: Some(std::sync::Arc::new(jesse_bridge::devjob::AppNotifier::of(
+                &state,
+            ))),
+            turns: Some(std::sync::Arc::new(jesse_bridge::hostrun::AppTurns {
+                st: state.clone(),
+            })),
+        });
+        // Who reviews a reviewed run, or a run `devjob_review` names: any registry model,
+        // through the harness its entry names, read only.
+        h.attach_reviewer(std::sync::Arc::new(jesse_bridge::hostrun::AppReviewer {
+            st: state.clone(),
+        }));
+        // Pacing: the Studio's own Claude login is read through the usage store. The cloud
+        // agent's token lives in a cluster Secret this bridge never reads, so the cloud's
+        // account has no reader and is not paced.
+        h.set_pace_settings(state.cfg.devjob.pace);
+        // Who authors a Studio run besides Claude ([`jesse_bridge::hostrun::author`]): Codex on
+        // the bridge's Codex login, Kimi on Fireworks with its own key, and while Claude is
+        // held, the overflow agents in order.
+        h.set_overflow_agents(state.cfg.devjob.overflow());
+        // Whose runs get the standing review and merge paragraph, on both hosts.
+        h.set_workflow_repos(state.cfg.devjob.workflow_repos.clone());
+        // A land round's agent time limit, on both hosts (DJ76).
+        h.set_land_round_agent_minutes(state.cfg.devjob.land_round_agent_minutes);
+        // Whether a red `main` holds runs at CI rather than burning their rounds (DJ77).
+        h.set_main_red_hold(state.cfg.devjob.main_red_hold);
+        // And which never merge, whatever a run asked: the same deny list as the cloud's.
+        h.set_merge_deny(state.cfg.devjob.cloud.merge_deny.clone());
+        // And while Claude is held in the cloud, the cloud's own overflow agents (default the
+        // Studio's), on the cluster's credentials, passed over for a while after one fails.
+        h.set_cloud_overflow(
+            state
+                .cfg
+                .devjob
+                .cloud
+                .overflow(&state.cfg.devjob.overflow_agents),
+            state.cfg.devjob.cloud.credential_retry_minutes,
+        );
+        h.attach_authors(std::sync::Arc::new(
+            jesse_bridge::hostrun::author::AppAuthors {
+                cfg: state.cfg.clone(),
+                claude: h
+                    .settings
+                    .claude_path()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| h.settings.claude.clone()),
+            },
+        ));
+        h.attach_usage(
+            jesse_bridge::hostrun::pace::PaceAccount::Studio,
+            std::sync::Arc::new(jesse_bridge::hostrun::pace::StudioUsage {
+                quota: state.quota.clone(),
+                cfg: state.cfg.clone(),
+            }),
+        );
+        // A run recorded before the bridge stored its merge decision gets one now, by the same
+        // rules as a start, before the watcher or the server reads it.
+        h.decide_old_merges();
+        h.spawn_watcher();
+    }
+    // ALERTMANAGER'S WEBHOOK: each new firing alert starts one Studio run through the launcher
+    // above, or with `dry_run` writes its prompt to the state directory instead.
+    if let Some(a) = state.cfg.alerts.ready() {
+        let notifier: std::sync::Arc<dyn jesse_bridge::devjob::Notifier> =
+            std::sync::Arc::new(jesse_bridge::devjob::AppNotifier::of(&state));
+        match jesse_bridge::alerts::AlertService::for_settings(a, hostruns.clone(), Some(notifier))
+        {
+            Some(svc) => {
+                let _ = a.service.0.set(std::sync::Arc::new(svc));
+                eprintln!(
+                    "jesse-bridge: alerts ON ({}{}, repo {}, cooldown {} min, at most {} runs a day, \
+                     min severity {})",
+                    jesse_bridge::alerts::ROUTE,
+                    if a.dry_run { ", DRY RUN" } else { "" },
+                    a.policy.repo,
+                    a.policy.cooldown_ms / 60_000,
+                    a.policy.max_runs_per_day,
+                    a.policy.min_severity.label()
+                );
+            }
+            None => eprintln!("jesse-bridge: alerts OFF: no Studio runs to start"),
+        }
+    }
+    // THE HEALTH ARCHIVE, only where `[healthdb]` is ready. The pool is LAZY, so a Postgres
+    // that is down now costs nothing: the schema task retries in the background and the
+    // ingest route answers `503 unavailable` until it connects. With no table, nothing here
+    // runs: no pool, no task, no connection. The URL is never printed.
+    if let Some(settings) = state.cfg.healthdb.ready().cloned() {
+        let db = std::sync::Arc::new(HealthDb::connect_lazy(&settings));
+        spawn_healthdb_migrations(db.clone());
+        if settings.mirror_diet {
+            spawn_diet_mirror(
+                db.clone(),
+                diet_logs_dir(&state.cfg),
+                diet_today_path(&state.cfg),
+            );
+        }
+        eprintln!(
+            "jesse-bridge: health archive ON (URL from {}, diet mirror {})",
+            settings.url_file.display(),
+            if settings.mirror_diet { "on" } else { "off" }
+        );
+        state.healthdb = Some(db);
+    }
 
     // RECORDED AUDIO: delete whatever a killed process left in custody, then say whether this
     // bridge transcribes. Runs live in memory, so anything under the intake root at boot is
@@ -364,6 +673,36 @@ async fn main() {
                 .unwrap_or_default(),
         ),
         Err(why) => eprintln!("jesse-bridge: speech transcription OFF — {why}"),
+    }
+    // Which engine reads a recording by default, and every hosted engine a run may choose.
+    // A default that names an engine this bridge cannot use is said here, loudly, rather
+    // than discovered on the first upload.
+    if state.speech.availability().is_ok() {
+        let hosted: Vec<String> = jesse_bridge::speech::http::hosted_targets(&state.cfg)
+            .iter()
+            .map(|t| t.engine_id())
+            .collect();
+        match jesse_bridge::speech::http::resolve_plan(&state.cfg, None, None) {
+            Ok(plan) => eprintln!(
+                "jesse-bridge: speech engine {} (audio leaves the Studio: {}); hosted engines \
+                 armed: {}",
+                plan.choice.label(),
+                if plan.leaves_the_studio() {
+                    "yes"
+                } else {
+                    "no"
+                },
+                if hosted.is_empty() {
+                    "none".to_string()
+                } else {
+                    hosted.join(", ")
+                },
+            ),
+            Err(e) => eprintln!(
+                "jesse-bridge: WARNING — the configured speech engine cannot be used ({e}); \
+                 every upload that does not name an engine is refused until it is fixed"
+            ),
+        }
     }
 
     // Pairing QR — scan it from the app's Settings to fill in host/port/token.
@@ -480,6 +819,53 @@ async fn main() {
     // bridge starts, because a bridge that will not boot over housekeeping is worse than one
     // holding a month of extra records.
     prune_direct_state(&state.cfg, &state.conversations);
+    // THE ACTIVITY LEDGER'S 90-DAY RETENTION, at startup and then daily, and THE GATEWAY'S
+    // leftover turn directories from a previous process, swept before any turn is admitted.
+    if let Some(ledger) = jesse_bridge::activity::global(&state.cfg) {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(24 * 3600));
+            loop {
+                tick.tick().await;
+                let n = ledger.prune(chrono::Local::now().date_naive());
+                if n > 0 {
+                    eprintln!("jesse-bridge: activity ledger: pruned {n} day file(s)");
+                }
+            }
+        });
+    }
+    if let Some(dir) = state.cfg.state_dir.as_deref() {
+        let n = jesse_bridge::gateway::Gateway::sweep(&jesse_bridge::gateway::gw_root(
+            &state.cfg.gateway,
+            Path::new(dir),
+        ));
+        if n > 0 {
+            eprintln!("jesse-bridge: gateway: swept {n} leftover turn director(ies)");
+        }
+    }
+    // THE GATEWAY: on or off, said once at boot. The TCP listener only when configured, which
+    // the Studio never is in this step.
+    match jesse_bridge::gateway::global(&state.cfg) {
+        None => eprintln!("jesse-bridge: gateway: off"),
+        Some(gw) => {
+            eprintln!(
+                "jesse-bridge: gateway: on (stub {})",
+                jesse_bridge::gateway::stub_path(gw.settings())
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            );
+            if let Some(addr) = gw.settings().listen.clone() {
+                match jesse_bridge::gateway::listen::serve_tcp(gw.clone(), &addr).await {
+                    Ok((bound, _task)) => {
+                        eprintln!("jesse-bridge: gateway: TCP listener on {bound}")
+                    }
+                    Err(e) => {
+                        eprintln!("jesse-bridge: gateway: cannot bind {addr}: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+    }
     // Reclaim orphaned vault-project Claude Code sessions older than
     // JESSE_SESSION_TTL_DAYS on a background sweep (one run at startup, then
     // periodic). Scoped to the vault project only; an actively-resumed session
@@ -494,7 +880,7 @@ async fn main() {
     // models that are reachable right now. A no-op for an opus-only deploy (no targets), so
     // the health path is entirely absent there. Never blocks a turn (detached tasks); a
     // probe failure only demotes that model to unhealthy, never disturbs the bridge.
-    start_health_prober(state.health.clone(), &state.cfg.model_registry);
+    start_health_prober(state.health.clone(), &state.cfg);
     // THE VAULT WRITE LOCK'S BROKER. Children's `PreToolUse` / `PostToolUse` hooks connect to
     // this socket to take and release per-file locks; the bridge holds them, and releases
     // every lock a turn holds when that turn's task ends (see `TurnLockRelease`).
@@ -537,12 +923,66 @@ async fn main() {
     // is up, because a scheduled turn runs through exactly the same path a phone request
     // takes. A deploy with no `[[schedule]]` entries starts no task at all; entries that
     // failed validation are logged here, by name, and their neighbours still run.
+    // THE BOOT LINE in the schedule ledger: which build started, and when. Written here,
+    // past every gate that can still refuse to start, so a `started` line means it served.
+    // Best effort: a failed write is logged and never stops the bridge.
+    if let Err(e) = state
+        .scheduler
+        .state
+        .bridge_started(jesse_bridge::activity::now_ms())
+    {
+        eprintln!("jesse-bridge: could not write the boot line to the schedule ledger: {e}");
+    }
     spawn_scheduler(state.clone());
+    // THE REMINDER TICKER, beside the scheduler: every 30 s it fires due reminders as pushes.
+    // A notification, never a turn. See `remindersvc`.
+    jesse_bridge::remindersvc::spawn_reminder_ticker(state.clone());
     // THE NIGHTLY STRANDS AUDIT, beside the scheduler and on its clock: once a day at 03:20
     // in the scheduler's zone (an away profile moves it), and at startup when today's file
     // is missing and the hour has passed. It writes one Inbox file and nothing else.
     jesse_bridge::strands::spawn_strands_audit(state.clone());
+    jesse_bridge::strandticks::spawn_strand_ticks(state.clone());
     axum::serve(listener, app(state))
         .await
         .expect("server error");
+}
+
+/// Raise the soft open files limit and say what the bridge runs with, in one line; then warn
+/// when that leaves room for fewer than `MIN_CONCURRENT_TURNS` gateway turns.
+fn raise_open_files_limit() {
+    use jesse_bridge::nofile::{self, label, MIN_CONCURRENT_TURNS, TURN_PEAK_FDS};
+    let soft = match nofile::raise() {
+        Ok((before, after)) => {
+            eprintln!(
+                "jesse-bridge: open files limit: soft {} → {} (hard {})",
+                label(before.soft),
+                label(after.soft),
+                label(after.hard)
+            );
+            after.soft
+        }
+        Err(e) => {
+            let now = nofile::current();
+            eprintln!(
+                "jesse-bridge: WARNING — could not raise the open files limit ({e}); serving at \
+                 soft {} (hard {})",
+                now.map_or("unknown".into(), |l| label(l.soft)),
+                now.map_or("unknown".into(), |l| label(l.hard))
+            );
+            match now {
+                Some(l) => l.soft,
+                None => return,
+            }
+        }
+    };
+    let turns = nofile::turn_headroom(soft);
+    if turns < MIN_CONCURRENT_TURNS {
+        eprintln!(
+            "jesse-bridge: WARNING — the open files limit ({}) has room for {turns} gateway \
+             turn(s) of {TURN_PEAK_FDS} descriptors, fewer than {MIN_CONCURRENT_TURNS}. A turn \
+             past it fails to bind its sockets or start its servers with EMFILE. Raise \
+             SoftResourceLimits NumberOfFiles in the bridge's launchd plist.",
+            label(soft)
+        );
+    }
 }

@@ -5,13 +5,15 @@ import AppKit
 #endif
 import JesseMarkdown
 
-// ONE NOTE, OPEN, FROM THE COPY ON THIS DEVICE.
+// ONE NOTE, OPEN: THE STUDIO'S WHEN THE DEVICE IS BEHIND, THE DEVICE'S WHEN IT IS NOT.
 //
 // Everything about this screen is arranged around one honesty requirement: the reader must
-// never be able to mistake this for the bridge's view of the vault. It says LOCAL COPY in
-// the header, with the file's own modification time beside it, because a synced folder can
-// be hours behind the Studio and a note that is quietly stale is worse than a note that is
-// visibly old.
+// never be able to mistake one copy for the other. Obsidian on iOS syncs only in the
+// foreground, so the folder on the phone can be hours behind the Studio. Every load asks
+// `VaultNoteOpener` first: the device's copy opens only when it is byte-identical to the
+// Studio's, or when the Studio cannot be asked; otherwise the Studio's copy opens, with a
+// line saying the device is behind, and a change made to it goes to the Studio through the
+// write outbox and never into the folder. The header says which copy this is, every time.
 //
 // Links go through the index's three-step resolution, and the ones that resolve PUSH
 // another reader onto the same stack, which is what makes a vault navigable offline: a
@@ -88,13 +90,62 @@ public final class VaultNoteReaderModel {
     /// only `load` is handed it.
     public private(set) var route: String = ""
 
+    /// Which copy is on screen.
+    public enum Origin: Equatable, Sendable {
+        /// The device's copy, which is the Studio's (or no bridge is configured).
+        case local
+        /// The device's copy, because the Studio could not be asked.
+        case offline
+        /// The device's copy of a note the Studio does not have.
+        case localOnly
+        /// The Studio's copy: the device's is behind, or missing.
+        case bridge(modified: Date?, truncated: Bool)
+    }
+
+    public private(set) var origin: Origin = .local
+    /// The writes from this device to this note that the Studio has not taken yet, a
+    /// conflict included. Read from the outbox, never kept here.
+    public private(set) var pending: [VaultOutboxEntry] = []
+    /// The Studio's copy is on screen with this device's own unanswered change applied to
+    /// it: what was saved, not what the Studio still has. See `present`.
+    public private(set) var showsQueuedChange = false
+
     private let source: VaultIndexSource
     private let ticker: VaultNoteTicker
+    private let opener: VaultNoteOpener?
+    private let outbox: VaultWriteOutbox
 
     public init(source: VaultIndexSource = .shared,
-                writer: (any VaultNoteWriting)? = nil) {
+                writer: (any VaultNoteWriting)? = nil,
+                opener: VaultNoteOpener? = .shared,
+                outbox: VaultWriteOutbox = .shared) {
         self.source = source
-        self.ticker = VaultNoteTicker(writer: writer ?? VaultNoteWriter(source: source))
+        self.ticker = VaultNoteTicker(
+            writer: writer ?? VaultNoteWriter(source: source, outbox: outbox, opener: opener))
+        self.opener = opener
+        self.outbox = outbox
+    }
+
+    /// The Studio's copy is on screen.
+    public var isBridgeCopy: Bool {
+        if case .bridge = origin { return true }
+        return false
+    }
+
+    /// The Studio's copy is on screen and is only the first part of the note: nothing may
+    /// change it here, because a change made to a prefix cannot be told apart from a change
+    /// that deletes the rest.
+    public var isBridgeTruncated: Bool {
+        if case .bridge(_, let truncated) = origin { return truncated }
+        return false
+    }
+
+    /// What a write to the note on screen goes through: nil for the device's own copy (the
+    /// usual writer), and a writer that never touches the folder for the Studio's.
+    public var bridgeWriter: (any VaultNoteWriting)? {
+        guard isBridgeCopy, let stamp else { return nil }
+        return VaultBridgeCopyWriter(localPath: route, text: text, stamp: stamp,
+                                     outbox: outbox, opener: opener)
     }
 
     public var document: VaultNoteDocument? {
@@ -110,29 +161,128 @@ public final class VaultNoteReaderModel {
     public func load(path: String) async {
         route = path
         state = .loading
+        // A write that could not reach the Studio when it was made goes now. Free when the
+        // outbox is empty, and never in the way of the read: it is not awaited.
+        let outbox = self.outbox
+        Task { await outbox.flush() }
         let started = ContinuousClock.now
-        let source = self.source
-        let outcome = await Self.read(path: path, source: source)
-
+        await present(path: path, keepOnFailure: false)
         lastLoadMilliseconds = VaultRenderBenchmark.milliseconds(ContinuousClock.now - started)
-        switch outcome {
-        case .success(let read):
-            let (document, map, url, text, stamp) = read
-            resolved = map
-            fileURL = url
-            self.text = text
-            self.stamp = stamp
-            optimistic = [:]
-            messages = [:]
-            state = .loaded(document)
-            generation &+= 1
+        generation &+= 1
+        if let document {
             VaultReaderLog.loaded(path: path, blocks: document.blocks.count,
                                   bytes: document.rawLines.count,
                                   milliseconds: lastLoadMilliseconds ?? 0)
-        case .failure(let error):
-            state = .failed(VaultIndexer.describe(error))
-            generation &+= 1
         }
+    }
+
+    /// The local read, the bridge first decision, and whichever copy it chose, applied.
+    ///
+    /// `keepOnFailure` is `reload`'s: a note already on screen stays there rather than being
+    /// replaced by an error from a refresh.
+    private func present(path: String, keepOnFailure: Bool) async {
+        // A write of this note answered while the Studio was being asked means the answer
+        // shown may predate it: ask once more. Bounded, because each pass needs a new answer.
+        if await presentOnce(path: path, keepOnFailure: keepOnFailure) {
+            await opener?.forget(path: path)
+            _ = await presentOnce(path: path, keepOnFailure: true)
+        }
+    }
+
+    /// One read and decision. True when a write the decision counted as unanswered was
+    /// answered before it finished.
+    ///
+    /// THIS DEVICE'S OWN UNANSWERED WRITES are read FIRST and are part of the decision. A
+    /// save queues its text and flushes without waiting, and the reload that follows it
+    /// usually reaches the Studio before the flush does. Without them, the Studio's old copy
+    /// was shown as if the device were behind, and the save seemed lost until a relaunch.
+    private func presentOnce(path: String, keepOnFailure: Bool) async -> Bool {
+        let source = self.source
+        let queued = await outbox.entries(forPath: path)
+        let local = await Self.read(path: path, source: source)
+        var localStamp: VaultFileStamp?
+        if case .success(let read) = local { localStamp = read.4 }
+        let opening: VaultNoteOpening
+        if let opener {
+            opening = await opener.open(localPath: path, localStamp: localStamp, queued: queued)
+        } else {
+            opening = localStamp == nil ? .unavailable : .local
+        }
+        switch (opening, local) {
+        case (.local, .success(let read)):
+            apply(read, origin: .local)
+        case (.offline, .success(let read)):
+            apply(read, origin: .offline)
+        case (.localOnly, .success(let read)):
+            apply(read, origin: .localOnly)
+        case (.bridge(let note), _):
+            // The Studio's copy, with this device's newest unanswered change to it shown as
+            // what it is: what was saved. The pending notice says it has not arrived; an
+            // edit or a tick made now takes it as its base, so a second save queues against
+            // what is on screen. Never over a cut copy, which cannot have been edited here.
+            let mine = note.truncated ? nil : VaultNoteOpening.newestUnanswered(queued)
+            apply(await Self.parse(note: note, showing: mine, path: path, source: source),
+                  origin: .bridge(modified: note.modified, truncated: note.truncated),
+                  showsQueuedChange: mine != nil)
+        case (.notOnStudio, _):
+            if !keepOnFailure || document == nil {
+                state = .failed(VaultNoteOpener.notOnStudioCaption(path))
+            }
+        case (_, .failure(let error)):
+            if !keepOnFailure || document == nil {
+                state = .failed(VaultIndexer.describe(error))
+            }
+        case (_, .success(let read)):
+            apply(read, origin: .offline)
+        }
+        pending = await outbox.entries(forPath: path)
+        return !Self.answered(since: queued, now: pending).isEmpty
+    }
+
+    /// The ids that were waiting in `before` and have left the queue in `now`: applied, or
+    /// refused. A conflicted write stays, so it is never one of them.
+    static func answered(since before: [VaultOutboxEntry], now: [VaultOutboxEntry]) -> Set<UUID> {
+        Set(before.filter { $0.state == .queued }.map(\.id)).subtracting(now.map(\.id))
+    }
+
+    private func apply(_ read: (VaultNoteDocument, [String: String], URL?, String, VaultFileStamp),
+                       origin: Origin, showsQueuedChange: Bool = false) {
+        let (document, map, url, text, stamp) = read
+        resolved = map
+        fileURL = url
+        self.text = text
+        self.stamp = stamp
+        self.origin = origin
+        self.showsQueuedChange = showsQueuedChange
+        optimistic = [:]
+        messages = [:]
+        state = .loaded(document)
+    }
+
+    /// The Studio's copy, parsed like a local one, off the main actor.
+    ///
+    /// Its links resolve against the local index where they can; one that does not is kept
+    /// TAPPABLE (an empty path, which the renderer draws as a link by target) rather than
+    /// drawn as missing, because a note the device is behind on is exactly the note that
+    /// links to things the device has not got yet.
+    ///
+    /// `showing` is this device's unanswered change to the note, shown in place of the
+    /// Studio's text and stamped as its own bytes, so a write made on it has it as its base.
+    private static func parse(note: VaultBridgeNote, showing mine: String?, path: String,
+                              source: VaultIndexSource)
+        async -> (VaultNoteDocument, [String: String], URL?, String, VaultFileStamp) {
+        await Task.detached {
+            let markdown = mine ?? note.markdown
+            let stamp = mine.map { VaultFileStamp(text: $0) } ?? note.stamp
+            let document = VaultNoteDocument.parse(path: path, text: markdown,
+                                                   modified: note.modified)
+            let index = try? source.index()
+            var map: [String: String] = [:]
+            for target in document.wikiTargets {
+                map[target] = index?.resolve(target: target) ?? ""
+            }
+            return (document, map, nil, markdown, stamp)
+        }.value
     }
 
     /// One coordinated stamped read, parsed and resolved, entirely off the main actor.
@@ -180,16 +330,45 @@ public final class VaultNoteReaderModel {
             await load(path: route)
             return
         }
-        if case .success(let read) = await Self.read(path: route, source: source) {
-            let (document, map, url, text, stamp) = read
-            resolved = map
-            fileURL = url
-            self.text = text
-            self.stamp = stamp
-            optimistic = [:]
-            messages = [:]
-            state = .loaded(document)
-        }
+        await present(path: route, keepOnFailure: true)
+    }
+
+    /// Read the outbox again for this note: what the screen does when the outbox changes.
+    public func refreshPending() async {
+        guard !route.isEmpty else { return }
+        pending = await outbox.entries(forPath: route)
+    }
+
+    /// The outbox changed: read it again, and when a write of this note has been answered
+    /// (applied, or refused), read the note again too, quietly.
+    ///
+    /// Until the answer, the reader shows the note as it was saved; after it, the Studio has
+    /// the final word, and nothing else would ever ask it. Never while `editing`: a reload
+    /// under the editor would move the reader beneath someone who is typing, and the Save
+    /// that closes the editor reloads anyway.
+    public func outboxDidChange(editing: Bool) async {
+        guard !route.isEmpty else { return }
+        let before = pending
+        pending = await outbox.entries(forPath: route)
+        guard !editing, case .loaded = state,
+              !Self.answered(since: before, now: pending).isEmpty else { return }
+        await opener?.forget(path: route)
+        await reload()
+    }
+
+    /// "Keep mine" on a conflict: send this device's version over the Studio's, then show
+    /// what the Studio has.
+    public func keepMine(_ entry: VaultOutboxEntry) async {
+        await outbox.keepMine(id: entry.id)
+        await opener?.forget(path: route)
+        await reload()
+    }
+
+    /// "Take the Studio's": drop this device's version and show the Studio's copy.
+    public func takeStudios(_ entry: VaultOutboxEntry) async {
+        await outbox.takeStudios(id: entry.id)
+        await opener?.forget(path: route)
+        await reload()
     }
 
     /// Tick or untick one box.
@@ -199,12 +378,20 @@ public final class VaultNoteReaderModel {
     /// either the document catches up with the glyph or the glyph goes back and says why.
     public func tick(block: VaultNoteBlock, to checked: Bool) async {
         guard case .checkbox = block.kind, let stamp else { return }
-        guard !VaultWriteExemption.isReadOnly(path: route) else { return }
+        guard canWrite else { return }
         optimistic[block.id] = checked
         messages[block.id] = nil
 
+        // THE STUDIO'S COPY is ticked through the outbox and never in the folder; the note
+        // is read again afterwards, so what is on screen is what the Studio now holds.
+        let ticker = bridgeWriter.map { VaultNoteTicker(writer: $0) } ?? self.ticker
         let outcome = await ticker.tick(path: route, line: block.line, to: checked,
                                         text: text, stamp: stamp)
+        if outcome.didWrite, isBridgeCopy {
+            await reload()
+            optimistic[block.id] = nil
+            return
+        }
         switch outcome {
         case .written(let newText, let newStamp):
             text = newText
@@ -229,6 +416,12 @@ public final class VaultNoteReaderModel {
             optimistic[block.id] = nil
             messages[block.id] = outcome.message
         }
+    }
+
+    /// Whether a box on screen may be ticked: never `Today.md`, and never a Studio copy that
+    /// is only the first part of its note.
+    public var canWrite: Bool {
+        !VaultWriteExemption.isReadOnly(path: route) && !isBridgeTruncated
     }
 
     /// The state a checkbox block should DRAW as: the tap's, while one is in flight,
@@ -274,6 +467,15 @@ public struct VaultNoteReaderView: View {
     @State private var captured: String?
     /// The editor, presented over this screen.
     @State private var isEditing = false
+    /// Where the editor opens: the passage on screen, or the block Edit here was chosen on.
+    /// Set immediately before `isEditing`, so the sheet reads it as it is built.
+    @State private var editStart: VaultEditorStart?
+    /// The scroll id of the topmost block (or raw line) on screen, kept by the scroll view
+    /// itself. What Edit opens the editor at.
+    @State private var topAnchor: String?
+    /// The file line the editor closed on, waiting for the document it belongs to. Set on
+    /// close, consumed by `comeBack` once the reload after a Save has applied.
+    @State private var returnLine: Int?
     /// Formatted or raw, seeded from the remembered preference and written back on every
     /// change so the choice survives the next note and the next launch.
     @State private var mode: VaultReaderMode
@@ -281,18 +483,31 @@ public struct VaultNoteReaderView: View {
     @State private var landedOn: Int?
     /// Which oversized tables the reader has asked to see in full, by block id.
     @State private var expandedTables: Set<Int> = []
+    /// The review request, and the one line it leaves behind.
+    @State private var review = VaultNoteReviewModel()
+    /// Why a link tapped in the Studio's copy of a note led nowhere.
+    @State private var linkMissing: String?
     @Environment(\.openURL) private var openURL
+    /// How this shell starts a conversation, and whether its bridge is there. Nil in a
+    /// preview and in any window nobody wired, where a review request goes to the vault
+    /// instead of nowhere.
+    @Environment(\.vaultReview) private var reviewAction
     private let preferences: VaultReaderPreferences
     /// Pushing another note is the STACK's business, not this view's: it is handed a way to
     /// navigate so the same view works in a `NavigationStack`, in a Mac window and in a
     /// preview.
     private let onOpenNote: (VaultNoteRoute) -> Void
-
+    /// Whatever the presenter puts above the note, or nothing. Opaque on purpose: this
+    /// target depends on nothing, so a caller's own view (the strand sheet's `On Today`
+    /// block) arrives erased rather than as a type this file would have to import.
+    private let accessory: AnyView?
     public init(route: VaultNoteRoute,
                 model: VaultNoteReaderModel? = nil,
                 preferences: VaultReaderPreferences = VaultReaderPreferences(),
+                accessory: AnyView? = nil,
                 onOpenNote: @escaping (VaultNoteRoute) -> Void = { _ in }) {
         self.route = route
+        self.accessory = accessory
         _model = State(initialValue: model ?? VaultNoteReaderModel())
         self.preferences = preferences
         _mode = State(initialValue: preferences.mode)
@@ -303,7 +518,14 @@ public struct VaultNoteReaderView: View {
         ScrollViewReader { scroller in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
+                    if let accessory {
+                        accessory
+                    }
                     header
+                    if let document = model.document, document.annotationCount > 0,
+                       !isReadOnly {
+                        reviewRow(count: document.annotationCount)
+                    }
                     // WHERE THE CAPTURE WENT, in the same badge the composer's local turn
                     // uses. A sheet that simply closes is indistinguishable from a sheet
                     // that was cancelled, and a capture is exactly the thing a person needs
@@ -335,6 +557,14 @@ public struct VaultNoteReaderView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(16)
+                // Every block and raw line is a scroll target, so the scroll view reports
+                // which one is at the top without a geometry reader on each of them.
+                .scrollTargetLayout()
+            }
+            .scrollPosition(id: $topAnchor, anchor: .top)
+            .onChange(of: returnLine) { _, line in
+                guard let line else { return }
+                comeBack(to: line, with: scroller)
             }
             .onChange(of: model.generation) { _, _ in
                 guard case .loaded(let document) = model.state else { return }
@@ -369,7 +599,7 @@ public struct VaultNoteReaderView: View {
             // the overflow ellipsis is an edit action nobody finds.
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    isEditing = true
+                    edit(from: .caret(line: readingLine))
                 } label: {
                     Label("Edit", systemImage: "square.and.pencil")
                 }
@@ -403,9 +633,26 @@ public struct VaultNoteReaderView: View {
         // a file is, and "pops back to the reader" is its dismissal.
         .sheet(isPresented: $isEditing) {
             NavigationStack {
-                VaultNoteEditorView(path: route.path) {
-                    Task { await model.reload() }
-                }
+                // The Studio's copy is edited through a writer that never touches the
+                // folder; the device's own copy through the usual one.
+                VaultNoteEditorView(
+                    path: route.path,
+                    start: editStart,
+                    model: model.bridgeWriter.map { [editStart] in
+                        VaultNoteEditorModel(path: route.path, start: editStart, writer: $0)
+                    },
+                    onClose: { line, saved in
+                        guard saved else {
+                            returnLine = line
+                            return
+                        }
+                        // After the reload, never before it: a save changes the blocks, and
+                        // the line is only meaningful against the document it was typed in.
+                        Task {
+                            await model.reload()
+                            returnLine = line
+                        }
+                    })
             }
             #if os(macOS)
             .frame(minWidth: 560, minHeight: 420)
@@ -414,12 +661,35 @@ public struct VaultNoteReaderView: View {
         // EVERY link in this note arrives here. Ours is caught and pushed; anything else
         // (a real http link in a note) falls through to the system exactly as before.
         .environment(\.openURL, OpenURLAction { url in
+            // A link the local index could not resolve, in the Studio's copy of a note: the
+            // Studio resolves it, so following links out of a note the device is behind on
+            // never drops back to the stale folder.
+            if let target = VaultNoteRenderer.target(fromLinkURL: url) {
+                Task {
+                    switch await VaultNoteOpener.shared.resolve(target: target, localPath: nil) {
+                    case .path(let path): onOpenNote(VaultNoteRoute(path: path))
+                    case .missing(let why): linkMissing = why
+                    }
+                }
+                return .handled
+            }
             guard let path = VaultNoteRenderer.path(fromLinkURL: url) else {
                 return .systemAction
             }
             onOpenNote(VaultNoteRoute(path: path))
             return .handled
         })
+        .alert("Can't open that note",
+               isPresented: Binding(get: { linkMissing != nil },
+                                    set: { if !$0 { linkMissing = nil } })) {
+            Button("OK", role: .cancel) { linkMissing = nil }
+        } message: {
+            Text(linkMissing ?? "")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: VaultWriteOutbox.didChange)) { _ in
+            let editing = isEditing
+            Task { await model.outboxDidChange(editing: editing) }
+        }
         .task(id: route.path) { await model.load(path: route.path) }
     }
 
@@ -465,6 +735,61 @@ public struct VaultNoteReaderView: View {
         }
     }
 
+    // MARK: - Editing where the reader is
+
+    /// Open the editor at `start`.
+    private func edit(from start: VaultEditorStart) {
+        editStart = start
+        isEditing = true
+    }
+
+    /// The file line of the block (or raw line) at the top of the screen: 1 when nothing is
+    /// scrolled, which is the top of the file, frontmatter included.
+    private var readingLine: Int {
+        guard let document = model.document, let topAnchor else { return 1 }
+        return Self.line(forAnchor: topAnchor, in: document) ?? 1
+    }
+
+    /// The file line a scroll id stands for. The FIRST block reads as line 1, so a note
+    /// opened and edited without scrolling opens in the editor at its top, frontmatter
+    /// showing, rather than just below it.
+    static func line(forAnchor anchor: String, in document: VaultNoteDocument) -> Int? {
+        if let raw = anchor.split(separator: "-").last.flatMap({ Int($0) }),
+           anchor.hasPrefix("raw-") {
+            return raw
+        }
+        guard anchor.hasPrefix("block-"),
+              let id = anchor.split(separator: "-").last.flatMap({ Int($0) }),
+              let block = document.blocks.first(where: { $0.id == id }) else { return nil }
+        return block.id == document.blocks.first?.id ? 1 : block.line
+    }
+
+    /// The scroll id the reader returns to for the editor's closing line: the block the
+    /// line is IN, or the raw line itself, clamped to the note.
+    static func returnAnchor(forLine line: Int, in document: VaultNoteDocument,
+                             raw: Bool) -> String? {
+        if raw {
+            guard !document.rawLines.isEmpty else { return nil }
+            return anchorID(min(max(line, 1), document.rawLines.count), raw: true)
+        }
+        return VaultNoteDocument.blockID(containingLine: line, in: document.blocks)
+            .map { anchorID($0, raw: false) }
+    }
+
+    /// Scroll back to where the edit was. No tint: this is where the person already was,
+    /// and a flash would say "something happened here" when nothing did.
+    private func comeBack(to line: Int, with scroller: ScrollViewProxy) {
+        returnLine = nil
+        guard let document = model.document,
+              let id = Self.returnAnchor(forLine: line, in: document, raw: mode == .raw)
+        else { return }
+        Task {
+            // One turn, for the reason `land` gives: the reloaded blocks are built lazily.
+            await Task.yield()
+            scroller.scrollTo(id, anchor: .top)
+        }
+    }
+
     /// Scroll identity. Raw lines and formatted blocks are both numbered from zero-ish, so
     /// the two spaces are kept apart by a prefix rather than colliding silently.
     static func anchorID(_ value: Int, raw: Bool) -> String {
@@ -481,9 +806,47 @@ public struct VaultNoteReaderView: View {
                 .foregroundStyle(.tertiary)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
-            Label(Self.provenance(model.document?.modified), systemImage: "externaldrive")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            // WHICH COPY THIS IS, every time. The device's copy says so with its own
+            // modification time; the Studio's says the device is behind.
+            switch model.origin {
+            case .bridge(let modified, let truncated):
+                Label(model.showsQueuedChange
+                      ? VaultNoteOpener.behindWithQueuedCaption(modified: modified)
+                      : VaultNoteOpener.behindCaption(modified: modified),
+                      systemImage: "arrow.triangle.2.circlepath")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if truncated {
+                    Label(VaultNoteOpener.truncatedCaption, systemImage: "scissors")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            case .offline:
+                Label(Self.provenance(model.document?.modified), systemImage: "externaldrive")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Label(VaultNoteOpener.offlineCaption, systemImage: "wifi.slash")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            case .localOnly:
+                Label(Self.provenance(model.document?.modified), systemImage: "externaldrive")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Label(VaultNoteOpener.localOnlyCaption, systemImage: "questionmark.folder")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            case .local:
+                Label(Self.provenance(model.document?.modified), systemImage: "externaldrive")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            VaultWriteNotices(entries: model.pending,
+                              keepMine: { entry in Task { await model.keepMine(entry) } },
+                              takeStudios: { entry in Task { await model.takeStudios(entry) } })
             // ONE note gets one extra line. Said where the boxes are about to look
             // untappable, so the difference reads as a rule rather than as a bug.
             if let caption = VaultWriteExemption.caption(path: route.path) {
@@ -494,6 +857,42 @@ public struct VaultNoteReaderView: View {
             }
         }
     }
+
+    /// HOW MANY MARKS ARE WAITING, and the one button that asks for them to be answered.
+    ///
+    /// Shown only when there is something to answer and the note is one this app may write
+    /// to. `Today.md` is rewritten by the bridge (`VaultWriteExemption`), so a review
+    /// request against it would ask for edits to a file whose next regeneration would
+    /// discard them.
+    @ViewBuilder
+    private func reviewRow(count: Int) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                Label(VaultAnnotationMarkup.countCaption(count), systemImage: "quote.bubble")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Send to Jesse") {
+                    Task {
+                        await review.send(path: route.path, review: reviewAction)
+                        if let badge = review.badge { captured = badge }
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(review.busy)
+                .accessibilityIdentifier(Self.sendIdentifier)
+            }
+            if let status = review.status {
+                Text(status)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// The Send button's UI-test handle.
+    public static let sendIdentifier = "vault.reader.sendAnnotations"
 
     /// "Local copy — modified 12 Sept at 09:14". Said on every note, not only a stale one:
     /// a badge that appears sometimes is a badge nobody reads.
@@ -535,6 +934,18 @@ public struct VaultNoteReaderView: View {
             blockView(block)
                 .id(Self.anchorID(block.id, raw: false))
                 .background(landedOn == block.id ? Color.accentColor.opacity(0.15) : .clear)
+                // Long press on the iPhone, right click on the Mac. Empty, and so not
+                // offered at all, wherever Edit itself is refused.
+                .contextMenu {
+                    if editRefusal == nil,
+                       let lines = document.sourceLines(ofBlock: block.id) {
+                        Button {
+                            edit(from: .select(lines: lines))
+                        } label: {
+                            Label("Edit here", systemImage: "square.and.pencil")
+                        }
+                    }
+                }
         }
     }
 
@@ -730,12 +1141,17 @@ public struct VaultNoteReaderView: View {
     /// cannot come to disagree.
     private var editRefusal: String? {
         if let refused = VaultNoteEditorModel.refusal(path: route.path) { return refused }
-        if model.document?.truncated == true { return VaultNoteEditorModel.tooLongCaption }
+        if model.document?.truncated == true || model.isBridgeTruncated {
+            return VaultNoteEditorModel.tooLongCaption
+        }
         return nil
     }
 
-    /// True for the one note the reader shows but never writes.
-    private var isReadOnly: Bool { VaultWriteExemption.isReadOnly(path: route.path) }
+    /// True for the notes the reader shows but never writes: `Today.md`, and the Studio's
+    /// copy of a note too long to be served whole.
+    private var isReadOnly: Bool {
+        VaultWriteExemption.isReadOnly(path: route.path) || model.isBridgeTruncated
+    }
 
     /// A list row: its marker, its text, and the indent its depth earns.
     @ViewBuilder
@@ -909,16 +1325,23 @@ public struct VaultNoteStack: View {
     /// shell because the shell would have to wrap this in a second `NavigationStack` to hang
     /// a toolbar on it, and nested stacks are how a toolbar quietly stops rendering.
     private let onDone: (() -> Void)?
+    /// Shown above the ROOT note only: it is about the note the stack was opened on, and a
+    /// note pushed from one of its links is a different note.
+    private let rootAccessory: AnyView?
     @State private var pushed: [VaultNoteRoute] = []
 
-    public init(path: String, line: Int? = nil, onDone: (() -> Void)? = nil) {
+    public init(path: String, line: Int? = nil, rootAccessory: AnyView? = nil,
+                onDone: (() -> Void)? = nil) {
         root = VaultNoteRoute(path: path, line: line)
+        self.rootAccessory = rootAccessory
         self.onDone = onDone
     }
 
     public var body: some View {
         NavigationStack(path: $pushed) {
-            VaultNoteReaderView(route: root) { next in pushed.append(next) }
+            VaultNoteReaderView(route: root, accessory: rootAccessory) { next in
+                pushed.append(next)
+            }
                 .navigationDestination(for: VaultNoteRoute.self) { route in
                     VaultNoteReaderView(route: route) { next in pushed.append(next) }
                 }

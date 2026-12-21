@@ -1,4 +1,6 @@
 import Foundation
+import JesseNetworking
+import JesseCore
 
 // Health context — the pure, Foundation-only core of "attach my recent Apple
 // Health to every turn." Two labeled subsections in one block: a DAILY SUMMARY
@@ -22,7 +24,10 @@ import Foundation
 
 /// One night of sleep, attributed to the wake date. Stage minutes are optional
 /// (a source that reports only "asleep" leaves them nil). `isNap` marks a short,
-/// off-hours session so it is never presented as the night.
+/// off-hours session so it is never presented as the night. `start` and `end` are the
+/// session's span, so the formatter can tell last night from an older one: the Watch can
+/// hand a night to the phone an hour or more after waking, and until it does the newest
+/// session in the lookback is the night before.
 nonisolated struct SleepSummary: Equatable, Sendable {
     var totalMinutes: Double
     var deepMinutes: Double?
@@ -30,6 +35,8 @@ nonisolated struct SleepSummary: Equatable, Sendable {
     var coreMinutes: Double?
     var awakeMinutes: Double?
     var isNap: Bool
+    var start: Date
+    var end: Date
 }
 
 /// A scalar reading paired with the instant it was recorded, for the sparse series
@@ -165,7 +172,12 @@ nonisolated struct DailySummary: Equatable, Sendable {
 nonisolated struct HealthSnapshot: Equatable, Sendable {
     var daily: DailySummary
     var workouts: [WorkoutSummary]
+    /// True when nothing was read because the phone was locked: HealthKit's store is
+    /// encrypted then and every query fails, which would otherwise look exactly like "no
+    /// data". The formatter says so instead of attaching an empty block.
+    var protectedDataUnavailable = false
     static let empty = HealthSnapshot(daily: .empty, workouts: [])
+    static let locked = HealthSnapshot(daily: .empty, workouts: [], protectedDataUnavailable: true)
 }
 
 // MARK: - Classifiers (pure, tested)
@@ -334,7 +346,20 @@ nonisolated enum SleepReducer {
             remMinutes: rem,
             coreMinutes: core,
             awakeMinutes: awake,
-            isNap: SleepClassifier.isNap(totalMinutes: total, midpoint: midpoint, timeZone: timeZone))
+            isNap: SleepClassifier.isNap(totalMinutes: total, midpoint: midpoint, timeZone: timeZone),
+            start: sStart,
+            end: sEnd)
+    }
+
+    /// Whether `s` is LAST NIGHT for the diet day of `now`: not a nap, and it ended on the
+    /// calendar date that is today's diet day (`HealthLateSleep.endsOnDietDay`). False means
+    /// the newest session on the phone is an older night, because last night has not
+    /// reached HealthKit yet.
+    static func isLastNight(_ s: SleepSummary, now: Date, timeZone: TimeZone) -> Bool {
+        guard !s.isNap else { return false }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        return HealthLateSleep.endsOnDietDay(end: s.end, now: now, calendar: calendar)
     }
 
     /// The newest contiguous run of samples: walk newest-first by end date and stop
@@ -420,7 +445,7 @@ nonisolated enum DailySummaryFormatter {
     /// The metric lines (no header), in fixed order, omitting unavailable metrics.
     static func lines(from d: DailySummary, now: Date, timeZone: TimeZone) -> [String] {
         var out: [String] = []
-        if let s = d.sleep { out.append(sleepLine(s)) }
+        if let s = d.sleep { out.append(sleepLine(s, now: now, timeZone: timeZone)) }
         if let hr = d.restingHeartRateBPM { out.append("Resting HR: \(int(hr)) bpm") }
         if let hrv = d.hrvSDNNms { out.append("HRV (SDNN): \(int(hrv)) ms") }
         if let ev = hrEventsLine(d.hrEvents, now: now, timeZone: timeZone) { out.append(ev) }
@@ -465,14 +490,25 @@ nonisolated enum DailySummaryFormatter {
 
     // MARK: line builders
 
-    private static func sleepLine(_ s: SleepSummary) -> String {
+    /// The sleep line, in one of three forms. Last night keeps exactly the bytes it always
+    /// had. An OLDER night says that last night has not synced and dates the one it shows,
+    /// so the agent never logs the night before as last night. A nap is dated too.
+    private static func sleepLine(_ s: SleepSummary, now: Date, timeZone: TimeZone) -> String {
         var parts = ["\(oneDecimal(s.totalMinutes / 60))h total"]
         if let d = s.deepMinutes { parts.append("\(int(d))m deep") }
         if let r = s.remMinutes { parts.append("\(int(r))m REM") }
         if let c = s.coreMinutes { parts.append("\(int(c))m core") }
         if let a = s.awakeMinutes { parts.append("\(int(a))m awake") }
-        let label = s.isNap ? "nap" : "last night"
-        return "Sleep (\(label)): " + parts.joined(separator: ", ")
+        let figures = parts.joined(separator: ", ")
+        if s.isNap {
+            return "Sleep (nap, ended \(dayTime(s.end, timeZone))): " + figures
+        }
+        if SleepReducer.isLastNight(s, now: now, timeZone: timeZone) {
+            return "Sleep (last night): " + figures
+        }
+        let ended = fmt("EEE yyyy-MM-dd HH:mm", timeZone).string(from: s.end)
+        return "Sleep: last night not synced from the Watch yet; newest night on the phone ended \(ended): "
+            + figures
     }
 
     private static func hrEventsLine(_ events: [HREventSummary],
@@ -546,10 +582,43 @@ nonisolated enum HealthContextFormatter {
     /// stays well under it even with a full five-workout block.
     static let maxBytes = 4 * 1024
 
+    /// The whole block when the phone was locked at gather time, in place of both
+    /// subsections, so the agent can tell an unreadable Health from an empty one.
+    static let lockedLine = "Apple Health unreadable: the phone was locked when this turn was sent."
+
+    /// The block for a gathered snapshot: the locked line when nothing could be read,
+    /// otherwise exactly `block(daily:workouts:now:timeZone:)`.
+    static func block(snapshot: HealthSnapshot,
+                      now: Date,
+                      timeZone: TimeZone = .current) -> String? {
+        guard !snapshot.protectedDataUnavailable else { return lockedLine }
+        return block(daily: snapshot.daily, workouts: snapshot.workouts,
+                     now: now, timeZone: timeZone)
+    }
+
     static func block(daily: DailySummary,
                       workouts: [WorkoutSummary],
                       now: Date,
                       timeZone: TimeZone = .current) -> String? {
+        rendered(daily: daily, workouts: workouts, now: now, timeZone: timeZone).block
+    }
+
+    /// The block for a gathered snapshot plus the workouts whose lines it carries, in
+    /// line order — the exact set the turn's `workout_records` describe. Locked: none.
+    static func rendered(snapshot: HealthSnapshot, now: Date,
+                         timeZone: TimeZone = .current)
+        -> (block: String?, workouts: [WorkoutSummary]) {
+        guard !snapshot.protectedDataUnavailable else { return (lockedLine, []) }
+        return rendered(daily: snapshot.daily, workouts: snapshot.workouts,
+                        now: now, timeZone: timeZone)
+    }
+
+    /// `block(daily:workouts:now:timeZone:)` plus the workouts whose lines made it in.
+    static func rendered(daily: DailySummary,
+                         workouts: [WorkoutSummary],
+                         now: Date,
+                         timeZone: TimeZone = .current)
+        -> (block: String?, workouts: [WorkoutSummary]) {
         // Daily subsection (mandatory when present — never shed by the byte cap).
         let dailyLines = DailySummaryFormatter.lines(from: daily, now: now, timeZone: timeZone)
         var sections: [[String]] = []
@@ -576,6 +645,7 @@ nonisolated enum HealthContextFormatter {
 
         let headerReserve = WorkoutContextFormatter.header(count: candidates.count).utf8.count + 1
         var workoutLines: [String] = []
+        var included: [WorkoutSummary] = []
         var workoutUsed = headerReserve
         for w in candidates {
             let base = WorkoutContextFormatter.baseLine(for: w, timeZone: timeZone)
@@ -589,16 +659,17 @@ nonisolated enum HealthContextFormatter {
                 break // this and every older workout are dropped
             }
             workoutLines.append(fitted)
+            included.append(w)
             workoutUsed += cost(fitted)
         }
         if !workoutLines.isEmpty {
             sections.append([WorkoutContextFormatter.header(count: workoutLines.count)] + workoutLines)
         }
 
-        guard !sections.isEmpty else { return nil }
+        guard !sections.isEmpty else { return (nil, []) }
         // Subsections separated by a blank line; when only the workouts subsection is
         // present this is byte-identical to the pre-daily-summary block.
-        return sections.map { $0.joined(separator: "\n") }.joined(separator: "\n\n")
+        return (sections.map { $0.joined(separator: "\n") }.joined(separator: "\n\n"), included)
     }
 }
 
@@ -623,15 +694,57 @@ nonisolated enum HealthContextPolicy {
 /// renders, and applies the policy. Pure given the provider, so it is unit-tested
 /// with a fake provider and a fixed clock.
 nonisolated enum HealthContextResolver {
+    /// The block a turn carries, and whether it was gathered on a locked phone.
+    struct Resolution: Equatable, Sendable {
+        var block: String?
+        var locked: Bool
+        /// The workouts the block's lines describe, as structured records (sent as
+        /// `workout_records`). Empty when no block is attached.
+        var workoutRecords: [WorkoutRecord] = []
+        /// Which sleep line the block carries, from the same snapshot and `now` it was
+        /// rendered with. Read after the send to stamp the late sleep turn's two days.
+        var sleep: SleepState = .unknown
+    }
+
+    /// Which sleep line a block carries.
+    enum SleepState: Equatable, Sendable {
+        /// `Sleep (last night): …`
+        case lastNight
+        /// The newest night on the phone is an older one: last night has not synced.
+        case notSynced
+        /// No night to judge: a nap, no session, or a locked phone.
+        case unknown
+
+        static func of(_ snapshot: HealthSnapshot, now: Date, timeZone: TimeZone) -> SleepState {
+            guard !snapshot.protectedDataUnavailable, let s = snapshot.daily.sleep, !s.isNap
+            else { return .unknown }
+            return SleepReducer.isLastNight(s, now: now, timeZone: timeZone) ? .lastNight : .notSynced
+        }
+    }
+
     static func resolve(enabled: Bool,
                         provider: any HealthContextProviding,
                         now: Date,
                         timeZone: TimeZone = .current) async -> String? {
-        guard enabled else { return nil }
+        await resolution(enabled: enabled, provider: provider, now: now, timeZone: timeZone).block
+    }
+
+    static func resolution(enabled: Bool,
+                           provider: any HealthContextProviding,
+                           now: Date,
+                           timeZone: TimeZone = .current) async -> Resolution {
+        guard enabled else { return Resolution(block: nil, locked: false) }
         let snap = await provider.snapshot()
-        let block = HealthContextFormatter.block(daily: snap.daily, workouts: snap.workouts,
-                                                 now: now, timeZone: timeZone)
-        return HealthContextPolicy.shouldAttach(enabled: enabled, block: block) ? block : nil
+        let rendered = HealthContextFormatter.rendered(snapshot: snap, now: now, timeZone: timeZone)
+        let attach = HealthContextPolicy.shouldAttach(enabled: enabled, block: rendered.block)
+        return Resolution(
+            block: attach ? rendered.block : nil,
+            locked: snap.protectedDataUnavailable,
+            workoutRecords: attach
+                ? WorkoutRecordBuilder.records(for: rendered.workouts, timeZone: timeZone,
+                                               capturedAt: now)
+                : [],
+            sleep: attach ? SleepState.of(snap, now: now, timeZone: timeZone) : .unknown)
     }
 }
 
@@ -772,6 +885,46 @@ nonisolated enum HealthContextTimeout {
             let first = await group.next() ?? nil
             group.cancelAll()
             return first ?? .empty
+        }
+    }
+}
+
+/// Bounds ONE best-effort read inside the gather: the read's value if it lands
+/// within `timeout`, else nil. Unlike `HealthContextTimeout`, this does not wait for
+/// the losing side to notice cancellation: a HealthKit query wrapped in a checked
+/// continuation never does, and a task group would sit on it until it finished.
+/// The read runs in its own task, is cancelled on timeout, and its late result is
+/// discarded, so the caller resumes at the bound whatever the read is doing.
+nonisolated enum BoundedRead {
+    static func orNil<T: Sendable>(within timeout: Duration,
+                                   _ read: @escaping @Sendable () async -> T?) async -> T? {
+        let gate = ResumeOnce<T?>()
+        return await withCheckedContinuation { cont in
+            gate.arm(cont)
+            let work = Task { gate.resume(await read()) }
+            Task {
+                try? await Task.sleep(for: timeout)
+                work.cancel()
+                gate.resume(nil)
+            }
+        }
+    }
+
+    /// Resumes a continuation exactly once, from whichever side gets there first.
+    nonisolated private final class ResumeOnce<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Value, Never>?
+
+        func arm(_ c: CheckedContinuation<Value, Never>) {
+            lock.withLock { continuation = c }
+        }
+
+        func resume(_ value: Value) {
+            let c: CheckedContinuation<Value, Never>? = lock.withLock {
+                defer { continuation = nil }
+                return continuation
+            }
+            c?.resume(returning: value)
         }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "jesse-bridge"
-version = "0.149.0"
+version = "0.264.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -13,11 +13,17 @@ license = "Apache-2.0"
 # on the always-compiled path in `src/containment.rs`, because the startup gate reads
 # all three on every boot.
 #
-#   cargo test    --features containment-probe          # incl. tests/containment.rs
+#   cargo test    --features containment-probe          # incl. tests/it/containment.rs
 #   cargo run     --features containment-probe --bin containment-probe -- --write
 #   cargo build   --release                             # the serving binary, without it
 [features]
 containment-probe = []
+# THE LIVE DEV-JOB TEST (`tests/it/devjob_live.rs`): starts one real coding-agent Job on the cluster
+# through `src/devjob.rs` and waits for its report. OFF by default and skipped when the
+# kubeconfig is absent, because it spends agent credits and cluster time.
+#
+#   cargo test --features devjob-live --test it devjob_live:: -- --nocapture
+devjob-live = []
 
 # Declared (rather than auto-discovered) so `required-features` can keep them out of a
 # default build; every other bin under src/bin stays auto-discovered.
@@ -25,9 +31,32 @@ containment-probe = []
 name = "containment-probe"
 required-features = ["containment-probe"]
 
-[[test]]
-name = "containment"
+# The integration tests are ONE target, `tests/it/main.rs`, auto-discovered; its feature gated
+# modules (`containment`, `devjob_live`) are gated there with `#[cfg]` rather than here with
+# `required-features`. The `[[test]]` entries below are the documented exceptions that stay
+# their own binaries (see `tests/it/main.rs`).
+
+# The gateway's fake upstream, and the tests that drive it. Same gate as the battery: a
+# release build contains no binary that pretends to be an MCP server.
+[[bin]]
+name = "jesse-gateway-probe-server"
 required-features = ["containment-probe"]
+
+[[test]]
+name = "gateway"
+required-features = ["containment-probe"]
+
+# One turn's descriptor cost, counted across the whole process: its own binary, so no other
+# test opens a descriptor while it counts. It starts the probe upstream, hence the same gate.
+[[test]]
+name = "gateway_fds"
+required-features = ["containment-probe"]
+
+# A Studio run's env file reaches the agent and no log: no harness, so the bridge's own
+# `eprintln!` reaches the process's stderr, which the test points at a file and reads back.
+[[test]]
+name = "hostrun_env_file"
+harness = false
 
 # THE SENTINEL. Declared so the artifact is `jesse-sentinel` — the name the launchd plist,
 # the installer and `~/.local/bin` all use — rather than `sentinel`, which is what
@@ -41,6 +70,13 @@ required-features = ["containment-probe"]
 [[bin]]
 name = "jesse-sentinel"
 path = "src/bin/sentinel.rs"
+
+# The hourly per account Claude usage snapshot (`scripts/install-claude-usage.sh`). Declared for
+# the same reason as the sentinel: the artifact is `jesse-claude-usage`, the name the plist and
+# `~/.local/bin` use, not `claude-usage`. Not a part of the bridge and never deployed with it.
+[[bin]]
+name = "jesse-claude-usage"
+path = "src/bin/claude-usage.rs"
 
 [dependencies]
 axum = "0.7"
@@ -58,6 +94,7 @@ json5 = "0.4"
 # layered under the environment; a missing/malformed file soft-fails to the
 # generic built-in defaults so a fresh clone needs no config at all.
 toml = { version = "0.8", default-features = false, features = ["parse"] }
+humantime = "2"
 # RFC 4180 CSV reader for the vault's `weight-log.csv` (GET /jesse/diet). Its Notes
 # column contains quoted commas, so a naive split(',') corrupts rows — the csv
 # crate handles quoting/escaping correctly.
@@ -194,9 +231,44 @@ jesse-agent = { path = "../agent" }
 # `brew install cmake`). Linux CI's runner image carries cmake already. Bindings are generated
 # with libclang when it is present and fall back to the crate's bundled ones when it is not.
 whisper-rs = "0.16"
+# diffy: the THREE WAY MERGE behind `POST /jesse/vault/writes` (`src/vaultwrites.rs`). An
+# edit made on the phone against a note the Studio has since changed is merged by line
+# against the base the phone edited, and overlapping hunks are a conflict the app shows
+# rather than a guess. diffy's `merge` is diff3 over its own Myers diff, pure Rust with no
+# C, and small; a hand-rolled diff3 is exactly the kind of code that loses a line in the
+# one case nobody tested. Only `merge` is used.
+diffy = "0.4"
+# sqlx: the Postgres client behind the health archive (`src/healthdb.rs`, `[healthdb]`), the
+# one pure-Rust async Postgres driver with a pool, rustls TLS, `COPY` and embedded migrations
+# in one crate. RUNTIME QUERIES ONLY: every statement is a `sqlx::query` string, never the
+# compile-time-checked `query!` family, so `cargo build` needs no database anywhere.
+# `macros` is here for `migrate!`, which only embeds `migrations/healthdb/` into the binary
+# and never connects at build time. rustls on ring with webpki roots, the same TLS stack
+# reqwest already uses, and the `[healthdb]` CA is added for verify-full. Postgres only: no
+# `any`, no mysql or sqlite in the graph. Inert unless `[healthdb]` is configured.
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "json", "chrono", "uuid"] }
+# kube + k8s-openapi: the Kubernetes client behind the `devjob` in-process server
+# (`src/devjob.rs`, `[devjob]`). The bridge creates one ConfigMap and one Job per coding-agent run
+# in `jesse-dev`, watches the pod to its end, reads its log and deletes the ConfigMap; nothing
+# else. No `kubectl` and no shell: every call is typed. Both PINNED with `=`, because a client
+# library that reshapes its API on a minor release must not do so under a deployed bridge.
+#
+# `client` + `rustls-tls` + `ring`: the same rustls-on-ring stack reqwest and sqlx already use,
+# and no OpenSSL. NOT `runtime` (no controller, no reflector): the watcher is a poll over the
+# labelled Jobs, which is what makes it restart safe. `v1_36` is the newest API feature
+# k8s-openapi offers and the cluster's own version. Inert unless `[devjob] enabled`.
+kube = { version = "=4.2.1", default-features = false, features = ["client", "rustls-tls", "ring"] }
+k8s-openapi = { version = "=0.28.0", features = ["v1_36"] }
+calamine = { version = "=0.39.0", default-features = false }
+zip = { version = "=9.3.0", default-features = false, features = ["deflate"] }
+quick-xml = "=0.42.0"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }   # ServiceExt::oneshot
+# `test-util`: tokio's paused clock (`#[tokio::test(start_paused = true)]`, `time::advance`),
+# the default for a test that checks timer logic rather than real time (docs/testing.md). A
+# dev-dependency feature, so no build of the serving binary carries it.
+tokio = { version = "1", features = ["test-util"] }
 
 # Metal on macOS — the Studio's GPU — with the shader library EMBEDDED in the binary, so a
 # deployed bridge needs nothing beside it. Other targets build the same engine on the CPU,

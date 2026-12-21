@@ -1,5 +1,8 @@
 import Foundation
 import JesseCore
+#if os(iOS)
+import UIKit
+#endif
 
 // The one bridge client both apps use. It owns the HTTP contract: endpoint/URL
 // construction, the bearer-auth request builder, ETag handling, the SSE stream, and
@@ -32,13 +35,18 @@ public protocol BridgeClientProtocol: FlagSyncing, Sendable {
     func send(mode: JesseMode, text: String, sessionId: String?, conversationId: String,
               voice: Bool, instructions: String?, floorOverride: String?,
               attachments: [JesseRequest.Attachment], requestId: String,
-              model: String?, effort: String?) async throws -> JesseSendResult
+              model: String?, effort: String?, sentFor: String?) async throws -> JesseSendResult
     func result(jobId: String) async throws -> JesseResultState
     /// Fetch ONE returned file's bytes. The reply carries only metadata, so this is the
     /// one call content moves on. A `404` is an `ArtifactFetchError.expired` or
     /// `.unknown` — the app renders those differently, and neither is retryable.
     func artifact(id: String) async throws -> Data
     func stream(jobId: String) -> AsyncThrowingStream<JesseStreamEvent, Error>
+    /// The same stream, with the connection's LIVENESS in it: every decoded frame, plus an
+    /// `alive` for each line that carried no frame (the bridge's keep-alive comments). A
+    /// caller that has to tell a quiet turn from a dead socket reads this one; a caller that
+    /// only wants frames keeps reading `stream` above.
+    func streamItems(jobId: String) -> AsyncThrowingStream<JesseStreamItem, Error>
     func listConversations(since: UInt64?, etag: String?) async throws -> ConversationsResult
     /// Hydrate a conversation's history across every transcript bound to it. `after` is the
     /// bridge's OPAQUE cursor (nil for the whole history); the returned `nextCursor` is
@@ -63,6 +71,26 @@ public extension BridgeClientProtocol {
     /// view writes onto the store and never revisits, and a default must never be able to
     /// reach it.
     func artifact(id: String) async throws -> Data { throw ArtifactFetchError.unknown }
+
+    /// Default "this conformer reports no liveness": the frames alone, each wrapped as an
+    /// `event`. A conformer that does not read the socket itself (every test fake) has no
+    /// keep-alive to report, and a stall watchdog over this default is then measuring frames
+    /// only — which is the conservative reading, not a wrong one: a real stream ticks between
+    /// frames and a silent fake does not.
+    func streamItems(jobId: String) -> AsyncThrowingStream<JesseStreamItem, Error> {
+        let events = stream(jobId: jobId)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await ev in events { continuation.yield(.event(ev)) }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
 }
 
 public struct JesseBridgeClient: BridgeClientProtocol {
@@ -248,12 +276,13 @@ public struct JesseBridgeClient: BridgeClientProtocol {
                      voice: Bool, instructions: String?, floorOverride: String?,
                      attachments: [JesseRequest.Attachment],
                      requestId: String, model: String?,
-                     effort: String?) async throws -> JesseSendResult {
+                     effort: String?, sentFor: String?) async throws -> JesseSendResult {
         let request = Self.makeRequest(mode: mode, text: text, sessionId: sessionId,
                                        conversationId: conversationId,
                                        voice: voice, instructions: instructions,
                                        floorOverride: floorOverride, attachments: attachments,
-                                       requestId: requestId, model: model, effort: effort)
+                                       requestId: requestId, model: model, effort: effort,
+                                       sentFor: sentFor)
         return try await sendPrepared(request)
     }
 
@@ -262,7 +291,8 @@ public struct JesseBridgeClient: BridgeClientProtocol {
     ///
     /// # The device stamps
     ///
-    /// THE ONE PLACE a turn's `client_tz` and `sent_at` are set. Stamped here rather than
+    /// THE ONE PLACE a turn's `client_tz`, `sent_at`, `client_kind` and `client_device` are
+    /// set. Stamped here rather than
     /// by each caller: the iOS layer builds its own health-laden `JesseRequest` and calls
     /// straight into this method, so a per-caller stamp would be one build away from a
     /// turn whose dates are derived in the wrong zone — or from the wrong instant.
@@ -287,7 +317,9 @@ public struct JesseBridgeClient: BridgeClientProtocol {
     public func sendPrepared(_ request: JesseRequest) async throws -> JesseSendResult {
         guard var req = authorized("/jesse", method: "POST") else { throw JesseError.notConfigured }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let stamped = request.stamped(clientTz: Self.clientTimeZone, sentAt: Self.sentAtStamp())
+        let device = await Self.clientDeviceStamp()
+        let stamped = request.stamped(clientTz: Self.clientTimeZone, sentAt: Self.sentAtStamp(),
+                                      clientKind: device.kind, clientDevice: device.name)
         req.httpBody = try Self.encodeBody(stamped)
         do {
             let (data, resp) = try await perform(req, on: sendSession)
@@ -329,6 +361,30 @@ public struct JesseBridgeClient: BridgeClientProtocol {
         f.formatOptions = [.withInternetDateTime]
         return f.string(from: date)
     }
+
+    /// What kind of device this is, and its name where the platform gives one freely:
+    /// `("mac", <computer name>)` on macOS, `("ipad", nil)` or `("phone", nil)` on iOS.
+    ///
+    /// iOS sends no name: since iOS 16 the user-assigned one needs an entitlement this app
+    /// does not have, and `UIDevice.name` returns only the model. A turn the phone relays
+    /// from the Watch reaches this point through the ordinary send path, so it is stamped as
+    /// the phone's.
+    static func clientDeviceStamp() async -> (kind: String, name: String?) {
+        #if os(macOS)
+        return ("mac", macComputerName)
+        #elseif os(iOS)
+        let pad = await MainActor.run { UIDevice.current.userInterfaceIdiom == .pad }
+        return (pad ? "ipad" : "phone", nil)
+        #else
+        return ("phone", nil)
+        #endif
+    }
+
+    #if os(macOS)
+    /// Read once: `Host.current()` can be slow to resolve, and the name does not change
+    /// between turns often enough to matter.
+    private static let macComputerName: String? = Host.current().localizedName
+    #endif
 
     // MARK: - Poll
 
@@ -515,9 +571,15 @@ public struct JesseBridgeClient: BridgeClientProtocol {
     /// iOS push concern that rides the shared client; the bridge call itself needs no
     /// iOS-only data).
     public func registerDevice(token: String) async throws {
+        try await registerDevice(JesseDeviceRegistration(token: token))
+    }
+
+    /// Register this device with its id, platform and topic, so the bridge keeps it beside
+    /// every other paired device rather than in place of them.
+    public func registerDevice(_ registration: JesseDeviceRegistration) async throws {
         guard var req = authorized("/jesse/device", method: "POST") else { throw JesseError.notConfigured }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try Self.encodeBody(JesseDeviceRegistration(token: token))
+        req.httpBody = try Self.encodeBody(registration)
         let (data, resp) = try await perform(req)
         guard let http = resp as? HTTPURLResponse else { throw JesseError.decoding }
         guard (200..<300).contains(http.statusCode) else {
@@ -541,6 +603,92 @@ public struct JesseBridgeClient: BridgeClientProtocol {
         guard let http = resp as? HTTPURLResponse else { throw JesseError.decoding }
         if (200..<300).contains(http.statusCode) || http.statusCode == 404 { return }
         throw JesseError.badResponse(http.statusCode, String(data: data, encoding: .utf8) ?? "")
+    }
+
+    // MARK: - Timed reminders
+
+    /// `POST /jesse/reminders/{id}/done` — the **Done** button on a reminder's notification.
+    /// See `ReminderActionResult` for what each answer means; a transport failure, a `5xx`
+    /// and an auth refusal THROW, because those are the answers a retry can change.
+    public func reminderDone(id: String) async throws -> ReminderActionResult {
+        try await reminderPost("/jesse/reminders/\(Self.pathEscaped(id))/done", body: nil)
+    }
+
+    /// `POST /jesse/reminders/{id}/snooze` with `{"minutes": n}` — the **Snooze** button.
+    /// The bridge's default is ten minutes; the app always says so explicitly.
+    public func reminderSnooze(id: String, minutes: Int) async throws -> ReminderActionResult {
+        try await reminderPost("/jesse/reminders/\(Self.pathEscaped(id))/snooze",
+                               body: ReminderSnoozeBody(minutes: minutes))
+    }
+
+    /// `POST /jesse/reminders/{id}/snooze` with `{"minutes": n, "until": "<RFC 3339>"}` — the
+    /// Reminders list's "Tomorrow 09:00". A bridge that knows `until` (0.248.0 on) snoozes to
+    /// that instant; an older one reads `minutes`, the same instant rounded up to a minute.
+    public func reminderSnooze(id: String, until: Date) async throws -> ReminderActionResult {
+        try await reminderPost("/jesse/reminders/\(Self.pathEscaped(id))/snooze",
+                               body: ReminderSnoozeBody(until: until, now: Date()))
+    }
+
+    /// `POST /jesse/reminders/{id}/cancel` — the Reminders list's Cancel. The reminder will
+    /// not fire again.
+    public func reminderCancel(id: String) async throws -> ReminderActionResult {
+        try await reminderCall("/jesse/reminders/\(Self.pathEscaped(id))/cancel", method: "POST",
+                               body: nil as ReminderSnoozeBody?)
+    }
+
+    /// `POST /jesse/reminders/{id}/notes` with `{"text": …}` — a note the owner wrote on a
+    /// reminder. The bridge keeps the reminder exactly as it was.
+    public func reminderAddNote(id: String, text: String, key: String?) async throws -> ReminderActionResult {
+        try await reminderCall("/jesse/reminders/\(Self.pathEscaped(id))/notes", method: "POST",
+                               body: ReminderNoteBody(text: text, clientKey: key))
+    }
+
+    /// `DELETE /jesse/reminders/{id}/notes/{noteId}`.
+    public func reminderDeleteNote(id: String, noteId: String) async throws -> ReminderActionResult {
+        try await reminderCall(
+            "/jesse/reminders/\(Self.pathEscaped(id))/notes/\(Self.pathEscaped(noteId))",
+            method: "DELETE", body: nil as ReminderSnoozeBody?)
+    }
+
+    /// `GET /jesse/reminders`: every reminder the bridge keeps (closed ones for 30 days),
+    /// each with its notes.
+    public func listReminders() async throws -> [ReminderListItem] {
+        guard var req = authorized("/jesse/reminders", method: "GET") else {
+            throw JesseError.notConfigured
+        }
+        req.timeoutInterval = ReminderActionResult.requestTimeout
+        let (data, resp) = try await perform(req)
+        guard let http = resp as? HTTPURLResponse else { throw JesseError.decoding }
+        guard (200..<300).contains(http.statusCode) else {
+            throw JesseError.badResponse(http.statusCode, String(data: data, encoding: .utf8) ?? "")
+        }
+        guard let body = try? JSONDecoder().decode(ReminderListBody.self, from: data) else {
+            throw JesseError.decoding
+        }
+        return body.reminders
+    }
+
+    /// One reminder action. Bounded at `ReminderActionResult.requestTimeout` rather than
+    /// the session's 30s: the caller is a notification action running in the background,
+    /// which must finish (or queue) inside the few seconds iOS grants it.
+    func reminderPost(_ path: String, body: ReminderSnoozeBody?) async throws
+        -> ReminderActionResult {
+        try await reminderCall(path, method: "POST", body: body)
+    }
+
+    /// One reminder call with an optional JSON body, classified by `ReminderActionResult`.
+    func reminderCall<Body: Encodable>(_ path: String, method: String, body: Body?) async throws
+        -> ReminderActionResult {
+        guard var req = authorized(path, method: method) else { throw JesseError.notConfigured }
+        req.timeoutInterval = ReminderActionResult.requestTimeout
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try Self.encodeBody(body)
+        }
+        let (data, resp) = try await perform(req)
+        guard let http = resp as? HTTPURLResponse else { throw JesseError.decoding }
+        return try ReminderActionResult.classify(status: http.statusCode,
+                                                 body: String(data: data, encoding: .utf8) ?? "")
     }
 
     // MARK: - Sessions list
@@ -667,7 +815,37 @@ public struct JesseBridgeClient: BridgeClientProtocol {
     /// The inner URL task is cancelled when the returned stream is torn down. Any
     /// transport/HTTP failure finishes the stream with a throw, signalling the
     /// coordinator to fall back to polling.
+    ///
+    /// The frames only — `streamItems` below is the one reader, and this drops its liveness
+    /// ticks. Two spellings of the SSE read would be two chances to fix a framing bug once.
     public func stream(jobId: String) -> AsyncThrowingStream<JesseStreamEvent, Error> {
+        let items = streamItems(jobId: jobId)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await item in items {
+                        if case let .event(ev) = item { continuation.yield(ev) }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// The SSE read itself: every decoded frame, and an `alive` for every line that produced
+    /// none.
+    ///
+    /// The `alive` ticks are what make a DEAD stream detectable. This session has a day-long
+    /// ceiling (`streamingSession`) because an agent turn legitimately runs for hours, so a
+    /// connection that dies without a close — a lid closed, a Wi-Fi change, the Studio off the
+    /// network — leaves `bytes.lines` suspended and yielding nothing, indistinguishable from a
+    /// model that has not spoken yet. A live bridge is never silent for long (it comments every
+    /// 15 seconds), so a caller can time the gap out; it just needs to be TOLD about lines that
+    /// are not frames, which is all this adds.
+    public func streamItems(jobId: String) -> AsyncThrowingStream<JesseStreamItem, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
@@ -692,9 +870,16 @@ public struct JesseBridgeClient: BridgeClientProtocol {
                     var parser = SSEParser()
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
-                        if let ev = parser.consume(line) { continuation.yield(ev) }
+                        // A line is evidence the connection is up whether or not it completes a
+                        // frame: a keep-alive comment, an `event:`/`data:` half of a frame, and
+                        // a swallowed blank all say the same thing about the socket.
+                        if let ev = parser.consume(line) {
+                            continuation.yield(.event(ev))
+                        } else {
+                            continuation.yield(.alive)
+                        }
                     }
-                    if let ev = parser.finish() { continuation.yield(ev) }
+                    if let ev = parser.finish() { continuation.yield(.event(ev)) }
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -742,7 +927,7 @@ public struct JesseBridgeClient: BridgeClientProtocol {
             // the same reachability report — this is a real round trip like any other.
             noteReachability(reachedBridge: false, error: error)
             let je = JesseError.from(error, host: config.normalizedHost)
-            throw DietFetchError.unreachable(je.errorDescription ?? "Couldn't reach the bridge.")
+            throw DietFetchError.unreachable(je.errorDescription ?? "Couldn't reach Jesse.")
         }
         let snapshot = try Self.decodeDiet(data: data, resp: resp)
         // Only a decoded 2xx reaches here, so the cache never holds a body the display
@@ -775,12 +960,14 @@ public struct JesseBridgeClient: BridgeClientProtocol {
                                    mealCorrectionsAck: Int? = nil,
                                    requestId: String? = nil,
                                    model: String? = nil,
-                                   effort: String? = nil) -> JesseRequest {
+                                   effort: String? = nil,
+                                   sentFor: String? = nil,
+                                   workoutRecords: [WorkoutRecord]? = nil) -> JesseRequest {
         func nonBlank(_ s: String?) -> String? {
             guard let s, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             return s
         }
-        return JesseRequest(
+        var request = JesseRequest(
             mode: mode.rawValue,
             text: text,
             sessionId: sessionId,
@@ -819,6 +1006,11 @@ public struct JesseBridgeClient: BridgeClientProtocol {
             // The per-turn effort, only ever one the model declares; blank collapses to nil and
             // the model's default runs.
             effort: nonBlank(effort))
+        // Who sent this turn when the owner did not type it; blank collapses to nil (typed).
+        request.sentFor = nonBlank(sentFor)
+        // Structured workout records ride only with a health block; empty drops the key.
+        request.workoutRecords = (workoutRecords?.isEmpty ?? true) ? nil : workoutRecords
+        return request
     }
 
     /// Encode a wire body. Optional fields omit when nil. `sortedKeys` makes the byte
@@ -868,7 +1060,8 @@ public struct JesseBridgeClient: BridgeClientProtocol {
             return .done(JesseReply(text: text, sessionId: obj.sessionId,
                                     directives: obj.directives, provenance: obj.provenance,
                                     artifacts: obj.artifacts ?? [],
-                                    lastReplyMs: obj.lastReplyMs ?? 0))
+                                    lastReplyMs: obj.lastReplyMs ?? 0,
+                                    narration: obj.narration))
         case "failed":
             return .failed(obj.error ?? "Jesse couldn't complete that.")
         case "cancelled":

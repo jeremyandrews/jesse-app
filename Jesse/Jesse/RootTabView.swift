@@ -78,7 +78,17 @@ struct RootTabView: View {
     /// (`Tab.allCases.first`).
     static let defaultTab: Tab = .chats
 
-    @State private var selection: Tab = RootTabView.defaultTab
+    /// The tab that is up. `defaultTab` at launch — unless a UI test has armed the
+    /// thread-landing seam, which starts the app on the tab it names so the push it then
+    /// fires arrives from somewhere other than Chats. Nil, and so `defaultTab`, in every
+    /// ordinary launch; see `ThreadLandingUITestSeam`.
+    @State private var selection: Tab = ThreadLandingUITestSeam.startTab ?? RootTabView.defaultTab
+
+    /// How many times a tap on the Today tab bar item, with that tab already up and its
+    /// Strands segment showing, has asked the tab to return to the day. A counter rather
+    /// than a model object (this view holds none: see `UnreadBadgeShellTests`), and the one
+    /// thing `TodayTabView` learns about the tab bar. See `tabBarSelection`.
+    @State private var todayRetaps = 0
 
     /// Read twice below: to repaint the icon badge on the way to the background, and to
     /// settle a workout burst whose window ran out while the app was suspended.
@@ -110,11 +120,37 @@ struct RootTabView: View {
     /// Today tab hosts both segments, so both have to survive a tab switch. It reads
     /// nothing the day model reads and writes nothing at all, so the two are entirely
     /// independent apart from sharing the on-disk cache.
-    @State private var strandsModel = StrandsModel(
-        makeClient: {
-            JesseBridgeClient(config: ConfigStore.load(), snapshotCache: SnapshotCache.shared)
-        },
-        cache: SnapshotCache.shared)
+    ///
+    /// Built through a factory rather than inline because the remembered lens is applied
+    /// AT CONSTRUCTION: see `makeStrandsModel`.
+    @State private var strandsModel = RootTabView.makeStrandsModel()
+
+    /// **The Studio runs**: the Strands segment's Runs list, a strand's `Run on Studio` and a
+    /// run's detail all read this one model, so a start made from a strand is in the list the
+    /// moment the list opens. Owned here for `strandsModel`'s reason.
+    @State private var runsModel = StudioRunsModel(makeClient: {
+        JesseBridgeClient(config: ConfigStore.load())
+    })
+
+    /// The strand board's model with this phone's remembered lens already on it.
+    ///
+    /// The lens is loaded HERE, before the model has ever been read by a view, rather
+    /// than in a `.task`: a `.task` fires after the first frame, so the board would draw
+    /// once in `Most recent` and then reorder itself under the reader. Nothing observes
+    /// the model yet at this point, so the assignment is free.
+    ///
+    /// The write-back is the `.onChange` on `strandsModel.sortKey` below. Between them
+    /// they are the whole feature, and `TodayViewPreferences` is the only store either
+    /// one touches.
+    private static func makeStrandsModel() -> StrandsModel {
+        let model = StrandsModel(
+            makeClient: {
+                JesseBridgeClient(config: ConfigStore.load(), snapshotCache: SnapshotCache.shared)
+            },
+            cache: SnapshotCache.shared)
+        model.sortKey = TodayViewPreferences().strandsLens
+        return model
+    }
 
     /// **The offline capture queue**, one per process.
     ///
@@ -129,6 +165,21 @@ struct RootTabView: View {
     /// message, neither of which has a view hierarchy to read one from.
     @MainActor static let pendingStore = PendingIntentStore(
         context: ModelContext(AppModelContainer.shared.container))
+
+    /// **The Reminders list** (RM4), one per process, for the reason `pendingStore` is: the
+    /// notification delegate refreshes it when a reminder push lands and points it at a
+    /// tapped reminder, with no view hierarchy to read one from. Its Done and Snooze go
+    /// through the same handler a notification's buttons do, so a press the bridge cannot
+    /// take waits on the SAME offline capture queue and is sent by the same replayer.
+    @MainActor static let remindersModel = RemindersModel(
+        client: { JesseBridgeClient(config: ConfigStore.load(), session: ReminderTransport.session) },
+        undelivered: .queue({ RootTabView.pendingStore }))
+
+    /// This phone's per-device view preferences. Held here, beside the models, because
+    /// the one preference this view writes belongs to a model this view owns: the strand
+    /// board's lens. The Today tab keeps its own for the badge filter, over the same
+    /// keys and the same defaults domain.
+    @State private var viewPreferences = TodayViewPreferences()
 
     /// The Vault tab's model, and with it the index.
     ///
@@ -178,7 +229,7 @@ struct RootTabView: View {
 
     var body: some View {
         let _ = RenderProbe.body("RootTabView")
-        TabView(selection: $selection) {
+        TabView(selection: tabBarSelection) {
             ForEach(Tab.allCases) { tab in
                 view(for: tab)
                     .tabItem { Label(tab.title, systemImage: tab.systemImage) }
@@ -191,6 +242,37 @@ struct RootTabView: View {
                 StoreErrorBanner()
             }
         }
+        // A UI test's window onto the body counts (see `RenderProbeReadout`). Absent in
+        // every ordinary launch.
+        .overlay(alignment: .topLeading) {
+            if RenderProbeReadout.isArmed {
+                RenderProbeReadout().frame(width: 1, height: 1)
+            }
+        }
+        // EVERY vault reader in this app, wherever it is presented from, gets the one thing
+        // it cannot own: a way to ask for a marked up note to be reviewed. Injected HERE
+        // rather than at each of the four places a reader is presented (this shell's Vault
+        // tab, the Chats tab's cited-note and wiki sheets, the Today tab's day file and the
+        // strand board's notes) because a sheet inherits the environment of the view it is
+        // attached to, so one value reaches all of them and no intermediate view learns
+        // about annotations. Reachability is a CLOSURE, asked at the tap: reading the probe
+        // here would make this body, which builds every tab, depend on it.
+        .environment(\.vaultReview, VaultReviewAction(
+            reachability: { RunCoordinator.reachabilityState() },
+            start: { sentence in startReview(sentence) }))
+        // `Search this strand`, for both tabs that list a strand: only the shell can put
+        // the Vault tab on screen, and nothing about doing so touches a conversation, so
+        // this one belongs at the root.
+        //
+        // ITS SIBLING DOES NOT. `Discuss this strand` opens a conversation, and a
+        // conversation is a `JesseThread` that would have to be held somewhere while its
+        // sheet is up. This view holds NO model objects, deliberately and with a test on
+        // it (`UnreadBadgeShellTests`): a thread held here makes every save to it rebuild
+        // all four tabs. So each tab that lists a strand injects its own Discuss action,
+        // beside the sheet that presents it — `TodayTabView` and `VaultTabView`.
+        .environment(\.strandRecord, StrandRecordAction { slug, section in
+            showStrandRecord(slug, section: section)
+        })
         .task {
             // The badge is read from every tab, so the day has to be restored at LAUNCH
             // rather than when the Today tab is first opened — otherwise a cold launch
@@ -198,21 +280,46 @@ struct RootTabView: View {
             // A no-op once anything has loaded, so it cannot fight a live fetch.
             todayModel.primeFromCache()
             connectTheWatch()
+            // A no-op unless a UI test armed it (see `ThreadLandingUITestSeam`): seeds one
+            // conversation and posts the tap that must land on it. Here because this is the
+            // first moment the shell exists, which is what a tapped notification meets.
+            ThreadLandingUITestSeam.arm(context: context)
+            // The same, for the transcript folds' screenshots (see `TranscriptFoldUITestSeam`).
+            TranscriptFoldUITestSeam.arm(context: context)
+            // The same, for the returned-file viewers (see `ArtifactViewerUITestSeam`).
+            ArtifactViewerUITestSeam.arm(context: context)
+            // The same, for the navigation cost measurement (see `ScaleSeedUITestSeam`).
+            ScaleSeedUITestSeam.arm(context: context)
             buildTheReplayer()
             todayModel.refreshPending()
             healthModel.refreshPending()
         }
-        // A workout burst whose settle window ran out while the app was suspended fires
-        // the moment the app is back, rather than waiting for a background wake.
+        // A morning refresh held by a locked phone, or a workout burst whose settle window
+        // ran out while the app was suspended, fires the moment the app is back, rather than
+        // waiting for a background wake.
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else { return }
-            Task { await HealthAutoTrigger.shared.settleWorkouts() }
+            // The pairing, moved (once, idempotently) to the Keychain class a LOCKED phone
+            // can read, so a reminder's Done or Snooze pressed on the lock screen reaches the
+            // bridge instead of reading an empty pairing. Here because the phone is unlocked
+            // whenever the app is active. See `KeychainConfigStore.upgradeAccessibility`.
+            ConfigStore.upgradeKeychainAccessibility()
+            // The reminders: one may have fired, or been answered from the Mac, while the
+            // app was away.
+            Task { await Self.remindersModel.load() }
+            Task { await HealthAutoTrigger.shared.settle() }
+            // Feed the Studio's daily vitals ledger (sleep, resting HR, HRV and the rest) for
+            // the Patterns engine: the backfill once per bridge, then the last few days.
+            Task { await VitalsSync.shared.sync() }
+            // The health archive catches up too. A run already going (an observer wake, or
+            // the Settings backfill) is joined, never doubled.
+            Task { await HealthArchiveSync.shared.sync() }
             // The vault index's ONE automatic trigger. Debounced to once per 30 seconds by
             // the indexer itself, off the main actor, and never on a timer: an activation is
             // the moment the local copy may have been resynced behind the app's back. The
             // folder's status is re-read with it, because it may have been picked (or
             // forgotten) in Settings while this app was in the background.
-            vaultModel.refresh()
+            vaultModel.refreshInBackground()
             vaultModel.indexer.reindexIfDue()
             // AND the captures. An activation is the moment the local copy may have been
             // resynced behind the app's back, which is exactly when a capture written here
@@ -239,6 +346,18 @@ struct RootTabView: View {
             // that, and publishes nothing unless the number really moved.
             if phase == .active { unread.recountNow() }
         }
+        // THE LENS THE OWNER PICKED, remembered on this phone. The CHOSEN key, never
+        // `effectiveSortKey`: that one reads `Most recent` until a board that serves
+        // parents has loaded, so storing it would erase a remembered `Tree` on every
+        // cold launch. Loaded at construction (see `makeStrandsModel`).
+        .onChange(of: strandsModel.sortKey) { _, key in
+            viewPreferences.strandsLens = key
+        }
+        // A tapped reminder notification (or the attention section) raises All reminders,
+        // which hangs on the Today tab: put that tab up first.
+        .onChange(of: Self.remindersModel.presentsList) { _, presented in
+            if presented { selection = .today }
+        }
         .onChange(of: todayModel.serverSnapshot) { _, _ in
             watchLink?.pushCurrent()
             // A fetch that produced a document is the strongest evidence there is that
@@ -246,6 +365,70 @@ struct RootTabView: View {
             // path event. It is one of the four replay triggers for that reason.
             if !todayModel.isReadOnly { replayNow() }
         }
+    }
+
+    /// Ask for a note's marks to be answered, on a conversation of its own.
+    ///
+    /// A TELL, and sent on the spot. The request is complete as it stands (the sentence
+    /// names the note and the agent's own rules say what to do with a file full of marks),
+    /// and what it asks for is work on the vault rather than a discussion, which is the
+    /// same reason a Propagate is a Tell. The shape is `TodayThreadOpener.run`'s: a fresh
+    /// thread, inserted, sent, so the conversation is in the list with its answer whenever
+    /// the Studio finishes.
+    ///
+    /// Nothing is presented. The reader this was tapped in is frequently itself inside a
+    /// sheet, and a second sheet raised from the app's root while the first is up is not
+    /// reliably presented; the reader's own status line says the request went, and the
+    /// Chats tab badges the reply like any other.
+    private func startReview(_ sentence: String) {
+        let thread = JesseThread(mode: .tell)
+        context.insert(thread)
+        coordinator.send(thread: thread, text: sentence, voice: false, context: context,
+                         sentFor: PromptSender.annotationReview)
+    }
+
+    /// **The tab bar's own binding**, which is the one place a RE-TAP is visible.
+    ///
+    /// The bar writes the tapped tab through this setter on EVERY tap, including a tap on
+    /// the tab that is already up, so a write that carries the value already selected is a
+    /// re-tap. Nothing else writes through it: `openVaultNote`, `showStrandRecord`, the Chats
+    /// landing binding handed to `ContentView` and the UI test seams all write `selection`
+    /// directly, so a programmatic selection is never mistaken for a tap, and a launch
+    /// writes nothing at all.
+    ///
+    /// The DECISION is `TodayTabRetap`'s, in the package where it is tested without a tab
+    /// bar; the shell only counts the answer and hands the count to the Today tab, which
+    /// does the switching. Before this the shell had no notion of a re-tap, so the Today
+    /// tab's segment could only change from its own picker.
+    private var tabBarSelection: Binding<Tab> {
+        Binding(
+            get: { selection },
+            set: { tapped in
+                let showing = TodayViewPreferences().segment
+                if TodayTabRetap.segment(selected: selection, tapped: tapped,
+                                         todayTab: Tab.today, showing: showing) != nil {
+                    todayRetaps += 1
+                }
+                selection = tapped
+            })
+    }
+
+    /// **Show one strand's record in the Vault tab**, optionally at one section.
+    ///
+    /// THE TAB FIRST, then the narrowing, for `ThreadLanding`'s reason: the screen the user
+    /// is about to read has to be the one on display when it changes underneath them. The
+    /// entry point answers false for a slug no note carries, in which case the tab is shown
+    /// as it was rather than narrowed to nothing.
+    /// **Open one note in the Vault tab**: a Studio run's Inbox report. The tab first, then
+    /// the push, so the screen that changes is the one on display.
+    private func openVaultNote(_ path: String) {
+        selection = .vault
+        vaultModel.openNote(path)
+    }
+
+    private func showStrandRecord(_ slug: String, section: VaultStrandSection) {
+        selection = .vault
+        vaultModel.showStrand(slug, section: section)
     }
 
     /// Build the wrist link once and point the WatchConnectivity delegate at it.
@@ -267,7 +450,9 @@ struct RootTabView: View {
                                             snapshotCache: SnapshotCache.shared) },
             tell: CoordinatorTellSender(coordinator: coordinator,
                                         context: AppModelContextProvider()),
-            dietDay: { healthModel.captureDay })
+            dietDay: { healthModel.captureDay },
+            // A Done or Snooze pressed on a reminder while the bridge was out of reach.
+            reminders: { JesseBridgeClient(config: ConfigStore.load()) })
         replayer = built
         replayerBox.adopt(built)
     }
@@ -336,7 +521,10 @@ struct RootTabView: View {
     private func view(for tab: Tab) -> some View {
         switch tab {
         case .chats:
-            ContentView()
+            // The binding is the whole of the tab-landing plumbing: a conversation opened
+            // from a notification, Siri, the wake capture or a shared recording selects
+            // this tab before it pushes, because the pushed detail hides the bar below.
+            ContentView(selectedTab: $selection)
         case .health:
             HealthTabView(isActive: selection == .health, model: healthModel,
                           onReplay: replayNow)
@@ -344,17 +532,26 @@ struct RootTabView: View {
         case .today:
             TodayTabView(isActive: selection == .today, model: todayModel,
                          strands: strandsModel,
-                         onReplay: replayNow)
+                         runs: runsModel,
+                         reminders: Self.remindersModel,
+                         retaps: todayRetaps,
+                         onReplay: replayNow,
+                         onOpenVaultNote: openVaultNote)
                 .equatable()
         case .vault:
-            VaultBrowserView(model: vaultModel)
+            // Hosted rather than rendered bare: the host is where a strand discussion
+            // started from a `Strands/` row is staged and presented, which is a
+            // conversation and so cannot live on this view. See `VaultTabView`.
+            VaultTabView(model: vaultModel)
         }
     }
 
     /// The number on each tab. `0` renders as no badge at all.
     private func badge(for tab: Tab) -> Int {
         switch tab {
-        case .today: return todayModel.tabBadgeCount
+        // Open Do Now work, plus every reminder that fired and nobody has answered (RM4):
+        // both are "the day wants you", and the Today tab is where both are answered.
+        case .today: return todayModel.tabBadgeCount + Self.remindersModel.attentionCount
         case .chats: return unreadCount
         case .health: return 0
         case .vault: return 0

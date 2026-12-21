@@ -72,9 +72,21 @@ public struct TodayListView: View {
     /// caller of this view unchanged.
     private let strands: StrandsModel?
 
-    /// The local copy of the vault, handed to the strand board so a tap opens the note
-    /// on this device rather than a copy fetched over the network.
-    private let localNotes: (any TodayLocalNoteProviding)?
+    /// **The one strand opener**, owned by the shell, which also attaches the one sheet
+    /// it presents (`strandNoteSheet`). A row's strand chip and a board row both open
+    /// through it. `nil` in a shell, preview or test with none: the rows then carry no
+    /// strand chip and the board is not drawn.
+    private let strandOpener: StrandOpener?
+
+    /// **The Studio runs**, or `nil` in a shell with none: the Strands segment then offers no
+    /// Runs button. The sheet it opens hangs here and is bound to the model, so the shell can
+    /// close it when a report opens in the Vault tab.
+    private let runs: StudioRunsModel?
+
+    /// **The Reminders list** (RM4), or `nil` in a shell, preview or test with none. Its
+    /// Needs attention section is the FIRST thing in the day, a bell in the toolbar opens All
+    /// reminders, and the sheet it opens hangs here. `nil` draws the day exactly as before.
+    private let reminders: RemindersModel?
 
     /// Which segment is showing, remembered on this device. `@AppStorage` rather than a
     /// value the shell threads through: it is view state with nothing behind it, and
@@ -104,10 +116,14 @@ public struct TodayListView: View {
                 onTellFallback: ((PendingIntentRecord) -> Void)? = nil,
                 onOpenLocalDayFile: (() -> Void)? = nil,
                 strands: StrandsModel? = nil,
-                localNotes: (any TodayLocalNoteProviding)? = nil) {
+                strandOpener: StrandOpener? = nil,
+                runs: StudioRunsModel? = nil,
+                reminders: RemindersModel? = nil) {
         self.model = model
+        self.reminders = reminders
         self.strands = strands
-        self.localNotes = localNotes
+        self.strandOpener = strandOpener
+        self.runs = runs
         self.isProcessing = isProcessing
         self.selection = selection
         self.opensOnDoubleTap = opensOnDoubleTap
@@ -128,23 +144,26 @@ public struct TodayListView: View {
     /// The segment on screen. Falls back to Today for a stored value this build does
     /// not know, and is pinned to Today whenever there is no board to show at all.
     private var segment: TodaySegment {
-        guard strands != nil else { return .today }
+        guard strands != nil, strandOpener != nil else { return .today }
         return TodaySegment(rawValue: storedSegment) ?? .today
     }
 
     public var body: some View {
         Group {
-            if let strands {
+            if let strands, let strandOpener {
                 VStack(spacing: 0) {
                     segmentPicker
                     Divider()
                     switch segment {
                     case .today: day
                     case .strands:
-                        StrandsListView(model: strands,
-                                        localNotes: localNotes,
-                                        onOpenLink: onOpenLink)
-                            .navigationTitle("Strands")
+                        StrandsListView(model: strands, opener: strandOpener,
+                                        onTodayCount: { [model] slug in
+                                            StrandOnToday.items(forSlug: slug,
+                                                                in: model.snapshot).count
+                                        },
+                                        runs: runs)
+                            .navigationTitle("Work")
                     }
                 }
             } else {
@@ -183,11 +202,50 @@ public struct TodayListView: View {
                     TodayBadgeFilterButton(count: model.badgeCount, isOn: $model.isBadgeFilterOn)
                 }
             } else if let strands {
+                if let runs {
+                    // The Runs list of every run across every project: a sheet over the
+                    // board, one tap away, read daily. A text label, not an icon, so it says
+                    // what it opens.
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            runs.presentsList = true
+                        } label: {
+                            Text("Runs")
+                        }
+                        .accessibilityLabel("Runs")
+                        .accessibilityHint("Every run across all projects")
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) {
-                    StrandsSortMenu(selection: Bindable(strands).sortKey)
+                    StrandsSortMenu(selection: Binding(get: { strands.effectiveSortKey },
+                                                       set: { strands.sortKey = $0 }),
+                                    available: strands.availableSortKeys)
                 }
             }
         }
+        .sheet(isPresented: Binding(get: { runs?.presentsList ?? false },
+                                    set: { runs?.presentsList = $0 })) {
+            if let runs {
+                StudioRunsScreen(model: runs) { runs.presentsList = false }
+            }
+        }
+        // ALL REMINDERS, from the bell, from the Needs attention header, or from a tapped
+        // reminder notification. On both segments: a notification can land on either.
+        .toolbar {
+            if let reminders {
+                ToolbarItem(placement: .navigation) {
+                    RemindersToolbarButton(model: reminders)
+                }
+            }
+        }
+        .sheet(isPresented: Binding(get: { reminders?.presentsList ?? false },
+                                    set: { reminders?.presentsList = $0 })) {
+            if let reminders {
+                RemindersScreen(model: reminders)
+            }
+        }
+        // Discuss from a Needs attention row on the day opens its conversation over the day.
+        .modifier(OptionalReminderDiscussPresenter(model: reminders))
     }
 
     /// The one new control: two segments, and nothing else.
@@ -204,39 +262,77 @@ public struct TodayListView: View {
         .accessibilityLabel("Show")
     }
 
+    /// An empty state with the Needs attention section above it, when there is one.
+    @ViewBuilder
+    private func withReminders<Content: View>(@ViewBuilder _ empty: () -> Content) -> some View {
+        if let reminders, !reminders.needsAttention.isEmpty {
+            // One list, so every unanswered reminder scrolls into view above the empty state
+            // rather than being clipped to a fixed band.
+            List {
+                RemindersAttentionSection(model: reminders)
+                Section {
+                    empty()
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                }
+            }
+            .listStyle(.plain)
+            .refreshable { await reminders.load() }
+        } else {
+            empty()
+        }
+    }
+
+    /// What stands in for the day when there is no day to draw.
+    @ViewBuilder
+    private func placeholder(_ body: TodayDayBody) -> some View {
+        switch body {
+        case .loading:
+            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .noDayFile:
+            // A reminder that needs answering does not wait for the morning routine.
+            TodayEmptyState(
+                symbol: "sun.horizon",
+                title: "No day file yet",
+                message: "Today.md is written by the morning routine. Once it has run, the day shows up here.")
+        case .unavailable(let message):
+            TodayEmptyState(symbol: "wifi.exclamationmark",
+                            title: "Can't reach Jesse",
+                            message: message)
+        case .offline:
+            // Nothing cached and no network: a fresh install on a plane. Say that, rather
+            // than spinning or reporting a transport string — and never the pairing CTA,
+            // which would tell a paired user to pair again.
+            TodayEmptyState(
+                symbol: "wifi.slash",
+                title: "You're offline",
+                message: "This device hasn't loaded a day file yet. It appears once Jesse can be reached.")
+        case .badgeFilterEmpty:
+            // The filtered day with nothing in it is an ANSWER, not an empty list: the user
+            // asked which rows the badge counts, and none is the useful reply. Never a silent
+            // fall back to the full day, which would tell them the question was refused.
+            TodayBadgeFilterEmptyState { model.isBadgeFilterOn = false }
+        case .content:
+            EmptyView()
+        }
+    }
+
     /// The day itself, exactly as it was before the segment existed.
     private var day: some View {
         Group {
-            switch model.displayState {
-            case .loading:
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .noDayFile:
-                TodayEmptyState(
-                    symbol: "sun.horizon",
-                    title: "No day file yet",
-                    message: "Today.md is written by the morning routine. Once it has run, the day shows up here.")
-            case .unavailable(let message):
-                TodayEmptyState(symbol: "wifi.exclamationmark",
-                                title: "Can't reach the bridge",
-                                message: message)
-            case .offline:
-                // Nothing cached and no network: a fresh install on a plane. Say that,
-                // rather than spinning or reporting a transport string — and never the
-                // pairing CTA, which would tell a paired user to pair again.
-                TodayEmptyState(
-                    symbol: "wifi.slash",
-                    title: "You're offline",
-                    message: "This device hasn't loaded a day file yet, so there's nothing to show. It'll be here the next time the bridge is reachable.")
-            case .content(let snapshot):
-                // The filtered day with nothing in it is an ANSWER, not an empty list:
-                // the user asked which rows the badge counts, and none is the useful
-                // reply. Never a silent fall back to the full day, which would tell
-                // them the question was refused.
-                if model.isBadgeFilterEmpty {
-                    TodayBadgeFilterEmptyState { model.isBadgeFilterOn = false }
-                } else {
-                    content(snapshot)
-                }
+            // Every state but the day itself draws Needs attention above it, so the section is
+            // on screen whenever the tab badge counts a reminder: loading, offline, no day
+            // file, an unreachable bridge, and the badge filter with nothing of the day's left.
+            // The day draws the section as its own first rows.
+            let body = TodayDayBody(model.displayState, isBadgeFilterEmpty: model.isBadgeFilterEmpty)
+            if case .content(let snapshot) = body {
+                content(snapshot)
+            } else if body.drawsNeedsAttentionAbove {
+                withReminders { placeholder(body) }
+            } else {
+                placeholder(body)
             }
         }
         // Entering the screen is one of the two moments the filter drops the rows it was
@@ -247,9 +343,19 @@ public struct TodayListView: View {
             // launch it costs nothing visible (the conditional GET it primes the ETag for
             // answers `304`); on an unreachable one it is the whole feature.
             model.primeFromCache()
+            if let reminders { Task { await reminders.load() } }
             await model.load()
         }
-        .refreshable { await model.refresh() }
+        .refreshable {
+            // A pull refreshes the reminders beside the day: both are what this screen shows.
+            if let reminders {
+                async let answered: Void = reminders.load()
+                await model.refresh()
+                await answered
+            } else {
+                await model.refresh()
+            }
+        }
         .sheet(item: $evidenceFor) { target in
             evidenceSheet(for: target.id)
         }
@@ -269,8 +375,19 @@ public struct TodayListView: View {
     @ViewBuilder
     private func content(_ snapshot: TodaySnapshot) -> some View {
         List(selection: selection) {
+            // FIRST, above everything the day has to say: a reminder that fired and was
+            // never answered is the one thing on this screen with a clock on it. Draws
+            // nothing when there is none (`RemindersAttentionSection`).
+            if let reminders {
+                RemindersAttentionSection(model: reminders)
+            }
             if let notice = model.notice {
                 TodayNoticeRow(message: notice) { model.dismissNotice() }
+                    .listRowSeparator(.hidden)
+            }
+            // A strand chip that could open nothing says so here, where it was tapped.
+            if let strandOpener, let notice = strandOpener.notice {
+                TodayNoticeRow(message: notice) { strandOpener.notice = nil }
                     .listRowSeparator(.hidden)
             }
             if model.isReadOnly || model.isPendingReplay {
@@ -463,7 +580,9 @@ public struct TodayListView: View {
             onOpen: { onOpenDetail(item) },
             onDiscuss: { onDiscuss(item) },
             onPropagate: { onPropagate(item, model.evidence(for: item)) },
-            onOpenLink: onOpenLink)
+            onOpenLink: onOpenLink,
+            onOpenStrand: strandOpener.map { opener in { opener.open($0) } },
+            openingStrand: strandOpener?.opening)
         // Swipe carries the actions worth a one-handed gesture; the long-press menu
         // and the ellipsis carry the complete set including all four moves. A swipe
         // slot cannot open a submenu, so putting every move here would mean four
@@ -1096,7 +1215,7 @@ struct TodayStatusBanner: View {
                 }
             }
             if isPendingReplay {
-                Label("Your change is saved and will land when the current turn finishes.",
+                Label("Saved. It applies once Jesse finishes what it's doing.",
                       systemImage: "clock.arrow.circlepath")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1127,4 +1246,51 @@ struct TodayEmptyState: View {
 /// to have the same idea.
 struct EvidenceTarget: Identifiable, Equatable {
     let id: String
+}
+
+/// What the Today segment's body draws, decided once from the day's state and the badge
+/// filter. Every case but `content` draws Needs attention above itself (`withReminders`);
+/// `content` draws it as the list's first section.
+enum TodayDayBody: Equatable {
+    case loading
+    case noDayFile
+    case unavailable(String)
+    case offline
+    /// The badge filter is on and none of the day's rows are left.
+    case badgeFilterEmpty
+    case content(TodaySnapshot)
+
+    init(_ state: TodayDashboardModel.DisplayState, isBadgeFilterEmpty: Bool) {
+        switch state {
+        case .loading: self = .loading
+        case .noDayFile: self = .noDayFile
+        case .unavailable(let message): self = .unavailable(message)
+        case .offline: self = .offline
+        case .content(let snapshot):
+            self = isBadgeFilterEmpty ? .badgeFilterEmpty : .content(snapshot)
+        }
+    }
+
+    /// Whether the day's body draws Needs attention above itself (`withReminders`). Every
+    /// state but the day itself does, which `content` draws as its own first section: the tab
+    /// badge counts every reminder waiting, so no state may leave the section out.
+    var drawsNeedsAttentionAbove: Bool {
+        switch self {
+        case .loading, .noDayFile, .unavailable, .offline, .badgeFilterEmpty: return true
+        case .content: return false
+        }
+    }
+}
+
+/// `reminderDiscussPresenter` when there is a reminders model, nothing otherwise.
+struct OptionalReminderDiscussPresenter: ViewModifier {
+    let model: RemindersModel?
+
+    func body(content: Content) -> some View {
+        if let model {
+            content.reminderDiscussPresenter(model: model)
+        } else {
+            content
+        }
+    }
 }

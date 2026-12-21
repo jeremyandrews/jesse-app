@@ -29,6 +29,11 @@
 //! optional push path), [`state`] (shared `AppState`), [`handlers`]/[`sse`] (the
 //! Axum routes), and [`startup`] (pairing QR + binary/bind checks).
 
+// The cloud Job's `json!({...})` literal in `devjob.rs` (`build_cloud_job`) is deep enough,
+// field for field with the k3s template it mirrors, that the default limit of 128 macro
+// expansion steps is not enough.
+#![recursion_limit = "256"]
+
 // ---- Shared prelude -------------------------------------------------------
 //
 // The original bridge was one file, so every item saw every other by bare name.
@@ -74,11 +79,17 @@ pub(crate) use tokio_util::sync::CancellationToken;
 
 // ---- Modules --------------------------------------------------------------
 
+/// The activity ledger. Addressed through the module (`crate::activity::…`).
+pub mod activity;
 mod agentmap;
+// Alertmanager's webhook, one Studio fix run per new firing alert. Namespaced (`crate::alerts::…`).
+pub mod alerts;
 mod apns;
 mod artifacts;
 mod atomicfile;
+mod attachfile;
 mod attachments;
+pub mod attribution;
 mod audit;
 mod auth;
 mod backend_call;
@@ -86,6 +97,7 @@ mod badge;
 mod bind;
 mod breaker;
 mod buildsvc;
+mod capmap;
 mod cgpdf;
 mod citations;
 mod claude;
@@ -94,36 +106,68 @@ mod containment;
 mod context;
 mod conversations;
 mod deletionstore;
+/// The `devjob` in-process server: coding agents on the cluster. Addressed through the module
+/// (`crate::devjob::…`).
+pub mod devjob;
 mod diet;
 mod dietgate;
 mod dietlog;
 mod dietqueue;
 mod directives;
+mod documents;
 mod emergency;
 mod failclass;
 mod flagstore;
+/// The tool gateway. Addressed through the module (`crate::gateway::…`).
+pub mod gateway;
 mod handlers;
 mod harness;
 mod health;
+mod healthdb;
+mod healthquery;
+/// Coding agents on the Studio (`[hostrun]`): long runs outside any turn, with no clock.
+/// Addressed through the module (`crate::hostrun::…`).
+pub mod hostrun;
+mod house;
+mod housequery;
 mod inbound;
 mod jobstore;
 mod levelgate;
+/// The MCP server table. NOT glob-exported: its item names (`row`, `MCP_SERVERS`) are
+/// addressed through the module, `crate::mcpservers::…`.
+pub mod mcpservers;
 mod mealqueue;
 mod metrics;
 mod modelstore;
+/// The open files limit: raised at startup, reported on `/health`, named in an `EMFILE`.
+/// Addressed through the module, `crate::nofile::…`.
+pub mod nofile;
+mod patterns;
 mod persona;
 mod places;
 mod places_google;
+/// The bridge's launch environment, read from its launchd plist (`containment-probe`,
+/// `jesse-transcribe`). Addressed through the module, `crate::plistenv::…`.
+pub mod plistenv;
+mod websearch;
 // The LIVE battery only (`containment-probe` feature): probe prompts, the runner and its
 // loopback listener. The record it produces, and the rules for reading one, are in
 // `containment` and are always compiled — the startup gate reads them.
 #[cfg(feature = "containment-probe")]
 mod probe;
+// The battery signs its own executable with the deployment's identity (see the module).
+#[cfg(feature = "containment-probe")]
+pub mod probesign;
 mod profile;
 mod prompt;
 mod queue;
 mod quota;
 mod ratelimit;
+/// Timed reminders: the model, the store and when one fires. Addressed through the module
+/// (`crate::reminders::…`).
+pub mod reminders;
+/// The reminder ticker and the notification-action routes (`crate::remindersvc::…`).
+pub mod remindersvc;
 mod routing;
 // THE SHARED INSTRUCTION BUNDLE, namespaced rather than flattened, for the reason the
 // sentinel below is: it is a vocabulary of its own (`Rule`, `Manifest`, `Bundle`, `check`,
@@ -167,17 +211,27 @@ mod state;
 // `crate::strands::…` by the router and `main`, and as `jesse_bridge::strands::…` by the
 // `strands_audit` example.
 pub mod strands;
+// A ticked strand step starting one agent turn. Namespaced beside `strands`, which it reads.
+pub mod strandticks;
+// A strand's queue fed to the dev-job scheduler: `kind = "devjob"` with `strand`. Namespaced
+// beside `strands`, which it reads, and `devjob`, which it starts through.
+pub mod strandjobs;
 mod titlestore;
 mod today;
 mod todaybrief;
 mod todaydetail;
 mod todayjournal;
 mod todaywrite;
+mod toolusage;
 mod turntrace;
 mod util;
+pub mod vaultnotes;
 mod vaultqa;
 mod vaultqagate;
+pub mod vaultwrites;
 mod vision;
+mod vitals;
+mod workoutdetail;
 mod writelock;
 
 // Flat internal namespace: every module's items reachable crate-wide by bare
@@ -186,6 +240,7 @@ pub use agentmap::*;
 pub use apns::*;
 pub use artifacts::*;
 pub use atomicfile::*;
+pub use attachfile::*;
 pub use attachments::*;
 pub use audit::*;
 pub use auth::*;
@@ -194,6 +249,7 @@ pub use badge::*;
 pub use bind::*;
 pub use breaker::*;
 pub use buildsvc::*;
+pub use capmap::*;
 pub use cgpdf::*;
 pub use citations::*;
 pub use claude::*;
@@ -207,18 +263,24 @@ pub use dietgate::*;
 pub use dietlog::*;
 pub use dietqueue::*;
 pub use directives::*;
+pub use documents::*;
 pub use emergency::*;
 pub use failclass::*;
 pub use flagstore::*;
 pub use handlers::*;
 pub use harness::*;
 pub use health::*;
+pub use healthdb::*;
+pub use healthquery::*;
+pub use house::*;
+pub use housequery::*;
 pub use inbound::*;
 pub use jobstore::*;
 pub use levelgate::*;
 pub use mealqueue::*;
 pub use metrics::*;
 pub use modelstore::*;
+pub use patterns::*;
 pub use persona::*;
 pub use places::*;
 pub use places_google::*;
@@ -245,11 +307,15 @@ pub use todaybrief::*;
 pub use todaydetail::*;
 pub use todayjournal::*;
 pub use todaywrite::*;
+pub use toolusage::*;
 pub use turntrace::*;
 pub use util::*;
 pub use vaultqa::*;
 pub use vaultqagate::*;
 pub use vision::*;
+pub use vitals::*;
+pub use websearch::*;
+pub use workoutdetail::*;
 pub use writelock::*;
 
 #[cfg(test)]

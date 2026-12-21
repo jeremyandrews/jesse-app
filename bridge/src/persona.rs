@@ -524,6 +524,38 @@ struct LocalConfig {
     /// operator's own Fireworks account slug for month to date spend. See [`crate::quota`].
     #[serde(default)]
     quota: Option<QuotaToml>,
+    /// The optional top-level `[house]` table: where the house model's MCP server is and
+    /// which file holds its token. See [`crate::HouseConfig`].
+    #[serde(default)]
+    house: Option<HouseToml>,
+    /// The optional top-level `[healthdb]` table: the Postgres archive of Apple Health samples
+    /// and the diet CSV mirror. See [`crate::HealthDbConfig`].
+    #[serde(default)]
+    healthdb: Option<HealthDbToml>,
+    /// The optional top-level `[housedb]` table: the read-only role over Home Assistant's
+    /// recorder that `jesse-housedb-mcp` connects as. See [`crate::HouseDbConfig`].
+    #[serde(default)]
+    housedb: Option<crate::HouseDbToml>,
+    /// The optional top-level `[gateway]` table: the tool gateway's flag and listeners. See
+    /// [`crate::gateway`].
+    #[serde(default)]
+    gateway: Option<crate::gateway::GatewayToml>,
+    /// Optional `[mcp.<name>]` tables: per-deployment overrides of MCP_SERVERS rows, read
+    /// only while the gateway is on.
+    #[serde(default)]
+    mcp: std::collections::BTreeMap<String, crate::gateway::McpOverrideToml>,
+    /// The optional top-level `[devjob]` table: coding agents on the cluster, served by the
+    /// gateway in process. See [`crate::devjob`].
+    #[serde(default)]
+    devjob: Option<crate::devjob::DevJobToml>,
+    /// The optional top-level `[hostrun]` table: coding agents on the Studio. See
+    /// [`crate::hostrun`].
+    #[serde(default)]
+    hostrun: Option<crate::hostrun::HostRunToml>,
+    /// The optional `[alerts]` table: Alertmanager's webhook starts Studio fix runs. See
+    /// [`crate::alerts`].
+    #[serde(default)]
+    alerts: Option<crate::alerts::AlertsToml>,
 }
 
 /// Resolve the local overlay file, first existing wins:
@@ -764,6 +796,51 @@ pub fn load_profile_table(home: &str) -> Option<ProfileToml> {
 /// that spend is not configured without calling anything.
 pub fn load_quota_table(home: &str) -> Option<QuotaToml> {
     load_local_config(home).and_then(|c| c.quota)
+}
+
+/// Read the `[house]` table from the same overlay file. Absent or malformed file, or no table,
+/// is `None`: the house model is simply not registered.
+pub fn load_house_table(home: &str) -> Option<HouseToml> {
+    load_local_config(home).and_then(|c| c.house)
+}
+
+/// Read the `[healthdb]` table from the same overlay file. Absent or malformed file, or no
+/// table, is `None`: no pool, no task, and the ingest route answers `not_configured`.
+pub fn load_healthdb_table(home: &str) -> Option<HealthDbToml> {
+    load_local_config(home).and_then(|c| c.healthdb)
+}
+
+/// Read the `[housedb]` table from the same overlay file. Absent or malformed file, or no
+/// table, is `None`: no server is started.
+pub fn load_housedb_table(home: &str) -> Option<crate::HouseDbToml> {
+    load_local_config(home).and_then(|c| c.housedb)
+}
+
+/// Read the `[gateway]` table and the `[mcp.<name>]` overrides from the same overlay file.
+/// Absent or malformed file, or no tables, is the gateway OFF.
+pub fn load_gateway_settings(home: &str) -> crate::gateway::GatewaySettings {
+    match load_local_config(home) {
+        Some(c) => crate::gateway::GatewaySettings::from_toml(c.gateway, c.mcp),
+        None => crate::gateway::GatewaySettings::default(),
+    }
+}
+
+/// Read the `[devjob]` table from the same overlay file. Absent or malformed file, or no table,
+/// is `None`: the server is off.
+pub fn load_devjob_table(home: &str) -> Option<crate::devjob::DevJobToml> {
+    load_local_config(home).and_then(|c| c.devjob)
+}
+
+/// Read the `[hostrun]` table from the same overlay file. Absent or malformed file, or no table,
+/// is `None`: Studio runs are off.
+pub fn load_hostrun_table(home: &str) -> Option<crate::hostrun::HostRunToml> {
+    load_local_config(home).and_then(|c| c.hostrun)
+}
+
+/// Read the `[alerts]` table from the same overlay file. Absent or malformed file, or no table,
+/// is `None`: the alert route answers 404.
+pub fn load_alerts_table(home: &str) -> Option<crate::alerts::AlertsToml> {
+    load_local_config(home).and_then(|c| c.alerts)
 }
 
 /// The overlay file the bridge actually loaded, or `None` when there is none.

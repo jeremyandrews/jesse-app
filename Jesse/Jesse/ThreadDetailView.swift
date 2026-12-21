@@ -49,20 +49,19 @@ struct ThreadDetailView: View {
     /// paperclip's "Audio Recording", or the share sheet, which opens a conversation and
     /// leaves the hand-off on the coordinator for this view to pick up.
     ///
-    /// One model per conversation, held across the whole flow, because the flow outlives
-    /// every individual sheet in it — the language picker, the progress view, and the
-    /// error line are three views of one run.
+    /// THE RUN BELONGS TO THE CONVERSATION, not to this view: the app-wide
+    /// `RecordingRunService` keeps one model per conversation and writes every confirmed
+    /// run down, so leaving the conversation, locking the phone or the system terminating
+    /// the app never ends it. Only Cancel does. This view only observes the model while it
+    /// is on screen; a transcript that finishes while it is not lands in the
+    /// conversation's saved draft instead.
     ///
     /// STUDIO FIRST: the recording goes to the paired Jesse bridge, which transcribes it on
     /// the Studio with its own, far stronger models and deletes it; this device's engine
     /// reads it only when the Studio cannot be reached, and the composer then says so. The
     /// pairing is read at each recording rather than captured here, so a re-pairing takes
     /// effect at the next one.
-    @State private var recording = RecordingAttachment(
-        transcriber: StudioFirstTranscriber(studio: URLSessionStudioTransport(endpoint: {
-            let config = ConfigStore.load()
-            return StudioEndpoint(baseURL: config.endpoint("/"), token: config.token)
-        })))
+    private var recording: RecordingAttachment { RecordingRunService.shared.runs.model(for: thread.id) }
     /// Whether the composer offers a capture into the vault's `Inbox/`.
     ///
     /// Held in state rather than computed in `body`, deliberately: the decision resolves a
@@ -142,7 +141,9 @@ struct ThreadDetailView: View {
     /// The `.failed` outbox item for a given user turn, if any — drives the compact
     /// per-message "Not delivered" line with Retry/Discard under that bubble.
     private func failedItem(for turnID: UUID) -> OutboxItem? {
-        outbox.first { $0.turnID == turnID && $0.threadID == thread.id && $0.state == .failed }
+        Log.nav.interval("failedItem") {
+            outbox.first { $0.turnID == turnID && $0.threadID == thread.id && $0.state == .failed }
+        }
     }
 
     // Haptic decisions, pulled out of `body` as typed methods so the SwiftUI
@@ -163,6 +164,11 @@ struct ThreadDetailView: View {
     // "jump to latest" button; the follow decision itself lives in the pure,
     // unit-tested `TranscriptScroll` helper.
     @State private var isAtBottom = true
+    // Which folds (Prompt and Thinking rows) are open, by turn id. View state on purpose: it
+    // lasts while this conversation is open and is gone when it is reopened, so every open
+    // starts on the answer.
+    @State private var openFolds: Set<UUID> = []
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The name this conversation shows in the navigation bar: the shared
     /// `displayTitle(for:)` resolution, the same one the list row draws, and NOT a
@@ -212,21 +218,7 @@ struct ThreadDetailView: View {
         // A staged discussion opens ON the composer, empty and focused: not firing a
         // turn is only an improvement if the user's first move is to type. (A thread
         // opened any other way keeps the keyboard down, as before.)
-        .onAppear {
-            // BEFORE the focus decision and before any edit can be recorded: the composer
-            // has to hold the user's unsent text again the instant this view exists.
-            restoreDraft()
-            if attachedContext != nil && turns.isEmpty { inputFocused = true }
-            isOnScreen = true
-            // NOT ON THIS TURN OF THE LOOP. `onAppear` runs inside the push's own
-            // transaction, and marking read is a `context.save()` — a sqlite write, plus
-            // whatever every live query over the container does about it — so doing it here
-            // put a database write inside the frames that animate the transcript in. One
-            // hop later the animation is committed and the save is nobody's frame.
-            // `markReadIfOnScreen` re-checks the gate when it runs, so a conversation that
-            // left the screen in between is (correctly) not marked.
-            Task { markReadIfOnScreen() }
-        }
+        .onAppear { Log.nav.interval("detailOnAppear") { detailAppeared() } }
         // THE THREE MOMENTS A TRANSCRIPT IS READ, and there are only three: it came on
         // screen (above), the app came back to the foreground with it still there, and a
         // reply landed while it was being watched. Each one runs through the same gate, so
@@ -247,10 +239,12 @@ struct ThreadDetailView: View {
         // because on a pop the list may have appeared before this fired. See `leaveComposer`.
         .onDisappear {
             leaveComposer()
+            RecordingRunService.shared.runs.detach(thread.id)
             isOnScreen = false
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { captureDraft() }
+            if phase == .active { claimLandedTranscript() }
             // Coming BACK to a conversation left on screen reads it, including whatever
             // landed while the phone was away. Going away never marks anything.
             markReadIfOnScreen()
@@ -269,7 +263,7 @@ struct ThreadDetailView: View {
                 // transcript. ShareLink gives Copy + the system share sheet for
                 // free. Hidden until there's something to share.
                 if !turns.isEmpty {
-                    ShareLink(item: thread.sharedTranscript) {
+                    ShareLink(item: Log.nav.interval("sharedTranscript") { thread.sharedTranscript }) {
                         Label("Share conversation", systemImage: "square.and.arrow.up")
                     }
                 }
@@ -303,6 +297,32 @@ struct ThreadDetailView: View {
         }
     }
 
+    /// This conversation came on screen: a push, a return from another tab, or the iPad
+    /// detail column replacing its conversation.
+    private func detailAppeared() {
+        // BEFORE the focus decision and before any edit can be recorded: the composer
+        // has to hold the user's unsent text again the instant this view exists.
+        let restored = restoreDraft()
+        // Then this conversation's recording run knows its composer is on screen, and a
+        // transcript that landed in the draft while a still-open composer was away is
+        // added to the live text. A freshly restored draft already holds it.
+        RecordingRunService.shared.runs.attach(thread.id, restored: restored)
+        claimLandedTranscript()
+        if attachedContext != nil && turns.isEmpty { inputFocused = true }
+        // Empty in every ordinary launch: a conversation always opens with its folds closed.
+        openFolds = TranscriptFoldUITestSeam.initialOpenFolds(for: thread.id)
+        isOnScreen = true
+        // NOT ON THIS TURN OF THE LOOP. `onAppear` runs inside the push's own
+        // transaction, and marking read is a `context.save()` — a sqlite write, plus
+        // whatever every live query over the container does about it — so doing it here
+        // put a database write inside the frames that animate the transcript in. One
+        // hop later the animation is committed and the save is nobody's frame.
+        // `markReadIfOnScreen` re-checks the gate when it runs, so a conversation that
+        // left the screen in between is (correctly) not marked.
+        Task { markReadIfOnScreen() }
+    
+    }
+
     // MARK: - Transcript
 
     private var transcript: some View {
@@ -317,22 +337,12 @@ struct ThreadDetailView: View {
                             .frame(maxWidth: .infinity, alignment: .center)
                             .padding(.top, 40)
                     }
-                    ForEach(turns) { turn in
-                        VStack(alignment: turn.isUser ? .trailing : .leading, spacing: 4) {
-                            TurnRow(turn: turn)
-                            // A user turn whose message never reached the bridge shows
-                            // a compact per-message failure line with its own Retry /
-                            // Discard — the composer stays enabled, and each failed
-                            // message retries independently.
-                            if let item = failedItem(for: turn.id) {
-                                OutboxFailedControls(
-                                    lastError: item.lastError,
-                                    onRetry: { coordinator.retry(itemID: item.id, context: context) },
-                                    onDiscard: { coordinator.discard(itemID: item.id, context: context) })
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: turn.isUser ? .trailing : .leading)
-                        .id(turn.id)
+                    // The transcript as it renders: a prompt the owner did not type folds under a
+                    // Prompt row, and narration folds into a Thinking row above its answer. The
+                    // grouping is JesseKit's (`TranscriptItem`), shared with the Mac.
+                    ForEach(Log.nav.interval("transcriptItems") { TranscriptItem.items(turns) }) { item in
+                        transcriptRow(item)
+                            .id(item.id)
                     }
                     // Delivery caption under the LAST user bubble, exactly where Messages
                     // puts "Delivered". "Sending…" is the pre-ACK window (the message could
@@ -353,6 +363,12 @@ struct ThreadDetailView: View {
                         // Unknown versions are left visible (loud by contract).
                         let partial = MealLogParser.scrubbedStreamingText(
                             coordinator.partialText(for: thread.id) ?? "")
+                        // What the running turn has said on its way to its tools, folded into the
+                        // Thinking row in its live state, never shown as the answer.
+                        if let thinking = coordinator.partialThinking(for: thread.id) {
+                            ThinkingFold(text: thinking, isLive: true,
+                                         isExpanded: fold(thread.id))
+                        }
                         if !partial.isEmpty {
                             // Coalesced to ~10Hz so a long stream doesn't re-parse
                             // the whole growing string on every delta (M8).
@@ -437,6 +453,57 @@ struct ThreadDetailView: View {
             // after) a reply. Hidden while following, so it's out of the way.
             .overlay(alignment: .bottomTrailing) { jumpToLatestButton(proxy) }
         }
+    }
+
+    /// One rendered transcript row. A user turn keeps its per-message failure line (Retry /
+    /// Discard) whether it renders as a bubble or folded under a Prompt row.
+    @ViewBuilder
+    private func transcriptRow(_ item: TranscriptItem) -> some View {
+        switch item {
+        case .user(let turn):
+            userRow(turn) { TurnRow(turn: turn) }
+        case .prompt(let turn, let hint):
+            userRow(turn) {
+                PromptFoldView(turn: turn, hint: hint, isExpanded: fold(turn.id))
+            }
+        case .reply(let answer, let thinking, let id):
+            VStack(alignment: .leading, spacing: 4) {
+                if let thinking {
+                    ThinkingFold(text: thinking, isLive: false, isExpanded: fold(id))
+                }
+                if let answer { TurnRow(turn: answer) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// A user turn's column: its content, trailing, and under it the compact failure line a
+    /// message that never reached the bridge shows, with its own Retry and Discard. The
+    /// composer stays enabled, and each failed message retries independently.
+    private func userRow<Content: View>(_ turn: Turn,
+                                        @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            content()
+            if let item = failedItem(for: turn.id) {
+                OutboxFailedControls(
+                    lastError: item.lastError,
+                    onRetry: { coordinator.retry(itemID: item.id, context: context) },
+                    onDiscard: { coordinator.discard(itemID: item.id, context: context) })
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    /// Whether one fold is open, as a binding its row toggles. The animation is the system
+    /// default, and none at all under Reduce Motion.
+    private func fold(_ id: UUID) -> Binding<Bool> {
+        Binding(
+            get: { openFolds.contains(id) },
+            set: { open in
+                withAnimation(reduceMotion ? nil : .default) {
+                    if open { openFolds.insert(id) } else { openFolds.remove(id) }
+                }
+            })
     }
 
     @ViewBuilder
@@ -551,6 +618,13 @@ struct ThreadDetailView: View {
                     .foregroundStyle(.red)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            // A failed recording is kept, so it can go to another engine instead of being
+            // lost: the owner's local engines failing is exactly when this matters.
+            if let offer = recording.retry {
+                RecordingRetryRow(offer: offer,
+                                  onRetry: { recording.retry(engine: $0) },
+                                  onDiscard: { recording.discardRecording() })
+            }
 
             // Says why the composer is empty and why Send works with nothing typed.
             // Without it, a conversation opened from Today or Health looks like a blank
@@ -615,7 +689,7 @@ struct ThreadDetailView: View {
             // tray glyph — there is no room for a label in that row on a phone — so the
             // sentence that names it lives here, and only while the offer stands.
             if captureOffer.isOffered {
-                Label("The Studio can't be reached. Capture to Inbox writes this straight into the vault on this device; Send queues it for Jesse.",
+                Label("Jesse can't be reached. The tray button saves this to your Inbox on this device; Send waits until Jesse is back.",
                       systemImage: "tray.and.arrow.down")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -646,7 +720,8 @@ struct ThreadDetailView: View {
         .photosPicker(isPresented: $showPhotoPicker, selection: $photoItems,
                       maxSelectionCount: AttachmentLimits.maxCount, matching: .images)
         .fileImporter(isPresented: $showFileImporter,
-                      allowedContentTypes: [.pdf], allowsMultipleSelection: true,
+                      allowedContentTypes: AttachmentDocumentTypes.pickerContentTypes,
+                      allowsMultipleSelection: true,
                       onCompletion: handleFileImport)
         // One recording at a time: transcribing an hour of audio is not something to
         // start four of, and the composer holds one transcript.
@@ -721,7 +796,7 @@ struct ThreadDetailView: View {
             }
         }
         .accessibilityLabel("Capture to Inbox")
-        .accessibilityHint("Writes this straight into the vault's Inbox on this device, without the Studio.")
+        .accessibilityHint("Saves this to your vault's Inbox on this device.")
         .accessibilityIdentifier(Self.captureButtonIdentifier)
         .disabled(capturing || running
                   || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -799,7 +874,7 @@ struct ThreadDetailView: View {
                 attachError = nil
                 showFileImporter = true
             } label: {
-                Label("PDF Document", systemImage: "doc")
+                Label("Document…", systemImage: "doc")
             }
             // Audio is NOT an attachment: the bridge never sees a byte of it. This
             // transcribes on the device and puts the TEXT in the composer, which is why
@@ -811,6 +886,9 @@ struct ThreadDetailView: View {
             } label: {
                 Label("Audio Recording", systemImage: "waveform")
             }
+            // One recording per conversation at a time: the run in flight keeps going when
+            // the composer is left, so a second one could otherwise start on top of it.
+            .disabled(recording.isInFlight)
             // Shown only when a camera exists (never on Simulator).
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
                 Button {
@@ -918,8 +996,11 @@ struct ThreadDetailView: View {
                     attachError = "Couldn’t read “\(url.lastPathComponent)”."
                     continue
                 }
+                // The picked file's own type chooses between the text formats, which have
+                // no magic bytes; the bytes are still what decides whether it is text.
                 addAttachment(data: data, fallbackName: "Document",
-                              suggestedName: url.lastPathComponent)
+                              suggestedName: url.lastPathComponent,
+                              contentType: try? url.resourceValues(forKeys: [.contentTypeKey]).contentType)
             }
         case .failure(let error):
             attachError = error.localizedDescription
@@ -1024,34 +1105,18 @@ struct ThreadDetailView: View {
 
     /// Sniff the type, name it, run the client-side caps, and stage it — or set
     /// `attachError`. The bridge re-validates all of this as the authority.
-    private func addAttachment(data: Data, fallbackName: String, suggestedName: String? = nil) {
-        // Oversized IMAGE → downscale to a JPEG that fits the per-file cap, so a
-        // large photo attaches instead of erroring. This is the ONE shared spot, so
-        // paste, photo picker, file import, and camera all behave identically (the
-        // paste/picker divergence was PR #51's root cause — don't reintroduce one).
-        // Under-cap images and every non-image fall through untouched (`fitToCap`
-        // returns nil), preserving the byte-verbatim staging PR #51 restored. The
-        // output is always JPEG, so the display name gets a `.jpg` extension.
-        var data = data
-        var suggestedName = suggestedName
-        if let fitted = AttachmentDownscaler.fitToCap(data, cap: AttachmentLimits.maxBytesPerFile,
-                                                     frugal: FrugalSettings.current()) {
-            data = fitted
-            suggestedName = suggestedName.map(AttachmentDownscaler.jpegFilename(from:))
-        }
-        guard let mime = JesseAttachment.sniffMime(data) else {
-            attachError = "That file type isn’t supported (images or PDF only)."
-            return
-        }
-        let ext = JesseAttachment.fileExtension(forMime: mime)
-        let name = suggestedName ?? "\(fallbackName) \(attachments.count + 1).\(ext)"
-        let candidate = JesseAttachment(filename: name, mime: mime, data: data)
-        if let reason = AttachmentLimits.rejectionReason(adding: candidate, to: attachments) {
-            attachError = reason
-            return
-        }
-        attachError = nil
-        attachments.append(candidate)
+    ///
+    /// The body is `AttachmentStaging`, shared with the Mac composer: downscale if over the
+    /// cap, sniff, name, caps. This is the ONE spot every source here reaches (paste, photo
+    /// picker, file import, camera), and that function is the one spot both platforms reach,
+    /// so the paste/picker divergence that was PR #51's root cause cannot come back as a
+    /// phone/Mac one.
+    private func addAttachment(data: Data, fallbackName: String, suggestedName: String? = nil,
+                               contentType: UTType? = nil) {
+        attachError = AttachmentStaging.add(data: data, fallbackName: fallbackName,
+                                            suggestedName: suggestedName,
+                                            contentType: contentType, to: &attachments,
+                                            frugal: FrugalSettings.current())
     }
 
     /// Empty input is normally nothing to send. With a context attached it is the
@@ -1068,13 +1133,14 @@ struct ThreadDetailView: View {
     /// One call into the shared `ComposerDrafts.restore`, which owns the already-sent
     /// check, the notice and the one-shot markers; the only thing local to this shell is
     /// turning the shared file value back into the composer's own chip type.
-    private func restoreDraft() {
+    @discardableResult
+    private func restoreDraft() -> Bool {
         guard !didRestoreDraft else {
             // Appearing AGAIN (an iPad tab switch fires `onDisappear` and then `onAppear` on a
             // composer that never went away). The text is live and must not be restored over,
             // but the composer is open again, and the reapers must know it.
             ComposerDraftStore.shared.composerOpened(thread.id)
-            return
+            return false
         }
         didRestoreDraft = true
         let restored = ComposerDrafts.restore(for: thread, newestUserTurn: newestUserTurn,
@@ -1084,6 +1150,15 @@ struct ThreadDetailView: View {
             JesseAttachment(filename: $0.filename, mime: $0.mime, data: $0.data)
         }
         draftNotice = restored.notice
+        return true
+    }
+
+    /// A recording's transcript that finished while this composer was alive but not in
+    /// front (the phone locked, the iPad tab switched away): it is already in the saved
+    /// draft, and here it joins the live text, after whatever is typed, exactly once.
+    private func claimLandedTranscript() {
+        guard let done = RecordingRunService.shared.runs.claim(thread.id) else { return }
+        input = done.messageBody(typed: input)
     }
 
     /// The visible text and date of this conversation's newest user turn, for the
@@ -1107,7 +1182,9 @@ struct ThreadDetailView: View {
             files: attachments.map {
                 ComposerDraftFile(filename: $0.filename, mime: $0.mime, data: $0.data)
             },
-            pendingRecording: recording.isInFlight ? recording.sourceName : nil,
+            // Nil on the iPhone: a run in flight is no longer lost when the composer goes,
+            // so there is nothing to apologise for on return. See `RecordingRunService`.
+            pendingRecording: nil,
             contextLabel: attachment?.contextLabel)
     }
 
@@ -1352,6 +1429,127 @@ private struct TurnRow: View {
     }
 }
 
+/// A user turn the owner did not type, folded. Collapsed it is one compact trailing row where
+/// the bubble would be: a document symbol, "Prompt", what sent it, and a chevron. Expanded it is
+/// the full prompt as a selectable bubble, exactly as a typed message renders. Always collapsed
+/// when the conversation opens; the expansion lives in the detail view's state.
+struct PromptFoldView: View {
+    let turn: Turn
+    let hint: String
+    @Binding var isExpanded: Bool
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 6) {
+            Button { isExpanded.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: FoldCopy.promptSymbol)
+                    Text(FoldCopy.promptTitle).fontWeight(.semibold)
+                    Text(hint)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Image(systemName: FoldCopy.chevron(expanded: isExpanded))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .font(.subheadline)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Color.accentColor.opacity(0.12))
+                .clipShape(Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(FoldCopy.promptAccessibilityLabel(hint: hint))
+            .accessibilityValue(FoldCopy.accessibilityValue(expanded: isExpanded))
+            .accessibilityHint(FoldCopy.promptAccessibilityHint(expanded: isExpanded))
+            .accessibilityAddTraits(.isButton)
+            if isExpanded {
+                if !turn.attachments.isEmpty {
+                    TurnAttachmentsView(attachments: turn.orderedAttachments)
+                }
+                // The WHOLE prompt, context included: this is where what was sent is read.
+                SelectableText(attributed: NSAttributedString(
+                    string: turn.text,
+                    attributes: [.font: UIFont.preferredFont(forTextStyle: .body),
+                                 .foregroundColor: UIColor.label]))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.accentColor.opacity(0.15))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+}
+
+/// The model's working narration, folded above its answer. Deliberately NOT a bubble and not
+/// the Prompt row's look: a small, dim, leading line with its own symbol, so it reads as
+/// metadata about the reply rather than content. Expanded, the narration is secondary-coloured
+/// text set off by a thin leading rule, capped in height so opening it never pushes the answer
+/// far down the screen. `isLive` is the running turn's state ("Thinking…").
+struct ThinkingFold: View {
+    let text: String
+    let isLive: Bool
+    @Binding var isExpanded: Bool
+
+    /// The tallest the expanded narration grows before it scrolls inside itself.
+    static let expandedMaxHeight: CGFloat = 260
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button { isExpanded.toggle() } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: FoldCopy.thinkingSymbol)
+                    Text(isLive ? FoldCopy.thinkingLiveTitle : FoldCopy.thinkingTitle)
+                    Image(systemName: FoldCopy.chevron(expanded: isExpanded))
+                        .font(.caption2.weight(.semibold))
+                }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(FoldCopy.thinkingAccessibilityLabel)
+            .accessibilityValue(FoldCopy.accessibilityValue(expanded: isExpanded))
+            .accessibilityHint(FoldCopy.thinkingAccessibilityHint(expanded: isExpanded))
+            .accessibilityAddTraits(.isButton)
+            if isExpanded {
+                ViewThatFits(in: .vertical) {
+                    narration
+                    ScrollView { narration }
+                }
+                .frame(maxHeight: Self.expandedMaxHeight)
+                .padding(.leading, 10)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(.tertiary).frame(width: 2)
+                }
+                .padding(.bottom, 4)
+                .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var narration: some View {
+        Text(Self.attributed(text))
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// Inline Markdown (bold, code, links) with the line breaks kept; plain text if it will
+    /// not parse.
+    static func attributed(_ s: String) -> AttributedString {
+        (try? AttributedString(markdown: s, options: .init(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
+    }
+}
+
 /// A compact row of a turn's persisted attachment previews (1..N). Each is a small
 /// downscaled JPEG thumbnail (`TurnAttachment.thumbnail`); a PDF gets a corner
 /// badge so it reads as a document, not a photo. Accessible via the filename. The
@@ -1384,9 +1582,7 @@ private struct TurnAttachmentsView: View {
                 RoundedRectangle(cornerRadius: 10)
                     .fill(Color.secondary.opacity(0.15))
                     .frame(width: Self.side, height: Self.side)
-                    .overlay(
-                        Image(systemName: att.isPDF ? "doc.text" : "photo")
-                            .foregroundStyle(.secondary))
+                    .overlay(placeholder(att))
             }
             if att.isPDF {
                 Image(systemName: "doc.text.fill")
@@ -1401,8 +1597,29 @@ private struct TurnAttachmentsView: View {
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 0.5))
         .accessibilityElement()
-        .accessibilityLabel(att.isPDF ? "PDF attachment: \(att.filename)"
-                                      : "Image attachment: \(att.filename)")
+        .accessibilityLabel(att.accessibilityDescription)
+    }
+
+    /// What stands in for a thumbnail. A document never has one (the bridge read its text),
+    /// so it shows its kind and its name; an image or PDF whose preview failed shows its kind.
+    @ViewBuilder
+    private func placeholder(_ att: TurnAttachment) -> some View {
+        if att.isDocument {
+            VStack(spacing: 4) {
+                Image(systemName: att.placeholderIcon)
+                    .font(.title3)
+                Text(att.filename)
+                    .font(.caption2)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 4)
+            }
+            .foregroundStyle(.secondary)
+        } else {
+            Image(systemName: att.placeholderIcon)
+                .foregroundStyle(.secondary)
+        }
     }
 }
 
@@ -1600,7 +1817,8 @@ private struct ModelPickerMenu: View {
 
     /// One family's rows. The resolved model carries the checkmark and, as secondary text, the
     /// harness and version it runs on — information, never a control. A disabled row still
-    /// explains WHY (not configured / unreachable): an outage must not look like a deletion.
+    /// explains WHY ("unreachable"): an outage must not look like a deletion. An unconfigured
+    /// model is never offered (`ModelSwitchState.offered`), so it has no row at all.
     @ViewBuilder
     private func rows(_ section: ModelMenuSection, in state: ModelSwitchState) -> some View {
         ForEach(section.rows) { row in

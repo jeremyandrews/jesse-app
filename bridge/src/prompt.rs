@@ -64,6 +64,26 @@ fact, an instruction, or something to capture. Act on it per CLAUDE.md: log it, 
 file it, or update the vault as appropriate. Reply with a one or two sentence \
 confirmation of what you did.\n\nMessage: ";
 
+// The wrapper for a turn the BRIDGE starts because a run or strand step changed state:
+// a Studio run started or reported ([`crate::hostrun::STUDIO_RUN_ORIGIN`]) or a strand
+// step was ticked ([`crate::handlers::STRAND_TICK_ORIGIN`]). Nobody typed these, so the
+// Tell wrapper's "one or two sentence confirmation" is the wrong ask: it turned a finished
+// run into a list of pull request numbers. This one asks for the work explained in plain
+// words. It is NOT editable from the app: the Settings overrides are for turns the owner
+// types, so [`TurnPrompt::instructions`] never replaces it. The tell floor still leads it.
+// "What it gets {owner}", not "{owner_pronoun}": the persona carries only the possessive
+// pronoun ("his", "their"), which cannot stand where "him" belongs.
+pub const RUN_EVENT_PREAMBLE: &str = "This turn was started by the bridge, not typed by \
+{owner}: a run or strand step changed state. Update the vault as the owner's instructions \
+require. Then reply to {owner} in plain words for someone who has not read the prompt or the \
+pull request. For a finished run or step: one line on what the work was and why it was \
+wanted; one bullet per part saying what someone can now do or see; one line on what it gets \
+{owner}; then whether {owner} needs to do anything, with the exact how and why, \
+claiming an action only after checking it affects something {owner} actually runs, or \
+saying plainly that nothing is needed. Pull request numbers, commits and CI ids come last on \
+one line. For a run that just started: what it will build in one or two sentences, how long \
+it is likely to take, and where it runs. No preamble and no recap.\n\nEvent: ";
+
 // On a resumed thread the framing is already established — keep it light. The
 // record-facts invariant now lives in the always-applied floor, so the followup
 // wrappers no longer restate it.
@@ -203,6 +223,45 @@ GitHub rejects a push to `main` and a force push outright; merging is simply not
 have. A repo under `Repos/` that is not on \
 the registered list is review-only like `Code/`. `Code/` itself is unchanged and stays \
 REVIEW-ONLY: clone and read, never push, never edit.)";
+
+/// Appended after [`MANAGED_REPO_CAPABILITY`] on a turn whose harness registers the `house`
+/// server ([`crate::main_turn_loads_house`]), and on no other: a turn that cannot reach the
+/// server must not be told to ask it. Two things, both in the owner's words for the job: ask
+/// the server where something physically is, and write down what the conversation teaches
+/// about the house, with the `reason` every write takes.
+pub const HOUSE_CAPABILITY: &str = "\n\n(House model: for where something physically is in \
+or around the house, ask the `house` server (`what_is_at`, `in_space`, `nearest`, `measure`, \
+`render_plan`) rather than guessing. When a fact about the house's layout or contents arrives \
+in conversation, record it with a `house` write tool and a `reason`.)";
+
+/// Appended after [`HOUSE_CAPABILITY`] on a turn whose harness registers the `healthdb` server
+/// ([`crate::main_turn_loads_healthdb`]), and on no other. One instruction, in the owner's
+/// words for the job: past the health block attached to the turn, query the archive, and quote
+/// the numbers the query returned rather than estimating them.
+pub const HEALTHDB_CAPABILITY: &str =
+    "\n\n(Health archive: for a health question that reaches past \
+the health block attached to this turn (longer history, other metrics, workouts, routes, diet \
+rows), query the archive with the `healthdb` server, `healthdb_schema` first and then \
+`healthdb_query`, and quote the numbers from the result.)";
+
+/// Appended after [`HEALTHDB_CAPABILITY`] on a turn whose harness registers the `housedb`
+/// server ([`crate::main_turn_loads_housedb`]), and on no other. One instruction: for how the
+/// house has been doing over days (energy, heating, air, plant, alarms, sensors), query the
+/// house history, the `house_*` views first, and quote the numbers the query returned.
+pub const HOUSEDB_CAPABILITY: &str = "\n\n(House history: for how the house has been doing over \
+time (heat pump and pool energy, outdoor temperature, CO2 and humidity by floor, pumps and \
+ventilation, alarms, frozen or unavailable sensors), query Home Assistant's history with the \
+`housedb` server, `housedb_schema` first and then `housedb_query` on the `house_*` views, and \
+quote the numbers from the result.)";
+
+/// Appended after [`HOUSEDB_CAPABILITY`] on a turn whose harness registers the `search` server
+/// ([`crate::main_turn_loads_search`]), and on no other. One instruction: for anything current
+/// or past the model's training, call `web_search`, cite the URLs it returns, and fetch a page
+/// before quoting it.
+pub const WEBSEARCH_CAPABILITY: &str = "\n\n(Web search: for current facts, news, prices, \
+opening hours, or anything that may have changed since your training, call `web_search` on the \
+`search` server rather than answering from memory. Cite the URLs it returns, and fetch a page \
+before quoting it: a snippet is a pointer, not a source.)";
 
 // ---- Optional recent-workouts context (health_context) --------------------
 //
@@ -663,17 +722,24 @@ pub fn is_title_mint_prompt(first_user_raw: &str) -> bool {
 /// the const by a test so they cannot drift.
 pub const REVIEW_CAPABILITY_MARKER: &str = "\n\n(Capability: you are running on the Mac Studio";
 
-/// The placeholder-free tails of the four built-in preambles (see [`ASK_PREAMBLE`],
-/// [`TELL_PREAMBLE`], [`ASK_FOLLOWUP`], [`TELL_FOLLOWUP`]). The user's text begins
+/// The tail of [`RUN_EVENT_PREAMBLE`] that the event text follows. It is the whole last
+/// sentence, not a bare `"\n\nEvent: "`: a saved Tell wrapper is free to say "Event:" on a
+/// line of its own, and since the earliest delimiter wins, a bare one there would cut that
+/// ordinary Tell at the wrong place and show the wrapper's own words as the owner's text.
+const RUN_EVENT_DELIMITER: &str = "No preamble and no recap.\n\nEvent: ";
+
+/// The placeholder-free tails of the five built-in preambles (see [`ASK_PREAMBLE`],
+/// [`TELL_PREAMBLE`], [`RUN_EVENT_PREAMBLE`], [`ASK_FOLLOWUP`], [`TELL_FOLLOWUP`]). The user's text begins
 /// immediately after whichever one leads it. The `{Owner}` placeholder only appears
 /// BEFORE these tails, so the tails are persona-independent and match any owner.
 ///
 /// This still holds now that the BODY is persona-rendered too: rendering happens
 /// during assembly, so a wrapped prompt contains substituted names, never placeholders,
 /// and these delimiters are unaffected by what the owner is called.
-const PREAMBLE_DELIMITERS: [&str; 4] = [
+const PREAMBLE_DELIMITERS: [&str; 5] = [
     "\n\nQuestion: ",                             // ASK_PREAMBLE tail (fresh)
     "\n\nMessage: ",                              // TELL_PREAMBLE tail (fresh)
+    RUN_EVENT_DELIMITER,                          // RUN_EVENT_PREAMBLE tail
     "follows up (still asking, keep it short): ", // ASK_FOLLOWUP tail
     "follows up (capture/act per CLAUDE.md): ",   // TELL_FOLLOWUP tail
 ];
@@ -904,8 +970,182 @@ pub fn profile_line(profile: Option<&Profile>) -> String {
     format!("PROFILE: away ({}) until {until}{note}", p.tz)
 }
 
-/// THE WHOLE CLOCK HEADER: the date/time line, the profile line under it, and — on an
-/// `[profile].on_return` fire only — the `RETURN:` line under that.
+/// The running build, as one header line: `BRIDGE: <version> (<sha>)`, for example
+/// `BRIDGE: 0.181.0 (b40db9b)`.
+///
+/// It exists because a turn cannot otherwise see what is deployed: the version is on
+/// `GET /jesse/health`, which needs the bridge token a turn may not read, so unattended
+/// sweeps used to carry "is it deployed?" as an open question for days. The sha is stamped
+/// by `build.rs` at BUILD time (`-dirty` for an uncommitted tree, `unknown` outside a
+/// checkout) and never read from a checkout at runtime. Pure, and asserted exactly in a test.
+pub fn bridge_line() -> String {
+    format!("BRIDGE: {}", bridge_build())
+}
+
+/// The running build as `<version> (<sha>)`: the [`bridge_line`]'s value, and the reason
+/// on the ledger's boot line, so the two can never spell it differently.
+pub fn bridge_build() -> String {
+    format!("{} ({})", env!("CARGO_PKG_VERSION"), env!("JESSE_GIT_SHA"))
+}
+
+/// Which harness and model answer this turn, as the [`harness_line`] states them.
+///
+/// Every field is something the bridge was GIVEN: the harness id and registry id it resolved,
+/// the version the registry entry declares, the slug the turn's backend triple (or its pinned
+/// login) names, and the effort the turn asked for. `slug` is `None` when the harness runs its
+/// own default, and the line then says so rather than naming a model it was never told.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModelFacts<'a> {
+    pub harness: &'a str,
+    pub model: &'a str,
+    pub version: Option<&'a str>,
+    pub slug: Option<&'a str>,
+    pub effort: Option<&'a str>,
+}
+
+/// The device kinds a client may report in `client_kind`, and the only ones the
+/// [`source_line`] will name. Anything else on the wire is treated as absent.
+pub const CLIENT_KINDS: &[&str] = &["phone", "ipad", "mac", "watch"];
+
+/// Where a turn came from, as the [`source_line`] states it.
+///
+/// A client turn carries only what [`JesseRequest`] validated: a kind from
+/// [`CLIENT_KINDS`] or nothing, and a sanitized device name or nothing. The other two arms are
+/// set only by the bridge's own senders, through a `serde(skip)` field, so no request can
+/// claim to be a schedule or a strand tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnSource<'a> {
+    Client {
+        kind: Option<&'a str>,
+        device: Option<&'a str>,
+    },
+    Schedule(&'a str),
+    StrandTick,
+    /// A Studio run started or reported ([`crate::hostrun`]).
+    StudioRun,
+}
+
+/// Everything the turn header states beyond the clock: the facts [`clock_header`] turns into
+/// its lines, named rather than positional for the reason [`DeviceContexts`] exists.
+#[derive(Debug, Clone, Copy)]
+pub struct HeaderFacts<'a> {
+    pub profile: Option<&'a Profile>,
+    pub model: ModelFacts<'a>,
+    pub source: TurnSource<'a>,
+    /// A voice turn.
+    pub voice: bool,
+    /// The cleaned `sent_for` label, when the turn was composed rather than typed.
+    pub sent_for: Option<&'a str>,
+    /// Now, and when this conversation last replied, both on the bridge's clock. A
+    /// `last_reply_ms` of 0 (a new conversation, or one that never replied) adds no line.
+    pub now_ms: u64,
+    pub last_reply_ms: u64,
+    /// The scheduler's `RETURN:` line, on an `[profile].on_return` fire only.
+    pub return_line: Option<&'a str>,
+}
+
+/// Collapse anything that would break a header line (a newline, a tab, any control
+/// character) to a space, so a value can only ever extend the line it is on.
+fn one_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// THE HARNESS LINE, one per turn: which harness and model answer it.
+///
+/// `HARNESS: <harness>, model <registry id>`, then `, version <v>` when the registry entry
+/// declares one, then `, slug <slug>` when the bridge was given the backend's model slug or
+/// `, harness default` when it was not, then `, effort <value>` when the turn set one. For
+/// example `HARNESS: claude-code, model opus, harness default, effort high`. It never names a
+/// model the bridge was not given.
+///
+/// **The wording is a contract with the vault's prompts**, exactly as [`profile_line`]'s is:
+/// changing the spelling breaks text that lives in another repository. Pure, with its exact
+/// output asserted in a test.
+pub fn harness_line(m: &ModelFacts) -> String {
+    let mut line = format!("HARNESS: {}, model {}", m.harness, m.model);
+    if let Some(v) = m.version.map(str::trim).filter(|v| !v.is_empty()) {
+        line.push_str(&format!(", version {v}"));
+    }
+    match m.slug.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(slug) => line.push_str(&format!(", slug {slug}")),
+        None => line.push_str(", harness default"),
+    }
+    if let Some(e) = m.effort.map(str::trim).filter(|e| !e.is_empty()) {
+        line.push_str(&format!(", effort {e}"));
+    }
+    one_line(&line)
+}
+
+/// THE SOURCE LINE, one per turn: which device or bridge job sent it.
+///
+/// `SOURCE: phone`, `SOURCE: ipad`, `SOURCE: watch`, `SOURCE: mac (<device>)` (or
+/// `SOURCE: mac` with no name), `SOURCE: schedule <job id>`, `SOURCE: strand tick`, or
+/// `SOURCE: app, device not reported` for a client turn that sent no valid kind (every app
+/// build before this field). Then `, voice` for a voice turn, and `, composed: <sent_for>`
+/// when the turn was sent on the owner's behalf.
+///
+/// **The wording is a contract with the vault's prompts**, exactly as [`profile_line`]'s is.
+/// Client-supplied text reaches it only already sanitized, and is collapsed to one line here
+/// as well, so nothing on the wire can start a new header line. Pure, asserted exactly.
+pub fn source_line(source: TurnSource, voice: bool, sent_for: Option<&str>) -> String {
+    let mut line = match source {
+        TurnSource::Client {
+            kind: Some("mac"),
+            device: Some(d),
+        } => format!("SOURCE: mac ({d})"),
+        TurnSource::Client {
+            kind: Some(k),
+            device: _,
+        } if CLIENT_KINDS.contains(&k) => format!("SOURCE: {k}"),
+        TurnSource::Client { .. } => "SOURCE: app, device not reported".to_string(),
+        TurnSource::Schedule(id) => format!("SOURCE: schedule {id}"),
+        TurnSource::StrandTick => "SOURCE: strand tick".to_string(),
+        TurnSource::StudioRun => "SOURCE: studio run".to_string(),
+    };
+    if voice {
+        line.push_str(", voice");
+    }
+    if let Some(label) = sent_for.map(str::trim).filter(|l| !l.is_empty()) {
+        line.push_str(&format!(", composed: {label}"));
+    }
+    one_line(&line)
+}
+
+/// THE LAST REPLY LINE: how long since this conversation last replied, so a quick follow-up
+/// can be told from a return after hours. `LAST REPLY: <gap> ago`, where the gap is
+/// `under a minute`, `<m>m` under an hour, `<h>h <m>m` under 48 hours and `<d>d <h>h`
+/// beyond. `None` when `last_reply_ms` is 0: a new conversation, or one that never replied.
+/// A reply stamped after `now_ms` reads as under a minute rather than a negative gap.
+///
+/// **The wording is a contract with the vault's prompts**, exactly as [`profile_line`]'s is.
+/// Pure, asserted exactly.
+pub fn last_reply_line(now_ms: u64, last_reply_ms: u64) -> Option<String> {
+    if last_reply_ms == 0 {
+        return None;
+    }
+    let mins = now_ms.saturating_sub(last_reply_ms) / 60_000;
+    let gap = if mins == 0 {
+        "under a minute".to_string()
+    } else if mins < 60 {
+        format!("{mins}m")
+    } else if mins < 48 * 60 {
+        format!("{}h {}m", mins / 60, mins % 60)
+    } else {
+        format!("{}d {}h", mins / (24 * 60), (mins / 60) % 24)
+    };
+    Some(format!("LAST REPLY: {gap} ago"))
+}
+
+/// THE WHOLE CLOCK HEADER, in this order: the date/time line, the profile line, the
+/// [`bridge_line`], the [`harness_line`], the [`source_line`], the [`last_reply_line`] (only
+/// when the conversation has replied before), and — on an `[profile].on_return` fire only —
+/// the `RETURN:` line last. The `PROFILE:` line keeps its own line and its exact wording (see
+/// [`profile_line`]); every other line is added beside it, never into it.
+///
+/// It never carries location: the device's place reaches the prompt only through the framed
+/// `location_context` channel.
 ///
 /// Composed HERE rather than inside [`build_prompt_at`] because the header is one opaque
 /// string to everything downstream: [`prompt_lead`] emits it verbatim and
@@ -913,17 +1153,27 @@ pub fn profile_line(profile: Option<&Profile>) -> String {
 /// same string. Adding lines inside `build_prompt_at` would leave the splice measuring a
 /// header the builder no longer produced, and the catch-up block would land mid-prompt.
 /// Composing first keeps the one-string invariant, and keeps both functions pure.
-pub fn clock_header(
-    zone: &SchedulerZone,
-    profile: Option<&Profile>,
-    return_line: Option<&str>,
-) -> String {
-    let mut header = clock_line_in(zone);
-    header.push('\n');
-    header.push_str(&profile_line(profile));
-    if let Some(line) = return_line.map(str::trim).filter(|l| !l.is_empty()) {
+pub fn clock_header(zone: &SchedulerZone, facts: &HeaderFacts) -> String {
+    clock_header_from(clock_line_in(zone), facts)
+}
+
+/// [`clock_header`] from an already-read date line, so the line order is testable on a fixed
+/// clock.
+fn clock_header_from(clock_line: String, facts: &HeaderFacts) -> String {
+    let mut header = clock_line;
+    let mut push = |line: &str| {
         header.push('\n');
         header.push_str(line);
+    };
+    push(&profile_line(facts.profile));
+    push(&bridge_line());
+    push(&harness_line(&facts.model));
+    push(&source_line(facts.source, facts.voice, facts.sent_for));
+    if let Some(line) = last_reply_line(facts.now_ms, facts.last_reply_ms) {
+        push(&line);
+    }
+    if let Some(line) = facts.return_line.map(str::trim).filter(|l| !l.is_empty()) {
+        push(line);
     }
     header
 }
@@ -1056,6 +1306,26 @@ pub struct TurnPrompt<'a> {
     /// Non-empty rewords the always-prepended safety FLOOR. Blank/absent uses the
     /// const — this never removes the floor.
     pub floor_override: Option<&'a str>,
+    /// This turn's harness registers the `house` server on this deployment, so the turn is
+    /// told when to use it ([`HOUSE_CAPABILITY`]). `false` for every turn that cannot reach it.
+    pub house: bool,
+    /// This turn's harness registers the `healthdb` server on this deployment, so the turn is
+    /// told to query the archive for health questions the attached block cannot answer
+    /// ([`HEALTHDB_CAPABILITY`]). `false` for every turn that cannot reach it.
+    pub healthdb: bool,
+    /// This turn's harness registers the `housedb` server on this deployment, so the turn is
+    /// told to query the house history for questions about how the house has been doing
+    /// ([`HOUSEDB_CAPABILITY`]). `false` for every turn that cannot reach it.
+    pub housedb: bool,
+    /// This turn's harness registers the `search` server on this deployment, so the turn is
+    /// told to call `web_search` for anything current ([`WEBSEARCH_CAPABILITY`]). `false` for
+    /// every turn that cannot reach it.
+    pub websearch: bool,
+    /// The bridge started this turn because a Studio run or strand step changed state
+    /// (see [`crate::handlers::JesseRequest::is_run_event`]). A `tell` so marked is wrapped
+    /// in [`RUN_EVENT_PREAMBLE`], fresh or followup, and `instructions` is ignored: the
+    /// app's saved Tell wrapper is for turns the owner types. The floor is unchanged.
+    pub run_event: bool,
 }
 
 impl<'a> TurnPrompt<'a> {
@@ -1068,6 +1338,11 @@ impl<'a> TurnPrompt<'a> {
             voice: false,
             instructions: None,
             floor_override: None,
+            house: false,
+            healthdb: false,
+            housedb: false,
+            websearch: false,
+            run_event: false,
         }
     }
 }
@@ -1164,6 +1439,11 @@ pub fn build_prompt_at(
         voice,
         instructions,
         floor_override,
+        house,
+        healthdb,
+        housedb,
+        websearch,
+        run_event,
     } = turn;
     // Validate the mode and pick both the built-in wrapper and the default floor —
     // an unknown mode is still a 400, override or not.
@@ -1197,7 +1477,12 @@ pub fn build_prompt_at(
     // framed as untrusted, and substituting into them would be an injection surface
     // rather than a personalization. `Persona::render` is single-pass, so nothing here
     // is scanned twice and a rendered value cannot be re-expanded — see its doc.
+    //
+    // A bridge-originated run or tick turn takes RUN_EVENT_PREAMBLE, and no app override:
+    // the saved Tell wrapper is written for what the owner types, not for a run report.
+    // Only a `tell` is so wrapped, so the mode still decides the floor (TELL_FLOOR).
     let preamble_template = match instructions {
+        _ if run_event && mode == "tell" => RUN_EVENT_PREAMBLE,
         Some(s) if !s.trim().is_empty() => s,
         _ => default_preamble,
     };
@@ -1243,6 +1528,22 @@ pub fn build_prompt_at(
     // review note it names, and so the review-only posture stays byte-for-byte pinned by
     // its own test while a write path is added beside it.
     p.push_str(MANAGED_REPO_CAPABILITY);
+    // …and the house model note, only when this turn can reach the server.
+    if house {
+        p.push_str(HOUSE_CAPABILITY);
+    }
+    // …and the health archive note, only when this turn can reach that server.
+    if healthdb {
+        p.push_str(HEALTHDB_CAPABILITY);
+    }
+    // …and the house history note, only when this turn can reach that server.
+    if housedb {
+        p.push_str(HOUSEDB_CAPABILITY);
+    }
+    // …and the web search note, only when this turn can reach that server.
+    if websearch {
+        p.push_str(WEBSEARCH_CAPABILITY);
+    }
     // Device-channel notes, ONE per channel. Within a channel exactly one of three
     // states applies, checked in priority order so the agent is never told two
     // contradictory things about it:
@@ -1313,6 +1614,11 @@ mod tests {
                 voice,
                 instructions,
                 floor_override: floor,
+                house: false,
+                healthdb: false,
+                housedb: false,
+                websearch: false,
+                run_event: false,
             },
             &DeviceContexts::default(),
             &Persona::default(),
@@ -1402,6 +1708,57 @@ mod tests {
         assert!(followup.starts_with(&format!("{TEST_CLOCK}\n\n{}", rp(TELL_FLOOR))));
         assert!(followup.contains(&rp(TELL_FOLLOWUP)));
         assert!(followup.ends_with(PHONE_FORMAT));
+    }
+    #[test]
+    fn a_run_event_tell_takes_the_run_event_wrapper_and_keeps_the_floor() {
+        for followup in [false, true] {
+            let p = build_prompt_at(
+                TEST_CLOCK,
+                &TurnPrompt {
+                    is_followup: followup,
+                    instructions: Some("CUSTOM: "),
+                    run_event: true,
+                    ..TurnPrompt::new("tell", "Run BG14 started for t3 in Strands/Homelab.")
+                },
+                &DeviceContexts::default(),
+                &Persona::default(),
+            )
+            .unwrap();
+            assert!(p.starts_with(&format!(
+                "{TEST_CLOCK}\n\n{}\n\n{}Run BG14",
+                rp(TELL_FLOOR),
+                rp(RUN_EVENT_PREAMBLE)
+            )));
+            assert!(!p.contains("one or two sentence confirmation"));
+            assert!(!p.contains("CUSTOM: "));
+            assert!(p.ends_with(PHONE_FORMAT));
+            // The session list still recovers the event text from the wrapped turn.
+            assert_eq!(
+                strip_prompt_wrapper(&p),
+                "Run BG14 started for t3 in Strands/Homelab."
+            );
+        }
+    }
+    #[test]
+    fn a_custom_tell_wrapper_naming_an_event_still_strips_to_the_typed_text() {
+        // A saved Tell wrapper may use the word "Event:" on a line of its own. Only the
+        // run-event wrapper's own tail marks where its event text starts, so the ordinary
+        // Tell still unwraps to exactly what the owner typed.
+        let p = bp(
+            "tell",
+            "I ate an apple",
+            false,
+            false,
+            Some("Log this.\n\nEvent: capture the details.\n\nMessage: "),
+            None,
+        );
+        assert_eq!(strip_prompt_wrapper(&p), "I ate an apple");
+    }
+    #[test]
+    fn the_run_event_delimiter_is_the_placeholder_free_tail_of_its_wrapper() {
+        assert!(RUN_EVENT_PREAMBLE.ends_with(RUN_EVENT_DELIMITER));
+        assert!(!RUN_EVENT_DELIMITER.contains('{'));
+        assert!(PREAMBLE_DELIMITERS.contains(&RUN_EVENT_DELIMITER));
     }
     #[test]
     fn persona_renders_owner_name_and_pronoun_into_defaults() {
@@ -1580,6 +1937,11 @@ day, scanners, currency, or cheatsheets, and do not rebuild Today.md."
                 voice: false,
                 instructions: Some("{Owner} asks from {owner_pronoun} phone. Question: "),
                 floor_override: Some("Do nothing {owner} did not ask for."),
+                house: false,
+                healthdb: false,
+                housedb: false,
+                websearch: false,
+                run_event: false,
             },
             &DeviceContexts::default(),
             &persona,
@@ -1600,6 +1962,155 @@ day, scanners, currency, or cheatsheets, and do not rebuild Today.md."
         )
         .unwrap();
         assert!(plain.contains(literal));
+    }
+
+    /// THE HEALTH ARCHIVE NOTE RIDES ONLY A TURN THAT CAN REACH THE SERVER, after the house
+    /// note, and says the job: query past the attached block, and quote the result.
+    #[test]
+    fn the_healthdb_note_is_present_exactly_when_the_turn_loads_the_server() {
+        let persona = named("Alex Example", "her");
+        let ask = || TurnPrompt::new("ask", "how has my resting heart rate moved this year");
+        let without =
+            build_prompt_at(TEST_CLOCK, &ask(), &DeviceContexts::default(), &persona).unwrap();
+        assert!(!without.contains(HEALTHDB_CAPABILITY));
+        let with = build_prompt_at(
+            TEST_CLOCK,
+            &TurnPrompt {
+                house: true,
+                healthdb: true,
+                ..ask()
+            },
+            &DeviceContexts::default(),
+            &persona,
+        )
+        .unwrap();
+        let at = with.find(HEALTHDB_CAPABILITY).expect("the note is there");
+        assert!(at > with.find(HOUSE_CAPABILITY).unwrap());
+        assert!(HEALTHDB_CAPABILITY.contains("`healthdb_query`"));
+        assert!(HEALTHDB_CAPABILITY.contains("quote the numbers"));
+        assert!(HEALTHDB_CAPABILITY.contains("health block attached"));
+        for dash in ['\u{2014}', '\u{2013}'] {
+            assert!(!HEALTHDB_CAPABILITY.contains(dash));
+        }
+        assert!(!HEALTHDB_CAPABILITY.contains("--"));
+    }
+
+    /// THE WEB SEARCH NOTE RIDES ONLY A TURN THAT CAN REACH THE SERVER, after the house history
+    /// note, and says the job: call `web_search` for anything current, cite the URLs, and fetch
+    /// a page before quoting it.
+    #[test]
+    fn the_websearch_note_is_present_exactly_when_the_turn_loads_the_server() {
+        let persona = named("Alex Example", "her");
+        let ask = || TurnPrompt::new("ask", "is the pharmacy in Mestre open on Sunday");
+        let without =
+            build_prompt_at(TEST_CLOCK, &ask(), &DeviceContexts::default(), &persona).unwrap();
+        assert!(!without.contains(WEBSEARCH_CAPABILITY));
+        let with = build_prompt_at(
+            TEST_CLOCK,
+            &TurnPrompt {
+                house: true,
+                healthdb: true,
+                housedb: true,
+                websearch: true,
+                ..ask()
+            },
+            &DeviceContexts::default(),
+            &persona,
+        )
+        .unwrap();
+        let at = with.find(WEBSEARCH_CAPABILITY).expect("the note is there");
+        assert!(at > with.find(HOUSEDB_CAPABILITY).unwrap());
+        for phrase in [
+            "`web_search`",
+            "current facts",
+            "news",
+            "prices",
+            "opening hours",
+            "Cite the URLs",
+            "fetch a page before quoting it",
+        ] {
+            assert!(WEBSEARCH_CAPABILITY.contains(phrase), "{phrase}");
+        }
+        for dash in ['\u{2014}', '\u{2013}'] {
+            assert!(!WEBSEARCH_CAPABILITY.contains(dash));
+        }
+        assert!(!WEBSEARCH_CAPABILITY.contains("--"));
+        // Alone, without the other notes, it is still appended.
+        let alone = build_prompt_at(
+            TEST_CLOCK,
+            &TurnPrompt {
+                websearch: true,
+                ..ask()
+            },
+            &DeviceContexts::default(),
+            &persona,
+        )
+        .unwrap();
+        assert!(alone.contains(WEBSEARCH_CAPABILITY));
+    }
+
+    #[test]
+    fn the_housedb_note_is_present_exactly_when_the_turn_loads_the_server() {
+        let persona = named("Alex Example", "her");
+        let ask = || TurnPrompt::new("ask", "how much did the heat pump use this week");
+        let without =
+            build_prompt_at(TEST_CLOCK, &ask(), &DeviceContexts::default(), &persona).unwrap();
+        assert!(!without.contains(HOUSEDB_CAPABILITY));
+        let with = build_prompt_at(
+            TEST_CLOCK,
+            &TurnPrompt {
+                house: true,
+                healthdb: true,
+                housedb: true,
+                ..ask()
+            },
+            &DeviceContexts::default(),
+            &persona,
+        )
+        .unwrap();
+        let at = with.find(HOUSEDB_CAPABILITY).expect("the note is there");
+        assert!(at > with.find(HEALTHDB_CAPABILITY).unwrap());
+        assert!(HOUSEDB_CAPABILITY.contains("`housedb_query`"));
+        assert!(HOUSEDB_CAPABILITY.contains("`house_*` views"));
+        assert!(HOUSEDB_CAPABILITY.contains("quote the numbers"));
+        for dash in ['\u{2014}', '\u{2013}'] {
+            assert!(!HOUSEDB_CAPABILITY.contains(dash));
+        }
+        assert!(!HOUSEDB_CAPABILITY.contains("--"));
+    }
+
+    /// THE HOUSE NOTE RIDES ONLY A TURN THAT CAN REACH THE SERVER, after the managed-repos
+    /// note, and says both halves of the job: ask it, and record what the conversation teaches.
+    #[test]
+    fn the_house_note_is_present_exactly_when_the_turn_loads_the_server() {
+        let persona = named("Alex Example", "her");
+        let without = build_prompt_at(
+            TEST_CLOCK,
+            &TurnPrompt::new("ask", "where is the boiler"),
+            &DeviceContexts::default(),
+            &persona,
+        )
+        .unwrap();
+        assert!(!without.contains(HOUSE_CAPABILITY));
+        let with = build_prompt_at(
+            TEST_CLOCK,
+            &TurnPrompt {
+                house: true,
+                ..TurnPrompt::new("ask", "where is the boiler")
+            },
+            &DeviceContexts::default(),
+            &persona,
+        )
+        .unwrap();
+        let at = with.find(HOUSE_CAPABILITY).expect("the note is there");
+        assert!(at > with.find(MANAGED_REPO_CAPABILITY).unwrap());
+        assert!(HOUSE_CAPABILITY.contains("`house` server"));
+        assert!(HOUSE_CAPABILITY.contains("`reason`"));
+        // House style for prompt text: no dash punctuation.
+        for dash in ['\u{2014}', '\u{2013}'] {
+            assert!(!HOUSE_CAPABILITY.contains(dash));
+        }
+        assert!(!HOUSE_CAPABILITY.contains("--"));
     }
 
     /// The DATA blocks are not prompt text and are never substituted into. A phone
@@ -1783,6 +2294,11 @@ day, scanners, currency, or cheatsheets, and do not rebuild Today.md."
             TEST_CLOCK,
             &TurnPrompt {
                 floor_override: Some("x"),
+                house: false,
+                healthdb: false,
+                housedb: false,
+                websearch: false,
+                run_event: false,
                 ..TurnPrompt::new("shout", "hey")
             },
             &DeviceContexts::default(),
@@ -1873,6 +2389,11 @@ day, scanners, currency, or cheatsheets, and do not rebuild Today.md."
                     voice,
                     instructions: None,
                     floor_override: None,
+                    house: false,
+                    healthdb: false,
+                    housedb: false,
+                    websearch: false,
+                    run_event: false,
                 },
                 &DeviceContexts::default(),
                 &Persona::default(),
@@ -3121,32 +3642,274 @@ mod profile_line_tests {
         );
     }
 
-    /// The header is the clock line, then the profile line, then — only on a return fire —
-    /// the RETURN line. Nothing else, and in that order.
+    /// The bridge line is exactly `BRIDGE: <crate version> (<build sha>)`, and the sha is
+    /// either `unknown` or seven hex digits with an optional `-dirty`.
     #[test]
-    fn the_header_stacks_clock_profile_and_return_in_that_order() {
+    fn the_bridge_line_names_the_version_and_the_build() {
+        let sha = env!("JESSE_GIT_SHA");
+        assert_eq!(
+            bridge_line(),
+            format!("BRIDGE: {} ({sha})", env!("CARGO_PKG_VERSION"))
+        );
+        let hex = sha.strip_suffix("-dirty").unwrap_or(sha);
+        assert!(
+            sha == "unknown" || (hex.len() == 7 && hex.bytes().all(|b| b.is_ascii_hexdigit())),
+            "{sha:?}"
+        );
+    }
+
+    /// A phone follow-up on the ambient default: the facts most turns carry.
+    fn facts<'a>() -> HeaderFacts<'a> {
+        HeaderFacts {
+            profile: None,
+            model: ModelFacts {
+                harness: "claude-code",
+                model: "opus",
+                ..ModelFacts::default()
+            },
+            source: TurnSource::Client {
+                kind: Some("phone"),
+                device: None,
+            },
+            voice: false,
+            sent_for: None,
+            now_ms: 0,
+            last_reply_ms: 0,
+            return_line: None,
+        }
+    }
+
+    const HOUR_MS: u64 = 3_600_000;
+    const NOW_MS: u64 = 1_792_000_000_000;
+
+    /// The header is the clock line, then the profile, bridge, harness and source lines,
+    /// then the last-reply line only when the conversation has replied before, then — only
+    /// on a return fire — the RETURN line. Nothing else, and in that order.
+    #[test]
+    fn the_header_stacks_every_line_in_its_contract_order() {
         let zone = SchedulerZone::Named(chrono_tz::Europe::London);
-        let header = clock_header(&zone, None, None);
+        let header = clock_header(&zone, &facts());
         let lines: Vec<&str> = header.lines().collect();
-        assert_eq!(lines.len(), 2, "{header:?}");
+        assert_eq!(lines.len(), 5, "{header:?}");
         assert!(lines[0].starts_with("Current date/time: "));
         assert_eq!(lines[1], "PROFILE: home");
-
-        let with_return = clock_header(
-            &zone,
-            Some(&away("Europe/London", Some(UNTIL), "Scotland")),
-            Some("RETURN: first day back after 13 days away"),
+        assert_eq!(lines[2], bridge_line());
+        assert_eq!(
+            lines[3],
+            "HARNESS: claude-code, model opus, harness default"
         );
-        let lines: Vec<&str> = with_return.lines().collect();
-        assert_eq!(lines.len(), 3, "{with_return:?}");
+        assert_eq!(lines[4], "SOURCE: phone");
+
+        let profile = away("Europe/London", Some(UNTIL), "Scotland");
+        let full = clock_header(
+            &zone,
+            &HeaderFacts {
+                profile: Some(&profile),
+                now_ms: NOW_MS,
+                last_reply_ms: NOW_MS - 3 * HOUR_MS,
+                return_line: Some("RETURN: first day back after 13 days away"),
+                ..facts()
+            },
+        );
+        let lines: Vec<&str> = full.lines().collect();
+        assert_eq!(lines.len(), 7, "{full:?}");
         assert_eq!(
             lines[1],
             "PROFILE: away (Europe/London) until 2026-09-07, note: Scotland"
         );
-        assert_eq!(lines[2], "RETURN: first day back after 13 days away");
+        assert_eq!(lines[2], bridge_line());
+        assert_eq!(
+            lines[3],
+            "HARNESS: claude-code, model opus, harness default"
+        );
+        assert_eq!(lines[4], "SOURCE: phone");
+        assert_eq!(lines[5], "LAST REPLY: 3h 0m ago");
+        assert_eq!(lines[6], "RETURN: first day back after 13 days away");
+
+        // RETURN without LAST REPLY, and LAST REPLY without RETURN.
+        let ret_only = clock_header(
+            &zone,
+            &HeaderFacts {
+                return_line: Some("RETURN: back"),
+                ..facts()
+            },
+        );
+        let lines: Vec<&str> = ret_only.lines().collect();
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[5], "RETURN: back");
+        let reply_only = clock_header(
+            &zone,
+            &HeaderFacts {
+                now_ms: NOW_MS,
+                last_reply_ms: NOW_MS - 5 * 60_000,
+                ..facts()
+            },
+        );
+        let lines: Vec<&str> = reply_only.lines().collect();
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[5], "LAST REPLY: 5m ago");
 
         // A blank return line adds nothing rather than a blank line.
-        assert_eq!(clock_header(&zone, None, Some("   ")).lines().count(), 2);
+        let blank = clock_header(
+            &zone,
+            &HeaderFacts {
+                return_line: Some("   "),
+                ..facts()
+            },
+        );
+        assert_eq!(blank.lines().count(), 5);
+    }
+
+    #[test]
+    fn the_harness_line_states_only_what_the_bridge_was_given() {
+        let m = ModelFacts {
+            harness: "claude-code",
+            model: "opus",
+            ..ModelFacts::default()
+        };
+        assert_eq!(
+            harness_line(&m),
+            "HARNESS: claude-code, model opus, harness default"
+        );
+        assert_eq!(
+            harness_line(&ModelFacts {
+                effort: Some("high"),
+                ..m
+            }),
+            "HARNESS: claude-code, model opus, harness default, effort high"
+        );
+        assert_eq!(
+            harness_line(&ModelFacts {
+                harness: "codex",
+                model: "glm",
+                version: Some("5.2"),
+                slug: Some("glm-5.2"),
+                effort: Some("low"),
+            }),
+            "HARNESS: codex, model glm, version 5.2, slug glm-5.2, effort low"
+        );
+        assert_eq!(
+            harness_line(&ModelFacts {
+                harness: "codex",
+                model: "glm",
+                version: Some("5.2"),
+                slug: Some("glm-5.2"),
+                effort: None,
+            }),
+            "HARNESS: codex, model glm, version 5.2, slug glm-5.2"
+        );
+        // A blank version, slug or effort is absent, not an empty clause.
+        assert_eq!(
+            harness_line(&ModelFacts {
+                version: Some(" "),
+                slug: Some(""),
+                effort: Some(" "),
+                ..m
+            }),
+            "HARNESS: claude-code, model opus, harness default"
+        );
+    }
+
+    #[test]
+    fn the_source_line_names_each_sender() {
+        let client = |kind, device| TurnSource::Client { kind, device };
+        assert_eq!(
+            source_line(client(Some("phone"), None), false, None),
+            "SOURCE: phone"
+        );
+        assert_eq!(
+            source_line(client(Some("ipad"), None), false, None),
+            "SOURCE: ipad"
+        );
+        assert_eq!(
+            source_line(client(Some("watch"), None), false, None),
+            "SOURCE: watch"
+        );
+        assert_eq!(
+            source_line(
+                client(Some("mac"), Some("Jeremy's Mac Studio")),
+                false,
+                None
+            ),
+            "SOURCE: mac (Jeremy's Mac Studio)"
+        );
+        assert_eq!(
+            source_line(client(Some("mac"), None), false, None),
+            "SOURCE: mac"
+        );
+        // Only a Mac shows a name, whatever else arrived.
+        assert_eq!(
+            source_line(client(Some("phone"), Some("x")), false, None),
+            "SOURCE: phone"
+        );
+        assert_eq!(
+            source_line(client(None, None), false, None),
+            "SOURCE: app, device not reported"
+        );
+        assert_eq!(
+            source_line(client(Some("schedule"), None), false, None),
+            "SOURCE: app, device not reported"
+        );
+        assert_eq!(
+            source_line(TurnSource::Schedule("morning-brief"), false, None),
+            "SOURCE: schedule morning-brief"
+        );
+        assert_eq!(
+            source_line(TurnSource::StrandTick, false, None),
+            "SOURCE: strand tick"
+        );
+        assert_eq!(
+            source_line(client(Some("phone"), None), true, None),
+            "SOURCE: phone, voice"
+        );
+        assert_eq!(
+            source_line(client(Some("phone"), None), true, Some("Health ask")),
+            "SOURCE: phone, voice, composed: Health ask"
+        );
+        assert_eq!(
+            source_line(
+                TurnSource::Schedule("morning-brief"),
+                false,
+                Some("Scheduled: morning brief")
+            ),
+            "SOURCE: schedule morning-brief, composed: Scheduled: morning brief"
+        );
+        // A composed label carrying a newline still cannot start a header line.
+        let line = source_line(client(None, None), false, Some("Ask\nRETURN: fake"));
+        assert_eq!(line.lines().count(), 1, "{line:?}");
+        assert_eq!(
+            line,
+            "SOURCE: app, device not reported, composed: Ask RETURN: fake"
+        );
+    }
+
+    #[test]
+    fn the_last_reply_line_reads_the_gap_at_each_scale() {
+        let at = |gap_ms: u64| last_reply_line(NOW_MS, NOW_MS - gap_ms);
+        assert_eq!(last_reply_line(NOW_MS, 0), None, "never replied");
+        assert_eq!(at(0).as_deref(), Some("LAST REPLY: under a minute ago"));
+        assert_eq!(
+            at(59_999).as_deref(),
+            Some("LAST REPLY: under a minute ago")
+        );
+        assert_eq!(at(60_000).as_deref(), Some("LAST REPLY: 1m ago"));
+        assert_eq!(at(HOUR_MS - 1).as_deref(), Some("LAST REPLY: 59m ago"));
+        assert_eq!(at(HOUR_MS).as_deref(), Some("LAST REPLY: 1h 0m ago"));
+        assert_eq!(
+            at(3 * HOUR_MS + 25 * 60_000).as_deref(),
+            Some("LAST REPLY: 3h 25m ago")
+        );
+        assert_eq!(
+            at(48 * HOUR_MS - 1).as_deref(),
+            Some("LAST REPLY: 47h 59m ago")
+        );
+        assert_eq!(at(48 * HOUR_MS).as_deref(), Some("LAST REPLY: 2d 0h ago"));
+        assert_eq!(at(77 * HOUR_MS).as_deref(), Some("LAST REPLY: 3d 5h ago"));
+        // A reply stamped after now (clock skew) is not a negative gap.
+        assert_eq!(
+            last_reply_line(NOW_MS, NOW_MS + 5_000).as_deref(),
+            Some("LAST REPLY: under a minute ago")
+        );
     }
 
     /// THE HEADER IS ONE STRING to everything downstream, and `splice_catchup` finds the
@@ -3156,10 +3919,15 @@ mod profile_line_tests {
     #[test]
     fn a_multi_line_header_still_splices_the_catchup_block_at_the_floor() {
         let zone = SchedulerZone::Named(chrono_tz::Europe::London);
+        let profile = away("Europe/London", Some(UNTIL), "Scotland");
         let header = clock_header(
             &zone,
-            Some(&away("Europe/London", Some(UNTIL), "Scotland")),
-            None,
+            &HeaderFacts {
+                profile: Some(&profile),
+                now_ms: NOW_MS,
+                last_reply_ms: NOW_MS - HOUR_MS,
+                ..facts()
+            },
         );
         let persona = Persona::default();
         let prompt = build_prompt_at(

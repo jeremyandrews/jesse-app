@@ -1,0 +1,4 @@
+# False positives, by fingerprint (commit:file:rule:line). Each names why.
+# An Ask scope key in a test's expected value ("reminder/reminder/item/standing/<id>"), read
+# as a generic API key; the line now carries gitleaks:allow, this covers the commit before it.
+aa578a12fc80cf830ac21d6b3bb55daf352dd1b4:JesseKit/Tests/JesseTodayDisplayTests/RemindersModelTests.swift:generic-api-key:588

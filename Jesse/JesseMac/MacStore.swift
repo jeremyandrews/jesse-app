@@ -141,12 +141,53 @@ final class MacModelListStore {
     }
 }
 
+// MARK: - Stream liveness
+
+/// When anything last arrived on a turn's stream, and whether the watchdog has given up on it.
+///
+/// A class because two tasks share it — the task reading the stream and the watchdog timing it —
+/// and a local `var` cannot be shared. Main-actor, like everything else the coordinator touches,
+/// so both tasks read and write it on one actor and no lock is needed.
+@MainActor
+private final class StreamTicker {
+    /// The last time ANY byte arrived: a frame, or one of the bridge's keep-alive comments.
+    private(set) var lastArrival = Date()
+    private(set) var gaveUp = false
+
+    func tick() { lastArrival = Date() }
+    func giveUp() { gaveUp = true }
+}
+
 // MARK: - Coordinator
+
+/// One conversation's running turn: everything that used to be a single app-wide slot.
+///
+/// Nothing here is persisted. The Mac has no send outbox and does not re-attach a job after a
+/// relaunch (the phone's `InFlightJob` does, and is stored for that reason); a turn this Mac
+/// loses is recovered by hydrating the conversation, not by resuming the stream.
+struct MacTurnRun: Equatable {
+    /// Whether the bridge has ACCEPTED this turn (its 202 came back), as opposed to the POST
+    /// still being in flight. A spinner covers both, which is why the delivery caption reads
+    /// `phase` instead.
+    var accepted = false
+    /// Live text for this turn, split as the thread shows it: the narration so far and the
+    /// answer so far. `LiveReply` owns the rule (a tool call closes narration), shared with iOS.
+    var live = LiveReply()
+    /// The live ANSWER, never the narration.
+    var streamingText: String { live.answer }
+    /// The live narration, empty until the turn has said something on its way to a tool call.
+    var thinkingText: String { live.thinking }
+    /// The current tool-activity LINE, already human ("Reading the vault…"), from
+    /// `ToolActivity.displayLabel` — the same mapping the iOS app uses. Empty until this turn
+    /// reports any activity.
+    var activity = ""
+}
 
 /// App-scoped runner + sync. `@MainActor` (the UI binds to it and it mutates the
 /// main-actor `ModelContext`); network calls hop off-main inside the `nonisolated`
-/// client. One turn runs at a time on the Mac MVP — which also matches the bridge's
-/// single global write lock.
+/// client. Turns run CONCURRENTLY, one per conversation, exactly as they do on the phone —
+/// the bridge has always accepted that, and the single slot this used to keep was what made
+/// Send silently do nothing in every conversation but the busy one.
 @MainActor
 @Observable
 final class MacCoordinator {
@@ -157,24 +198,66 @@ final class MacCoordinator {
     /// conversation renders the same list. Fetched lazily on first picker appearance.
     let modelList = MacModelListStore()
 
-    /// The thread whose turn is currently running, if any.
-    private(set) var activeThreadID: UUID?
-    /// Live assistant text for the active turn (reset REPLACES, delta APPENDS).
-    private(set) var streamingText: String = ""
-    /// The current tool-activity LINE for the active turn, already human ("Reading the
-    /// vault…"), from `ToolActivity.displayLabel` — the same mapping the iOS app uses.
-    /// Empty when the turn has not reported any activity yet.
-    private(set) var activity: String = ""
-    private(set) var isRunning = false
-    /// Last user-facing error (send/stream failure, sync failure). Cleared on the next
-    /// successful action.
+    /// The turns in flight, one entry per CONVERSATION — the phone's `RunCoordinator.inFlight`
+    /// shape, and for the same reason.
+    ///
+    /// This used to be one global slot (`isRunning`, `activeThreadID`, `streamingText`,
+    /// `activity`, `accepted`), which made a Mac that was answering one conversation unable to
+    /// send in any other: the composer's gate was per conversation and staging's was global, so
+    /// Send stayed live and silently did nothing. The bridge has run concurrent turns in
+    /// different conversations since the phone started doing it; the single slot was this
+    /// client's own limit, not the server's.
+    private(set) var runs: [UUID: MacTurnRun] = [:]
+
+    /// Per-conversation errors: a refused or failed TURN, reported in the conversation it
+    /// belongs to. App-wide failures (the session list, a hydrate) stay in `lastError` below,
+    /// because they belong to no single conversation.
+    ///
+    /// Separate from `lastError` because concurrent turns made one shared string wrong: a send
+    /// that failed in one conversation would paint its error across every other, and would
+    /// silence the delivery caption of a turn that was running perfectly well elsewhere.
+    private(set) var errors: [UUID: String] = [:]
+
+    /// Bumped every time a turn settles, in any conversation. Screens that reload when the
+    /// agent has finished acting (the Today tab, whose turns rewrite `Today.md`) watch THIS
+    /// rather than a global "is anything running" Bool: with turns overlapping, such a Bool can
+    /// go from true to true and never report the settle in between.
+    private(set) var settleCount = 0
+
+    /// Last user-facing error that belongs to no one conversation (a session-list or hydrate
+    /// failure). Cleared on the next successful round trip.
     var lastError: String?
+
+    /// How long a live stream may be COMPLETELY silent — no frames and no keep-alive comments —
+    /// before this Mac treats the connection as dead and resolves the turn by polling instead.
+    ///
+    /// 60 seconds is four missed keep-alives: the bridge's SSE responder comments every 15
+    /// seconds, so a healthy stream is never quiet for this long. Injectable so the stall test
+    /// runs in milliseconds.
+    let streamStallWindow: TimeInterval
+
+    /// How long the completion poll waits between attempts. One second in production; injectable
+    /// only so the test that spends the poll's whole 600-attempt budget takes under a second.
+    let pollSpacing: TimeInterval
 
     /// Fires when a turn completes, so the app can post a local notification.
     var onTurnFinished: (@MainActor (JesseThread, _ reply: String) -> Void)?
 
     /// Guards `refreshSessions` against overlapping runs, exactly as the phone does.
     private var isRefreshingSessions = false
+
+    /// When the last `refreshSessions` that actually went to the bridge STARTED. Read by
+    /// `refreshSessionsUnlessRecent` (the debounce every automatic trigger goes through) and by
+    /// `MacSessionPoller`, which measures its cadence from here so a ⌘R or an activation
+    /// refresh pushes the next tick back instead of being followed by one a second later.
+    /// Ignored by observation: nothing renders it, and a write per refresh must not
+    /// re-evaluate the window.
+    @ObservationIgnored private(set) var lastSessionRefreshStartedAt: Date?
+
+    /// Consecutive `refreshSessions` failures, from any trigger; zero after any completed round
+    /// trip (`304` or a new list). The poller's backoff input. Ignored by observation for the
+    /// same reason as above.
+    @ObservationIgnored private(set) var sessionRefreshFailures = 0
 
     /// Context held against a thread that was OPENED without firing a turn — today
     /// only the Today tab's Discuss. There is nothing for the agent to do until Jeremy
@@ -199,11 +282,16 @@ final class MacCoordinator {
     /// state offers. The shared type lives in JesseCore, so the phone and this Mac cannot
     /// grow two ideas of what a screen attached.
     private var attachedContexts: [UUID: AttachedContext] = [:]
-    // ── THE OFFLINE ANSWER PATH, the phone's shape exactly. Both answer "no" on a Mac
-    //    with no vault folder and no usable model, which is what keeps this invisible
-    //    until a folder is picked.
-    let offline: OfflineAnswerService
-    let offlineLedger: OfflineAnswerLedger
+    // ── THE OFFLINE ANSWER PATH, the phone's shape exactly, behind the same protocol. It
+    //    answers "no" on a Mac with no vault folder and no usable model, which is what keeps
+    //    this invisible until a folder is picked.
+    let offline: any OfflineAnswering
+    // ── THE PENDING OFFLINE REVIEW. The Mac has no send outbox — `OutboxItem` is an iOS-only
+    //    entity and this store's schema deliberately does not carry it — so the smallest
+    //    durable thing that fits is the EXCHANGES, keyed by conversation, in `UserDefaults`.
+    //    They are rendered into a turn and sent the moment the bridge is reachable again.
+    //    Injectable so a test uses a scratch suite.
+    let reviewStore: PendingOfflineReviewStore
     // ── THE OFFLINE CAPTURE PATH, and its one asymmetry with the answer path above: it needs
     //    no model at all. A capture is a coordinated append to one file under `Inbox/`, so the
     //    only thing it asks of this Mac is the vault folder.
@@ -233,16 +321,11 @@ final class MacCoordinator {
         attachedContexts[threadID] = nil
     }
 
-    /// Whether the bridge has ACCEPTED the running turn (its 202 came back), as opposed to the
-    /// POST still being in flight. `isRunning` deliberately covers both, which is why it cannot
-    /// answer this; the detail view's delivery caption reads `phase` below.
-    private(set) var accepted = false
-
-    /// Where the running turn is between "typed" and "answered", or nil when nothing is
+    /// Where this conversation's turn is between "typed" and "answered", or nil when nothing is
     /// running on `threadID`. Mirrors the phone's `RunCoordinator.phase`.
     func phase(_ threadID: UUID) -> TurnPhase? {
-        guard isRunning, activeThreadID == threadID, lastError == nil else { return nil }
-        return accepted ? .accepted : .sending
+        guard let run = runs[threadID], errors[threadID] == nil else { return nil }
+        return run.accepted ? .accepted : .sending
     }
 
     /// Adopt the bridge's authoritative conversation id and stamp the first-ACK time. The
@@ -275,6 +358,11 @@ final class MacCoordinator {
     /// the session reconciler's resurrection guard. Injectable so a test uses a scratch suite.
     private let sessionDeletionStore: PendingSessionDeletionStore
 
+    /// Whether this Mac can currently reach the bridge, as `JesseVault` states it. Injected
+    /// so a test drives the offline path without a network and without touching the one shared
+    /// probe; production reads exactly that probe (`reachabilityState`).
+    private let reachability: @MainActor () -> BridgeReachabilityState
+
     /// The store write, as one seam. Production is `try $0.save()`; a test injects a throw
     /// to drive the staging failure the composer's draft handoff has to survive — the phone
     /// has had this seam since the outbox landed, and the Mac's staging used to swallow its
@@ -285,18 +373,25 @@ final class MacCoordinator {
          makeClient: @escaping @MainActor (JesseConfig) -> any BridgeClientProtocol
             = { JesseBridgeClient(config: $0) },
          sessionDeletionStore: PendingSessionDeletionStore = PendingSessionDeletionStore(),
-         offline: OfflineAnswerService? = nil,
-         offlineLedger: OfflineAnswerLedger = .shared,
+         offline: (any OfflineAnswering)? = nil,
+         reviewStore: PendingOfflineReviewStore = PendingOfflineReviewStore(),
+         reachability: @escaping @MainActor () -> BridgeReachabilityState
+            = { MacCoordinator.reachabilityState() },
          capture: InboxCaptureService? = nil,
+         streamStallWindow: TimeInterval = 60,
+         pollSpacing: TimeInterval = 1,
          save: @escaping @MainActor (ModelContext) throws -> Void = { try $0.save() }) {
         // Resolved in the body, not in a default argument: the service's default is
         // main-actor-isolated and a default argument is evaluated off the actor.
         self.offline = offline ?? OfflineAnswerService.shared
-        self.offlineLedger = offlineLedger
+        self.reviewStore = reviewStore
+        self.reachability = reachability
         self.capture = capture ?? InboxCaptureService.shared
         self.configStore = configStore
         self.makeClient = makeClient
         self.sessionDeletionStore = sessionDeletionStore
+        self.streamStallWindow = streamStallWindow
+        self.pollSpacing = pollSpacing
         self.save = save
     }
 
@@ -311,7 +406,40 @@ final class MacCoordinator {
         return makeClient(cfg)
     }
 
-    func isRunning(_ threadID: UUID) -> Bool { isRunning && activeThreadID == threadID }
+    /// Whether THIS conversation has a turn in flight. The only question the composer, the
+    /// sidebar spinner and the empty-thread reaper ever mean.
+    func isRunning(_ threadID: UUID) -> Bool { runs[threadID] != nil }
+
+    /// Whether anything at all is in flight on this Mac. Deliberately rare: the answer is
+    /// almost never what a screen wants, and reading it where `isRunning(_:)` was meant is the
+    /// defect this whole change is about.
+    var isRunning: Bool { !runs.isEmpty }
+
+    /// This conversation's live assistant text, empty when it has none.
+    func streamingText(for threadID: UUID) -> String { runs[threadID]?.streamingText ?? "" }
+
+    /// This conversation's live narration, empty when it has none.
+    func thinkingText(for threadID: UUID) -> String { runs[threadID]?.thinkingText ?? "" }
+
+    /// This conversation's current activity line, empty when it has none.
+    func activity(for threadID: UUID) -> String { runs[threadID]?.activity ?? "" }
+
+    /// The error to show in this conversation: its own turn's, else the app-wide one.
+    func error(for threadID: UUID) -> String? { errors[threadID] ?? lastError }
+
+    /// Open this conversation's run slot. Its error goes with it: a send that is going out is
+    /// the answer to whatever the last one said.
+    private func beginRun(_ threadID: UUID) {
+        runs[threadID] = MacTurnRun()
+        errors[threadID] = nil
+    }
+
+    /// Close this conversation's run slot and report the settle. Never touches another
+    /// conversation's, which is the whole point.
+    private func endRun(_ threadID: UUID) {
+        runs[threadID] = nil
+        settleCount += 1
+    }
 
     // MARK: Sending a turn
 
@@ -325,9 +453,15 @@ final class MacCoordinator {
     /// composer is what makes every send path honor it, and what makes an empty composer
     /// with a context attached a real turn ("just look at it") instead of a silently
     /// dropped one.
-    func send(text: String, mode: JesseMode, thread: JesseThread, context: ModelContext) async {
-        guard let composed = stage(text: text, thread: thread, context: context) else { return }
-        await deliver(composed, mode: mode, thread: thread, context: context)
+    /// `sentFor` names what composed `text` when the owner did not type it (the morning
+    /// routine, a Today action): the turn then folds away under a Prompt row, here and on every
+    /// other device. Nil for a typed turn.
+    func send(text: String, mode: JesseMode, thread: JesseThread, context: ModelContext,
+              sentFor: String? = nil) async {
+        guard let staged = stage(text: text, thread: thread, context: context, sentFor: sentFor)
+        else { return }
+        await deliver(staged.text, sentFor: staged.promptHint, mode: mode, thread: thread,
+                      context: context)
     }
 
     /// The COMPOSER's send: stages synchronously, then delivers in a detached task.
@@ -337,35 +471,36 @@ final class MacCoordinator {
     /// its caller, and a composer that cleared its text around an `await` is the shape of
     /// bug this whole change is about. Returns whether the message was DURABLY STAGED, which
     /// is the only condition on which the composer may clear itself.
+    ///
+    /// `files` are the composer's staged attachments, already through `AttachmentStaging`.
+    /// They make an empty composer a real turn, exactly as an attached context does.
     @discardableResult
     func stageAndSend(text: String, mode: JesseMode, thread: JesseThread,
-                      context: ModelContext) -> Bool {
+                      context: ModelContext, files: [JesseAttachment] = []) -> Bool {
         // ── OFFLINE: this Mac may be able to answer the question from the vault folder
         //    it holds. Only from the COMPOSER — `send(text:mode:thread:context:)` above
         //    is what the morning routine and the Today actions fire, and those are turns
         //    the bridge owes an answer to, not questions.
         // ONE route call per send, for the reason the phone's carries: reachable is the
         // common case and must not pay for a bookmark resolution twice.
-        if offlineRoute() == .onDevice {
+        //
+        // Files are excluded for the phone's reason: a photo is not a lookup, and the vault
+        // folder cannot read one. A turn with files always goes to the bridge.
+        if files.isEmpty, offlineRoute() == .onDevice {
             return stageAndAnswerOnDevice(text: text, mode: mode, thread: thread,
                                           context: context)
         }
-        // ── CARRY, with the same two guards the phone's has. It is composed only when
-        //    there is a message to compose it onto — a thread holding offline answers and
-        //    an empty composer is not a turn — and the PRE-carry attachment is what goes
-        //    back if the stage refuses or fails, because the pairs are not marked carried
-        //    until the stage succeeds and restoring the combined value would double them.
-        let existing = attachedContexts[thread.id]
-        let hasSomethingToSend =
-            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || existing != nil
-        let carried = hasSomethingToSend ? carryOfflineAnswers(threadID: thread.id) : false
-        guard let composed = stage(text: text, thread: thread, context: context) else {
-            if carried { attachedContexts[thread.id] = existing }
+        // ── NO CARRY HERE ANY MORE. What this Mac answered while the Studio was asleep used
+        //    to ride this message as attached context, in memory, on one conversation, until
+        //    something happened to be sent. It is persisted the moment the Mac answers now
+        //    (`reviewStore`) and `deliver` sends it ahead of this message.
+        guard let staged = stage(text: text, thread: thread, context: context, files: files) else {
             return false
         }
-        // Spent only on a durable stage, exactly as on the phone.
-        if carried { offlineLedger.markCarried(threadID: thread.id) }
-        Task { await deliver(composed, mode: mode, thread: thread, context: context) }
+        let composed = staged.text
+        let sentFor = staged.promptHint
+        Task { await deliver(composed, sentFor: sentFor, mode: mode, thread: thread,
+                             context: context, attachments: files) }
         return true
     }
 
@@ -373,7 +508,7 @@ final class MacCoordinator {
 
     /// Whether this composer offers a capture beside the ordinary send.
     func captureOffer() -> InboxCaptureOffer {
-        capture.offer(reachability: Self.reachabilityState())
+        capture.offer(reachability: reachability())
     }
 
     /// Write the composer's text into the vault's `Inbox/` on this Mac, and put it in the
@@ -389,17 +524,19 @@ final class MacCoordinator {
     func captureToInbox(text: String, thread: JesseThread,
                         context: ModelContext) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isRunning else { return false }
+        // Per CONVERSATION, like every other gate here: a capture is a local write and a turn
+        // running in another conversation has nothing to do with it.
+        guard !trimmed.isEmpty, !isRunning(thread.id) else { return false }
 
         let outcome = await capture.capture(trimmed)
         guard case .success(let write) = outcome else {
-            if case .failure(let failure) = outcome { lastError = failure.description }
+            if case .failure(let failure) = outcome { errors[thread.id] = failure.description }
             return false
         }
 
         // A staged thread is not in the store until its first send. A capture is one.
         if thread.modelContext == nil { context.insert(thread) }
-        lastError = nil
+        errors[thread.id] = nil
 
         // The user's own half, then the local turn that says where it went. Two turns rather
         // than one: what they typed is theirs, and the badge is the app reporting back.
@@ -417,7 +554,7 @@ final class MacCoordinator {
             // capture, not the capture — and the write log still holds it, which is why this
             // says so rather than inviting a second attempt that would append a second
             // identical line.
-            lastError = "Captured to \(write.relativePath), but this conversation couldn't be saved."
+            errors[thread.id] = "Captured to \(write.relativePath), but this conversation couldn't be saved."
             return true
         }
         return true
@@ -436,18 +573,7 @@ final class MacCoordinator {
     }
 
     private func offlineRoute() -> OfflineSendRoute {
-        offline.route(reachability: Self.reachabilityState())
-    }
-
-    /// Stage this thread's uncarried offline answers onto its next online turn.
-    private func carryOfflineAnswers(threadID: UUID) -> Bool {
-        guard let carry = offlineLedger.carryBody(threadID: threadID) else { return false }
-        let existing = attachedContexts[threadID]
-        attachedContexts[threadID] = AttachedContext(
-            body: existing.map { carry + "\n\n" + $0.body } ?? carry,
-            title: existing?.title ?? OfflineAnswerCarry.title,
-            starters: existing?.starters ?? [])
-        return true
+        offline.route(reachability: reachability())
     }
 
     /// Stage the user's turn, then answer it from the copy of the vault on this Mac.
@@ -457,13 +583,15 @@ final class MacCoordinator {
     /// happens after it differs.
     private func stageAndAnswerOnDevice(text: String, mode: JesseMode, thread: JesseThread,
                                         context: ModelContext) -> Bool {
-        guard let composed = stage(text: text, thread: thread, context: context) else {
+        guard let staged = stage(text: text, thread: thread, context: context) else {
             return false
         }
+        let composed = staged.text
+        let sentFor = staged.promptHint
         Task { [weak self] in
             guard let self else { return }
             let outcome = await self.offline.answer(composed)
-            await self.finishOnDevice(outcome, question: composed, mode: mode,
+            await self.finishOnDevice(outcome, question: composed, sentFor: sentFor, mode: mode,
                                       thread: thread, context: context)
         }
         return true
@@ -477,20 +605,34 @@ final class MacCoordinator {
     /// ordinary send path, which reaches an unreachable bridge and surfaces its own error,
     /// which is precisely what it did before this feature existed.
     private func finishOnDevice(_ outcome: VaultAnswerOutcome, question: String,
+                                sentFor: String?,
                                 mode: JesseMode, thread: JesseThread,
                                 context: ModelContext) async {
         if case .answered(let answer) = outcome {
-            isRunning = false
-            activeThreadID = nil
+            // This conversation's run only. An on-device answer settles one turn; whatever the
+            // bridge is doing for another conversation keeps its own slot and its own spinner.
+            endRun(thread.id)
             let reply = Turn(role: .jesse,
-                             text: OfflineLookupReply.body(.answered(answer), queued: false))
+                             text: OfflineLookupReply.body(.answered(answer), queued: false,
+                                                           notice: offline.ownerNameNotice(for: question)))
             reply.thread = thread
             context.insert(reply)
             thread.updatedAt = Date()
             try? save(context)
-            offlineLedger.record(threadID: thread.id, pair: OfflineAnswerPair(
-                question: question, answer: answer.text,
-                paths: answer.citations.map(\.path)))
+            // ── THE REVIEW, PERSISTED. An answered exchange is not a message the bridge owes
+            // a reply to, but it is one the bridge has to see: the question was Jeremy's and
+            // may be a request only the bridge can perform, and the answer is a 3B model's
+            // unverified guess at it. It used to be an in-memory pair waiting for whatever
+            // was sent next, so a quit lost it. It goes out by itself now, the moment this Mac
+            // can reach the bridge (`sendPendingOfflineReviews`, and `deliver`'s own drain).
+            //
+            // AFTER the save, and appended even if that save threw: the review lives in
+            // `UserDefaults` and cannot ride a SwiftData save, and of the two ways to be wrong
+            // here — a review reporting an exchange whose reply turn did not persist, or a
+            // request reaching nobody — only the second is the defect this exists to fix.
+            reviewStore.append(OfflineAnswerPair(question: question, answer: answer.text,
+                                                 paths: answer.citations.map(\.path)),
+                               threadID: thread.id)
             return
         }
         // Both unanswered outcomes say so before the ordinary send takes over, and they
@@ -506,36 +648,50 @@ final class MacCoordinator {
         if case .unanswered(.gateRefused(let refusal)) = outcome {
             note = Turn(role: .jesse,
                         text: OfflineLookupReply.body(.notALookup(because: refusal.because),
-                                                      queued: false))
+                                                      queued: false,
+                                                      notice: offline.ownerNameNotice(for: question)))
         } else {
             note = Turn(role: .jesse,
-                        text: OfflineLookupReply.body(.abstained, queued: false))
+                        text: OfflineLookupReply.body(.abstained, queued: false,
+                                                      notice: offline.ownerNameNotice(for: question)))
         }
         note.thread = thread
         context.insert(note)
         thread.updatedAt = Date()
         try? save(context)
-        await deliver(question, mode: mode, thread: thread, context: context)
+        await deliver(question, sentFor: sentFor, mode: mode, thread: thread, context: context)
     }
 
     /// Persist the optimistic user turn (and spend the attachment and the draft) for a send,
-    /// returning the COMPOSED text to transmit, or nil if the send was refused or could not
-    /// be saved.
+    /// returning that turn (its `text` is the COMPOSED text to transmit), or nil if the send
+    /// was refused or could not be saved. `sentFor` marks a turn the owner did not type.
     ///
     /// Synchronous by design: everything that decides whether this message now exists —
     /// the guards, the run gate, the insert, the draft release, the save — happens before
     /// this function returns, so no caller can observe a half-staged send and no keystroke
     /// can land inside the handoff.
-    private func stage(text: String, thread: JesseThread, context: ModelContext) -> String? {
+    private func stage(text: String, thread: JesseThread, context: ModelContext,
+                       sentFor: String? = nil, files: [JesseAttachment] = []) -> Turn? {
         let attached = attachedContexts[thread.id]
         let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmed = attached.map { TodayThreadContext.firstMessage(context: $0.body, typed: text) }
             ?? typed
-        // The guards run on the COMPOSED text and before the attachment is spent, so a
-        // send refused because a turn is already running leaves the context attached for
-        // the send that does go through — and leaves the composer's draft untouched, since
-        // nothing below has run.
-        guard !trimmed.isEmpty, !isRunning, configStore.isConfigured else { return nil }
+        // The gate is the SHARED one the composer's `canSend` reads, asked about THIS
+        // conversation. It runs before the attachment is spent, so a refused send leaves the
+        // context attached for the send that does go through — and leaves the composer's draft
+        // untouched, since nothing below has run.
+        //
+        // And it SAYS WHY. A refusal that wrote nothing to the screen is the bug: an enabled
+        // button, a pressed Return, and a message that stayed in the composer with no
+        // explanation anywhere. The one silent refusal left is an empty composer, which is not
+        // an error.
+        if let refusal = MacSendGate.refusal(typed: text,
+                                             hasAttachment: attached != nil || !files.isEmpty,
+                                             isConfigured: configStore.isConfigured,
+                                             isRunningInThisConversation: isRunning(thread.id)) {
+            if let message = refusal.message { errors[thread.id] = message }
+            return nil
+        }
         attachedContexts[thread.id] = nil
 
         // A staged thread is not in the store until its first send (the Chats list reaps
@@ -553,6 +709,7 @@ final class MacCoordinator {
             userTurn.displayText = typed
             userTurn.contextLabel = attached.contextLabel
         }
+        userTurn.sentFor = sentFor
         userTurn.thread = thread
         context.insert(userTurn)
         thread.updatedAt = Date()
@@ -575,31 +732,50 @@ final class MacCoordinator {
             // draft, sent again, went WITHOUT the reading the conversation was opened
             // about — the same message turning into a different one.
             attachedContexts[thread.id] = attached
-            lastError = "Couldn't save your message — try sending it again."
+            errors[thread.id] = "Couldn't save your message — try sending it again."
             return nil
         }
+        // The files' previews, for history: small JPEGs made off the main actor and attached
+        // a moment later. Never the full-resolution bytes, which go to the bridge and nowhere
+        // else on this Mac.
+        attachPreviews(to: userTurn, from: files, context: context)
 
-        activeThreadID = thread.id
-        isRunning = true
-        accepted = false
-        streamingText = ""
-        activity = ""
+        beginRun(thread.id)
+        // A staged send is a completed round trip with the local store, which is the one thing
+        // that can take an app-wide "couldn't reach the Studio" off the screen from here.
         lastError = nil
-        return trimmed
+        return userTurn
     }
 
-    /// The network half of a send: the POST, then the stream or the poll. `trimmed` is the
-    /// composed text `stage` already persisted as the user turn.
-    private func deliver(_ trimmed: String, mode: JesseMode, thread: JesseThread,
-                         context: ModelContext) async {
-        defer {
-            isRunning = false
-            accepted = false
-            activeThreadID = nil
-            streamingText = ""
-            activity = ""
+    /// The network half of a send: this conversation's pending offline review first, if it has
+    /// one, then the POST for `trimmed` — the composed text `stage` already persisted as the
+    /// user turn.
+    ///
+    /// THE REVIEW GOES FIRST, and under the same run: a follow-up delivered ahead of the
+    /// exchange it is about is the non sequitur this whole path exists to prevent, and the Mac
+    /// has no outbox to order the two in. Every Mac send path goes through here, so the
+    /// morning routine and the Today actions honour it too.
+    private func deliver(_ trimmed: String, sentFor: String?, mode: JesseMode, thread: JesseThread,
+                         context: ModelContext, attachments: [JesseAttachment] = []) async {
+        // THIS conversation's slot, and nothing else's. The defer used to clear the app's one
+        // slot, so the turn that finished first opened the gate for every conversation and
+        // closed the spinner on turns that were still running.
+        defer { endRun(thread.id) }
+        if let review = stagePendingReview(thread: thread, context: context) {
+            // Composed from this Mac's offline answers, not typed: it folds under their label.
+            await post(review, sentFor: OfflineAnswerCarry.title, mode: mode, thread: thread,
+                       context: context)
         }
+        // The files ride the message they were staged with, never the review ahead of it.
+        await post(trimmed, sentFor: sentFor, mode: mode, thread: thread, context: context,
+                   attachments: attachments)
+    }
 
+    /// One POST and whatever it turns into. Split out of `deliver` so a conversation's pending
+    /// review and the message behind it are two posts inside ONE run, rather than two runs
+    /// whose spinners and error lines fight each other.
+    private func post(_ trimmed: String, sentFor: String?, mode: JesseMode, thread: JesseThread,
+                      context: ModelContext, attachments: [JesseAttachment] = []) async {
         let cli = client
         // The PER-TURN model this conversation sends on: its own stored selection, else this
         // device's default (`LastUsedModelStore`). Local to this Mac and this thread — it never
@@ -618,8 +794,9 @@ final class MacCoordinator {
                 mode: mode, text: trimmed, sessionId: thread.sessionId,
                 conversationId: conversationId,
                 voice: false, instructions: nil, floorOverride: nil,
-                attachments: [], requestId: UUID().uuidString, model: model,
-                effort: effort)
+                // The same mapping the phone sends through: base64, declared MIME = sniffed.
+                attachments: attachments.map(\.wire), requestId: UUID().uuidString, model: model,
+                effort: effort, sentFor: sentFor)
             // Adopt the AUTHORITATIVE id the bridge registered and stamp the first ACK, which
             // is what the detail view's delivery caption reads.
             adoptRegistration(thread: thread, conversationId: result.conversationId)
@@ -628,87 +805,249 @@ final class MacCoordinator {
                 await finalize(thread: thread, reply: reply, streamedText: nil,
                                context: context, client: cli)
             case let .running(jobId, _):
-                accepted = true
+                runs[thread.id]?.accepted = true
                 await runStream(jobId: jobId, thread: thread, context: context, client: cli)
             }
         } catch {
-            lastError = Self.friendly(error)
+            errors[thread.id] = Self.friendly(error)
         }
+    }
+
+    /// Generate downscaled JPEG previews of `files` and attach them to `userTurn`, as the
+    /// phone's `RunCoordinator.attachPreviews` does and through the same shared
+    /// `AttachmentThumbnail.previews`. Best effort: the turn is already saved, so a preview
+    /// that fails to render or save is simply absent.
+    private func attachPreviews(to userTurn: Turn, from files: [JesseAttachment],
+                                context: ModelContext) {
+        guard !files.isEmpty else { return }
+        lastPreviewTask = Task { [weak self] in
+            let previews = await AttachmentThumbnail.previews(for: files)
+            guard let self, !previews.isEmpty else { return }
+            for preview in previews {
+                userTurn.attachments.append(
+                    TurnAttachment(filename: preview.filename, mime: preview.mime,
+                                   thumbnail: preview.thumbnail))
+            }
+            try? self.save(context)
+        }
+    }
+
+    /// The most recent send's preview task, so a test can await it rather than sleep.
+    @ObservationIgnored private(set) var lastPreviewTask: Task<Void, Never>?
+
+    /// Stage this conversation's pending offline review as a turn and return its text, or nil
+    /// when there is nothing pending or nowhere to send it.
+    ///
+    /// REACHABLE ONLY. A review staged against a bridge that is not there would be spent (the
+    /// store is cleared on a durable stage) on a POST that cannot land, and this Mac has no
+    /// outbox to hold it — so the exchanges stay where they are until there is somewhere for
+    /// them to go. That is also why `finishOnDevice`'s own fall-through to `deliver`, which
+    /// runs while unreachable by definition, never spends one.
+    ///
+    /// The turn is a user turn with an EMPTY typed half and the review's label, exactly as on
+    /// the phone: the transcript shows that this went out and what it was, and never claims
+    /// Jeremy typed it.
+    private func stagePendingReview(thread: JesseThread, context: ModelContext) -> String? {
+        guard reachability() == .reachable else { return nil }
+        let pairs = reviewStore.pairs(threadID: thread.id)
+        guard let body = OfflineAnswerCarry.body(pairs) else {
+            // Nothing pending, or pairs that render to nothing — either way this conversation
+            // owes no review, and a store entry that renders to nothing would be retried for
+            // ever.
+            if !pairs.isEmpty { reviewStore.clear(threadID: thread.id) }
+            return nil
+        }
+        let turn = Turn(role: .user, text: body)
+        turn.displayText = ""
+        turn.contextLabel = OfflineAnswerCarry.title
+        turn.thread = thread
+        context.insert(turn)
+        thread.updatedAt = Date()
+        do {
+            try save(context)
+        } catch {
+            // Nothing spent: the exchanges stay in the store for the next attempt.
+            return nil
+        }
+        // Spent only on a durable stage, the rule the phone's outbox item follows too.
+        reviewStore.clear(threadID: thread.id)
+        return body
+    }
+
+    /// Send every conversation's pending offline review, with no new message from Jeremy.
+    ///
+    /// This is the Mac's half of "nothing said offline vanishes": the phone has an outbox and a
+    /// retry schedule that deliver a review by themselves, and this is what stands in for them
+    /// here. Called when reachability turns `.reachable` (see `MacRootView`), which on a laptop
+    /// is a lid opening, a network coming back, or the Studio waking up.
+    func sendPendingOfflineReviews(context: ModelContext) {
+        guard reachability() == .reachable else { return }
+        for threadID in reviewStore.all.keys {
+            // A conversation with a turn in flight is left for the next trigger: its own
+            // `deliver` drains the review anyway, and staging a second turn into a running
+            // conversation is how two spinners end up fighting.
+            guard !isRunning(threadID),
+                  let thread = fetchThread(threadID, context: context),
+                  let review = stagePendingReview(thread: thread, context: context)
+            else { continue }
+            beginRun(threadID)
+            Task { [weak self] in
+                guard let self else { return }
+                defer { self.endRun(threadID) }
+                await self.post(review, sentFor: OfflineAnswerCarry.title, mode: thread.modeValue,
+                                thread: thread, context: context)
+            }
+        }
+    }
+
+    /// One conversation by id. The reviews are keyed by id (they outlive the process), so this
+    /// is how the drain finds the thread each one belongs to.
+    private func fetchThread(_ id: UUID, context: ModelContext) -> JesseThread? {
+        var d = FetchDescriptor<JesseThread>(predicate: #Predicate { $0.id == id })
+        d.fetchLimit = 1
+        return (try? context.fetch(d))?.first
+    }
+
+    /// How reading a turn's live stream ended.
+    private enum StreamOutcome {
+        /// A terminal frame arrived. `reply` nil with `failure` nil is a cancel, which keeps
+        /// whatever had streamed.
+        case terminal(reply: JesseReply?, failure: String?)
+        /// The stream ended, or threw, with no terminal frame — the dropped-connection case.
+        case dropped
+        /// Nothing arrived at all for `streamStallWindow`, so the connection is treated as dead
+        /// and abandoned. Resolved by polling, exactly as a dropped stream is.
+        case stalled
     }
 
     private func runStream(jobId: String, thread: JesseThread, context: ModelContext,
                            client cli: any BridgeClientProtocol) async {
-        // The full terminal reply (text + session + structured provenance), so the model
-        // badge chip survives the stream path exactly as it does on the poll path.
-        var terminalReply: JesseReply?
-        var sawTerminal = false
-        var failure: String?
-
-        do {
-            for try await ev in cli.stream(jobId: jobId) {
-                switch ev {
-                case let .reset(s): streamingText = s
-                case let .delta(s): streamingText += s
-                case let .activity(a): activity = a.displayLabel
-                case let .done(reply):
-                    terminalReply = reply
-                    sawTerminal = true
-                case let .failed(msg):
-                    failure = msg
-                    sawTerminal = true
-                case .cancelled:
-                    sawTerminal = true
-                }
-            }
-        } catch {
-            // Stream dropped — fall through to a poll, which resolves what actually
-            // happened to the job.
-        }
-
-        if sawTerminal {
+        switch await readStream(jobId: jobId, thread: thread, client: cli) {
+        case let .terminal(reply, failure):
             if let failure {
-                lastError = failure
-            } else {
-                // A `done` frame with an empty final response falls back to the live
-                // accumulator (already badge-free); a cancel with no terminal reply keeps
-                // whatever streamed, exactly as before.
-                let reply = terminalReply ?? JesseReply(text: streamingText, sessionId: nil)
-                await finalize(thread: thread, reply: reply, streamedText: streamingText,
-                               context: context, client: cli)
+                errors[thread.id] = failure
+                return
             }
-            return
+            // A `done` frame with an empty final response falls back to the live accumulator
+            // (already badge-free); a cancel with no terminal reply keeps whatever streamed,
+            // exactly as before.
+            let streamed = runs[thread.id]?.streamingText ?? ""
+            let thinking = runs[thread.id]?.thinkingText ?? ""
+            await finalize(thread: thread,
+                           reply: reply ?? JesseReply(text: streamed, sessionId: nil,
+                                                      narration: thinking.isEmpty ? nil : thinking),
+                           streamedText: streamed, context: context, client: cli)
+        case .dropped, .stalled:
+            // Both are "this stream will not tell us how the turn ended" — the poll resolves
+            // what actually happened to the job.
+            await pollToCompletion(jobId: jobId, thread: thread, context: context, client: cli)
+        }
+    }
+
+    /// Read `jobId`'s live stream into this conversation's run state, and say how it ended.
+    ///
+    /// The read runs in its OWN task so a watchdog can end it. A stream whose connection dies
+    /// without closing — a lid shut, a Wi-Fi change, the Studio off the network — leaves the
+    /// read suspended for as long as the stream session allows, which is a day by design
+    /// (`JesseBridgeClient.streamingSession`, because an agent turn legitimately runs for
+    /// hours). Before this, that day was also how long the conversation kept saying a reply was
+    /// coming, and how long the global run slot stayed shut: the reported symptom that only a
+    /// relaunch cleared.
+    ///
+    /// Silence is measurable because the bridge is never silent: its SSE responder comments
+    /// every 15 seconds, and `streamItems` reports those comments as `alive` (the parser drops
+    /// them as frames, correctly — they are not events). So nothing arriving for four keep-alive
+    /// periods is evidence about the socket, not about the model, and the turn is resolved by
+    /// polling instead. The day-long ceiling stays: a long turn is legitimate, a silent one is
+    /// not.
+    private func readStream(jobId: String, thread: JesseThread,
+                            client cli: any BridgeClientProtocol) async -> StreamOutcome {
+        let ticker = StreamTicker()
+        let reader = Task { @MainActor () -> StreamOutcome in
+            // The full terminal reply (text + session + structured provenance), so the model
+            // badge chip survives the stream path exactly as it does on the poll path.
+            var terminal: (reply: JesseReply?, failure: String?)?
+            do {
+                for try await item in cli.streamItems(jobId: jobId) {
+                    ticker.tick()
+                    guard case let .event(ev) = item else { continue }
+                    switch ev {
+                    case .reset, .resetSplit, .delta, .narration:
+                        self.runs[thread.id]?.live.apply(ev)
+                    case let .activity(a):
+                        // Also the narration boundary: what streamed before this call was said on
+                        // the way to it, so it moves out of the answer into the Thinking row.
+                        self.runs[thread.id]?.live.apply(ev)
+                        self.runs[thread.id]?.activity = a.displayLabel
+                    case let .done(reply): terminal = (reply, nil)
+                    case let .failed(msg): terminal = (nil, msg)
+                    case .cancelled: terminal = (nil, nil)
+                    }
+                }
+            } catch {
+                // Transport failure — the poll below resolves what happened to the job.
+            }
+            if let terminal { return .terminal(reply: terminal.reply, failure: terminal.failure) }
+            return .dropped
         }
 
-        // No terminal frame (stream dropped mid-run): poll the job to resolution.
-        await pollToCompletion(jobId: jobId, thread: thread, context: context, client: cli)
+        let watchdog = Task { @MainActor in
+            while !Task.isCancelled {
+                let quiet = Date().timeIntervalSince(ticker.lastArrival)
+                let remaining = self.streamStallWindow - quiet
+                guard remaining > 0 else {
+                    ticker.giveUp()
+                    // Tearing the read down cancels the URL task with it (the stream's
+                    // `onTermination`), so the dead socket is released rather than held for the
+                    // rest of the day.
+                    reader.cancel()
+                    return
+                }
+                try? await Task.sleep(for: .seconds(remaining))
+            }
+        }
+
+        let outcome = await reader.value
+        watchdog.cancel()
+        // A terminal frame that DID arrive wins, even if the socket then went quiet before
+        // closing: what the turn ended in is already known and a poll would only re-learn it.
+        if case .terminal = outcome { return outcome }
+        // Otherwise a cancelled read reports `dropped`, and the watchdog is the only thing that
+        // knows whether that was a close or a silence. Both go to the poll.
+        return ticker.gaveUp ? .stalled : outcome
     }
 
     private func pollToCompletion(jobId: String, thread: JesseThread, context: ModelContext,
                                   client cli: any BridgeClientProtocol) async {
-        for _ in 0..<600 {  // ~10 min ceiling at 1s spacing
+        for _ in 0..<600 {  // ~10 min ceiling at the 1s production spacing
             if Task.isCancelled { return }
             do {
                 switch try await cli.result(jobId: jobId) {
                 case .running:
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.sleep(for: .seconds(pollSpacing))
                 case let .done(reply):
                     await finalize(thread: thread, reply: reply, streamedText: nil,
                                    context: context, client: cli)
                     return
                 case let .failed(msg):
-                    lastError = msg
+                    errors[thread.id] = msg
                     return
                 case .cancelled:
                     return
                 case .expired:
-                    lastError = "That reply is no longer available on the bridge."
+                    errors[thread.id] = "That reply is no longer available."
                     return
                 }
             } catch {
-                lastError = Self.friendly(error)
+                errors[thread.id] = Self.friendly(error)
                 return
             }
         }
+        // THE CEILING RAN OUT, and it used to run out in silence: the spinner stopped, no turn
+        // was appended, and nothing on screen said the reply was still owed. The job itself is
+        // fine — it is the bridge's, and a hydrate will bring its answer in.
+        errors[thread.id] =
+            "Still waiting for Jesse. The reply appears when this conversation next syncs."
     }
 
     /// The `(text, provenanceJSON)` a Jesse turn persists from a delivered reply: the
@@ -737,6 +1076,9 @@ final class MacCoordinator {
         let fields = Self.turnFields(from: reply, streamedText: streamedText)
         let jesseTurn = Turn(role: .jesse, text: fields.text)
         jesseTurn.provenanceJSON = fields.provenanceJSON
+        // The narration the reply arrived with, folded into its Thinking row. Mirrors the iOS
+        // `TurnWriter`.
+        jesseTurn.thinkingText = reply.storedNarration
         // The account quota this turn refreshed, into the one store the picker and Settings
         // read. Mirrors the iOS `TurnWriter`.
         UsageStore.shared.apply(reply.provenance?.quota)
@@ -823,9 +1165,7 @@ final class MacCoordinator {
                     existing[existingIndex].sourceKey = t.turnKey
                     changed = true
                 case .insert:
-                    let turn = Turn(role: TranscriptMerge.role(for: t.role), text: t.text,
-                                    createdAt: TranscriptMerge.timestamp(t.timestamp))
-                    turn.sourceKey = t.turnKey.isEmpty ? nil : t.turnKey
+                    let turn = TranscriptMerge.newTurn(from: t)
                     // A turn this Mac never saw — hydrated from the phone's send, or
                     // after a fresh install. The bridge re-attached its returned files, so
                     // history shows the chart instead of silently losing it. Metadata
@@ -879,6 +1219,7 @@ final class MacCoordinator {
         guard !isRefreshingSessions else { return }
         isRefreshingSessions = true
         defer { isRefreshingSessions = false }
+        lastSessionRefreshStartedAt = Date()
         drainSessionDeletions()
         let cli = makeClient(configStore.config)
         do {
@@ -890,6 +1231,7 @@ final class MacCoordinator {
                 // "disconnected" banner: `send` cleared this flag and nothing else did,
                 // so a Mac that failed a sync at 2am still looked broken at 9.
                 lastError = nil
+                sessionRefreshFailures = 0
                 return
             case let .conversations(list, deleted, etag):
                 await upsert(list, deleted: deleted, client: cli, context: context)
@@ -901,10 +1243,25 @@ final class MacCoordinator {
                 // redundant full pull.
                 sessionsETag = etag
                 lastError = nil
+                sessionRefreshFailures = 0
             }
         } catch {
             lastError = Self.friendly(error)
+            sessionRefreshFailures += 1
         }
+    }
+
+    /// `refreshSessions`, unless one STARTED within `MacSessionPollRule.debounce` (2 s). The entry
+    /// point for every automatic trigger outside the poll's cadence (launch, a return to the
+    /// foreground, a wake, the app becoming frontmost), so two of them landing together cost one
+    /// list call. A poll tick calls `refreshSessions` itself: it is scheduled a full interval
+    /// after the last start, so it can never land inside the window. The
+    /// toolbar button and the menu's Refresh still call `refreshSessions` directly: a click is
+    /// a request, not a signal, and the re-entrancy guard already covers a click during a pull.
+    func refreshSessionsUnlessRecent(context: ModelContext) async {
+        guard !MacSessionPollRule.isDebounced(lastStart: lastSessionRefreshStartedAt, now: Date())
+        else { return }
+        await refreshSessions(context: context)
     }
 
     /// The same FOUR passes the phone runs, in the same order, so the two devices cannot
@@ -956,6 +1313,7 @@ final class MacCoordinator {
             }
             t.aiTitle = c.title
             t.updatedAt = stamp
+            t.adoptSentFor(from: c)
             // When this conversation last replied, on the BRIDGE's clock, so a stub
             // adopted from the phone shows its dot without waiting to be opened.
             t.noteReply(atUnixMillis: Int(c.lastReplyMs))
@@ -978,6 +1336,7 @@ final class MacCoordinator {
                 t.title = JesseThread.deriveTitle(from: fm)
             }
             if let sid = c.sessionId, !sid.isEmpty, t.sessionId != sid { t.sessionId = sid }
+            t.adoptSentFor(from: c)
             if stamp > t.updatedAt { t.updatedAt = stamp }
             // A reply that landed on the phone shows its dot here from the list pull
             // alone. `max`, never assignment — see the phone's half.
@@ -1148,17 +1507,17 @@ final class MacCoordinator {
     static func friendly(_ error: Error) -> String {
         switch error {
         case JesseError.notConfigured:
-            return "Set the bridge address and token in Settings first."
+            return "Set the host and token in Settings first."
         case JesseError.badResponse(404, _):
-            return "That conversation is no longer on the bridge."
+            return "Jesse no longer has that conversation."
         case let JesseError.badResponse(code, _):
-            return "The bridge returned an error (HTTP \(code))."
+            return "Jesse returned an error (HTTP \(code))."
         case JesseError.decoding:
-            return "The bridge sent a response the app couldn’t read."
+            return "Jesse sent a reply this app couldn't read."
         case let je as JesseError:
             // cannotFindHost / cannotConnect / timedOut / transport / connectionLost —
             // each already names the host it tried.
-            return je.errorDescription ?? "Couldn’t reach the bridge."
+            return je.errorDescription ?? "Couldn't reach Jesse."
         default:
             return error.localizedDescription
         }

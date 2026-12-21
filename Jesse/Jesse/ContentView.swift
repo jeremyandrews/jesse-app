@@ -3,6 +3,7 @@ import SwiftData
 import JesseAsk
 import JesseCore
 import JesseOps
+import JesseSearch
 import JesseSpeech
 import JesseVault
 
@@ -10,6 +11,14 @@ import JesseVault
 // concerns live here — re-attaching to backgrounded runs on foreground, draining
 // Siri/voice hand-offs into fresh threads — because the stack and its path do.
 struct ContentView: View {
+    /// WHICH TAB IS SHOWING, owned by `RootTabView` and written from here.
+    ///
+    /// Four entry points open a conversation without the user having asked this tab for
+    /// one, and all four push onto `path`. A pushed `ThreadDetailView` hides the SHELL's
+    /// tab bar, not this tab's, so a push made while another tab is up takes the bar away
+    /// from a screen that shows no conversation. This binding is how the push selects its
+    /// own tab first — see `land(on:)`.
+    @Binding var selectedTab: RootTabView.Tab
     @Environment(\.modelContext) private var context
     @Environment(RunCoordinator.self) private var coordinator
     @Environment(\.scenePhase) private var scenePhase
@@ -18,6 +27,8 @@ struct ContentView: View {
     @StateObject private var pushRouter = PushRouter.shared
     @StateObject private var voice = VoiceCaptureModel()
     @State private var path: [JesseThread] = []
+    /// Whether the launch startup work has run (see `appeared`).
+    @State private var startedUp = false
     /// The note a citation link in an offline answer asked for, presented as a sheet.
     @State private var citedNote: VaultNoteRoute?
     /// A `[[wiki link]]` tapped in a reply. Held as its own object rather than folded
@@ -47,15 +58,6 @@ struct ContentView: View {
         shouldShowOfflineBanner(isConfigured: config.isConfigured, reachability: reachability.state)
     }
 
-    /// The selected conversation, expressed over the existing `path` model so the
-    /// split view's detail column and the stack's push share one source of truth:
-    /// the visible conversation is always `path.last`. Selecting one in the sidebar
-    /// replaces the detail; `newThread`/voice/push that set `path` update it too.
-    private var selectedThread: Binding<JesseThread?> {
-        Binding(get: { path.last },
-                set: { path = $0.map { [$0] } ?? [] })
-    }
-
     var body: some View {
         let _ = RenderProbe.body("ContentView")
         Group {
@@ -63,7 +65,7 @@ struct ContentView: View {
                 // iPhone / compact: the original stack — unchanged behavior.
                 NavigationStack(path: $path) {
                     ThreadListView(path: $path, config: $config, showSettings: $showSettings,
-                                   pairViaScanner: $pairViaScanner, selection: selectedThread,
+                                   pairViaScanner: $pairViaScanner,
                                    showOfflineBanner: offlineBannerVisible)
                         .navigationDestination(for: JesseThread.self) { thread in
                             ThreadDetailView(thread: thread)
@@ -73,7 +75,7 @@ struct ContentView: View {
                 // iPad / regular: list as sidebar, conversation as detail.
                 NavigationSplitView(columnVisibility: $columnVisibility) {
                     ThreadListView(path: $path, config: $config, showSettings: $showSettings,
-                                   pairViaScanner: $pairViaScanner, selection: selectedThread,
+                                   pairViaScanner: $pairViaScanner,
                                    showOfflineBanner: offlineBannerVisible)
                         .navigationSplitViewColumnWidth(min: 320, ideal: 360)
                 } detail: {
@@ -104,21 +106,7 @@ struct ContentView: View {
         }) {
             SettingsView(config: $config, autoPresentScanner: pairViaScanner)
         }
-        .onAppear {
-            // The app-wide network monitor, and the recovery it drives: re-attach every
-            // in-flight job, drain the send outbox and replay queued intents the moment the
-            // phone is back on a network. Idempotent, so a second appearance is free.
-            coordinator.startConnectivityRecovery(context: context)
-            BridgeReachabilityModel.shared.follow(ConnectivityMonitor.shared) { ConfigStore.load() }
-            coordinator.resume(context: context)
-            // Pull the session list and reconcile favorite/archive flags across devices
-            // (cache-first; a star/archive made on the Mac lands here). Best-effort.
-            Task { await coordinator.refreshSessions(context: context) }
-            inbox.drain()
-            drainSharedRecording()
-            PushManager.shared.refreshRegistration()
-            reachability.refresh(config: config)
-        }
+        .onAppear { Log.nav.interval("contentOnAppear") { appeared() } }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active:
@@ -242,6 +230,38 @@ struct ContentView: View {
         }
     }
 
+    /// Everything the Chats tab does when it appears. A tab bar keeps this tab mounted, so
+    /// `onAppear` fires on EVERY return to Chats, not once per launch.
+    ///
+    /// The startup half runs ONCE PER LAUNCH: the connectivity watch, the resume pass over
+    /// the outbox and in-flight jobs, the hand-off drains and the push re-registration. A
+    /// tab switch teaches none of them anything; every return to the foreground repeats
+    /// each of them in the `scenePhase` handler above, and the network-recovery path covers
+    /// a network coming back.
+    ///
+    /// The conversation pull stays on EVERY appearance. It is how a reply or a star made on
+    /// the Mac reaches this list while the phone is in use, a conditional GET that is
+    /// answered "not modified" when nothing moved, and its cost after a real change is the
+    /// sync pass's own (see `RunCoordinator.applySessionSync`).
+    private func appeared() {
+        Task { await coordinator.refreshSessions(context: context) }
+        // Throttled to one probe per 30 seconds by the model itself, so the offline banner
+        // stays as current as it was.
+        reachability.refresh(config: config)
+        guard !startedUp else { return }
+        startedUp = true
+        // The app-wide network monitor, and the recovery it drives: re-attach every
+        // in-flight job, drain the send outbox and replay queued intents the moment the
+        // phone is back on a network. Idempotent, so a second appearance is free.
+        coordinator.startConnectivityRecovery(context: context)
+        BridgeReachabilityModel.shared.follow(ConnectivityMonitor.shared) { ConfigStore.load() }
+        Log.nav.interval("coordinatorResume") { coordinator.resume(context: context) }
+        inbox.drain()
+        drainSharedRecording()
+        RecordingRunUITestSeam.startIfArmed(context: context) { land(on: $0) }
+        PushManager.shared.refreshRegistration()
+    }
+
     /// A "Jesse finished" notification was tapped: re-attach to fetch the reply, resolve
     /// which conversation the notification was reporting on, and navigate there.
     ///
@@ -265,9 +285,24 @@ struct ContentView: View {
             Log.push.notice(
                 "tap did not resolve a thread (job=\(tap.jobId ?? "-") conversation=\(tap.conversationId ?? "-")) — showing the thread list"
             )
+            // And actually show it. "Showing the thread list" was only true when Chats
+            // already happened to be selected; from any other tab the tap used to do
+            // nothing visible at all, which reads as a dead notification.
+            selectedTab = .chats
             return
         }
-        path = [thread]
+        land(on: thread)
+    }
+
+    /// Open `thread`: select the Chats tab, then push it.
+    ///
+    /// BOTH WRITES, ALWAYS, and in that order. The pushed detail hides the shared tab
+    /// bar, so the push has to happen on the tab the user can see — otherwise the bar
+    /// vanishes under Today (or Health, or Vault), with the conversation unreachable
+    /// behind it and no back swipe to undo it. The decision itself lives in
+    /// `ThreadLanding` so it is testable without a view host.
+    private func land(on thread: JesseThread) {
+        ThreadLanding.apply(thread: thread, selection: &selectedTab, path: &path)
     }
 
     // The hands-free doorbell fired: capture the spoken request in-app (Siri only
@@ -296,7 +331,7 @@ struct ContentView: View {
         let thread = JesseThread(mode: .ask)
         context.insert(thread)
         coordinator.stage(recording: next, for: thread.id)
-        path = [thread]
+        land(on: thread)
     }
 
     // Each voice invocation is its own new thread; the coordinator runs it and
@@ -304,10 +339,11 @@ struct ContentView: View {
     private func startVoiceThread(_ req: PendingVoiceRequest) {
         let thread = JesseThread(mode: req.mode)
         context.insert(thread)
-        path = [thread]
+        land(on: thread)
         coordinator.send(thread: thread, text: req.text, voice: true, context: context)
     }
 }
+
 
 /// What the Settings "Save" action should do once persistence has been attempted.
 enum SaveOutcome: Equatable {
@@ -370,6 +406,12 @@ func fieldsAfterScan(_ payload: PairingPayload, existing: PairingFields) -> Pair
 }
 
 struct SettingsView: View {
+    /// Under the Bridge ops fields. Most bridges have no Bridge ops service and their pairing
+    /// codes carry no values for these fields, so filling them in is conditional, and blank is
+    /// a supported answer rather than a mistake.
+    static let bridgeOpsFieldsFooter =
+        "Lets Bridge ops check on Jesse and restart it. If your pairing code includes these, scanning fills them in; otherwise leave them blank."
+
     @Binding var config: JesseConfig
     // When true, open straight to the Scan-to-pair sheet — the first-run pairing
     // CTA sets this so a fresh user lands on the scanner, not the full form. The
@@ -474,9 +516,7 @@ struct SettingsView: View {
     // The live location diagnostic, refreshed on appear and after a connect. All three
     // are read-only views of system state plus the in-memory last attempt; none of them
     // is persisted, and none carries a coordinate or a place name.
-    @State private var locationStatusText = LocationPermissionStatus.statusText()
-    @State private var locationFullAccuracy = false
-    @State private var locationLastAttempt = "None yet this run"
+    @State private var locationRows: [LocationStatusRows.Row] = []
 
     // "Write meals to Apple Health" — default OFF until write access is granted, then
     // flipped on. Same key `RunCoordinator`'s meal writer reads (`WriteMealsToHealthSettings`).
@@ -502,7 +542,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Laptop (tailnet)") {
+                Section("Connection") {
                     TextField("host — name or 100.x IP", text: $host)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -539,9 +579,9 @@ struct SettingsView: View {
                         .keyboardType(.numberPad)
                     SecureField("sentinel token", text: $sentinelToken)
                 } header: {
-                    Text("Sentinel")
+                    Text("Bridge ops")
                 } footer: {
-                    Text("The sentinel is a second process on the laptop, on its own port and its own token, that watches the bridge and can restart it. A pairing QR from a bridge that has one fills these in for you. Leave them blank if you don't run one — everything else works the same.")
+                    Text(Self.bridgeOpsFieldsFooter)
                 }
 
                 Section {
@@ -558,7 +598,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Operations")
                 } footer: {
-                    Text("Ops shows the laptop's health and the buttons that act on it, and leads to the schedule. Away mode tells the bridge which zone to derive dates in while you're travelling.")
+                    Text("Bridge ops shows whether Jesse is healthy and holds its schedule. Away mode sets the time zone Jesse uses for dates while you travel.")
                 }
 
                 Section {
@@ -585,9 +625,10 @@ struct SettingsView: View {
                     .onChange(of: offlineLookupEnabled) { _, value in
                         offlineLookupSettings.isEnabled = value
                     }
-                    Text(offlineLookupSettings.description)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    // Settings › Vault folder › Owner name: the field and its caption, shared
+                    // with the Mac. It writes the key itself when editing ends, as the toggle
+                    // above does, not through Save.
+                    OwnerNameSettingsRows(settings: offlineLookupSettings)
                     NavigationLink {
                         VaultDiagnosticsView()
                     } label: {
@@ -601,7 +642,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Vault folder")
                 } footer: {
-                    Text("Points Jesse at the Obsidian copy of your vault on this iPhone, so notes can be read when the bridge can't be reached. Pick On My iPhone › Obsidian › your vault. Jesse keeps the folder across restarts, reads your notes, and writes nothing except the one line the diagnostics screen's Append button adds under Inbox/.")
+                    Text("Lets this iPhone open your notes when Jesse can't be reached. Pick On My iPhone › Obsidian › your vault.")
                 }
                 .onAppear {
                     vaultStatus = vaultFolder.resolve()
@@ -612,11 +653,11 @@ struct SettingsView: View {
                     Button {
                         loadDefaults(fillEmptyOnly: true)
                     } label: {
-                        Label("Load defaults from bridge", systemImage: "arrow.down.circle")
+                        Label("Load defaults", systemImage: "arrow.down.circle")
                     }
                     .disabled(loadingPrompts)
                     if loadingPrompts {
-                        HStack { ProgressView(); Text("Contacting the bridge…").foregroundStyle(.secondary) }
+                        HStack { ProgressView(); Text("Loading defaults…").foregroundStyle(.secondary) }
                     }
                     if let promptsError {
                         Text(promptsError)
@@ -626,7 +667,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Prompt customization")
                 } footer: {
-                    Text("Customize how Ask and Tell wrap your message before Jesse sees it. An empty field uses the bridge's built-in default.")
+                    Text("Changes the instructions Jesse adds to your Ask and Tell messages. An empty field uses the default.")
                 }
 
                 Section {
@@ -638,7 +679,7 @@ struct SettingsView: View {
                 } footer: {
                     // The invariant lives in the floor section below; the wrapper
                     // editor only customizes the framing that follows it.
-                    Text("Customizes how an “Ask” wraps your message — the framing that follows the safety floor below. Leave empty to use the bridge default.")
+                    Text("Added to each Ask message, after the safety floor below. Leave empty to use the default.")
                 }
 
                 floorSection(for: .ask)
@@ -650,7 +691,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Tell Jesse prompt")
                 } footer: {
-                    Text("Customizes how a “Tell” wraps your message — the framing that follows the safety floor below. Leave empty to use the bridge default.")
+                    Text("Added to each Tell message, after the safety floor below. Leave empty to use the default.")
                 }
 
                 floorSection(for: .tell)
@@ -658,19 +699,27 @@ struct SettingsView: View {
                 modelSwitchSection
 
                 Section {
-                    Toggle("Frugal on cellular", isOn: $frugalOnCellular)
+                    Toggle("Use less data on every network", isOn: $frugalOnCellular)
                 } header: {
                     Text("Data")
                 } footer: {
-                    Text("Jesse already does this by itself on cellular and in Low Data Mode: photos are sent smaller, it checks for the reply less often, and it reuses the health summary it already has instead of fetching a new one. Turn this on to do the same on every network. Nothing is ever refused — sending, replies and the day file all work exactly the same, they just cost less.")
+                    Text("Sends smaller photos, checks for replies less often and reuses the last health summary. Jesse already does this on cellular and in Low Data Mode.")
                 }
 
                 Section {
-                    Toggle("Smart search expansion", isOn: $searchExpansionEnabled)
+                    Toggle("Search related words", isOn: $searchExpansionEnabled)
                 } header: {
                     Text("Search")
                 } footer: {
-                    Text("When on, search also finds conversations that match synonyms or rephrasings of your words, using Apple Intelligence entirely on-device. Off uses exact word matching only. Requires a device with Apple Intelligence; otherwise search works the same as off.")
+                    VStack(alignment: .leading, spacing: 4) {
+                        // Why the tier is idle, when it is: off, or the model's own reason.
+                        if let status = SearchExpansionStatus.explanation(
+                            enabled: searchExpansionEnabled,
+                            availability: FoundationModelExpander.systemAvailability()) {
+                            Text(status).foregroundStyle(.orange)
+                        }
+                        Text("Also finds conversations that use other words for what you typed. Apple Intelligence does this on this iPhone; nothing leaves it.")
+                    }
                 }
 
                 Section {
@@ -680,6 +729,7 @@ struct SettingsView: View {
                         // log. "Connect Apple Health" turns it on, which starts them too.
                         .onChange(of: attachHealthContext) { _, _ in
                             HealthAutoTrigger.shared.startIfEnabled()
+                            HealthArchiveObserver.shared.startIfEnabled()
                         }
                     Toggle("Write meals to Apple Health", isOn: $writeMealsToHealth)
                         .disabled(mealWriteDenied)
@@ -700,7 +750,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Apple Health")
                 } footer: {
-                    Text("Jesse attaches a compact summary of your recent Apple Health — last night’s sleep, resting heart rate and other daily vitals, plus your recent workouts — so you can ask it to log one (“Log my swim”) or reflect on how you’re doing. With “Write meals” on, meals you log (“log lunch: …”) are also saved to Health as nutrition entries. Nothing is read or written until you connect, and you can turn either off anytime.")
+                    Text("Sends your recent sleep, vitals and workouts to Jesse with messages about your health, and logs each new weigh-in and workout.")
                 }
                 .onAppear {
                     mealWriteDenied = HealthKitMealWriter.isWriteDenied()
@@ -713,6 +763,10 @@ struct SettingsView: View {
                         Task { _ = await HealthContextProvider.requestAuthorizationIfTypesGrew() }
                     }
                 }
+
+                HealthArchiveSettingsSection()
+
+                WorkoutDetailBackfillSection()
 
                 Section {
                     Toggle("Attach location context", isOn: $attachLocationContext)
@@ -741,13 +795,16 @@ struct SettingsView: View {
                     // nothing to disk, to SwiftData or to UserDefaults, and it holds an
                     // outcome, an accuracy and an elapsed time — never a coordinate and
                     // never a place name.
-                    LabeledContent("Permission", value: locationStatusText)
-                    LabeledContent("Full accuracy", value: locationFullAccuracy ? "Granted" : "Reduced")
-                    LabeledContent("Last attempt", value: locationLastAttempt)
+                    // Each row appears only when its value is news: the normal state of all
+                    // three is already said by the switch, the Allow button and the sentence
+                    // above. `LocationStatusRows` decides.
+                    ForEach(locationRows) { row in
+                        LabeledContent(row.label, value: row.value)
+                    }
                 } header: {
                     Text("Location")
                 } footer: {
-                    Text("With this on, Jesse attaches where you are — the neighbourhood, town and postcode, never your street address — on turns that ask about here, nearby, or how far something is. Both this switch and the system permission have to be on, nothing is read on any other turn, and your location is never saved: it goes out with that one message and is gone. Off by default.")
+                    Text("Sends your neighbourhood, town and postcode, never your street address, to Jesse with messages that ask about here, nearby or distance.")
                 }
                 .onAppear { refreshLocationDiagnostic() }
 
@@ -759,7 +816,7 @@ struct SettingsView: View {
                         // degrades gracefully on its own), but a stale bridge should
                         // no longer fail silently the way the /jesse/title 404 did.
                         Label {
-                            Text("Your bridge is out of date — this app expects bridge \(BridgeCompatibility.minimumBridgeVersion) or newer, but it’s \(bridgeVersion ?? "unknown"). Some newer features may not work until you update the bridge.")
+                            Text("Update the bridge to \(BridgeCompatibility.minimumBridgeVersion) or newer; it is \(bridgeVersion ?? "unknown"). Some features won't work until then.")
                         } icon: {
                             Image(systemName: "exclamationmark.triangle.fill")
                         }
@@ -768,8 +825,6 @@ struct SettingsView: View {
                     }
                 } header: {
                     Text("Version")
-                } footer: {
-                    Text("The bridge version updates when you load defaults or reopen Settings while connected.")
                 }
             }
             .navigationTitle("Settings")
@@ -800,7 +855,7 @@ struct SettingsView: View {
                         switch outcome {
                         case .dismiss:   dismiss()
                         case .showError:
-                            saveError = "Your token couldn’t be saved to this iPhone’s Keychain, so pairing didn’t finish. Nothing was changed — please tap Save again."
+                            saveError = "Couldn't save the token on this iPhone, so nothing changed. Tap Save again."
                         }
                     }
                 }
@@ -957,7 +1012,7 @@ struct SettingsView: View {
             return d
         } catch {
             let detail = (error as? JesseError)?.errorDescription ?? error.localizedDescription
-            promptsError = "Couldn’t load defaults — connect to the bridge first. (\(detail))"
+            promptsError = "Couldn't load the defaults. \(detail)"
             return nil
         }
     }
@@ -966,14 +1021,15 @@ struct SettingsView: View {
     /// default checked. Selecting a model here sets THIS device's default for NEW conversations
     /// only (`LastUsedModelStore`) — it never changes the bridge's global default and never
     /// touches an existing conversation (each thread keeps its own choice, changed from the
-    /// thread's own picker). An unavailable model is disabled with a short reason — "not
-    /// configured" or "unreachable" — so a health change shows live. Hidden until models load
+    /// thread's own picker). Only configured models are listed (`offered`); one that is
+    /// configured but unreachable is disabled with the reason "unreachable", so a health change
+    /// shows live. Hidden until models load
     /// (an older bridge has no route).
     @ViewBuilder
     private var modelSwitchSection: some View {
         Section {
             if let modelState {
-                ForEach(modelState.models) { model in
+                ForEach(modelState.offered) { model in
                     Button {
                         selectDefaultModel(model)
                     } label: {
@@ -1010,7 +1066,7 @@ struct SettingsView: View {
                 Button {
                     Task { await loadModels() }
                 } label: {
-                    Label("Load models from bridge", systemImage: "cpu")
+                    Label("Load models", systemImage: "cpu")
                 }
             }
             if let modelsError {
@@ -1021,7 +1077,7 @@ struct SettingsView: View {
         } header: {
             Text("Default model for new conversations")
         } footer: {
-            Text("Sets which model NEW conversations on this device start on (and the sub-agents it runs). Each conversation keeps its own choice — change it from the picker inside a conversation — and this is per device, so your phone and Mac can differ. The cheap background helpers — titles, diet logging, vault lookups — are unaffected. A non-default model can read your vault but not write it until you enable writes for it. A model that is unreachable or not yet configured is shown disabled.")
+            Text("The model new conversations on this iPhone start with. To change one conversation's model, use the picker inside it.")
         }
         // Poll on appear AND on a light interval WHILE this settings screen is visible, so a
         // model going healthy/unhealthy shows up live. The `.task` is cancelled when the view
@@ -1080,7 +1136,7 @@ struct SettingsView: View {
             } header: {
                 Text("Usage")
             } footer: {
-                Text("What each account behind these models has left. Claude and ChatGPT show their plan windows; Fireworks shows this month's spend, because it has no balance to read. The bridge asks each provider at most every couple of minutes.")
+                Text("What each model account has left. Fireworks shows this month's spend instead.")
             }
         }
     }
@@ -1107,9 +1163,9 @@ struct SettingsView: View {
     /// each model may do.
     @ViewBuilder
     private var writeAccessSection: some View {
-        if let modelState, modelState.models.contains(where: { $0.available && !$0.isDefault }) {
+        if let modelState, modelState.offered.contains(where: { $0.available && !$0.isDefault }) {
             Section {
-                ForEach(modelState.models.filter { $0.available && !$0.isDefault }) { model in
+                ForEach(modelState.offered.filter { $0.available && !$0.isDefault }) { model in
                     HStack {
                         Text(model.label)
                         Spacer()
@@ -1121,7 +1177,7 @@ struct SettingsView: View {
             } header: {
                 Text("What each model may do")
             } footer: {
-                Text("Set by the bridge's config (each model's level), not from this app. A model below “write” can answer questions but cannot change your vault.")
+                Text("Set on the bridge, not in this app. A model that can't write the vault can still answer questions.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -1187,7 +1243,7 @@ struct SettingsView: View {
         let customized = PromptStore.override(for: mode, .floor) != nil
         Section {
             if unlocked.wrappedValue {
-                Label("Editing the floor can weaken Jesse’s safety guardrail. Only change it if you understand the risk — Jesse always prepends this text to every turn.",
+                Label("Editing this can weaken Jesse's safety rules. Jesse puts it at the start of every message.",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.callout)
                     .foregroundStyle(.orange)
@@ -1218,7 +1274,7 @@ struct SettingsView: View {
         } header: {
             Text(mode == .ask ? "Ask safety floor" : "Tell safety floor")
         } footer: {
-            Text("Always prepended to every turn — Jesse leads with this. Unlock only to customize its wording; an empty editor uses the recommended default (it can’t be removed).")
+            Text("Jesse puts this at the start of every message. An empty editor uses the recommended text; it can't be removed.")
         }
     }
 
@@ -1308,10 +1364,12 @@ struct SettingsView: View {
     /// Settings is not itself an ask.
     private func refreshLocationDiagnostic() {
         locationDenied = LocationPermissionStatus.isDenied()
-        locationStatusText = LocationPermissionStatus.statusText()
-        locationFullAccuracy = LocationPermissionStatus.isFullAccuracyGranted()
-        locationLastAttempt = LocationAttemptLog.shared.last
-            .map { LocationAttemptLog.summary($0) } ?? "None yet this run"
+        locationRows = LocationStatusRows.rows(
+            permission: LocationPermissionStatus.statusText(),
+            permissionIsNormal: LocationPermissionStatus.isNormal(),
+            authorized: LocationPermissionStatus.state() == .authorized,
+            fullAccuracy: LocationPermissionStatus.isFullAccuracyGranted(),
+            last: LocationAttemptLog.shared.last)
     }
 
     private var scannerSheet: some View {
@@ -1351,5 +1409,5 @@ struct SettingsView: View {
 }
 
 #Preview {
-    ContentView()
+    ContentView(selectedTab: .constant(.chats))
 }

@@ -1,7 +1,10 @@
 import SwiftUI
 import SwiftData
 import JesseCore
+import JesseNetworking
 import JesseSpeech
+import JesseTodayDisplay
+import JesseVault
 
 // Thread history + concurrent threads. The thread list is the root; each thread
 // is a SwiftData-persisted conversation. Runs are owned by an app-scoped
@@ -35,6 +38,12 @@ struct JesseApp: App {
         // waiting to be picked up is the whole point of it — and is swept by its own
         // age and orphan rules from `ContentView`.
         RecordingWorkingCopy.standard().purge()
+
+        // A note opened by name is the Studio's copy whenever this phone's Obsidian folder
+        // is behind, and every write to a note is also sent to the Studio, because Obsidian
+        // iOS carries neither; see `VaultNoteOpener` and `VaultWriteOutbox`. The client is
+        // rebuilt per use so a re-pair is picked up without a relaunch.
+        VaultBridgeWiring.install { JesseBridgeClient(config: ConfigStore.load()) }
 
         let box = IntentReplayerBox()
         _replayerBox = State(initialValue: box)

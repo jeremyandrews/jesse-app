@@ -1,9 +1,11 @@
 import SwiftUI
 import SwiftData
 import JesseCore
+import JesseNetworking
 import JesseOps
 import JesseConversations
 import JesseSpeech
+import JesseTodayDisplay
 import JesseVault
 
 // The macOS Jesse client — a thin native client that talks to the SAME bridge on the
@@ -18,6 +20,8 @@ struct JesseMacApp: App {
     @State private var configStore: MacConfigStore
     @State private var coordinator: MacCoordinator
     @State private var notifier = MacNotifier()
+    /// Registers this Mac's APNs token with the bridge at every launch (`MacPush.swift`).
+    @NSApplicationDelegateAdaptor(MacPushRegistrar.self) private var pushRegistrar
     /// The note a citation link in an offline answer asked for, shown as a sheet.
     @State private var citedNote: VaultNoteRoute?
     /// A `[[wiki link]]` tapped in a reply. Its own object because it has a step the
@@ -34,16 +38,50 @@ struct JesseMacApp: App {
         // legitimately in flight at launch. Same rule, same reasoning, as the phone's.
         RecordingWorkingCopy.standard().purge()
 
-        let cfg = MacConfigStore()
+        let cfg = Self.isUnitTestHost
+            ? MacConfigStore(config: JesseConfig(host: "", port: JesseConfig.defaultPort, token: ""))
+            : MacConfigStore()
         _configStore = State(initialValue: cfg)
         _coordinator = State(initialValue: MacCoordinator(configStore: cfg))
         store = MacModelContainer.open()
+
+        // Notes open from the Studio first and every write to one is sent there, the
+        // phone's rule and the phone's reason; see `VaultNoteOpener` and `VaultWriteOutbox`.
+        VaultBridgeWiring.install { JesseBridgeClient(config: cfg.config) }
+
+        // Push registration reads the pairing when the token arrives, and never runs in a
+        // unit-test host.
+        MacPushRegistrar.config = { cfg.config }
+        MacPushRegistrar.isEnabled = !Self.isUnitTestHost
+    }
+
+    /// Whether this launch is the host of a unit test bundle (`xcodebuild test`), which loads
+    /// its tests into this app. Such a launch never reads the login Keychain: a locally built,
+    /// unsigned test host is a different code identity from the app that stored the pairing,
+    /// so the read raised a Keychain access prompt on the screen of whoever was using the Mac
+    /// and the run hung until the runner gave up. The tests build their own stores. Release
+    /// builds never answer yes.
+    private static var isUnitTestHost: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil
+        #else
+        false
+        #endif
     }
 
     var body: some Scene {
         WindowGroup {
             MacShellView(storeError: store.openFailure)
                 .environment(coordinator)
+                // Every vault reader in this window, the two note sheets below included,
+                // gets the one thing it cannot own: a way to ask for a marked up note to be
+                // reviewed. Injected here rather than inside `MacShellView` because those
+                // two sheets are attached OUTSIDE it, and a sheet inherits the environment
+                // of the view it is attached to.
+                .environment(\.vaultReview, VaultReviewAction(
+                    reachability: { MacCoordinator.reachabilityState() },
+                    start: { sentence in startReview(sentence) }))
                 .task {
                     // The draft store's launch chores, in order and before any composer
                     // can restore: move anything still in the V5 SwiftData columns into
@@ -134,6 +172,10 @@ struct JesseMacApp: App {
         // toolbar button) all open THIS scene via `openSettings`, so there is one settings
         // surface, always available.
         .commands {
+            // DECLARED BEFORE Ops, because the menu bar is searched for a shortcut in this
+            // order: Archive Selected shares ⇧⌘A with Away Mode and must be found first
+            // while it can act. See `MacConversationMenuItems`.
+            MacConversationCommands()
             // A menu of its own rather than two more items under an existing one: these are
             // the only commands in the app that act on the MACHINE rather than on a
             // conversation, and burying them under File would read as a document action.
@@ -168,6 +210,26 @@ struct JesseMacApp: App {
         }
         .defaultSize(width: 520, height: 560)
         .modelContainer(store.container)
+    }
+
+    /// Ask for a note's marks to be answered, on a conversation of its own.
+    ///
+    /// A TELL, and sent on the spot: the sentence is the whole request, and what it asks
+    /// for is work on the vault rather than a discussion, which is why a Propagate is a
+    /// Tell too. The shape is `MacTodayThreadOpener.run`'s, and for the same reason: a
+    /// fresh thread per request, so one narrow turn cannot inherit another's context.
+    ///
+    /// Nothing is presented. The reader it was tapped in may itself be a sheet on this
+    /// window, and the answer arrives in the sidebar like any other conversation's.
+    private func startReview(_ sentence: String) {
+        let context = store.container.mainContext
+        let thread = JesseThread(mode: .tell)
+        context.insert(thread)
+        try? context.save()
+        Task {
+            await coordinator.send(text: sentence, mode: .tell, thread: thread,
+                                   context: context, sentFor: PromptSender.annotationReview)
+        }
     }
 
     /// The reply notification's title. The shared resolution, with this surface's own

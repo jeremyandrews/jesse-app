@@ -1,6 +1,7 @@
 import Foundation
 import JesseCore
 import JesseNetworking
+import JesseVault
 
 // WHICH turn a Today-tab gesture sends, and in which mode.
 //
@@ -27,10 +28,15 @@ import JesseNetworking
 public struct TodayTurn: Equatable, Sendable {
     public let mode: JesseMode
     public let text: String
+    /// The label this turn folds away under when it is fired: it is composed from the item, not
+    /// typed. (A DISCUSS turn is attached to the owner's own first message instead, and that
+    /// message is his.)
+    public let sentFor: String
 
-    public init(mode: JesseMode, text: String) {
+    public init(mode: JesseMode, text: String, sentFor: String = PromptSender.todayAction) {
         self.mode = mode
         self.text = text
+        self.sentFor = sentFor
     }
 
     /// "Discuss this item with me."
@@ -68,7 +74,25 @@ public struct TodayTurn: Equatable, Sendable {
     /// how the agent finds each home and the `(Added …)` trailers are how it tells two
     /// similarly-worded lines apart.
     public static func processUpdates(items: [TodayItem]) -> TodayTurn {
-        TodayTurn(mode: .tell, text: TodayProcessUpdates.prompt(items: items.map(\.text)))
+        TodayTurn(mode: .tell, text: TodayProcessUpdates.prompt(items: items.map(\.text)),
+                  sentFor: PromptSender.processUpdates)
+    }
+
+    /// "Discuss this strand with me."
+    ///
+    /// ATTACHED and ASK, for the same two reasons an item discussion is: there is nothing
+    /// for the agent to do until Jeremy has said what his question or his update is, and a
+    /// conversation about work in progress must not become task work nobody asked for.
+    ///
+    /// It is a `TodayTurn` rather than a type of its own because a turn is a turn: the two
+    /// shells already know how to stage one and how to fire one, and a second value type
+    /// meaning the same thing would double both dispatch sites. What the strand does NOT
+    /// share is the prompt — `StrandDiscuss.prompt` grants a bounded permission to write to
+    /// the one note, which no Today prompt does.
+    public static func discuss(strand: StrandMenuTarget) -> TodayTurn {
+        TodayTurn(mode: .ask, text: StrandDiscuss.prompt(slug: strand.slug,
+                                                         title: strand.title,
+                                                         path: strand.path))
     }
 
     /// What a tapped link chip should do, when the answer is "a conversation".

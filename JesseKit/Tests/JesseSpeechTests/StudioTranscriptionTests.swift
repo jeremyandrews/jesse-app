@@ -159,8 +159,26 @@ final class StudioFirstTranscriberTests: XCTestCase {
         XCTAssertTrue(phases.contains(.queued))
         XCTAssertTrue(phases.contains(.secondReading))
         let reading = try XCTUnwrap(log.all.first { $0.phase == .transcribing })
-        XCTAssertEqual(reading.engine, "the Studio · Whisper large-v3", "progress names the engine running")
+        XCTAssertEqual(reading.engine, "Jesse · Whisper large-v3", "progress names the engine running")
         XCTAssertEqual(reading.fraction, 0.5, accuracy: 0.001)
+    }
+
+    /// The wait between polls that both apps get, because neither passes `sleep:`. Every
+    /// other test here injects one, so this is the only one that runs the default, and it
+    /// must call the initializer from THIS module without the argument: that is what
+    /// compiled the default into a second module and, on Swift 6.3.3, linked one module's
+    /// frame size with the other's body. The process aborted with "freed pointer was not
+    /// the last allocation" on the first poll (swiftlang/swift#86204).
+    func testTheDefaultWaitBetweenPollsFollowsARunToItsEnd() async throws {
+        let studio = FakeStudio(upload: .accept(running("queued")), polls: [
+            .success(running("transcribing", fraction: 0.5)),
+            .success(finished),
+        ])
+        let t = StudioFirstTranscriber(studio: studio, onDevice: FakeDevice(),
+                                       pollInterval: .milliseconds(1))
+        let result = try await run(t)
+        XCTAssertEqual(result.text, "La raccolta è giovedì 14.")
+        XCTAssertEqual(studio.pollCount, 2, "it waited, and asked again, twice")
     }
 
     func testAnUnreachableStudioFallsBackToThisDeviceAndSaysSo() async throws {
@@ -315,6 +333,74 @@ final class StudioWireTests: XCTestCase {
         XCTAssertNil(request.httpBody, "the recording is streamed from its file, not held in memory")
     }
 
+    /// A chosen engine rides on the same request to the same bridge: the app still sends
+    /// audio only to the Studio, and the Studio decides nothing hosted unless asked.
+    func testAChosenEngineGoesAsAParameterToTheSameBridgeRoute() throws {
+        let endpoint = try XCTUnwrap(StudioEndpoint(baseURL: URL(string: "http://studio.example.ts.net:8765/"),
+                                                    token: "tok"))
+        let request = URLSessionStudioTransport.uploadRequest(
+            endpoint: endpoint, language: "it", contentType: "audio/mp4",
+            options: StudioUploadOptions(engine: "hosted:gemini-flash"))
+        XCTAssertEqual(request.url?.absoluteString,
+                       "http://studio.example.ts.net:8765/jesse/transcriptions?language=it&engine=hosted:gemini-flash")
+        let plain = URLSessionStudioTransport.uploadRequest(endpoint: endpoint, language: "it",
+                                                            contentType: "audio/mp4",
+                                                            options: StudioUploadOptions(engine: nil))
+        XCTAssertFalse(plain.url?.absoluteString.contains("engine") ?? true,
+                       "no choice sends no parameter, so the Studio's default applies")
+    }
+
+    /// A transcript read by a hosted engine says so, and where, in the header text; one read
+    /// on the Studio reads exactly as before.
+    func testAHostedReadingIsNeverDescribedAsTheStudio() throws {
+        let json = """
+        {"id":"tr-9","state":"done","phase":"done","transcript":"Ciao.",
+         "engines":[{"id":"hosted:gemini-flash","label":"gemini-3.8-flash via Gemini 3.8 Flash",
+                     "role":"primary","hosted":true,"host":"generativelanguage.googleapis.com"}],
+         "hosted":true,"engine_choice":"hosted:gemini-flash"}
+        """
+        let status = try JSONDecoder().decode(StudioRunStatus.self, from: Data(json.utf8))
+        XCTAssertEqual(status.engines.first?.isHosted, true)
+        let description = StudioFirstTranscriber.engineDescription(status.engines)
+        XCTAssertEqual(description,
+                       "a hosted engine at generativelanguage.googleapis.com (gemini-3.8-flash via Gemini 3.8 Flash), not the Studio")
+        XCTAssertFalse(description.hasPrefix(StudioFirstTranscriber.studioName))
+
+        let mixed = StudioFirstTranscriber.engineDescription([
+            .init(id: "whisper-large-v3", label: "Whisper large-v3", role: "primary"),
+            .init(id: "hosted:glm", label: "whisper-v3-turbo via GLM 5.3", role: "second",
+                  host: "audio-turbo.example"),
+        ])
+        XCTAssertEqual(mixed,
+                       "the Studio (Whisper large-v3, checked against whisper-v3-turbo via GLM 5.3, hosted at audio-turbo.example)")
+        XCTAssertEqual(StudioFirstTranscriber.engineDescription([
+            .init(id: "whisper-large-v3", label: "Whisper large-v3", role: "primary"),
+        ]), "the Studio (Whisper large-v3)")
+    }
+
+    /// The bridge's engine list decodes, and every hosted row says it leaves the Studio.
+    func testTheEngineMenuDecodesAndNamesWhereAHostedEngineSendsTheAudio() throws {
+        let json = """
+        {"available":true,"tier":"accurate","default_engine":"local,hosted:glm",
+         "engines":[{"id":"local","label":"On the Studio (accurate tier)","hosted":false},
+                    {"id":"hosted:glm","label":"whisper-v3-turbo via GLM 5.3","hosted":true,
+                     "host":"audio-turbo.example","model":"whisper-v3-turbo"}]}
+        """
+        let menu = try JSONDecoder().decode(SpeechEngineMenu.self, from: Data(json.utf8))
+        XCTAssertTrue(menu.offersAChoice)
+        XCTAssertEqual(menu.engines.map(\.id), ["local", "hosted:glm"])
+        XCTAssertEqual(menu.engines[0].menuLabel, "On the Studio (accurate tier)")
+        XCTAssertEqual(menu.engines[1].menuLabel,
+                       "whisper-v3-turbo via GLM 5.3, sent to audio-turbo.example")
+        XCTAssertEqual(menu.defaultLabel,
+                       "Jesse's default (On the Studio (accurate tier), then whisper-v3-turbo via GLM 5.3 if that fails)")
+
+        let old = try JSONDecoder().decode(SpeechEngineMenu.self,
+                                           from: Data(#"{"available":true,"tier":"accurate"}"#.utf8))
+        XCTAssertFalse(old.offersAChoice, "an older bridge offers no choice")
+        XCTAssertEqual(old.defaultEngine, "local")
+    }
+
     func testAnUnpairedDeviceHasNoStudio() {
         XCTAssertNil(StudioEndpoint(baseURL: nil, token: "tok"))
         XCTAssertNil(StudioEndpoint(baseURL: URL(string: "http://studio:8765/"), token: ""))
@@ -348,7 +434,7 @@ final class StudioWireTests: XCTestCase {
     func testTheFallbackNoticeIsOneSentence() {
         let notice = StudioFirstTranscriber.fallbackNotice(reason: "could not connect to the server.",
                                                            place: "this device")
-        XCTAssertEqual(notice, "The Studio wasn’t used (could not connect to the server), so this was transcribed on this device — expect more mistakes in names, numbers and dates.")
+        XCTAssertEqual(notice, "Jesse couldn't transcribe this (could not connect to the server), so this device did. Expect more mistakes in names, numbers and dates.")
     }
 
     func testTheLanguageGoesAsItsBareCode() {

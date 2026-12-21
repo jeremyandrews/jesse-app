@@ -278,8 +278,9 @@ pub struct TurnRequest<'a> {
     ///
     /// Spawned harnesses learn about it through the PROMPT (`artifact_prompt_suffix` names the
     /// directory to the model) and need nothing on their argv, which is why this field is
-    /// additive for them — no child's command line changes because it exists. An in-process
-    /// harness hands the path to the tool that writes there.
+    /// additive for them — no child's command line changes because it exists. Their child's
+    /// ENVIRONMENT carries it, for `inbound`'s `attach_file` ([`crate::apply_artifact_env`]).
+    /// An in-process harness hands the path to the tool that writes there.
     pub artifact_dir: Option<&'a Path>,
     /// The per-request scratch directory this turn's decoded attachments were written to.
     ///
@@ -654,6 +655,21 @@ pub trait Harness: Send + Sync {
     /// any one of them gained a server.
     fn shipped_rows(&self) -> &'static [ContainmentRow];
 
+    /// The MCP-set label this harness's record keys `row` under on this deployment.
+    ///
+    /// The row's own [`McpSet`] label for a spawned harness, whose sets are `--mcp-config`
+    /// values this repository commits. `direct` answers from its grants instead, because its
+    /// servers are not one of those sets; see `DIRECT_SHIPPED_ROWS`.
+    fn record_mcp_label(&self, _cfg: &Config, row: ContainmentRow) -> String {
+        row.mcp.label().to_string()
+    }
+
+    /// The set a recorded row's MCP label stands for on this deployment, or `None` when it
+    /// names a posture nothing here can run. The inverse of [`Harness::record_mcp_label`].
+    fn parse_record_mcp(&self, _cfg: &Config, label: &str) -> Option<McpSet> {
+        McpSet::parse(label)
+    }
+
     /// Where this harness keeps its transcripts on disk, if it keeps any.
     ///
     /// `None` means it keeps none in a layout the bridge can read — its thread state is its
@@ -930,6 +946,25 @@ pub trait TurnSink: Send + Sync {
     /// DEFAULTED TO A NO-OP, so every sink that reports nowhere stays silent by writing
     /// nothing. See [`crate::quota`].
     fn quota(&self, _scope: QuotaScopeId, _patch: QuotaPatch) {}
+
+    /// One whole block of the model's working narration, reported on the harness's OWN
+    /// channel rather than as deltas (Codex's `commentary` phase). Not part of the answer:
+    /// nothing sent here appears in [`TurnOutcome::text`], and the client folds it away
+    /// apart from the answer. A harness whose narration arrives as ordinary deltas never
+    /// calls this; the tool call that closes such text is what marks it as narration.
+    ///
+    /// DEFAULTED TO A NO-OP, like the two provenance methods above.
+    fn narration(&self, _block: &str) {}
+
+    /// What the harness learned about a tool call beyond its name: the id of the call it just
+    /// reported through [`TurnSink::tool_activity`], or how a call ended. Provenance for the
+    /// timing record's per-call `outcome`; nothing reaches the client, and the id never
+    /// reaches the record. DEFAULTED TO A NO-OP. See [`ToolCallOutcome`].
+    fn tool_signal(&self, _signal: ToolTraceSignal) {}
+
+    /// Per-call outcomes IN CALL ORDER, from a harness that keeps its own per-call trace and
+    /// hands it over whole (direct). DEFAULTED TO A NO-OP.
+    fn tool_outcomes_in_order(&self, _outcomes: &[ToolCallOutcome]) {}
 }
 
 /// What an in-process turn hands back when it succeeds: exactly what the driver needs to
@@ -1137,6 +1172,14 @@ pub trait TurnParser: Send {
     /// Map one line of the child's stdout to what the bridge does about it, accumulating
     /// whatever this harness needs to build its terminal outcome.
     fn on_line(&mut self, line: &str) -> StreamEvent;
+
+    /// What the LAST line said about tool calls beyond their names (a call id, a call's
+    /// outcome), for the timing record's per-call `outcome`. Drained by the driver after
+    /// every [`TurnParser::on_line`]. DEFAULTED TO NOTHING: a harness whose lines carry no
+    /// such thing writes nothing. See [`ToolCallOutcome`] for who fills it.
+    fn take_trace_signals(&mut self) -> Vec<ToolTraceSignal> {
+        Vec::new()
+    }
 }
 
 /// HOW A SPAWNED HARNESS'S CHILD IS TALKED TO — the second thing a runner shape decides,
@@ -1443,6 +1486,33 @@ pub fn diet_child_request<'a>(
         // A routed one-shot produces no files: its whole output is the text it returns.
         artifact_dir: None,
         // A single-shot child never carries an attachment.
+        attachment_dir: None,
+    }
+}
+
+/// A Studio run's REVIEWER child: `capability` is [`crate::hostrun::review::review_capability`]
+/// of its harness (`Read` on Claude Code and Codex, `Basic` on the direct harness), NO MCP
+/// servers at all (so no devjob, git, gh or network tool can be named, whatever the grant), no
+/// session, no write lock and no artifact or attachment directory. The cwd is the reviewer's own
+/// detached worktree of the run at its head: Claude Code's `Read`, `Grep` and `Glob` are scoped
+/// to it, and Codex's read-only sandbox refuses every write there and everywhere else.
+pub fn review_child_request<'a>(
+    prompt: &'a str,
+    active: &'a ActiveModel,
+    capability: Capability,
+    cwd: &Path,
+    turn_id: &'a str,
+) -> TurnRequest<'a> {
+    TurnRequest {
+        prompt,
+        session_id: None,
+        active,
+        capability,
+        cwd: cwd.to_path_buf(),
+        mcp_config: EMPTY_MCP_CONFIG,
+        write_lock: None,
+        turn_id,
+        artifact_dir: None,
         attachment_dir: None,
     }
 }

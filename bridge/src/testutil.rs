@@ -3,6 +3,9 @@
 #![cfg(test)]
 use crate::*;
 
+mod executable;
+pub(crate) use executable::write_executable;
+
 pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 pub(crate) fn test_config() -> Config {
     Config {
@@ -37,6 +40,8 @@ pub(crate) fn test_config() -> Config {
         max_attachments: DEFAULT_MAX_ATTACHMENTS,
         max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
         max_attachments_total_bytes: DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES,
+        document_text_chars: DEFAULT_DOCUMENT_TEXT_CHARS,
+        document_text_total_chars: DEFAULT_DOCUMENT_TEXT_TOTAL_CHARS,
         // Shipped artifact caps in the fixture: the cap tests override the one they
         // exercise, so a default that differs from production would only hide drift.
         max_artifacts: DEFAULT_MAX_ARTIFACTS,
@@ -115,6 +120,18 @@ pub(crate) fn test_config() -> Config {
         // No Fireworks account and the per-scope TTLs: the quota store is only ever read by
         // tests that install their own fetcher.
         quota: QuotaSettings::default(),
+        // No `[house]` table in the fixture: the shipped default, and the server is not
+        // registered. The house tests set it explicitly.
+        house: HouseConfig::Absent,
+        gateway: crate::gateway::GatewaySettings::default(),
+        devjob: crate::devjob::DevJobSettings::default(),
+        hostrun: crate::hostrun::HostRunSettings::default(),
+        // No `[alerts]` table: the route answers 404. The alerts tests set it explicitly.
+        alerts: crate::alerts::AlertsConfig::Off,
+        // No `[healthdb]` table: the shipped default. No pool, no task, `not_configured`.
+        healthdb: HealthDbConfig::Absent,
+        // No `[housedb]` table: the shipped default. No server is started.
+        housedb: HouseDbConfig::Absent,
         // Speech transcription OFF in the fixture: no intake or models directory is ever
         // touched. The speech tests build their own service over a scratch root and fakes.
         speech: crate::speech::SpeechConfig::disabled(),
@@ -125,4 +142,74 @@ pub(crate) fn test_state() -> AppState {
 }
 pub(crate) fn temp_jobs_dir() -> PathBuf {
     std::env::temp_dir().join(format!("jesse-jobs-{}", random_hex()))
+}
+
+/// `write_executable`'s own tests. They live here rather than in `testutil/executable.rs`
+/// because that file is also compiled into every integration test target that writes a fake
+/// binary, and a test inside it would run once per target.
+#[cfg(test)]
+mod write_executable_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("jesse-write-exec-{tag}-{}", random_hex()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The shape that failed in CI, many times over: a script written and spawned at once by
+    /// each of several threads, every one of which is also forking children. Writing in this
+    /// process lost this race on Linux with ETXTBSY; every spawn here must succeed.
+    #[test]
+    fn a_script_spawned_the_moment_it_is_written_never_finds_its_file_busy() {
+        let dir = scratch("race");
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    for i in 0..40 {
+                        let p = dir.join(format!("fake-{t}-{i}"));
+                        write_executable(&p, format!("#!/bin/sh\nexit {}\n", (t + i) % 2));
+                        let status = std::process::Command::new(&p)
+                            .status()
+                            .unwrap_or_else(|e| panic!("spawn {}: {e:?}", p.display()));
+                        assert_eq!(status.code(), Some((t + i) % 2), "{}", p.display());
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("a spawning thread panicked");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// It replaces a script that is already there (and may be running), leaves it 0755, and
+    /// leaves nothing beside it: no staging body, no half placed copy.
+    #[test]
+    fn an_existing_script_is_replaced_whole_and_nothing_is_left_beside_it() {
+        let dir = scratch("replace");
+        let p = dir.join("tool");
+        write_executable(&p, "#!/bin/sh\necho one\n");
+        let running = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("'{}'; sleep 1", p.display()))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(write_executable(&p, "#!/bin/sh\necho two\n"), p);
+        let out = std::process::Command::new(&p).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "two\n");
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["tool".to_string()]);
+        let mut running = running;
+        let _ = running.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

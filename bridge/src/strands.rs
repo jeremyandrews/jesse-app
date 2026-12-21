@@ -39,7 +39,9 @@ pub const STRANDS_DIR: &str = "Strands";
 
 /// The path segment that marks a note, a draft or a research file as retired.
 /// A Strands note under it is not parsed at all, and a link INTO it from a live
-/// queue line is [`QUEUE_ARCHIVED`] (the item was launched and never moved).
+/// queue line is [`QUEUE_ARCHIVED`] when the target is a prompt (see
+/// [`names_a_prompt`]): the prompt was launched and the line never moved. An
+/// archived report or draft cited from an open line is only a citation.
 pub const ARCHIVE_SEGMENT: &str = "archive";
 
 /// The five groups a note may declare. Anything else is [`GROUP`].
@@ -66,9 +68,14 @@ const STALE_DAYS: i64 = 14;
 /// An active note that has not been edited in this many days is not active.
 const DORMANT_DAYS: i64 = 90;
 
-/// More active strands than a person can hold. Past this the board is a list,
-/// not a plan.
-const MAX_ACTIVE: usize = 20;
+/// A note that is not done and has not been edited in this many days is a
+/// candidate to join back into its parent (or, at the top level, to join
+/// another strand or go dormant). The operator splits a strand to focus and
+/// joins it back when the focus is spent; three weeks untouched means the split
+/// no longer pays for its own note. The operator's ruling, and the reason the
+/// audit watches idleness rather than how many strands exist: that count swings
+/// by design.
+const ROLLUP_DAYS: i64 = 21;
 
 // ---- Finding codes ---------------------------------------------------------
 //
@@ -92,14 +99,16 @@ pub const NO_NEXT: &str = "NO-NEXT";
 pub const DUP_ID: &str = "DUP-ID";
 pub const ORPHAN_DRAFT: &str = "ORPHAN-DRAFT";
 pub const UNOWNED_PROMPT: &str = "UNOWNED-PROMPT";
-pub const TOO_MANY: &str = "TOO-MANY";
+pub const ROLLUP_CANDIDATE: &str = "ROLLUP-CANDIDATE";
 pub const DONE_NOT_ARCHIVED: &str = "DONE-NOT-ARCHIVED";
 pub const NOW_LONG: &str = "NOW-LONG";
 pub const FORMAT_V1: &str = "FORMAT-V1";
+pub const UNSTRANDED: &str = "UNSTRANDED";
+pub const PARENT_MISSING: &str = "PARENT-MISSING";
 
 /// Every code this module can raise, in the order the module documents them.
 /// Used by the test that asserts each one has a fixture and a name.
-pub const FINDING_CODES: [&str; 19] = [
+pub const FINDING_CODES: [&str; 21] = [
     PARSE,
     GROUP,
     STATE,
@@ -115,10 +124,12 @@ pub const FINDING_CODES: [&str; 19] = [
     DUP_ID,
     ORPHAN_DRAFT,
     UNOWNED_PROMPT,
-    TOO_MANY,
+    ROLLUP_CANDIDATE,
     DONE_NOT_ARCHIVED,
     NOW_LONG,
     FORMAT_V1,
+    UNSTRANDED,
+    PARENT_MISSING,
 ];
 
 /// The longest `**Now:**` a v2 note may carry, in characters. Now is the line
@@ -218,6 +229,9 @@ pub struct StrandItem {
     pub date: Option<String>,
     pub checked: bool,
     pub line: usize,
+    /// The line after the checkbox and the optional date, as written: what a served title
+    /// ([`crate::hostrun::work::line_title`]) is derived from. Derived, never written back.
+    pub raw: String,
 }
 
 /// A wiki link whose target has to resolve: one in `**Now:**`, `**Waiting
@@ -259,6 +273,13 @@ pub struct Strand {
     pub next: Option<StrandNext>,
     pub counts: StrandCounts,
     pub findings: Vec<Finding>,
+    /// The slug of the live strand this one sits under, or `null` at the top
+    /// level. Set by [`resolve_parents`] from [`Strand::declared_parent`]; a
+    /// declared parent that is not a live served note (archived, done, missing,
+    /// or the note itself) is `null` here and a [`PARENT_MISSING`] finding, so a
+    /// client can build the tree from this key alone and never meets a slug it
+    /// cannot find on the board.
+    pub parent: Option<String>,
 
     /// The note's path relative to the notes root (`Strands/Argus.md`). Off the
     /// wire because a client addresses a note by slug and never by path, and in
@@ -267,14 +288,34 @@ pub struct Strand {
     pub path: String,
     #[serde(skip)]
     pub items: Vec<StrandItem>,
-    /// Every wiki target anywhere in the note, vault relative, `.md` appended.
-    /// This is what answers "does this note link that draft".
+    /// Every wiki target anywhere in the note, vault relative. [`parse_strand`]
+    /// leaves each as written; [`resolve_targets`], run wherever the note is
+    /// loaded from disk, replaces them with the files they resolve to. This is
+    /// what answers "does this note link that draft".
     #[serde(skip)]
     pub targets: Vec<String>,
     #[serde(skip)]
     link_refs: Vec<LinkRef>,
     #[serde(skip)]
     pub layout: StrandLayout,
+    /// The slug of the strand this one was split out of, as the note declares
+    /// it: the first v2 `## Vault` bullet labelled exactly `parent` whose link
+    /// is under `Strands/`. Off the wire, where [`Strand::parent`] carries it
+    /// once resolved; the audit uses it to name where an idle split should join
+    /// back. Always `None` for a v1 note.
+    #[serde(skip)]
+    pub declared_parent: Option<String>,
+    /// The 1-based line of that bullet, for the [`PARENT_MISSING`] finding.
+    #[serde(skip)]
+    parent_line: usize,
+    /// The note file's last modification time, read from the metadata of the
+    /// path `snapshot()` just read. The board's second sort key: `updated` is a
+    /// day, so on an active day it ties across the board and only this says
+    /// which note was touched last. Off the wire because the order already
+    /// carries it. `None` when the metadata cannot be read, or for a note
+    /// parsed from a string.
+    #[serde(skip)]
+    pub modified: Option<SystemTime>,
 }
 
 /// Everything `GET /jesse/strands` serves, and everything the nightly file
@@ -293,6 +334,9 @@ pub struct SnapshotCounts {
     pub active: usize,
     pub waiting: usize,
     pub dormant: usize,
+    /// Open Today items no strand claims: the number of [`UNSTRANDED`]
+    /// findings, served beside the state counts so a client need not count them.
+    pub unstranded: usize,
 }
 
 impl StrandsSnapshot {
@@ -309,8 +353,9 @@ impl StrandsSnapshot {
 ///
 /// Raises the findings that are a function of the document alone: [`PARSE`],
 /// [`FORMAT_V1`], [`NOW_LONG`], [`DUP_ID`], [`CHECKED_NOT_MOVED`] and
-/// [`QUEUE_ARCHIVED`] (a link target that names `archive/` is archived whether
-/// or not the file is there). Everything that needs the vault, a calendar or the
+/// [`QUEUE_ARCHIVED`] (an open line's link to a prompt under `archive/`, which
+/// is archived whether or not the file is there; an archived report or draft
+/// cited from an open line is not a launched prompt and raises nothing). Everything that needs the vault, a calendar or the
 /// other notes is [`audit_strand`].
 ///
 /// Two layouts parse. A note with an H2 `## Queue` is **v1** and carries a
@@ -340,8 +385,9 @@ impl StrandsSnapshot {
 /// with an optional `### Later` and then an optional `### Done` under it. An
 /// unchecked line that says `Launched YYYY-MM-DD.` is running. `## Research`,
 /// `## Vault` and `## Status` hold plain bullets whose links must resolve, and
-/// `## Decisions` holds dated lines. The next step is the first unchecked, not
-/// running Drafts line above `### Later`.
+/// `## Decisions` holds dated lines. A `## Vault` bullet labelled `parent`
+/// whose link is under `Strands/` names the strand this one was split from. The
+/// next step is the first unchecked, not running Drafts line above `### Later`.
 pub fn parse_strand(slug: &str, src: &str) -> Strand {
     let lines: Vec<&str> = src.lines().collect();
     let mut strand = Strand {
@@ -392,6 +438,7 @@ pub fn parse_strand(slug: &str, src: &str) -> Strand {
 
     // 2 to 5. One pass over the body.
     let mut section: Option<Section> = None;
+    let mut in_vault = false;
     for (idx, raw) in lines.iter().enumerate().skip(body_start) {
         let line_no = idx + 1;
         let text = raw.trim_end();
@@ -403,6 +450,7 @@ pub fn parse_strand(slug: &str, src: &str) -> Strand {
             continue;
         }
         if let Some(rest) = heading_level(text, 2) {
+            in_vault = v2 && rest == "Vault";
             section = match (v2, rest) {
                 (false, "Queue") => Some(Section::Item(StrandSection::Queue)),
                 (false, "Running") => Some(Section::Item(StrandSection::Running)),
@@ -414,6 +462,7 @@ pub fn parse_strand(slug: &str, src: &str) -> Strand {
             continue;
         }
         if let Some(rest) = heading_level(text, 3) {
+            in_vault = false;
             section = match (rest, section) {
                 ("Later", Some(Section::Item(StrandSection::Queue))) => {
                     Some(Section::Item(StrandSection::Later))
@@ -462,6 +511,10 @@ pub fn parse_strand(slug: &str, src: &str) -> Strand {
             None => continue,
             Some(Section::Checked) => {
                 push_link_refs(&mut strand.link_refs, text, line_no, false);
+                if in_vault && strand.declared_parent.is_none() {
+                    strand.declared_parent = parent_slug(text);
+                    strand.parent_line = line_no;
+                }
                 continue;
             }
             Some(Section::Item(section)) => section,
@@ -492,9 +545,9 @@ pub fn parse_strand(slug: &str, src: &str) -> Strand {
     }
 
     for target in wiki_targets(src) {
-        let resolved = resolve_target(&target);
-        if !resolved.is_empty() && !strand.targets.contains(&resolved) {
-            strand.targets.push(resolved);
+        let written = target_path(&target);
+        if !written.is_empty() && !strand.targets.contains(&written) {
+            strand.targets.push(written);
         }
     }
 
@@ -566,11 +619,17 @@ pub fn parse_strand(slug: &str, src: &str) -> Strand {
         }
     }
     for reference in &strand.link_refs {
-        if reference.in_queue && is_archived(&reference.target) {
+        if reference.in_queue
+            && is_archived(&reference.target)
+            && names_a_prompt(&target_path(&reference.target))
+        {
             strand.findings.push(Finding::at(
                 QUEUE_ARCHIVED,
                 reference.line,
-                format!("queue link points into archive: {}", reference.target),
+                format!(
+                    "queue link points to an archived prompt: {}",
+                    reference.target
+                ),
             ));
         }
     }
@@ -666,6 +725,7 @@ fn parse_item(section: StrandSection, line: &str, line_no: usize) -> Option<Stra
         date,
         checked,
         line: line_no,
+        raw: rest.to_string(),
     })
 }
 
@@ -762,6 +822,25 @@ fn wiki_targets(s: &str) -> Vec<String> {
     out
 }
 
+/// The parent slug a `## Vault` bullet names: `- parent [[…/Strands/Slug]]`,
+/// the label exactly `parent` and the target under `Strands/`. Anything else is
+/// `None`, so an unlabelled or differently labelled link is never a parent.
+fn parent_slug(line: &str) -> Option<String> {
+    let rest = line.trim_start().strip_prefix("- ")?;
+    let (label, _) = rest.split_once("[[")?;
+    if label.trim() != "parent" {
+        return None;
+    }
+    // Shape only: a strand note is `Strands/<slug>.md` by definition, so the
+    // slug is the file name with a written `.md` dropped, never a file stem,
+    // which would cut a dotted slug at its last dot.
+    let written = target_path(wiki_targets(rest).first()?);
+    let file = written.strip_prefix(&format!("{STRANDS_DIR}/"))?;
+    let name = file.rsplit('/').next()?;
+    let slug = name.strip_suffix(".md").unwrap_or(name);
+    (!slug.is_empty()).then(|| slug.to_string())
+}
+
 fn push_link_refs(out: &mut Vec<LinkRef>, line: &str, line_no: usize, in_queue: bool) {
     for target in wiki_targets(line) {
         out.push(LinkRef {
@@ -789,22 +868,63 @@ fn date_after(hay: &str, key: &str) -> Option<String> {
     None
 }
 
-/// A wiki target as a notes-root-relative file path: the `todo-list/` name
+/// A wiki target as written, notes-root relative: the `todo-list/` name
 /// stripped (see [`crate::today::vault_relative`], which this shares so both
-/// spellings of the vault prefix stay accepted in one place) and `.md` appended.
-pub fn resolve_target(target: &str) -> String {
-    let rel = vault_relative(target);
+/// spellings of the vault prefix stay accepted in one place) and nothing else.
+/// For callers that only look at the path's shape and never decide existence;
+/// whether a link resolves is [`resolve_target`]'s question.
+fn target_path(target: &str) -> String {
+    vault_relative(target)
+}
+
+/// The file a wiki target names under `notes_root`, asked of the disk rather
+/// than guessed from the string. With `T` the target, `todo-list/` stripped:
+///
+/// 1. If `T.md` is a regular file under the notes root, the link resolves to `T.md`.
+/// 2. Else, if `T` as written is a regular file, the link resolves to `T`.
+/// 3. Else the link is dead.
+///
+/// So `T.md` wins when both exist, a folder never resolves (it is not a regular
+/// file under either step), and a dotted note name such as `Bridge-0.153.0`
+/// resolves through step 1 like any other note. No extension list: the disk
+/// decides. `None` is a dead link, and an empty target is `None` too.
+pub fn resolve_target(notes_root: &Path, target: &str) -> Option<String> {
+    let rel = target_path(target);
     if rel.is_empty() {
-        return String::new();
+        return None;
     }
-    match rel.ends_with(".md") {
-        true => rel,
-        false => format!("{rel}.md"),
+    [format!("{rel}.md"), rel]
+        .into_iter()
+        .find(|candidate| notes_root.join(candidate).is_file())
+}
+
+/// Every wiki target in the note, resolved against the disk by
+/// [`resolve_target`], into [`Strand::targets`]; a dead link names no file and
+/// is left out. Called where a note is loaded from disk, because
+/// [`parse_strand`] has no notes root and stays a pure function of the source.
+pub fn resolve_targets(strand: &mut Strand, notes_root: &Path) {
+    let mut targets = Vec::new();
+    for target in std::mem::take(&mut strand.targets) {
+        if let Some(resolved) = resolve_target(notes_root, &target) {
+            if !targets.contains(&resolved) {
+                targets.push(resolved);
+            }
+        }
     }
+    strand.targets = targets;
 }
 
 fn is_archived(target: &str) -> bool {
-    resolve_target(target).contains(&format!("/{ARCHIVE_SEGMENT}/"))
+    target_path(target).contains(&format!("/{ARCHIVE_SEGMENT}/"))
+}
+
+/// Whether a file is a prompt, by its name: the file name, lowercased, contains
+/// `prompt`. The one predicate behind both [`UNOWNED_PROMPT`] and
+/// [`QUEUE_ARCHIVED`], so the two can never disagree about what a prompt is.
+fn names_a_prompt(path: &str) -> bool {
+    path.rsplit('/')
+        .next()
+        .is_some_and(|name| name.to_lowercase().contains("prompt"))
 }
 
 fn clip(s: &str) -> String {
@@ -904,12 +1024,29 @@ pub fn audit_strand(strand: &mut Strand, notes_root: &Path, today: &str) {
                     format!("active and untouched for {age} days"),
                 ));
             }
+            // Alongside the two above, never instead of them: they say the
+            // note is behind, this one says the split may have run its course.
+            if strand.state != "done" && age > ROLLUP_DAYS {
+                strand.findings.push(Finding::at(
+                    ROLLUP_CANDIDATE,
+                    1,
+                    match &strand.declared_parent {
+                        Some(parent) => format!(
+                            "untouched for {age} days: a candidate to join back into {parent}"
+                        ),
+                        None => format!(
+                            "top level and untouched for {age} days: join another top level strand, or let it go dormant"
+                        ),
+                    },
+                ));
+            }
         }
     }
 
     for reference in &strand.link_refs {
-        let resolved = resolve_target(&reference.target);
-        if resolved.is_empty() || notes_root.join(&resolved).is_file() {
+        if target_path(&reference.target).is_empty()
+            || resolve_target(notes_root, &reference.target).is_some()
+        {
             continue;
         }
         strand.findings.push(Finding::at(
@@ -990,6 +1127,8 @@ pub fn snapshot(notes_root: &Path, today: &str) -> StrandsSnapshot {
             continue;
         };
         let mut strand = parse_strand(slug, &src);
+        resolve_targets(&mut strand, notes_root);
+        strand.modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         audit_strand(&mut strand, notes_root, today);
         parsed.push(strand);
     }
@@ -1009,14 +1148,11 @@ pub fn snapshot(notes_root: &Path, today: &str) -> StrandsSnapshot {
     }
 
     let mut strands: Vec<Strand> = parsed.into_iter().filter(|t| t.state != "done").collect();
-    // Newest first, then by title so the order is total and a redeploy cannot
-    // reshuffle two notes edited on the same day.
-    strands.sort_by(|a, b| {
-        b.updated
-            .cmp(&a.updated)
-            .then_with(|| a.title.cmp(&b.title))
-            .then_with(|| a.slug.cmp(&b.slug))
-    });
+    let live: Vec<String> = strands.iter().map(|t| t.slug.clone()).collect();
+    for strand in &mut strands {
+        resolve_parents(strand, &live);
+    }
+    strands.sort_by(board_order);
 
     global.extend(scan_owned_files(notes_root, &strands));
 
@@ -1024,22 +1160,123 @@ pub fn snapshot(notes_root: &Path, today: &str) -> StrandsSnapshot {
         active: strands.iter().filter(|t| t.state == "active").count(),
         waiting: strands.iter().filter(|t| t.state == "waiting").count(),
         dormant: strands.iter().filter(|t| t.state == "dormant").count(),
+        unstranded: 0,
     };
-    if counts.active > MAX_ACTIVE {
-        global.push(Finding::global(
-            TOO_MANY,
-            format!(
-                "{} active strands, more than the {MAX_ACTIVE} a board can hold",
-                counts.active
-            ),
-        ));
-    }
 
     StrandsSnapshot {
         strands,
         global_findings: global,
         counts,
     }
+}
+
+/// Set [`Strand::parent`] from the declared parent when `live` serves it, and
+/// otherwise leave it `None` and raise [`PARENT_MISSING`] on the bullet's line.
+/// `live` is every slug the board serves: not done and not archived. A note that
+/// names itself is not a parent either; longer loops are the client's to break,
+/// since only the whole set can see them.
+pub fn resolve_parents(strand: &mut Strand, live: &[String]) {
+    let Some(declared) = strand.declared_parent.clone() else {
+        return;
+    };
+    if declared != strand.slug && live.contains(&declared) {
+        strand.parent = Some(declared);
+        return;
+    }
+    let why = match declared == strand.slug {
+        true => "names itself",
+        false => "is not a live strand (archived, done or missing)",
+    };
+    strand.findings.push(Finding::at(
+        PARENT_MISSING,
+        strand.parent_line,
+        format!("parent {declared} {why}; shown at the top level"),
+    ));
+    strand.findings.sort_by_key(|f| (f.line, f.code));
+}
+
+/// Every slug the board serves: each note directly under `Strands/` whose
+/// frontmatter state is not `done`. What [`jesse_strand`] resolves one note's
+/// parent against, so the single note and the board can never disagree.
+fn live_slugs(notes_root: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(notes_root.join(STRANDS_DIR)) else {
+        return Vec::new();
+    };
+    rd.filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "md"))
+        .filter(|p| {
+            std::fs::read_to_string(p)
+                .map(|src| frontmatter_value(&src, "state").as_deref() != Some("done"))
+                .unwrap_or(false)
+        })
+        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+        .collect()
+}
+
+/// The board's order: newest `updated` day first, then last modified first
+/// within the day, then title, then slug, so the order is total.
+///
+/// `updated` leads because it is bumped by a real event, so a note merely
+/// touched by a tool on an earlier day never outranks one with a newer day. The
+/// mtime breaks the tie `updated` leaves on any active day, when most notes
+/// carry today's date and a title tiebreak alone reads as alphabetical. `None`
+/// sorts below `Some`, so a note whose mtime could not be read falls after the
+/// rest of its day rather than failing the snapshot.
+fn board_order(a: &Strand, b: &Strand) -> std::cmp::Ordering {
+    b.updated
+        .cmp(&a.updated)
+        .then_with(|| b.modified.cmp(&a.modified))
+        .then_with(|| a.title.cmp(&b.title))
+        .then_with(|| a.slug.cmp(&b.slug))
+}
+
+/// [`snapshot`] plus the [`UNSTRANDED`] findings from the day file: what the
+/// route serves and what the nightly file renders.
+///
+/// The Today side is [`crate::today::build_snapshot`], the very snapshot
+/// `GET /jesse/today` serves, hydrated with the same
+/// [`crate::today::derive_strand`]. That is the whole guarantee that the audit,
+/// the route and the app's strand chip can never disagree about which items are
+/// orphans: there is one derivation and one hydrated snapshot, not a second
+/// reading of the day file here.
+pub fn snapshot_with_today(cfg: &Config, today: &str) -> StrandsSnapshot {
+    let mut snap = snapshot(&notes_root(cfg), today);
+    let (_, day, _) = build_snapshot(cfg);
+    add_unstranded(&mut snap, &day);
+    snap
+}
+
+/// Append one [`UNSTRANDED`] global finding per open Today item whose derived
+/// strand is `None`, and count them. Its message is the item's lead, then its
+/// first wiki link target (the note the item opens), so the vault side can file
+/// it without opening the day file.
+///
+/// A checked item is finished and owes no strand, and neither does an item in
+/// a `Done` section. A missing day file has no items and adds nothing.
+pub fn add_unstranded(snap: &mut StrandsSnapshot, day: &TodaySnapshot) {
+    let items = day
+        .lead_items
+        .iter()
+        .chain(day.sections.iter().flat_map(|s| s.items.iter()));
+    for item in items {
+        if item.checked || item.strand.is_some() || in_done_section(&item.section_name) {
+            continue;
+        }
+        let message = match item.links.iter().find(|l| l.kind == "wiki") {
+            Some(link) => format!("{} · {}", item.lead, vault_relative(&link.target)),
+            None => item.lead.clone(),
+        };
+        snap.global_findings
+            .push(Finding::global(UNSTRANDED, message));
+        snap.counts.unstranded += 1;
+    }
+}
+
+/// A Today section that holds finished work: `Done`, or a heading that starts
+/// with it (`Done Today`).
+fn in_done_section(section_name: &str) -> bool {
+    section_name.trim().to_lowercase().starts_with("done")
 }
 
 /// [`ORPHAN_DRAFT`] and [`UNOWNED_PROMPT`]: the live files under the owned
@@ -1067,7 +1304,7 @@ fn scan_owned_files(notes_root: &Path, strands: &[Strand]) -> Vec<Finding> {
             };
             match frontmatter_value(&src, "strand") {
                 None => {
-                    if name.to_lowercase().contains("prompt") {
+                    if names_a_prompt(name) {
                         out.push(Finding::global(
                             UNOWNED_PROMPT,
                             format!("{rel} has no strand: key"),
@@ -1095,7 +1332,7 @@ fn scan_owned_files(notes_root: &Path, strands: &[Strand]) -> Vec<Finding> {
 }
 
 /// One frontmatter scalar from a file that may or may not have frontmatter.
-fn frontmatter_value(src: &str, key: &str) -> Option<String> {
+pub(crate) fn frontmatter_value(src: &str, key: &str) -> Option<String> {
     let lines: Vec<&str> = src.lines().collect();
     if lines.first().map(|l| l.trim()) != Some("---") {
         return None;
@@ -1214,7 +1451,7 @@ pub fn run_strands_audit(cfg: &Config, clock: &SchedulerClock) -> AuditWrite {
             return AuditWrite::Unavailable(format!("cannot create {}: {e}", parent.display()));
         }
     }
-    let body = render_report(&snapshot(&notes_root, &date), &date);
+    let body = render_report(&snapshot_with_today(cfg, &date), &date);
     match write_atomic(&path, body.as_bytes()) {
         Ok(()) => AuditWrite::Wrote(path),
         Err(e) => AuditWrite::Unavailable(format!("cannot write {}: {e}", path.display())),
@@ -1329,8 +1566,16 @@ pub async fn jesse_strands(
         ));
     }
     let (today, generated_at) = zoned_now(&st);
-    let snap = snapshot(&notes_root(&st.cfg), &today);
-    let value = serde_json::to_value(&snap).unwrap_or_else(|_| json!({}));
+    let snap = snapshot_with_today(&st.cfg, &today);
+    let mut value = serde_json::to_value(&snap).unwrap_or_else(|_| json!({}));
+    // Additive: `runs_active` per strand, `drafts` with `studio_runnable` per item.
+    crate::hostrun::annotate_strands(
+        &mut value,
+        &snap,
+        &notes_root(&st.cfg),
+        st.cfg.hostrun.service().as_deref(),
+        &today,
+    );
     Ok(strands_response(&headers, value, &generated_at))
 }
 
@@ -1362,14 +1607,16 @@ pub async fn jesse_strand(
     };
     let (today, generated_at) = zoned_now(&st);
     let mut strand = parse_strand(&slug, &markdown);
+    resolve_targets(&mut strand, &notes_root);
     audit_strand(&mut strand, &notes_root, &today);
+    resolve_parents(&mut strand, &live_slugs(&notes_root));
     let value = json!({ "markdown": markdown, "strand": strand });
     Ok(strands_response(&headers, value, &generated_at))
 }
 
 /// A slug that can only ever name a file directly inside `Strands/`: no
 /// separator, no traversal, no dot-file, no empty string.
-fn is_safe_slug(slug: &str) -> bool {
+pub(crate) fn is_safe_slug(slug: &str) -> bool {
     !slug.is_empty()
         && !slug.starts_with('.')
         && !slug.contains("..")
@@ -1630,6 +1877,7 @@ mod tests {
                 (Some(1), FORMAT_V1),
                 (Some(1), GROUP),
                 (Some(1), NO_NEXT),
+                (Some(1), ROLLUP_CANDIDATE),
                 (Some(1), UPDATED_BEHIND),
                 (Some(1), UPDATED_STALE),
                 (Some(8), LINK_DEAD),
@@ -1719,6 +1967,260 @@ mod tests {
         assert!(codes(&t.findings).contains(&QUEUE_ARCHIVED));
     }
 
+    /// A clean v2 note whose `## Status` holds one wiki link to `target`,
+    /// audited against the fixture vault. The link sits on line 14.
+    fn linking(target: &str) -> Strand {
+        let src = format!(
+            "---\ngroup: tag1\nstate: active\nupdated: 2026-09-23\n---\n# T\n\n**Now:** x\n\n## Drafts\n- [ ] **A1** In.\n\n## Status\n- See [[{target}]]\n"
+        );
+        let mut t = parse_strand("T", &src);
+        audit_strand(&mut t, &fixture_root(), "2026-09-23");
+        t
+    }
+
+    fn link_dead_lines(t: &Strand) -> Vec<usize> {
+        t.findings
+            .iter()
+            .filter(|f| f.code == LINK_DEAD)
+            .filter_map(|f| f.line)
+            .collect()
+    }
+
+    #[test]
+    fn link_resolves_an_existing_image() {
+        let t = linking("todo-list/Projects/drafts/2026-09-21-diagram.png");
+        assert!(link_dead_lines(&t).is_empty(), "{:?}", t.findings);
+    }
+
+    #[test]
+    fn link_resolves_an_existing_csv() {
+        let t = linking("todo-list/Projects/drafts/2026-09-21-numbers.csv");
+        assert!(link_dead_lines(&t).is_empty(), "{:?}", t.findings);
+    }
+
+    #[test]
+    fn link_dead_reports_a_missing_image_once() {
+        let t = linking("todo-list/Projects/drafts/2026-09-21-no-such-diagram.png");
+        assert_eq!(link_dead_lines(&t), vec![14], "{:?}", t.findings);
+    }
+
+    #[test]
+    fn link_resolves_a_dotted_note_name_to_its_md() {
+        let t = linking("todo-list/Projects/drafts/Bridge-0.153.0");
+        assert!(link_dead_lines(&t).is_empty(), "{:?}", t.findings);
+        assert_eq!(
+            resolve_target(&fixture_root(), "todo-list/Projects/drafts/Bridge-0.153.0"),
+            Some("Projects/drafts/Bridge-0.153.0.md".to_string())
+        );
+    }
+
+    #[test]
+    fn link_to_a_folder_is_dead() {
+        let t = linking("todo-list/Projects/drafts/a-folder");
+        assert_eq!(link_dead_lines(&t), vec![14], "{:?}", t.findings);
+        assert_eq!(
+            resolve_target(&fixture_root(), "todo-list/Projects/drafts/a-folder"),
+            None
+        );
+    }
+
+    #[test]
+    fn link_prefers_the_md_when_both_exist() {
+        assert_eq!(
+            resolve_target(&fixture_root(), "todo-list/Projects/drafts/Both"),
+            Some("Projects/drafts/Both.md".to_string())
+        );
+    }
+
+    #[test]
+    fn finding_queue_archived_is_raised_for_a_prompt_and_not_for_a_cited_report() {
+        let src = "---\ngroup: tag1\nstate: active\nupdated: 2026-09-23\n---\n# T\n\n**Now:** x\n\n## Drafts\n- [ ] **B12** Admin findings. No prompt yet. [[todo-list/Projects/drafts/archive/2026-09-23-2035-one-real-cycle-report]]\n- [ ] **B13** Relaunch. [[todo-list/Projects/drafts/archive/2026-09-23-2040-relaunch-prompt.md]]\n";
+        let t = parse_strand("T", src);
+        let archived: Vec<usize> = t
+            .findings
+            .iter()
+            .filter(|f| f.code == QUEUE_ARCHIVED)
+            .filter_map(|f| f.line)
+            .collect();
+        assert_eq!(archived, vec![12], "only the prompt link: {:?}", t.findings);
+    }
+
+    /// A v2 note in `state`, last edited `updated`, audited on the fixture date
+    /// with `vault` as its Vault section.
+    fn aged(state: &str, updated: &str, vault: &str) -> Strand {
+        let src = format!(
+            "---\ngroup: tag1\nstate: {state}\nupdated: {updated}\n---\n# T\n\n**Now:** x\n\n## Drafts\n- [ ] **A1** In.\n\n## Vault\n{vault}\n"
+        );
+        let mut t = parse_strand("T", &src);
+        audit_strand(&mut t, Path::new("/nonexistent"), "2026-09-23");
+        t
+    }
+
+    fn rollup(t: &Strand) -> Option<&str> {
+        t.findings
+            .iter()
+            .find(|f| f.code == ROLLUP_CANDIDATE)
+            .map(|f| f.message.as_str())
+    }
+
+    #[test]
+    fn parent_is_the_first_vault_bullet_labelled_parent_under_strands() {
+        let t = aged(
+            "active",
+            "2026-09-23",
+            "- [[todo-list/Strands/Other]]\n- see [[todo-list/Strands/Other]]\n- parent [[todo-list/Projects/Jesse]]\n- parent [[todo-list/Strands/Jesse]]\n- parent [[todo-list/Strands/Second]]",
+        );
+        assert_eq!(t.declared_parent.as_deref(), Some("Jesse"));
+        let v1 = parse_strand(
+            "T",
+            "---\ngroup: tag1\nstate: active\nupdated: 2026-09-23\n---\n# T\n\n## Queue\n- [ ] **A1** In.\n\n## Vault\n- parent [[todo-list/Strands/Jesse]]\n",
+        );
+        assert_eq!(v1.declared_parent, None, "a v1 note has no parent");
+    }
+
+    #[test]
+    fn finding_rollup_candidate_names_the_parent_past_21_days() {
+        let parent = "- parent [[todo-list/Strands/Jesse]]";
+        let t = aged("active", "2026-09-01", parent);
+        assert_eq!(
+            rollup(&t),
+            Some("untouched for 22 days: a candidate to join back into Jesse")
+        );
+        assert!(
+            codes(&t.findings).contains(&UPDATED_STALE),
+            "raised alongside UPDATED-STALE, not instead of it"
+        );
+        assert_eq!(rollup(&aged("active", "2026-09-02", parent)), None);
+    }
+
+    #[test]
+    fn finding_rollup_candidate_at_the_top_level_says_so() {
+        let t = aged("waiting", "2026-09-01", "");
+        assert_eq!(
+            rollup(&t),
+            Some("top level and untouched for 22 days: join another top level strand, or let it go dormant")
+        );
+    }
+
+    #[test]
+    fn finding_rollup_candidate_spares_done_but_not_dormant() {
+        assert_eq!(rollup(&aged("done", "2026-06-15", "")), None);
+        assert!(rollup(&aged("dormant", "2026-06-15", "")).is_some());
+        let old = aged("active", "2026-06-15", "");
+        assert!(rollup(&old).is_some());
+        assert!(
+            codes(&old.findings).contains(&DORMANT_CANDIDATE),
+            "raised alongside DORMANT-CANDIDATE, not instead of it"
+        );
+    }
+
+    // ---- The parent on the wire -------------------------------------------
+
+    fn served<'a>(snap: &'a StrandsSnapshot, slug: &str) -> &'a Strand {
+        snap.strands.iter().find(|t| t.slug == slug).unwrap()
+    }
+
+    #[test]
+    fn a_child_serves_its_parents_slug_and_a_top_level_strand_serves_null() {
+        let snap = snapshot(&fixture_root(), "2026-09-23");
+        assert_eq!(
+            served(&snap, "Tidy-Strand").parent.as_deref(),
+            Some("Alpha-Strand")
+        );
+        assert!(!codes(&served(&snap, "Tidy-Strand").findings).contains(&PARENT_MISSING));
+        let clean = served(&snap, "Clean-Strand");
+        assert_eq!(clean.parent, None);
+        assert!(!codes(&clean.findings).contains(&PARENT_MISSING));
+        let value = serde_json::to_value(&snap).unwrap();
+        let wire = |slug: &str| {
+            value["strands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["slug"] == slug)
+                .unwrap()["parent"]
+                .clone()
+        };
+        assert_eq!(wire("Tidy-Strand"), json!("Alpha-Strand"));
+        assert!(
+            wire("Clean-Strand").is_null(),
+            "null at the top level, never missing"
+        );
+    }
+
+    #[test]
+    fn a_done_parent_serves_null_and_a_parent_missing_finding() {
+        let snap = snapshot(&fixture_root(), "2026-09-23");
+        let rough = served(&snap, "Rough-Strand");
+        assert_eq!(rough.parent, None);
+        let found: Vec<&Finding> = rough
+            .findings
+            .iter()
+            .filter(|f| f.code == PARENT_MISSING)
+            .collect();
+        assert_eq!(found.len(), 1, "{:?}", rough.findings);
+        assert_eq!(found[0].line, Some(18), "on the parent bullet");
+        assert!(
+            found[0].message.contains("Finished-Strand"),
+            "{:?}",
+            found[0]
+        );
+    }
+
+    #[test]
+    fn an_archived_missing_or_self_parent_serves_null_with_the_finding() {
+        let root = scratch_root("parents");
+        write_note(&root, "Kept", "Kept", "2026-09-23", 1_000);
+        let child = |parent: &str| {
+            format!("---\ngroup: tag1\nstate: active\nupdated: 2026-09-23\n---\n# C\n\n**Now:** x\n\n## Drafts\n- [ ] **A1** In.\n\n## Vault\n- parent [[todo-list/Strands/{parent}]]\n")
+        };
+        std::fs::create_dir_all(root.join(STRANDS_DIR).join(ARCHIVE_SEGMENT)).unwrap();
+        std::fs::write(root.join("Strands/archive/Gone.md"), child("Kept")).unwrap();
+        std::fs::write(root.join("Strands/Under-Kept.md"), child("Kept")).unwrap();
+        std::fs::write(root.join("Strands/Under-Archived.md"), child("Gone")).unwrap();
+        std::fs::write(root.join("Strands/Under-Nothing.md"), child("Nowhere")).unwrap();
+        std::fs::write(root.join("Strands/Loop.md"), child("Loop")).unwrap();
+        let snap = snapshot(&root, "2026-09-23");
+        assert_eq!(served(&snap, "Under-Kept").parent.as_deref(), Some("Kept"));
+        for slug in ["Under-Archived", "Under-Nothing", "Loop"] {
+            let t = served(&snap, slug);
+            assert_eq!(t.parent, None, "{slug}");
+            assert_eq!(
+                codes(&t.findings)
+                    .iter()
+                    .filter(|c| **c == PARENT_MISSING)
+                    .count(),
+                1,
+                "{slug}: {:?}",
+                t.findings
+            );
+        }
+        assert!(live_slugs(&root).contains(&"Kept".to_string()));
+        assert!(!live_slugs(&root).contains(&"Gone".to_string()));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_etag_moves_when_a_parent_changes() {
+        let root = scratch_root("parent-etag");
+        write_note(&root, "One", "One", "2026-09-23", 1_000);
+        write_note(&root, "Two", "Two", "2026-09-23", 1_000);
+        let path = root.join("Strands/Child.md");
+        let child = |parent: &str| {
+            format!("---\ngroup: tag1\nstate: active\nupdated: 2026-09-23\n---\n# Child\n\n**Now:** x\n\n## Drafts\n- [ ] **A1** In.\n\n## Vault\n- parent [[todo-list/Strands/{parent}]]\n")
+        };
+        let tag = || strong_etag(&serde_json::to_string(&snapshot(&root, "2026-09-23")).unwrap());
+        std::fs::write(&path, child("One")).unwrap();
+        set_mtime(&path, 2_000);
+        let before = tag();
+        assert_eq!(tag(), before, "stable when nothing changed");
+        // Same length, same mtime: only the parent differs.
+        std::fs::write(&path, child("Two")).unwrap();
+        set_mtime(&path, 2_000);
+        assert_ne!(tag(), before, "a new parent is a new body");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn finding_running_silent_covers_both_an_old_date_and_no_date() {
         let mut t = parse_strand("Messy-Strand", MESSY);
@@ -1783,37 +2285,16 @@ mod tests {
     }
 
     #[test]
-    fn finding_too_many() {
-        // Twenty-one active notes in one temporary vault: the only finding that
-        // is about the board rather than about any note on it.
-        let root = std::env::temp_dir().join(format!("strands-many-{}", std::process::id()));
-        let dir = root.join(STRANDS_DIR);
-        std::fs::create_dir_all(&dir).unwrap();
-        for n in 0..21 {
-            std::fs::write(
-                dir.join(format!("T{n:02}.md")),
-                "---\ngroup: tag1\nstate: active\nupdated: 2026-09-23\n---\n# T\n\n## Queue\n- [ ] **A1** In.\n",
-            )
-            .unwrap();
-        }
-        let snap = snapshot(&root, "2026-09-23");
-        assert!(codes(&snap.global_findings).contains(&TOO_MANY));
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
     fn every_finding_code_is_raised_by_the_fixtures() {
-        let snap = snapshot(&fixture_root(), "2026-09-23");
-        let mut raised: Vec<&str> = snap
+        let mut snap = snapshot(&fixture_root(), "2026-09-23");
+        // UNSTRANDED is about the day file, not a note, so it needs a day.
+        add_unstranded(&mut snap, &parse_today(ONE_OPEN_UNSTRANDED));
+        let raised: Vec<&str> = snap
             .strands
             .iter()
             .flat_map(|t| t.findings.iter().map(|f| f.code))
             .chain(snap.global_findings.iter().map(|f| f.code))
             .collect();
-        // TOO-MANY has its own test: it needs twenty-one notes, and putting
-        // twenty-one fixtures on disk to raise it would make every other
-        // assertion here read against a board nobody would keep.
-        raised.push(TOO_MANY);
         for code in FINDING_CODES {
             assert!(raised.contains(&code), "no fixture raises {code}");
         }
@@ -1843,26 +2324,136 @@ mod tests {
         );
     }
 
+    /// A scratch notes root with an empty `Strands/`, unique per call.
+    fn scratch_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "jesse-strands-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(STRANDS_DIR)).unwrap();
+        root
+    }
+
+    /// Write `Strands/<slug>.md` stamped `updated`, titled `title`, and set its
+    /// mtime to `secs` past the epoch explicitly rather than sleeping.
+    fn write_note(root: &Path, slug: &str, title: &str, updated: &str, secs: u64) {
+        let path = root.join(STRANDS_DIR).join(format!("{slug}.md"));
+        std::fs::write(
+            &path,
+            format!("---\ngroup: tag1\nstate: active\nupdated: {updated}\n---\n# {title}\n\n## Queue\n- [ ] **A1** In.\n"),
+        )
+        .unwrap();
+        set_mtime(&path, secs);
+    }
+
+    fn set_mtime(path: &Path, secs: u64) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    fn titles(snap: &StrandsSnapshot) -> Vec<&str> {
+        snap.strands.iter().map(|t| t.title.as_str()).collect()
+    }
+
     #[test]
-    fn sort_is_updated_descending_then_title_ascending() {
-        let snap = snapshot(&fixture_root(), "2026-09-23");
-        let order: Vec<(&str, &str)> = snap
-            .strands
-            .iter()
-            .map(|t| (t.updated.as_str(), t.title.as_str()))
-            .collect();
+    fn sort_within_a_day_is_last_modified_first() {
+        let root = scratch_root("mtime");
+        write_note(&root, "Alpha", "Alpha", "2026-09-24", 1_000);
+        write_note(&root, "Bravo", "Bravo", "2026-09-24", 3_000);
+        write_note(&root, "Charlie", "Charlie", "2026-09-24", 2_000);
+        assert_eq!(
+            titles(&snapshot(&root, "2026-09-24")),
+            vec!["Bravo", "Charlie", "Alpha"],
+            "one shared day: newest touch first, not alphabetical"
+        );
+
+        // Touch the oldest again: it moves to the top.
+        set_mtime(&root.join(STRANDS_DIR).join("Alpha.md"), 4_000);
+        assert_eq!(
+            titles(&snapshot(&root, "2026-09-24")),
+            vec!["Alpha", "Bravo", "Charlie"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sort_day_outranks_last_modified() {
+        let root = scratch_root("day");
+        // Touched last, but on an older day: stays below the newer day.
+        write_note(&root, "Old-Day", "Old Day", "2026-09-23", 9_000);
+        write_note(&root, "New-Day", "New Day", "2026-09-24", 1_000);
+        assert_eq!(
+            titles(&snapshot(&root, "2026-09-24")),
+            vec!["New Day", "Old Day"],
+            "updated is the primary key; the mtime only breaks its ties"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sort_equal_mtime_falls_back_to_title() {
+        let root = scratch_root("equal");
+        write_note(&root, "Zulu", "Zulu", "2026-09-24", 5_000);
+        write_note(&root, "Mike", "Mike", "2026-09-24", 5_000);
+        write_note(&root, "Kilo", "Kilo", "2026-09-24", 5_000);
+        assert_eq!(
+            titles(&snapshot(&root, "2026-09-24")),
+            vec!["Kilo", "Mike", "Zulu"]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sort_unreadable_mtime_sorts_after_its_day_then_by_title() {
+        let day = |slug: &str, updated: &str, secs: Option<u64>| Strand {
+            slug: slug.to_string(),
+            title: slug.to_string(),
+            updated: updated.to_string(),
+            modified: secs.map(|s| UNIX_EPOCH + Duration::from_secs(s)),
+            ..Strand::default()
+        };
+        let mut strands = [
+            day("Yankee", "2026-09-24", None),
+            day("Xray", "2026-09-24", None),
+            day("Whiskey", "2026-09-24", Some(1)),
+            day("Victor", "2026-09-23", Some(9_000)),
+            day("Uniform", "", Some(9_000)),
+        ];
+        strands.sort_by(board_order);
+        let order: Vec<&str> = strands.iter().map(|t| t.slug.as_str()).collect();
         assert_eq!(
             order,
+            vec!["Whiskey", "Xray", "Yankee", "Victor", "Uniform"],
+            "no mtime sorts after its day's readable ones, then by title; an empty day sorts last"
+        );
+    }
+
+    #[test]
+    fn fixture_board_is_grouped_by_day_newest_first() {
+        // The fixture's mtimes come from the checkout, so only the day order is
+        // pinned here; the within-day order is pinned by the tests above.
+        let snap = snapshot(&fixture_root(), "2026-09-23");
+        let days: Vec<&str> = snap.strands.iter().map(|t| t.updated.as_str()).collect();
+        assert_eq!(
+            days,
             vec![
-                ("2026-09-23", "Alpha Strand"),
-                ("2026-09-23", "Clean Strand"),
-                ("2026-09-23", "Rough Strand"),
-                ("2026-09-23", "Tidy Strand"),
-                ("2026-09-01", "Messy Strand"),
-                ("2026-01-01", "Dormant Strand"),
-                ("", "Broken Strand"),
+                "2026-09-23",
+                "2026-09-23",
+                "2026-09-23",
+                "2026-09-23",
+                "2026-09-01",
+                "2026-01-01",
+                "",
             ],
-            "newest first, then title; an unparseable date sorts last"
+            "newest day first; an unparseable date sorts last"
         );
     }
 
@@ -1901,7 +2492,7 @@ mod tests {
                 .keys()
                 .map(|k| k.as_str())
                 .collect::<Vec<_>>(),
-            vec!["active", "dormant", "waiting"]
+            vec!["active", "dormant", "unstranded", "waiting"]
         );
 
         let clean = value["strands"]
@@ -1918,8 +2509,8 @@ mod tests {
                 .map(|k| k.as_str())
                 .collect::<Vec<_>>(),
             vec![
-                "counts", "findings", "group", "next", "now", "repos", "slug", "state", "title",
-                "updated", "waiting",
+                "counts", "findings", "group", "next", "now", "parent", "repos", "slug", "state",
+                "title", "updated", "waiting",
             ]
         );
         assert_eq!(
@@ -2012,6 +2603,7 @@ mod tests {
                 active: 3,
                 waiting: 0,
                 dormant: 0,
+                unstranded: 0,
             },
             ..StrandsSnapshot::default()
         };
@@ -2019,6 +2611,98 @@ mod tests {
             render_report(&snap, "2026-09-23"),
             "# Strands audit 2026-09-23\n\nActive 3, waiting 0, dormant 0, findings 0.\n\nNo findings.\n"
         );
+    }
+
+    // ---- Unstranded Today items --------------------------------------------
+
+    const ONE_OPEN_UNSTRANDED: &str =
+        "# Today\n\n## Do Now\n\n* [ ] **Nobody claims this.** [[todo-list/Projects/Demo/Nobody]] [[todo-list/Dashboard/Tag1]] (Added 2026-09-23)\n";
+
+    fn unstranded_codes(snap: &StrandsSnapshot) -> Vec<&Finding> {
+        snap.global_findings
+            .iter()
+            .filter(|f| f.code == UNSTRANDED)
+            .collect()
+    }
+
+    #[test]
+    fn an_open_unstranded_item_is_exactly_one_finding_and_a_checked_one_none() {
+        let mut open = StrandsSnapshot::default();
+        add_unstranded(&mut open, &parse_today(ONE_OPEN_UNSTRANDED));
+        let found = unstranded_codes(&open);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].message, "Nobody claims this. · Projects/Demo/Nobody",
+            "the lead, then the first wiki link target"
+        );
+        assert_eq!(found[0].line, None, "a global finding");
+        assert_eq!(open.counts.unstranded, 1, "the count matches the findings");
+
+        let mut checked = StrandsSnapshot::default();
+        add_unstranded(
+            &mut checked,
+            &parse_today(&ONE_OPEN_UNSTRANDED.replace("* [ ]", "* [x]")),
+        );
+        assert!(unstranded_codes(&checked).is_empty());
+        assert_eq!(checked.counts.unstranded, 0);
+
+        let mut done = StrandsSnapshot::default();
+        add_unstranded(
+            &mut done,
+            &parse_today(&ONE_OPEN_UNSTRANDED.replace("## Do Now", "## Done")),
+        );
+        assert!(
+            unstranded_codes(&done).is_empty(),
+            "the Done section never counts"
+        );
+
+        let mut missing = StrandsSnapshot::default();
+        add_unstranded(
+            &mut missing,
+            &TodaySnapshot {
+                missing: true,
+                ..TodaySnapshot::default()
+            },
+        );
+        assert!(
+            missing.global_findings.is_empty(),
+            "no day file adds nothing"
+        );
+    }
+
+    /// The route's and the writer's path: the fixture day file through the real
+    /// `build_snapshot`, hydrated with the same strand derivation the chip reads.
+    #[test]
+    fn the_route_lists_every_open_item_the_derivation_leaves_null() {
+        let cfg = Config {
+            vault: Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/today/strands")
+                .to_string_lossy()
+                .into_owned(),
+            ..crate::testutil::test_config()
+        };
+        let snap = snapshot_with_today(&cfg, "2026-09-23");
+        let (_, day, _) = build_snapshot(&cfg);
+        let expected: Vec<&str> = day
+            .sections
+            .iter()
+            .filter(|s| s.name == "Do Now")
+            .flat_map(|s| s.items.iter())
+            .filter(|i| !i.checked && i.strand.is_none())
+            .map(|i| i.lead.as_str())
+            .collect();
+        let found = unstranded_codes(&snap);
+        assert_eq!(found.len(), 4, "{found:?}");
+        assert_eq!(snap.counts.unstranded, found.len());
+        for (finding, lead) in found.iter().zip(&expected) {
+            assert!(finding.message.starts_with(lead), "{finding:?} vs {lead}");
+        }
+        let text = serde_json::to_string(&snap).unwrap();
+        assert!(
+            !text.contains("A checked item"),
+            "a checked item never counts"
+        );
+        assert!(!text.contains("under Done"), "a Done section never counts");
     }
 
     // ---- The writer --------------------------------------------------------
@@ -2066,6 +2750,10 @@ mod tests {
         assert!(path.ends_with("Inbox/2026-09-23-strands-audit.md"));
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(written.starts_with("# Strands audit 2026-09-23\n"));
+        assert!(
+            !written.contains(UNSTRANDED),
+            "a vault with no Today.md adds no unstranded finding"
+        );
 
         // The idempotency guarantee: a second pass on the same day leaves the
         // file it found exactly as it was.
@@ -2075,6 +2763,27 @@ mod tests {
             AuditWrite::AlreadyThere(path.clone())
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hand edited\n");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn writer_lists_the_day_files_unstranded_items() {
+        let root = temp_vault("unstranded");
+        std::fs::write(
+            root.join(crate::config::VAULT_SUBDIR).join(TODAY_FILE),
+            ONE_OPEN_UNSTRANDED,
+        )
+        .unwrap();
+        let zone = SchedulerZone::hours_east(2);
+        let clock = SchedulerClock::frozen(zone, at(zone, 2026, 9, 23, 3, 21));
+        let AuditWrite::Wrote(path) = run_strands_audit(&cfg_at(&root), &clock) else {
+            panic!("expected a write");
+        };
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains("- UNSTRANDED · Nobody claims this. · Projects/Demo/Nobody\n"),
+            "{written}"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

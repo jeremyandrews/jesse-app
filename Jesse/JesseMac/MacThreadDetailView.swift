@@ -6,6 +6,7 @@ import JesseNetworking
 import JesseConversations
 import JesseSpeech
 import JesseVault
+import PhotosUI
 import UniformTypeIdentifiers
 
 // One conversation: the transcript (hydrated from the bridge on open, cache-first) plus
@@ -18,12 +19,26 @@ struct MacThreadDetailView: View {
 
     @Bindable var thread: JesseThread
 
-    @State private var draft: String = ""
+    // Which folds (Prompt and Thinking rows) are open, by turn id. View state on purpose: it
+    // lasts while this conversation is open and is gone when it is reopened. Mirrors iOS.
+    @State private var openFolds: Set<UUID> = []
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The composer's text. An object, not a `String` in `@State`: typing changes the object
+    /// and only the views that READ it (the text view, the send and capture buttons, the
+    /// starters) re-evaluate. As view state, every keystroke and every paste re-evaluated this
+    /// whole view, the transcript included.
+    @State private var composerDraft = MacComposerDraft()
+    /// Read and written by the actions below. Never read in `body` outside a
+    /// `MacDraftReader`, or the whole view depends on the draft again.
+    private var draft: String {
+        get { composerDraft.text }
+        nonmutating set { composerDraft.text = newValue }
+    }
     @State private var mode: JesseMode = .ask
 
-    /// Attaching a RECORDING, which on this platform means transcribing it: the Mac has
-    /// no attachment pipeline (it never gained one — the phone's chips and caps are
-    /// iOS-only), and it does not need one here: what lands in the draft is text.
+    /// Attaching a RECORDING, which means transcribing it: audio is never a file attachment
+    /// on either platform (a turn attachment can reach a hosted model, and audio must not),
+    /// so what lands in the draft is text.
     ///
     /// The same model, the same Studio-first transcriber and the same views as the iPhone;
     /// only the way a file is chosen differs. On the Studio itself the bridge is reached over
@@ -36,11 +51,23 @@ struct MacThreadDetailView: View {
             let config = KeychainConfigStore(service: MacConfigStore.keychainService).load()
             return StudioEndpoint(baseURL: config.endpoint("/"), token: config.token)
         })))
-    @State private var showAudioImporter = false
+    /// The one file panel this composer presents, and what it is choosing. One presenter
+    /// rather than three: SwiftUI honours only one `fileImporter` per view chain, and the
+    /// kind is kept after the panel closes so its completion knows what was picked.
+    @State private var showImporter = false
+    @State private var importKind: MacFileImportKind = .images
+
+    // ── Staged FILES: images and PDFs, through the same `AttachmentStaging` as the phone.
+    /// The composer's staged files, shown as chips and sent with the next turn.
+    @State private var attachments: [JesseAttachment] = []
+    /// Why the last file was refused, in the composer's error line. Nil almost always.
+    @State private var attachError: String?
+    @State private var showPhotosPicker = false
+    @State private var photoItems: [PhotosPickerItem] = []
 
     // ── The DURABLE half of the composer ────────────────────────────────────────────
     //
-    // `draft` above is view state, and this view carries `.id(thread.id)` in the split
+    // `composerDraft` above is view state, and this view carries `.id(thread.id)` in the split
     // view's detail column — so selecting another conversation destroys it, and quitting
     // takes it regardless.
     //
@@ -150,8 +177,8 @@ struct MacThreadDetailView: View {
 
     /// Put the composer back the way the user left it. One call into the shared
     /// `ComposerDrafts.restore` — the already-sent check, the notice and the one-shot
-    /// markers all live there, so this shell cannot grow its own idea of them. This Mac
-    /// has no attachment pipeline, so `restored.files` is nothing to it.
+    /// markers all live there, so this shell cannot grow its own idea of them. Staged files
+    /// come back too, from memory only (see `ComposerDraftStore`'s header), as on the phone.
     private func restoreDraft() {
         guard !didRestoreDraft else {
             // Appearing again on a composer whose text is still live: nothing to restore, but
@@ -164,6 +191,9 @@ struct MacThreadDetailView: View {
             for: thread, newestUserTurn: newestUserTurn,
             contextStillAttached: coordinator.attachedContext(for: thread.id) != nil)
         draft = restored.text
+        attachments = restored.files.map {
+            JesseAttachment(filename: $0.filename, mime: $0.mime, data: $0.data)
+        }
         draftNotice = restored.notice
     }
 
@@ -179,6 +209,9 @@ struct MacThreadDetailView: View {
     private var composerState: ComposerDraftCapture {
         ComposerDraftCapture(
             text: draft,
+            files: attachments.map {
+                ComposerDraftFile(filename: $0.filename, mime: $0.mime, data: $0.data)
+            },
             pendingRecording: recording.isInFlight ? recording.sourceName : nil,
             contextLabel: coordinator.attachment(for: thread.id)?.contextLabel)
     }
@@ -203,13 +236,21 @@ struct MacThreadDetailView: View {
         thread.registeredAt == nil && (thread.sessionId ?? "").isEmpty ? "Not yet started" : ""
     }
 
+    /// Instrumentation: how many times the transcript has been evaluated. A test reads it to
+    /// prove a keystroke in the composer does not re-evaluate the transcript.
+    static var transcriptEvaluations = 0
+
     private var transcript: some View {
-        ScrollViewReader { proxy in
+        let _ = Self.transcriptEvaluations += 1
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    ForEach(thread.orderedTurns) { turn in
-                        MacTurnBubble(turn: turn)
-                            .id(turn.id)
+                    // The transcript as it renders, grouped by JesseKit's `TranscriptItem` exactly as
+                    // the phone groups it: an untyped prompt folds under a Prompt row, narration
+                    // into a Thinking row above its answer.
+                    ForEach(TranscriptItem.items(thread.orderedTurns)) { item in
+                        transcriptRow(item)
+                            .id(item.id)
                     }
                     // Delivery caption under the last user bubble, the Mac's counterpart to the
                     // phone's: "Sending…" is the pre-ACK window, "Received" means the bridge has
@@ -219,7 +260,10 @@ struct MacThreadDetailView: View {
                         MacDeliveryCaption(phase: phase)
                     }
                     if running {
-                        MacStreamingBubble(text: coordinator.streamingText, activity: coordinator.activity)
+                        MacStreamingBubble(text: coordinator.streamingText(for: thread.id),
+                                           thinking: coordinator.thinkingText(for: thread.id),
+                                           activity: coordinator.activity(for: thread.id),
+                                           thinkingExpanded: fold(thread.id))
                             .id(Self.streamAnchor)
                     }
                     Color.clear.frame(height: 1).id(Self.bottomAnchor)
@@ -227,16 +271,65 @@ struct MacThreadDetailView: View {
                 .padding(20)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .onChange(of: thread.orderedTurns.count) { scrollToBottom(proxy) }
-            .onChange(of: coordinator.streamingText) { scrollToBottom(proxy) }
-            .onAppear { scrollToBottom(proxy) }
+            .onChange(of: thread.orderedTurns.count) { scrollToBottom(proxy, animated: true) }
+            .onChange(of: coordinator.streamingText(for: thread.id)) {
+                scrollToBottom(proxy, animated: false)
+            }
+            .onAppear { scrollToBottom(proxy, animated: false) }
         }
+    }
+
+    /// One rendered transcript row.
+    @ViewBuilder
+    private func transcriptRow(_ item: TranscriptItem) -> some View {
+        switch item {
+        case .user(let turn):
+            MacTurnBubble(turn: turn)
+        case .prompt(let turn, let hint):
+            MacPromptFold(turn: turn, hint: hint, isExpanded: fold(turn.id))
+        case .reply(let answer, let thinking, let id):
+            VStack(alignment: .leading, spacing: 6) {
+                if let thinking {
+                    MacThinkingFold(text: thinking, isLive: false, isExpanded: fold(id))
+                }
+                if let answer { MacTurnBubble(turn: answer) }
+            }
+        }
+    }
+
+    /// Whether one fold is open, as a binding its row toggles: the system default animation,
+    /// none under Reduce Motion.
+    private func fold(_ id: UUID) -> Binding<Bool> {
+        Binding(
+            get: { openFolds.contains(id) },
+            set: { open in
+                withAnimation(reduceMotion ? nil : .default) {
+                    if open { openFolds.insert(id) } else { openFolds.remove(id) }
+                }
+            })
     }
 
     private static let bottomAnchor = "bottom"
     private static let streamAnchor = "stream"
 
-    private func scrollToBottom(_ proxy: ScrollViewProxy) {
+    /// To the bottom of the transcript. The phone's rule (`ThreadDetailView.autoScroll`): the
+    /// conversation opening and stream deltas land WITHOUT animation, and only a settled turn
+    /// arriving gets the short ease.
+    ///
+    /// An animated `scrollTo` into a `LazyVStack` aims at an ESTIMATED offset, because rows below
+    /// the viewport have not been measured. SwiftUI then keeps chasing the anchor as rows are
+    /// measured and the estimate moves, and it keeps that target after the motion stops: the
+    /// next change to the transcript's frame starts the chase again. The composer growing on a
+    /// paste is such a change. The transcript pinned its bottom, flipped its height estimate
+    /// and eased back for a few frames, and each frame laid out the whole detail view again,
+    /// asking the composer for its size, and sometimes building a transcript row and its reply
+    /// document again. Without the animation, the target resolves in one layout and nothing
+    /// stays behind for a later resize to restart.
+    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
+        guard animated else {
+            proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
+            return
+        }
         withAnimation(.easeOut(duration: 0.15)) {
             proxy.scrollTo(Self.bottomAnchor, anchor: .bottom)
         }
@@ -271,9 +364,19 @@ struct MacThreadDetailView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if let error = coordinator.lastError ?? recording.errorMessage {
+            // This conversation's own error first, then the app-wide one (a failed sync), which
+            // is what `error(for:)` resolves: an error belonging to another conversation's turn
+            // never appears here.
+            // A refused file first: it answers what the person just did.
+            if let error = attachError ?? coordinator.error(for: thread.id) ?? recording.errorMessage {
                 Text(error).font(.caption).foregroundStyle(.red)
                     .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            // A failed recording is kept, so it can go to another engine instead of being lost.
+            if let offer = recording.retry {
+                RecordingRetryRow(offer: offer,
+                                  onRetry: { recording.retry(engine: $0) },
+                                  onDiscard: { recording.discardRecording() })
             }
             // Read on this Mac because the Studio could not be reached: said out loud, beside
             // the draft it produced.
@@ -300,25 +403,27 @@ struct MacThreadDetailView: View {
             // typed, one is clicked, or the conversation has a turn. Clicking one sends it
             // through the same `send` path as anything typed.
             if let starters = attachment?.starters, !starters.isEmpty,
-               thread.orderedTurns.isEmpty, draft.isEmpty, !running {
-                HStack(spacing: 8) {
-                    ForEach(starters, id: \.self) { starter in
-                        Button(starter) { draft = starter; send() }
-                            .font(.caption)
-                            .buttonStyle(.bordered)
+               thread.orderedTurns.isEmpty, !running {
+                MacDraftReader(draft: composerDraft) { typed in
+                    if typed.isEmpty {
+                        HStack(spacing: 8) {
+                            ForEach(starters, id: \.self) { starter in
+                                Button(starter) { draft = starter; send() }
+                                    .font(.caption)
+                                    .buttonStyle(.bordered)
+                            }
+                            Spacer(minLength: 0)
+                        }
                     }
-                    Spacer(minLength: 0)
                 }
             }
             // WHAT THE SECOND CONTROL IS FOR. The Mac has no send outbox, so this row is
             // the difference between a thought that is on disk and one that is nowhere.
             if captureOffer.isOffered {
-                Label("The Studio can't be reached. Capture to Inbox writes this straight into the vault on this Mac.",
-                      systemImage: "tray.and.arrow.down")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                MacCaptureOfferNotice()
+            }
+            if !attachments.isEmpty {
+                MacAttachmentChips(attachments: attachments, onRemove: remove)
             }
             HStack(alignment: .bottom, spacing: 10) {
                 Picker("", selection: $mode) {
@@ -338,16 +443,7 @@ struct MacThreadDetailView: View {
                                    config: coordinator.configStore.config)
                     .disabled(running)
 
-                Button {
-                    recording.dismissError()
-                    showAudioImporter = true
-                } label: {
-                    Image(systemName: "waveform")
-                }
-                .buttonStyle(.plain)
-                .help("Transcribe an audio recording into this message")
-                .accessibilityLabel("Transcribe a recording")
-                .disabled(running || recording.isBusy)
+                attachMenu
 
                 // An AppKit-backed text view, not a SwiftUI TextField. A `TextField` reports
                 // Return through `.onSubmit`, which is handed no modifier state, so "Return
@@ -355,7 +451,7 @@ struct MacThreadDetailView: View {
                 // all. `ComposerTextView` decides in `keyDown(with:)`, where the modifiers
                 // still exist. Send remains gated by `send()` below, the same guard the send
                 // button's `disabled` state mirrors.
-                ComposerTextView(text: $draft, placeholder: "Message Jesse…", onSend: send)
+                MacComposerField(draft: composerDraft, onSend: send, onMedia: stageMedia)
                     .frame(maxWidth: .infinity)
                     .padding(8)
                     .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 8))
@@ -363,36 +459,59 @@ struct MacThreadDetailView: View {
                 // On the Mac there IS room for the wording, so the button says what it
                 // does rather than relying on a glyph and a caption.
                 if captureOffer.isOffered {
-                    Button {
-                        captureToInbox()
-                    } label: {
-                        if capturing {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Label("Capture to Inbox", systemImage: "tray.and.arrow.down")
+                    MacDraftReader(draft: composerDraft) { typed in
+                        Button {
+                            captureToInbox()
+                        } label: {
+                            if capturing {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Label("Capture to Inbox", systemImage: "tray.and.arrow.down")
+                            }
                         }
+                        .buttonStyle(.bordered)
+                        .help("Saves this to your vault's Inbox on this Mac")
+                        .disabled(capturing || running
+                                  || typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    .buttonStyle(.bordered)
-                    .help("Writes this straight into the vault's Inbox on this Mac, without the Studio")
-                    .disabled(capturing || running
-                              || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
 
-                Button(action: send) {
-                    Image(systemName: "arrow.up.circle.fill").font(.title2)
+                MacDraftReader(draft: composerDraft) { _ in
+                    Button(action: send) {
+                        Image(systemName: "arrow.up.circle.fill").font(.title2)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
                 }
-                .buttonStyle(.plain)
-                .disabled(!canSend)
                 // No `.keyboardShortcut(.return, modifiers: .command)` here any more: Command
                 // plus Return is one of the newline combinations now, and a button shortcut
                 // would win the key before the focused composer ever saw it.
             }
         }
         .padding(12)
-        .fileImporter(isPresented: $showAudioImporter,
-                      allowedContentTypes: AudioRecordingTypes.contentTypes,
-                      allowsMultipleSelection: false,
-                      onCompletion: handleAudioImport)
+        // A drop anywhere on the composer outside the text view. One onto the text view is
+        // the text view's own (`ComposerNSTextView.performDragOperation`); both stage through
+        // `stageMedia`, so a dropped file never lands as a path in the message.
+        .onDrop(of: MacItemProviderMedia.dropTypes, isTargeted: nil) { providers in
+            guard !running else { return false }
+            Task { stageMedia(await MacItemProviderMedia.read(providers)) }
+            return true
+        }
+        .fileImporter(isPresented: $showImporter,
+                      allowedContentTypes: importKind.contentTypes,
+                      allowsMultipleSelection: importKind.allowsMultipleSelection) { result in
+            switch importKind {
+            case .images, .documents: handleFileImport(result)
+            // One recording at a time: the composer holds one transcript.
+            case .audio: handleAudioImport(result)
+            }
+        }
+        .photosPicker(isPresented: $showPhotosPicker, selection: $photoItems,
+                      maxSelectionCount: AttachmentLimits.maxCount, matching: .images)
+        .onChange(of: photoItems) { _, items in
+            guard !items.isEmpty else { return }
+            Task { await handlePhotoItems(items) }
+        }
         .sheet(isPresented: Binding(get: { recording.stage == .choosingLanguage },
                                     set: { if !$0 { recording.abandon() } })) {
             RecordingLanguageSheet(model: recording)
@@ -413,9 +532,113 @@ struct MacThreadDetailView: View {
             guard phase == .active else { return }
             captureOffer = coordinator.captureOffer()
         }
-        // NO `onChange(of: draft)` and none for the recording stage. Typing changes this
-        // view's own state and nothing else; what the composer holds is read off that
-        // state at the next departure.
+        // NO `onChange(of: draft)` and none for the recording stage. Typing changes the
+        // draft object, read only by the `MacDraftReader`s above, and nothing else; what the
+        // composer holds is read off it at the next departure.
+    }
+
+    // MARK: - Attachments
+
+    /// The paperclip: three ways to attach a file, and the recording, which is not one (it
+    /// becomes TEXT, exactly as before it moved into this menu). Disabled while a turn runs
+    /// and at the file cap, as on the phone.
+    private var attachMenu: some View {
+        Menu {
+            Button("Photo or Image…", systemImage: "photo") {
+                attachError = nil
+                importKind = .images
+                showImporter = true
+            }
+            Button("Document…", systemImage: "doc") {
+                attachError = nil
+                importKind = .documents
+                showImporter = true
+            }
+            Button("From Photos…", systemImage: "photo.on.rectangle") {
+                attachError = nil
+                showPhotosPicker = true
+            }
+            Divider()
+            Button("Audio Recording…", systemImage: "waveform") {
+                attachError = nil
+                recording.dismissError()
+                importKind = .audio
+                showImporter = true
+            }
+            .disabled(recording.isBusy)
+        } label: {
+            Image(systemName: "paperclip")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Attach a photo, an image or a document, or transcribe a recording into this message")
+        .accessibilityLabel("Add attachment")
+        .disabled(running || attachments.count >= AttachmentLimits.maxCount)
+    }
+
+    /// The ONE staging call on this Mac, shared with the phone's `addAttachment`: every source
+    /// here (the two importers, Photos, paste, drop, Continuity Camera) ends in it.
+    private func addAttachment(data: Data, fallbackName: String, suggestedName: String? = nil,
+                               contentType: UTType? = nil) {
+        // The Mac has no frugal mode: it is never on a metered link it knows about.
+        attachError = AttachmentStaging.add(data: data, fallbackName: fallbackName,
+                                            suggestedName: suggestedName,
+                                            contentType: contentType, to: &attachments,
+                                            frugal: .off)
+    }
+
+    /// Media read off a pasteboard or a drop. Each item is staged in order, so the caps
+    /// refuse exactly the ones past the limit; an unreadable one says so.
+    private func stageMedia(_ items: [MacMediaItem]) {
+        attachError = nil
+        for item in items {
+            guard let data = item.data else {
+                let kinds = AttachmentLimits.supportedKinds
+                attachError = item.suggestedName.map { "Couldn’t attach “\($0)” (\(kinds) only)." }
+                    ?? "Couldn’t paste that item (\(kinds) only)."
+                continue
+            }
+            addAttachment(data: data, fallbackName: "Pasted", suggestedName: item.suggestedName)
+        }
+    }
+
+    private func remove(_ att: JesseAttachment) {
+        attachments.removeAll { $0.id == att.id }
+        attachError = nil
+    }
+
+    private func handleFileImport(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            for url in urls {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                guard let data = try? Data(contentsOf: url) else {
+                    attachError = "Couldn’t read “\(url.lastPathComponent)”."
+                    continue
+                }
+                // The picked file's own type chooses between the text formats, which have
+                // no magic bytes; the bytes are still what decides whether it is text.
+                addAttachment(data: data, fallbackName: "Document",
+                              suggestedName: url.lastPathComponent,
+                              contentType: try? url.resourceValues(forKeys: [.contentTypeKey]).contentType)
+            }
+        case .failure(let error):
+            attachError = error.localizedDescription
+        }
+    }
+
+    private func handlePhotoItems(_ items: [PhotosPickerItem]) async {
+        for item in items {
+            let loaded = try? await item.loadTransferable(type: Data.self)
+            guard let data = loaded ?? nil else {
+                attachError = "Couldn’t load that image."
+                continue
+            }
+            addAttachment(data: data, fallbackName: "Photo")
+        }
+        photoItems = []
     }
 
     /// A picked recording. Transcribed on the Studio (on this Mac only when the Studio can't
@@ -436,9 +659,11 @@ struct MacThreadDetailView: View {
     /// coordinator composes and re-checks either way; this only decides whether the
     /// button is live.
     private var canSend: Bool {
-        coordinator.configStore.isConfigured && !running
-            && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || coordinator.attachedContext(for: thread.id) != nil)
+        MacSendGate.refusal(typed: draft,
+                            hasAttachment: coordinator.attachedContext(for: thread.id) != nil
+                                || !attachments.isEmpty,
+                            isConfigured: coordinator.configStore.isConfigured,
+                            isRunningInThisConversation: running) == nil
     }
 
     /// THE COMPOSER IS CLEARED ONLY ON A DURABLE STAGE. `stageAndSend` persists the user
@@ -469,7 +694,7 @@ struct MacThreadDetailView: View {
     private func send() {
         guard canSend else { return }
         guard coordinator.stageAndSend(text: draft, mode: mode, thread: thread,
-                                       context: context) else {
+                                       context: context, files: attachments) else {
             // Nothing was released, so the composer is still the truth. A refused send is
             // a departure like any other: capture it.
             captureDraft()
@@ -478,8 +703,58 @@ struct MacThreadDetailView: View {
         // Durably staged: the user turn is on disk. Only now is the draft released.
         ComposerDrafts.release(for: thread)
         draft = ""
+        attachments = []
+        attachError = nil
         draftNotice = nil
     }
+}
+
+/// The composer's text, observed by the few views that read it. See
+/// `MacThreadDetailView.composerDraft`.
+@Observable
+final class MacComposerDraft {
+    var text = ""
+}
+
+/// The composer's text view, in a view of its own: the representable reads the draft when it
+/// updates, and that read is observed for the view whose body made the representable. Made in
+/// the detail view's body, a keystroke re-evaluated the detail view, transcript included.
+struct MacComposerField: View {
+    let draft: MacComposerDraft
+    let onSend: () -> Void
+    let onMedia: ([MacMediaItem]) -> Void
+
+    var body: some View {
+        ComposerTextView(text: Binding(get: { draft.text }, set: { draft.text = $0 }),
+                         placeholder: "Message Jesse…", onSend: onSend, onMedia: onMedia)
+    }
+}
+
+/// Reads the composer's text in its OWN body and hands it to `content`, so a keystroke
+/// re-evaluates this view and not the detail view around it.
+struct MacDraftReader<Content: View>: View {
+    let draft: MacComposerDraft
+    @ViewBuilder let content: (String) -> Content
+
+    var body: some View { content(draft.text) }
+}
+
+/// What the composer's one file panel is choosing.
+enum MacFileImportKind: Equatable {
+    case images, documents, audio
+
+    var contentTypes: [UTType] {
+        switch self {
+        case .images: return [.image]
+        // PDF, Word, RTF, PowerPoint, text, Markdown, CSV, TSV, JSON and Excel: the same
+        // list the phone's "Document…" picker takes.
+        case .documents: return AttachmentDocumentTypes.pickerContentTypes
+        case .audio: return AudioRecordingTypes.contentTypes
+        }
+    }
+
+    /// Files go several at a time, up to the cap; a recording goes alone.
+    var allowsMultipleSelection: Bool { self != .audio }
 }
 
 /// The PER-CONVERSATION model picker for the Mac composer. The selection is LOCAL — stored on
@@ -545,7 +820,8 @@ private struct MacModelPickerMenu: View {
     }
 
     /// One family's rows: the checkmark and the harness/version detail on the resolved model, a
-    /// disabled row with its reason for one that cannot be picked right now.
+    /// disabled row with its reason ("unreachable") for a configured model that cannot be picked
+    /// right now. An unconfigured model is never offered (`ModelSwitchState.offered`).
     @ViewBuilder
     private func rows(_ section: ModelMenuSection, in state: ModelSwitchState) -> some View {
         ForEach(section.rows) { row in
@@ -659,7 +935,12 @@ private struct MacModelPickerMenu: View {
 struct MacTurnBubble: View {
     let turn: Turn
 
+    /// Instrumentation: how many times a transcript row's body has run. A test reads it to
+    /// prove a keystroke in the composer does not re-evaluate the transcript.
+    static var bodies = 0
+
     var body: some View {
+        let _ = Self.bodies += 1
         if turn.isUser {
             HStack {
                 Spacer(minLength: 60)
@@ -672,11 +953,15 @@ struct MacTurnBubble: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
+                    // The files sent with this turn, as their stored previews. Mirrors iOS.
+                    if !turn.attachments.isEmpty {
+                        MacTurnAttachmentsView(attachments: turn.orderedAttachments)
+                    }
                     // An ask sent on an empty composer has no typed half to draw — the
-                    // caption above is the whole turn.
+                    // caption above is the whole turn. One document view, so a pasted fence
+                    // is a code card and a long paste folds (see `MacUserTurnText`).
                     if !turn.visibleText.isEmpty {
-                        Text(turn.visibleText)
-                            .textSelection(.enabled)
+                        MacUserTurnText(text: turn.visibleText)
                             .padding(10)
                             .background(.tint.opacity(0.85), in: .rect(cornerRadius: 12))
                             .foregroundStyle(.white)
@@ -687,7 +972,8 @@ struct MacTurnBubble: View {
             HStack(alignment: .top, spacing: 10) {
                 jesseGlyph
                 VStack(alignment: .leading, spacing: 4) {
-                    MacMarkdownView(text: turn.text)
+                    // One text view for the whole reply, so a selection crosses its blocks.
+                    MacDocumentText(text: turn.text)
                     // Files JESSE returned on this turn. Nothing renders for the
                     // overwhelming majority of turns. Mirrors iOS.
                     if !turn.artifacts.isEmpty {
@@ -715,25 +1001,142 @@ struct MacTurnBubble: View {
     }
 }
 
-/// The in-flight assistant reply while a turn streams.
+/// A user turn the owner did not type, folded: one compact trailing row where the bubble
+/// would be (document symbol, "Prompt", what sent it, chevron); expanded, the full prompt as a
+/// selectable bubble. Mirrors the iOS `PromptFoldView`.
+struct MacPromptFold: View {
+    let turn: Turn
+    let hint: String
+    @Binding var isExpanded: Bool
+
+    var body: some View {
+        HStack {
+            Spacer(minLength: 60)
+            VStack(alignment: .trailing, spacing: 6) {
+                Button { isExpanded.toggle() } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: FoldCopy.promptSymbol)
+                        Text(FoldCopy.promptTitle).fontWeight(.semibold)
+                        Text(hint).foregroundStyle(.secondary).lineLimit(1)
+                        Image(systemName: FoldCopy.chevron(expanded: isExpanded))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.tint.opacity(0.15), in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(FoldCopy.promptAccessibilityLabel(hint: hint))
+                .accessibilityValue(FoldCopy.accessibilityValue(expanded: isExpanded))
+                .accessibilityHint(FoldCopy.promptAccessibilityHint(expanded: isExpanded))
+                .accessibilityAddTraits(.isButton)
+                if isExpanded {
+                    // The WHOLE prompt, context included.
+                    MacUserTurnText(text: turn.text)
+                        .padding(10)
+                        .background(.tint.opacity(0.85), in: .rect(cornerRadius: 12))
+                        .foregroundStyle(.white)
+                        .transition(.opacity)
+                }
+            }
+        }
+    }
+}
+
+/// The model's working narration, folded above its answer: a small, dim, leading line with its
+/// own symbol and no bubble, so it reads as metadata rather than content; expanded, secondary
+/// text set off by a thin leading rule and capped in height. Mirrors the iOS `ThinkingFold`.
+struct MacThinkingFold: View {
+    let text: String
+    let isLive: Bool
+    @Binding var isExpanded: Bool
+    /// How far in the row sits: under a reply's text, past the Jesse glyph, in the transcript;
+    /// zero inside the streaming bubble, which already sits past it.
+    var indent: CGFloat = 26
+
+    static let expandedMaxHeight: CGFloat = 260
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button { isExpanded.toggle() } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: FoldCopy.thinkingSymbol)
+                    Text(isLive ? FoldCopy.thinkingLiveTitle : FoldCopy.thinkingTitle)
+                    Image(systemName: FoldCopy.chevron(expanded: isExpanded))
+                        .font(.caption2.weight(.semibold))
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(FoldCopy.thinkingAccessibilityLabel)
+            .accessibilityValue(FoldCopy.accessibilityValue(expanded: isExpanded))
+            .accessibilityHint(FoldCopy.thinkingAccessibilityHint(expanded: isExpanded))
+            .accessibilityAddTraits(.isButton)
+            if isExpanded {
+                ViewThatFits(in: .vertical) {
+                    narration
+                    ScrollView { narration }
+                }
+                .frame(maxHeight: Self.expandedMaxHeight)
+                .padding(.leading, 10)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(.tertiary).frame(width: 2)
+                }
+                .padding(.bottom, 4)
+                .transition(.opacity)
+            }
+        }
+        .padding(.leading, indent)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var narration: some View {
+        Text((try? AttributedString(markdown: text, options: .init(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text))
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// The in-flight assistant reply while a turn streams: the live narration folded into a
+/// Thinking row in its "Thinking…" state, then the answer as it arrives. Never the narration
+/// as if it were the answer.
 struct MacStreamingBubble: View {
     let text: String
+    /// The live narration (`LiveReply`), empty until the turn has said something on its way to
+    /// a tool call.
+    var thinking: String = ""
     /// Already a human line with its own ellipsis (`ToolActivity.displayLabel`), so
     /// nothing here appends punctuation to it.
     let activity: String
+    var thinkingExpanded: Binding<Bool> = .constant(false)
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "sparkle").font(.callout).foregroundStyle(.tint).padding(.top, 2)
             VStack(alignment: .leading, spacing: 6) {
+                if !thinking.isEmpty {
+                    MacThinkingFold(text: thinking, isLive: true, isExpanded: thinkingExpanded,
+                                    indent: 0)
+                }
                 if text.isEmpty {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text(activity.isEmpty ? "Thinking…" : activity)
+                        // With a live Thinking row above, this line must not say it a second time.
+                        Text(activity.isEmpty ? (thinking.isEmpty ? "Thinking…" : "Working…") : activity)
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 } else {
-                    MacMarkdownView(text: text)
+                    MacStreamingMarkdown(text: text)
                     if !activity.isEmpty {
                         Text(activity).font(.caption2).foregroundStyle(.secondary)
                     }

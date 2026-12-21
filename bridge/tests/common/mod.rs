@@ -1,7 +1,11 @@
 //! Shared helpers for the integration (`app()` router) test target.
 #![allow(dead_code)]
+// The one way a test writes a script it will spawn, shared with the crate's unit tests.
+#[path = "../../src/testutil/executable.rs"]
+pub mod executable;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
+pub use executable::write_executable;
 use jesse_bridge::*;
 use serde_json::Value;
 use std::future::Future;
@@ -41,6 +45,8 @@ pub fn test_config() -> Config {
         max_attachments: DEFAULT_MAX_ATTACHMENTS,
         max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
         max_attachments_total_bytes: DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES,
+        document_text_chars: DEFAULT_DOCUMENT_TEXT_CHARS,
+        document_text_total_chars: DEFAULT_DOCUMENT_TEXT_TOTAL_CHARS,
         // The shipped artifact caps. `state_dir: None` above is what actually keeps the
         // channel off in the fixture (no store → `ArtifactRoute::None`), so every
         // existing turn assertion is byte-for-byte unaffected; the artifact tests set a
@@ -105,6 +111,13 @@ pub fn test_config() -> Config {
         direct: DirectSettings::default(),
         // No Fireworks account and the per-scope TTLs, as in the unit fixture.
         quota: QuotaSettings::default(),
+        house: HouseConfig::Absent,
+        gateway: jesse_bridge::gateway::GatewaySettings::default(),
+        devjob: jesse_bridge::devjob::DevJobSettings::default(),
+        hostrun: jesse_bridge::hostrun::HostRunSettings::default(),
+        alerts: jesse_bridge::alerts::AlertsConfig::Off,
+        healthdb: HealthDbConfig::Absent,
+        housedb: HouseDbConfig::Absent,
         // Speech OFF, as in the unit fixture: no intake or models directory is touched.
         speech: jesse_bridge::speech::SpeechConfig::disabled(),
     }
@@ -332,6 +345,17 @@ pub fn diet_request(auth: Option<&str>) -> Request<Body> {
     }
     b.body(Body::empty()).unwrap()
 }
+/// `POST /jesse/diet/vitals` with optional auth and a JSON body.
+pub fn vitals_request(auth: Option<&str>, json: &str) -> Request<Body> {
+    let mut b = Request::builder()
+        .method("POST")
+        .uri("/jesse/diet/vitals")
+        .header("content-type", "application/json");
+    if let Some(a) = auth {
+        b = b.header("authorization", a);
+    }
+    b.body(Body::from(json.to_string())).unwrap()
+}
 /// `GET /jesse/today` with optional auth and `If-None-Match`.
 pub fn today_request(auth: Option<&str>, if_none_match: Option<&str>) -> Request<Body> {
     let mut b = Request::builder().method("GET").uri("/jesse/today");
@@ -407,18 +431,12 @@ pub async fn result_status(app_state: &AppState, job_id: &str) -> Value {
     serde_json::from_str(&body_string(resp).await).unwrap()
 }
 pub fn write_fake_claude(script: &str) -> std::path::PathBuf {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     let n = JOB_COUNTER.fetch_add(1, Ordering::Relaxed);
     // A pid+counter name keeps parallel test runs from colliding.
     let path =
         std::env::temp_dir().join(format!("jesse-fake-claude-{}-{}.sh", std::process::id(), n));
-    let mut f = std::fs::File::create(&path).unwrap();
-    f.write_all(script.as_bytes()).unwrap();
-    let mut perms = f.metadata().unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&path, perms).unwrap();
-    path
+    // Never written in this process: see `src/testutil/executable.rs` for the ETXTBSY race.
+    write_executable(&path, script)
 }
 pub fn pid_alive(pid: i32) -> bool {
     // `kill -0` probes for the process without signalling it.
@@ -436,12 +454,23 @@ pub struct MockApns {
     pub calls: Arc<Mutex<Vec<ApnsRequest>>>,
     pub fail: bool,
     pub status: u16,
+    /// Tokens APNs calls dead: a push to one answers 410 whatever `status` says.
+    pub dead_tokens: Vec<String>,
 }
 impl ApnsTransport for MockApns {
     fn post(&self, req: ApnsRequest) -> Pin<Box<dyn Future<Output = Result<u16, String>> + Send>> {
         let calls = self.calls.clone();
         let fail = self.fail;
         let status = if self.status == 0 { 200 } else { self.status };
+        let status = if self
+            .dead_tokens
+            .iter()
+            .any(|t| req.path == format!("/3/device/{t}"))
+        {
+            410
+        } else {
+            status
+        };
         Box::pin(async move {
             calls.lock_ok().push(req);
             if fail {

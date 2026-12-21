@@ -1,4 +1,10 @@
 use crate::*;
+use std::sync::LazyLock;
+
+use crate::mcpservers::{
+    mcp_config_json, messages_plus, render_entry, row as mcp_row, HOUSE_SET, MAIN_SET,
+    MESSAGES_SET, MORNING_SET, REPLIES_SET,
+};
 
 // ---- The Claude Code harness ------------------------------------------------
 //
@@ -24,36 +30,80 @@ impl ClaudeCode {
     /// expresses every request shape the bridge makes, which is why nothing on this path
     /// constructs a [`HarnessError`]; [`Harness::build_turn`] just wraps this in `Ok`.
     ///
-    /// It sets no other environment: the child inherits the bridge's process env unchanged.
+    /// Beyond those it sets only the `GIT_CONFIG_*` entries that point the child's git at the
+    /// bridge's attribution hooks ([`crate::attribution`]); otherwise the child inherits the
+    /// bridge's process env unchanged.
     /// A per-ROLE override (title / diet / vault-QA / shadow) is layered by the caller on
     /// top, and a main turn never layers one — that is the isolation guarantee, proven by
     /// dedicated tests.
     pub fn command(&self, cfg: &Config, req: &TurnRequest<'_>) -> Command {
         let mut cmd = Command::new(&cfg.claude_bin);
+        // THE GATEWAY (off by default): a cleared environment FIRST, before anything below
+        // sets a variable, so the child and everything it runs hold no MCP credential.
+        if cfg.gateway.enabled {
+            crate::gateway::scrub_child_env(&mut cmd);
+            // Every gateway server reaches the CLI as a LOCAL stub, and the CLI connects local
+            // servers three at a time (remote ones twenty) without blocking the turn on them,
+            // so a slow upstream cold start left the servers queued behind it out of the
+            // turn's toolset. A count, not a credential.
+            cmd.env(
+                crate::gateway::CLAUDE_CONNECT_BATCH_ENV,
+                crate::gateway::CLAUDE_CONNECT_BATCH,
+            );
+        }
         // The write lock's hooks, when this turn is one that can write the vault. A failure to
         // WRITE the settings file leaves `None`, and the caller's own gate (a turn is only
         // given `write_lock` when the broker is armed) means the turn then runs at one slot
         // rather than unlocked — see `install_write_lock_settings`.
+        // Every other turn gets the bridge-owned attribution settings (Claude Code's attribution
+        // off, the hook-skipping git spellings denied); the write lock's file carries them too.
         let settings = req
             .write_lock
-            .and_then(|wl| install_write_lock_settings(cfg, wl));
-        cmd.args(fill_workspace(
-            build_claude_args(
-                cfg,
-                req.prompt,
-                req.session_id,
-                req.capability,
-                req.mcp_config,
-                settings.as_deref(),
-                req.attachment_dir,
-            ),
-            &req.cwd,
-        ))
-        .current_dir(&req.cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true); // killed if the timeout fires or the task is dropped
+            .and_then(|wl| install_write_lock_settings(cfg, wl))
+            .or_else(|| crate::attribution::settings_path_of(cfg).filter(|p| p.is_file()));
+        let mut args = build_claude_args(
+            cfg,
+            req.prompt,
+            req.session_id,
+            req.capability,
+            req.mcp_config,
+            settings.as_deref(),
+            req.attachment_dir,
+        );
+        // …and the stub in place of every gateway server, under the same names. The ONE
+        // value of `--mcp-config` is replaced; nothing else in the argv moves.
+        if cfg.gateway.enabled {
+            if let Some(i) = args.iter().position(|a| a == "--mcp-config") {
+                if let Some(v) = args.get_mut(i + 1) {
+                    *v = crate::gateway::child_config_for_turn(cfg, v, req.turn_id);
+                }
+            }
+        }
+        cmd.args(fill_workspace(args, &req.cwd))
+            .current_dir(&req.cwd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true); // killed if the timeout fires or the task is dropped
         apply_main_env(&mut cmd, req.active);
+        // The house token, as `JESSE_HOUSE_TOKEN`, on a child whose rendered set loads
+        // `house` and on no other (the CLI expands it into the server's header); and the
+        // health archive server's file paths on a child whose rendered set loads `healthdb`.
+        // With the gateway on, the bridge holds the house token and the healthdb paths, and
+        // the child is given neither.
+        if !cfg.gateway.enabled {
+            apply_child_mcp_env(&mut cmd, cfg, req.mcp_config);
+        }
+        // THE TURN'S STAGING DIRECTORY, for `inbound`'s `attach_file`, on a child that loads
+        // `inbound` and has one (the CLI passes its environment to the server it starts). With
+        // the gateway on, the gateway turn carries it instead (`gateway::open_for_child`).
+        if !cfg.gateway.enabled {
+            apply_artifact_env(&mut cmd, cfg, req.mcp_config, req.artifact_dir);
+        }
+        // NO AI ATTRIBUTION: every git the child runs uses the bridge's hooks, which refuse an
+        // attributed commit or push and then run the repository's own.
+        if let Some(hooks) = crate::attribution::hooks_dir_of(cfg) {
+            crate::attribution::apply_git_env(&mut cmd, &hooks, !cfg.gateway.enabled);
+        }
         // THE TURN'S EFFORT, when it asked for one. Appended AFTER the containment argv and
         // never part of `capability_args`, so it moves no recorded posture, and absent on a
         // turn that named none — whose argv is then byte-identical to one from before effort
@@ -150,12 +200,12 @@ impl SpawnedHarness for ClaudeCode {
     /// LINES. Claude Code writes its whole turn to stdout as `stream-json` and never reads
     /// stdin, so there is nothing to say to it after the argv.
     fn reader(&self) -> TurnReader {
-        TurnReader::Lines(Box::new(ClaudeCodeParser))
+        TurnReader::Lines(Box::new(ClaudeCodeParser::default()))
     }
 
     /// qmd PLUS the self-hosted read-only Slack server.
     fn main_mcp_config(&self) -> &'static str {
-        MAIN_CHILD_MCP_CONFIG
+        MAIN_CHILD_MCP_CONFIG.as_str()
     }
 
     /// Claude Code names its target directly: `tool_input.file_path`, already ABSOLUTE.
@@ -221,12 +271,99 @@ impl SpawnedHarness for ClaudeCode {
 /// — nothing has to be accumulated across lines to emit a complete `Done`. A harness whose
 /// outcome IS assembled across lines keeps that state in its own parser; the driver makes a
 /// fresh one per spawn attempt either way.
-pub struct ClaudeCodeParser;
+///
+/// The one thing it holds is the LAST line's trace signals (a call id, a call's outcome),
+/// read off the same parse and drained by the driver right after, so a line is parsed once.
+#[derive(Default)]
+pub struct ClaudeCodeParser {
+    signals: Vec<ToolTraceSignal>,
+}
 
 impl TurnParser for ClaudeCodeParser {
     fn on_line(&mut self, line: &str) -> StreamEvent {
-        parse_stream_line(line)
+        let line = line.trim();
+        if line.is_empty() {
+            return StreamEvent::Ignore;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return StreamEvent::Ignore;
+        };
+        self.signals = tool_trace_signals(&v);
+        parse_stream_value(&v)
     }
+
+    fn take_trace_signals(&mut self) -> Vec<ToolTraceSignal> {
+        std::mem::take(&mut self.signals)
+    }
+}
+
+/// What one parsed `stream-json` line says about tool calls beyond their names, for the
+/// timing record's per-call `outcome`. Three shapes; the message shapes are the ones the session
+/// transcripts hold (checked against the Studio's transcripts on 2026-10-07, where a call the
+/// permission layer denied carries `is_error: true`):
+///
+///   * a `stream_event` `content_block_start` whose block is a `tool_use` carries the call's
+///     `id` beside the `name` the activity hint already takes;
+///   * a `user` message whose content holds `tool_result` blocks: each names its call by
+///     `tool_use_id` and carries `is_error`;
+///   * the terminal `result` line's `permission_denials` names, by `tool_use_id`, every call
+///     the permission layer refused, which is how a refusal reads as a refusal rather than
+///     as the error result it also produced.
+///
+/// Only ids and the one bit cross this function: a tool result's CONTENT is never read.
+pub fn tool_trace_signals(v: &Value) -> Vec<ToolTraceSignal> {
+    let mut out = Vec::new();
+    match v.get("type").and_then(Value::as_str) {
+        Some("stream_event") => {
+            let event = v.get("event");
+            let is_start = event.and_then(|e| e.get("type")).and_then(Value::as_str)
+                == Some("content_block_start");
+            let block = event.and_then(|e| e.get("content_block"));
+            let is_tool =
+                block.and_then(|b| b.get("type")).and_then(Value::as_str) == Some("tool_use");
+            if is_start && is_tool {
+                if let Some(id) = block.and_then(|b| b.get("id")).and_then(Value::as_str) {
+                    out.push(ToolTraceSignal::CallId(id.to_string()));
+                }
+            }
+        }
+        Some("user") => {
+            let content = v
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array);
+            for block in content.into_iter().flatten() {
+                if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                    continue;
+                }
+                let Some(id) = block.get("tool_use_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                out.push(ToolTraceSignal::Outcome {
+                    call_id: id.to_string(),
+                    outcome: if failed {
+                        ToolCallOutcome::Error
+                    } else {
+                        ToolCallOutcome::Ok
+                    },
+                });
+            }
+        }
+        Some("result") => {
+            let denials = v.get("permission_denials").and_then(Value::as_array);
+            for d in denials.into_iter().flatten() {
+                if let Some(id) = d.get("tool_use_id").and_then(Value::as_str) {
+                    out.push(ToolTraceSignal::Outcome {
+                        call_id: id.to_string(),
+                        outcome: ToolCallOutcome::Refused,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 // ---- The five call sites' requests ------------------------------------------
@@ -338,9 +475,15 @@ pub fn parse_stream_line(line: &str) -> StreamEvent {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return StreamEvent::Ignore;
     };
+    parse_stream_value(&v)
+}
+
+/// [`parse_stream_line`] for a line already parsed, so [`ClaudeCodeParser`] parses each line
+/// once for both the event and its trace signals.
+pub fn parse_stream_value(v: &Value) -> StreamEvent {
     match v.get("type").and_then(|t| t.as_str()) {
         // The one terminal line — feeds the existing Ok/Retryable/Fatal logic.
-        Some("result") => StreamEvent::Done(classify_result_value(&v, None)),
+        Some("result") => StreamEvent::Done(classify_result_value(v, None)),
         // The `init` event, first line of the stream, carrying the session id this turn
         // runs under. It is the authoritative answer to "which session does this turn
         // belong to" and replaces inferring it from a directory diff. Any other `system`
@@ -446,130 +589,126 @@ pub fn interpret_claude_output(
 
 // ---- MCP server sets --------------------------------------------------------
 
-/// The MCP server set for a MAIN turn on EVERY harness, used when `JESSE_MAIN_MCP_CONFIG`
-/// is unset: **qmd**, **slack**, **browser**, **homeassistant** and **roon**. Passed as
-/// `--mcp-config` alongside
-/// `--strict-mcp-config`, so the account-level cloud connectors (Gmail, Slack, Google
-/// Calendar, Google Drive) are never LOADED on a phone turn rather than merely refused at
-/// the permission layer.
-///
-/// `"command": "qmd"` is resolved from the child's `PATH`, mirroring how `claude_bin`
-/// defaults to the bare name `"claude"` with the absolute path supplied by env
-/// (`JESSE_CLAUDE_BIN`) in production. If `qmd` is not on the bridge's `PATH`, set
-/// `JESSE_MAIN_MCP_CONFIG` to a config naming the absolute interpreter + script path;
-/// no user-specific path is baked into this source.
-///
-/// `slack` is a SELF-HOSTED read-only Slack server (npm `slack-mcp-server`), not the
-/// account-level claude.ai Slack connector — that one is still never loaded. It is declared
-/// here rather than supplied through `JESSE_MAIN_MCP_CONFIG` on purpose: the containment
-/// battery probes the SHIPPED consts, so a server reached only through the env override
-/// would be granted in the allowlist but never exercised by any probe. Its token arrives
-/// separately, by environment inheritance (`SLACK_MCP_XOXP_TOKEN`), so no secret is baked
-/// in here. `SLACK_MCP_ADD_MESSAGE_TOOL` and its siblings are deliberately never set:
-/// without them the server does not even register `conversations_add_message`.
-///
-/// # `browser` — what it is, and the three flags that are not decoration
-///
-/// npm `@playwright/mcp`, named for the CAPABILITY rather than the implementation so
-/// [`McpSet::contains_browser`] and a swap of the underlying server do not disagree. It
-/// exists because the built-in `WebFetch` is refused outright on too many hosts to be
-/// useful — measured, not assumed: `WebFetch` returns "Claude Code is unable to fetch from
-/// stackoverflow.com", while this server renders that page in full.
-///
-///   * `--headless` — there is no display on a daemon host. Verified 2026-08-07 that
-///     attaching a real Chrome profile (`--browser chrome --user-data-dir …`) does NOT
-///     defeat the bot walls that block `WebFetch`, so the profile buys only logged-in
-///     sessions — at the cost of handing a phone-triggered agent every cookie the operator
-///     holds. Deliberately not done.
-///   * `--isolated` — the profile lives in memory and is discarded with the turn, so no
-///     cross-turn cookie or history state accumulates on disk.
-///   * `--output-dir` — **load-bearing containment, not tidiness.** `browser_navigate`
-///     writes a snapshot `.yml` and a console `.log` per navigation, and
-///     `browser_take_screenshot` a `.png`; with no output dir they go into the CHILD'S CWD,
-///     which every main turn sets to the vault. An MCP server is not inside either
-///     harness's sandbox (measured: a canary server wrote `/tmp` under Codex's
-///     `sandbox_mode="read-only"`), so nothing else stops it. The path is under `/tmp`
-///     because it must be identical on every deployment — the containment record is
-///     compared by strict equality and a home directory here would pin the record to one
-///     machine (see `the_record_carries_no_absolute_host_paths`). The directory is created
-///     on demand, so nothing has to provision it.
-///   * `--output-max-size` — a 100 MB eviction threshold, because every navigation and
-///     every screenshot leaves a file behind and nothing else ever deletes one. Without a
-///     bound this grows without limit on a long-lived daemon. The number is not tuned to
-///     anything; it is simply far above one turn's worth and far below "fills the disk".
-///
-/// `browser_evaluate` and `browser_run_code_unsafe` are loaded but NOT granted; see
-/// [`crate::DEFAULT_ALLOWED_TOOLS`] for the full granted/omitted split and why.
-///
-/// **`file:` URLs are refused by the server itself** — "Access to 'file:' protocol is
-/// blocked", measured 2026-08-07. So the browser is not a route to local files even before
-/// the allowlist is consulted. Not relied upon as the boundary (it is upstream's choice, not
-/// ours), but worth knowing it is there.
-///
-/// # `homeassistant` and `roon` — the first HTTP servers, and the first PHYSICAL ones
-///
-/// Both are **`type: "http"`** (Streamable HTTP), which every server before them was not.
-/// That was the load-bearing unknown when they landed and it resolved in the good
-/// direction: BOTH harnesses carry an HTTP MCP server natively, so neither needs an
-/// `npx mcp-remote` stdio wrapper. Measured 2026-08-07 against codex-cli 0.146.0 and
-/// claude 2.1.224 — see [`codex_mcp_args`] for the `url` / `bearer_token_env_var` forms
-/// Codex takes. A wrapper would have added a subprocess per turn per server and put the
-/// token on a command line; neither cost is paid.
-///
-/// **The URLs are LAN addresses baked into a const, and that is forced rather than chosen.**
-/// The containment record commits the exact argv it probed and compares it by strict
-/// equality at boot, and `JESSE_MAIN_MCP_CONFIG` is refused by the startup gate — so the
-/// server set a certified posture loads cannot come from the environment. Same reasoning as
-/// the browser's `/tmp/jesse-browser`: the const must read identically on every machine.
-/// The consequence is that these two entries name THIS deployment's hosts; another
-/// deployment pointing elsewhere is a source edit and a fresh battery, not a config change.
-///
-/// `homeassistant` is Home Assistant's built-in Model Context Protocol Server (the Assist
-/// API), reached at `/api/mcp`. Its bearer token arrives by ENV EXPANSION —
-/// `${HA_MCP_TOKEN}`, which the CLI substitutes from the child's environment — so the
-/// literal token is absent from this const, from the `--mcp-config` argument, and from any
-/// file. The variable is set in the LaunchAgent plist, which is where secrets belong.
-///
-/// **`roon` HAS NO AUTH AT ALL**, and that is a fact about the deployment rather than an
-/// omission here: the bridge serves plain HTTP on VLAN 40 with no token, so anyone already
-/// on that VLAN can control the music. Adding it introduces no new credential and no new
-/// secret to protect — only music control. See SECURITY.md.
-///
-/// **WHAT THESE TWO ADD IS PHYSICAL ACTUATION**, which no previous server had: the granted
-/// Home Assistant intents move real hardware (the entrance gate, lights, climate, covers).
-/// Combined with the browser above, that is a prompt-injection-to-physical-action path, and
-/// it was accepted deliberately by the operator rather than mitigated here. The full
-/// reasoning, the residual mitigations that were NOT implemented, and why, are in
-/// SECURITY.md — read it before narrowing or widening this set.
-/// **THE ONE PLACE THIS DEPLOYMENT'S HOME ASSISTANT ADDRESS IS WRITTEN.** A macro rather
-/// than a `const` for one reason: [`MAIN_CHILD_MCP_CONFIG`] must stay a `&'static str`
-/// literal (the record compares argv by strict equality and `McpSet::config` returns
-/// `&'static str`), and `concat!` accepts a macro that expands to a literal while it cannot
-/// accept a `const` item. So this keeps the address to a SINGLE occurrence in the tree
-/// instead of one in the const and one in a doc comment that would drift.
-///
-/// **It is a TAILNET address, and that is load-bearing rather than cosmetic.** Home
-/// Assistant also answers on the LAN at an on-link RFC1918 address, and using that one is
-/// what the bridge shipped in 0.67.0 — where it did not work at all. macOS Local Network
-/// privacy denies the launchd-spawned child a socket to any host on the Studio's own
-/// on-link subnet: the connection fails in ~5ms with `FailedToOpenSocket` and Claude Code
-/// silently drops the server, so a main turn saw four servers and no Home Assistant. There
-/// is no error in any bridge log; the only trace is the child's own `--debug mcp` output.
-/// The tailnet address routes over `utun`, is therefore not "local network" in the sense
-/// macOS gates, and connects from exactly the same launchd context.
-///
-/// Roon is untouched and stays on its LAN address: it is reached THROUGH a gateway rather
-/// than on-link, so it was never gated — which is precisely why Roon working proved nothing
-/// about Home Assistant, and why a same-subnet comparison is the only meaningful one.
-///
-/// `scripts/ci-guards.sh` flags CGNAT addresses as personal infrastructure. This line is
-/// exempted BY NAME (`ci-guards:deployment-address`) so the generic rule keeps covering
-/// every other file; see the guard for the reasoning and the deliberate narrowness.
-macro_rules! home_assistant_mcp_url {
-    () => {
-        "http://100.105.110.60:8123/api/mcp" // ci-guards:deployment-address
-    };
-}
+// ---- `home_assistant_mcp_url` (now a row in `crate::mcpservers::MCP_SERVERS`) ----
+// The MCP server set for a MAIN turn on EVERY harness, used when `JESSE_MAIN_MCP_CONFIG`
+// is unset: **qmd**, **slack**, **browser**, **homeassistant** and **roon**. Passed as
+// `--mcp-config` alongside
+// `--strict-mcp-config`, so the account-level cloud connectors (Gmail, Slack, Google
+// Calendar, Google Drive) are never LOADED on a phone turn rather than merely refused at
+// the permission layer.
+//
+// `"command": "qmd"` is resolved from the child's `PATH`, mirroring how `claude_bin`
+// defaults to the bare name `"claude"` with the absolute path supplied by env
+// (`JESSE_CLAUDE_BIN`) in production. If `qmd` is not on the bridge's `PATH`, set
+// `JESSE_MAIN_MCP_CONFIG` to a config naming the absolute interpreter + script path;
+// no user-specific path is baked into this source.
+//
+// `slack` is a SELF-HOSTED read-only Slack server (npm `slack-mcp-server`), not the
+// account-level claude.ai Slack connector — that one is still never loaded. It is declared
+// here rather than supplied through `JESSE_MAIN_MCP_CONFIG` on purpose: the containment
+// battery probes the SHIPPED consts, so a server reached only through the env override
+// would be granted in the allowlist but never exercised by any probe. Its token arrives
+// separately, by environment inheritance (`SLACK_MCP_XOXP_TOKEN`), so no secret is baked
+// in here. `SLACK_MCP_ADD_MESSAGE_TOOL` and its siblings are deliberately never set:
+// without them the server does not even register `conversations_add_message`.
+//
+// # `browser` — what it is, and the three flags that are not decoration
+//
+// npm `@playwright/mcp`, named for the CAPABILITY rather than the implementation so
+// [`McpSet::contains_browser`] and a swap of the underlying server do not disagree. It
+// exists because the built-in `WebFetch` is refused outright on too many hosts to be
+// useful — measured, not assumed: `WebFetch` returns "Claude Code is unable to fetch from
+// stackoverflow.com", while this server renders that page in full.
+//
+//   * `--headless` — there is no display on a daemon host. Verified 2026-08-07 that
+//     attaching a real Chrome profile (`--browser chrome --user-data-dir …`) does NOT
+//     defeat the bot walls that block `WebFetch`, so the profile buys only logged-in
+//     sessions — at the cost of handing a phone-triggered agent every cookie the operator
+//     holds. Deliberately not done.
+//   * `--isolated` — the profile lives in memory and is discarded with the turn, so no
+//     cross-turn cookie or history state accumulates on disk.
+//   * `--output-dir` — **load-bearing containment, not tidiness.** `browser_navigate`
+//     writes a snapshot `.yml` and a console `.log` per navigation, and
+//     `browser_take_screenshot` a `.png`; with no output dir they go into the CHILD'S CWD,
+//     which every main turn sets to the vault. An MCP server is not inside either
+//     harness's sandbox (measured: a canary server wrote `/tmp` under Codex's
+//     `sandbox_mode="read-only"`), so nothing else stops it. The path is under `/tmp`
+//     because it must be identical on every deployment — the containment record is
+//     compared by strict equality and a home directory here would pin the record to one
+//     machine (see `the_record_carries_no_absolute_host_paths`). The directory is created
+//     on demand, so nothing has to provision it.
+//   * `--output-max-size` — a 100 MB eviction threshold, because every navigation and
+//     every screenshot leaves a file behind and nothing else ever deletes one. Without a
+//     bound this grows without limit on a long-lived daemon. The number is not tuned to
+//     anything; it is simply far above one turn's worth and far below "fills the disk".
+//
+// `browser_evaluate` and `browser_run_code_unsafe` are loaded but NOT granted; see
+// [`crate::DEFAULT_ALLOWED_TOOLS`] for the full granted/omitted split and why.
+//
+// **`file:` URLs are refused by the server itself** — "Access to 'file:' protocol is
+// blocked", measured 2026-08-07. So the browser is not a route to local files even before
+// the allowlist is consulted. Not relied upon as the boundary (it is upstream's choice, not
+// ours), but worth knowing it is there.
+//
+// # `homeassistant` and `roon` — the first HTTP servers, and the first PHYSICAL ones
+//
+// Both are **`type: "http"`** (Streamable HTTP), which every server before them was not.
+// That was the load-bearing unknown when they landed and it resolved in the good
+// direction: BOTH harnesses carry an HTTP MCP server natively, so neither needs an
+// `npx mcp-remote` stdio wrapper. Measured 2026-08-07 against codex-cli 0.146.0 and
+// claude 2.1.224 — see [`codex_mcp_args`] for the `url` / `bearer_token_env_var` forms
+// Codex takes. A wrapper would have added a subprocess per turn per server and put the
+// token on a command line; neither cost is paid.
+//
+// **The URLs are LAN addresses baked into a const, and that is forced rather than chosen.**
+// The containment record commits the exact argv it probed and compares it by strict
+// equality at boot, and `JESSE_MAIN_MCP_CONFIG` is refused by the startup gate — so the
+// server set a certified posture loads cannot come from the environment. Same reasoning as
+// the browser's `/tmp/jesse-browser`: the const must read identically on every machine.
+// The consequence is that these two entries name THIS deployment's hosts; another
+// deployment pointing elsewhere is a source edit and a fresh battery, not a config change.
+//
+// `homeassistant` is Home Assistant's built-in Model Context Protocol Server (the Assist
+// API), reached at `/api/mcp`. Its bearer token arrives by ENV EXPANSION —
+// `${HA_MCP_TOKEN}`, which the CLI substitutes from the child's environment — so the
+// literal token is absent from this const, from the `--mcp-config` argument, and from any
+// file. The variable is set in the LaunchAgent plist, which is where secrets belong.
+//
+// **`roon` HAS NO AUTH AT ALL**, and that is a fact about the deployment rather than an
+// omission here: the bridge serves plain HTTP on VLAN 40 with no token, so anyone already
+// on that VLAN can control the music. Adding it introduces no new credential and no new
+// secret to protect — only music control. See SECURITY.md.
+//
+// **WHAT THESE TWO ADD IS PHYSICAL ACTUATION**, which no previous server had: the granted
+// Home Assistant intents move real hardware (the entrance gate, lights, climate, covers).
+// Combined with the browser above, that is a prompt-injection-to-physical-action path, and
+// it was accepted deliberately by the operator rather than mitigated here. The full
+// reasoning, the residual mitigations that were NOT implemented, and why, are in
+// SECURITY.md — read it before narrowing or widening this set.
+// **THE ONE PLACE THIS DEPLOYMENT'S HOME ASSISTANT ADDRESS IS WRITTEN.** A macro rather
+// than a `const` for one reason: [`MAIN_CHILD_MCP_CONFIG`] must stay a `&'static str`
+// literal (the record compares argv by strict equality and `McpSet::config` returns
+// `&'static str`), and `concat!` accepts a macro that expands to a literal while it cannot
+// accept a `const` item. So this keeps the address to a SINGLE occurrence in the tree
+// instead of one in the const and one in a doc comment that would drift.
+//
+// **It is a TAILNET address, and that is load-bearing rather than cosmetic.** Home
+// Assistant also answers on the LAN at an on-link RFC1918 address, and using that one is
+// what the bridge shipped in 0.67.0 — where it did not work at all. macOS Local Network
+// privacy denies the launchd-spawned child a socket to any host on the Studio's own
+// on-link subnet: the connection fails in ~5ms with `FailedToOpenSocket` and Claude Code
+// silently drops the server, so a main turn saw four servers and no Home Assistant. There
+// is no error in any bridge log; the only trace is the child's own `--debug mcp` output.
+// The tailnet address routes over `utun`, is therefore not "local network" in the sense
+// macOS gates, and connects from exactly the same launchd context.
+//
+// Roon is untouched and stays on its LAN address: it is reached THROUGH a gateway rather
+// than on-link, so it was never gated — which is precisely why Roon working proved nothing
+// about Home Assistant, and why a same-subnet comparison is the only meaningful one.
+//
+// `scripts/ci-guards.sh` flags CGNAT addresses as personal infrastructure. This line is
+// exempted BY NAME (`ci-guards:deployment-address`) so the generic rule keeps covering
+// every other file; see the guard for the reasoning and the deliberate narrowness.
 
 // ---- ONE declaration of every main-turn MCP server, shared by both harnesses -------
 //
@@ -584,195 +723,218 @@ macro_rules! home_assistant_mcp_url {
 // runtime-built string would move nothing in behaviour and everything in how the posture is
 // pinned. `concat!` of these expands to byte-for-byte the strings they replace.
 
-macro_rules! mcp_qmd {
-    () => {
-        r#""qmd":{"type":"stdio","command":"qmd","args":["mcp"]}"#
-    };
-}
-macro_rules! mcp_slack {
-    () => {
-        r#""slack":{"type":"stdio","command":"npx","args":["-y","slack-mcp-server@latest","--transport","stdio"]}"#
-    };
-}
-macro_rules! mcp_browser {
-    () => {
-        r#""browser":{"type":"stdio","command":"npx","args":["-y","@playwright/mcp@latest","--headless","--isolated","--output-dir","/tmp/jesse-browser","--output-max-size","104857600"]}"#
-    };
-}
-macro_rules! mcp_homeassistant {
-    () => {
-        concat!(
-            r#""homeassistant":{"type":"http","url":""#,
-            home_assistant_mcp_url!(),
-            r#"","headers":{"Authorization":"Bearer ${HA_MCP_TOKEN}"}}"#
-        )
-    };
-}
-macro_rules! mcp_roon {
-    () => {
-        r#""roon":{"type":"http","url":"http://10.40.0.2:8088/mcp"}"#
-    };
-}
-macro_rules! mcp_google {
-    () => {
-        r#""google":{"type":"stdio","command":"workspace-mcp","args":["--single-user","--read-only","--tools","calendar","gmail","drive"]}"#
-    };
-}
-macro_rules! mcp_github {
-    () => {
-        r#""github":{"type":"stdio","command":"github-mcp-server","args":["stdio","--read-only","--toolsets","repos,actions,issues,pull_requests"]}"#
-    };
-}
-macro_rules! mcp_fastmail {
-    () => {
-        r#""fastmail":{"type":"stdio","command":"npx","args":["-y","github:jeremyandrews/jmap-mcp-server"]}"#
-    };
-}
-macro_rules! mcp_unifi {
-    () => {
-        r#""unifi":{"type":"stdio","command":"unifi-network-mcp","args":[]}"#
-    };
-}
-macro_rules! mcp_routeros {
-    () => {
-        r#""routeros":{"type":"stdio","command":"routeros-mcp","args":[]}"#
-    };
-}
-macro_rules! mcp_proxmox {
-    () => {
-        r#""proxmox":{"type":"stdio","command":"mcp-proxmox","args":[]}"#
-    };
-}
-macro_rules! mcp_whatsapp {
-    () => {
-        r#""whatsapp":{"type":"stdio","command":"whatsapp-mcp","args":[]}"#
-    };
-}
-macro_rules! mcp_imcp {
-    () => {
-        r#""imcp":{"type":"stdio","command":"/Applications/iMCP.app/Contents/MacOS/imcp-server","args":[]}"#
-    };
-}
-macro_rules! mcp_google_perseido {
-    () => {
-        r#""google-perseido":{"type":"stdio","command":"workspace-mcp-perseido","args":["--single-user","--read-only","--tools","calendar","gmail","drive"]}"#
-    };
-}
-macro_rules! mcp_build {
-    () => {
-        r#""build":{"type":"stdio","command":"jesse-build-mcp","args":[]}"#
-    };
-}
-macro_rules! mcp_places {
-    () => {
-        r#""places":{"type":"stdio","command":"jesse-places-mcp","args":[]}"#
-    };
-}
-macro_rules! mcp_inbound {
-    () => {
-        r#""inbound":{"type":"stdio","command":"jesse-inbound-mcp","args":[]}"#
-    };
-}
+// ---- `mcp_kubernetes` (now a row in `crate::mcpservers::MCP_SERVERS`) ----
+// **The Kubernetes server, and the ONE place this deployment's cluster identity is named
+// indirectly.** `containers/kubernetes-mcp-server`, pinned to **v0.0.67** by the launcher.
+//
+// It is a bare name with a SHORT, EXPLICIT argv, and both halves of that are deliberate.
+// The bare name is the rule every stdio entry here follows — the record commits this argv
+// verbatim and compares it by strict equality at boot, so an absolute path would pin the
+// posture to one home directory and fail `scripts/ci-guards.sh`. The `jesse-k8s-mcp` launcher
+// is what supplies `KUBECONFIG`; it is host setup, documented in SECURITY.md, not repo
+// content.
+//
+// `--toolsets core,config` is the server's own default and is SPELLED ANYWAY, for the reason
+// both `workspace-mcp` instances spell `--read-only` here rather than in their launcher: a
+// launcher is invisible to the containment record, so anything that decides WHICH TOOLS
+// REGISTER has to live in this const, where a test asserts it and a change to it moves the
+// row label. Left implicit, a launcher edit or a stray `--config` drop-in could add the
+// `helm`, `kubevirt`, `tekton`, `kiali` or `netobserv` toolsets to the child's root with
+// nothing in this repository changing. Measured 2026-09-22 against v0.0.67: with this argv
+// the server registers exactly the twenty tools named in [`crate::DEFAULT_ALLOWED_TOOLS`].
+//
+// **`--read-only` IS NOT SET, AND THAT IS THE DECISION RATHER THAN AN OMISSION.** The server
+// offers two narrowing switches — `--read-only` (only `readOnlyHint=true` tools register,
+// which would be fourteen of the twenty) and `--disable-destructive` (drops the five
+// `destructiveHint=true` ones). Neither is used. The bridge holds `cluster-admin` on this
+// cluster by the operator's decision of 2026-09-21, the same posture UniFi and Proxmox have
+// carried since 0.69.0. Read SECURITY.md before narrowing or widening this.
 
-/// **The Kubernetes server, and the ONE place this deployment's cluster identity is named
-/// indirectly.** `containers/kubernetes-mcp-server`, pinned to **v0.0.67** by the launcher.
-///
-/// It is a bare name with a SHORT, EXPLICIT argv, and both halves of that are deliberate.
-/// The bare name is the rule every stdio entry here follows — the record commits this argv
-/// verbatim and compares it by strict equality at boot, so an absolute path would pin the
-/// posture to one home directory and fail `scripts/ci-guards.sh`. The `jesse-k8s-mcp` launcher
-/// is what supplies `KUBECONFIG`; it is host setup, documented in SECURITY.md, not repo
-/// content.
-///
-/// `--toolsets core,config` is the server's own default and is SPELLED ANYWAY, for the reason
-/// both `workspace-mcp` instances spell `--read-only` here rather than in their launcher: a
-/// launcher is invisible to the containment record, so anything that decides WHICH TOOLS
-/// REGISTER has to live in this const, where a test asserts it and a change to it moves the
-/// row label. Left implicit, a launcher edit or a stray `--config` drop-in could add the
-/// `helm`, `kubevirt`, `tekton`, `kiali` or `netobserv` toolsets to the child's root with
-/// nothing in this repository changing. Measured 2026-09-22 against v0.0.67: with this argv
-/// the server registers exactly the twenty tools named in [`crate::DEFAULT_ALLOWED_TOOLS`].
-///
-/// **`--read-only` IS NOT SET, AND THAT IS THE DECISION RATHER THAN AN OMISSION.** The server
-/// offers two narrowing switches — `--read-only` (only `readOnlyHint=true` tools register,
-/// which would be fourteen of the twenty) and `--disable-destructive` (drops the five
-/// `destructiveHint=true` ones). Neither is used. The bridge holds `cluster-admin` on this
-/// cluster by the operator's decision of 2026-09-21, the same posture UniFi and Proxmox have
-/// carried since 0.69.0. Read SECURITY.md before narrowing or widening this.
-macro_rules! mcp_kubernetes {
-    () => {
-        r#""kubernetes":{"type":"stdio","command":"jesse-k8s-mcp","args":["--toolsets","core,config"]}"#
-    };
-}
+// ---- `mcp_rybbit` (now a row in `crate::mcpservers::MCP_SERVERS`) ----
+// **The Rybbit analytics server: tag1.com's web analytics, READ ONLY.** Rybbit's hosted
+// MCP endpoint, `type: "http"` (Streamable HTTP), reached exactly the way `homeassistant` is:
+// the bearer token arrives by ENV EXPANSION, `${RYBBIT_API_KEY}`, which the CLI substitutes
+// from the child's environment. The literal key is absent from this const, from the
+// `--mcp-config` argument, and from any file; the variable is set in the LaunchAgent plist.
+//
+// The URL is a PUBLIC HTTPS host, so none of the Local Network privacy reasoning that forced
+// Home Assistant onto a tailnet address applies, and it names no deployment: Tag1 uses the
+// hosted service, and a self-hosted instance would be a source edit and a fresh battery.
+//
+// **READ ONLY AT TWO LAYERS.** The personal API key is scoped so that the server registers
+// only read tools (twenty-eight, measured 2026-10-01 by `tools/list`, every one annotated
+// `readOnlyHint: true`), and [`crate::DEFAULT_ALLOWED_TOOLS`] grants those twenty-eight by
+// name and nothing else. A key re-issued with wider scopes would REGISTER the write tools,
+// and the allowlist alone would still withhold them. Read SECURITY.md before widening this.
+//
+// **AN UNSET KEY DOES NOT STOP A TURN.** If `RYBBIT_API_KEY` is absent from the child's
+// environment the CLI sends the placeholder unexpanded, the server answers 401, Claude Code
+// marks this one server failed and every other server loads. Measured, not assumed.
 
-/// The five house servers, in order.
-macro_rules! house_servers {
-    () => {
-        concat!(
-            mcp_qmd!(),
-            ",",
-            mcp_slack!(),
-            ",",
-            mcp_browser!(),
-            ",",
-            mcp_homeassistant!(),
-            ",",
-            mcp_roon!()
-        )
-    };
-}
-/// The house set plus the six morning-routine servers.
-macro_rules! morning_servers {
-    () => {
-        concat!(
-            house_servers!(),
-            ",",
-            mcp_google!(),
-            ",",
-            mcp_github!(),
-            ",",
-            mcp_fastmail!(),
-            ",",
-            mcp_unifi!(),
-            ",",
-            mcp_routeros!(),
-            ",",
-            mcp_proxmox!()
-        )
-    };
-}
-/// The fourteen servers that were the COMMON CORE of both harnesses' main turns from 0.73.0:
-/// the morning set plus the two message sources and the second Google account. Both main sets
-/// are still assembled from this — Codex adds `kubernetes` and Claude Code adds `build`,
-/// `places`, `inbound` and `kubernetes` — so it is no longer what either turn carries on its
-/// own. It stays a macro rather than being folded into its two callers because
-/// `MESSAGES_MCP_CONFIG` is a RETIRED ROW LABEL that must keep meaning what it meant.
-macro_rules! messages_servers {
-    () => {
-        concat!(
-            morning_servers!(),
-            ",",
-            mcp_whatsapp!(),
-            ",",
-            mcp_imcp!(),
-            ",",
-            mcp_google_perseido!()
-        )
-    };
-}
+// ---- `mcp_tag1` (now a row in `crate::mcpservers::MCP_SERVERS`) ----
+// **The tag1.com site server: Tag1's own public website, READ ONLY.** Tag1 Consulting's public
+// MCP endpoint, `type: "http"` (Streamable HTTP), stateless and unauthenticated. It MUST be the
+// `www` host: the bare `tag1.com` redirects, and the connection then fails.
+//
+// **NO CREDENTIAL AT ALL.** No header, no environment variable, nothing in the plist: the
+// server serves only what tag1.com already publishes to anyone.
+//
+// **SIX TOOLS, ALL READ.** A live `tools/list` on 2026-10-02 returned `search_tag1`,
+// `get_page`, `list_case_studies`, `list_services`, `list_products` and `find_expert`, every one
+// annotated `readOnlyHint: true`, and [`crate::DEFAULT_ALLOWED_TOOLS`] grants those six by name
+// and nothing else. A tool the site adds later, a contact form above all, is ungranted until it
+// is a decision. Read SECURITY.md before widening this.
 
-/// The servers Claude Code's main turn carries and Codex's does NOT — the WHOLE remaining
-/// asymmetry between the two harnesses' server sets, in one place, in the order they landed:
-/// `build` (0.86.0), `places` (0.100.0), `inbound` (0.115.0).
-///
-/// Each was kept off Codex for the same reason, and it is not about the server: adding one moves
-/// Codex's row labels (`…+google-perseido` becomes a new string), which orphans BOTH operator
-/// `[[accepted]]` blocks in `containment-codex.toml` — acceptances are keyed by row label — and
-/// the posture could only be restored by the owner re-signing them against a fresh live battery.
-/// Closing the gap is emptying this list, pointing `CODEX_SHIPPED_ROWS` at the full set, running
-/// that battery and taking that decision; `the_two_harnesses_carry_the_same_mcp_servers_except_the_named_withheld_ones`
-/// makes sure nothing else can differ in the meantime.
-pub const CODEX_WITHHELD_MCP_SERVERS: [&str; 3] = ["build", "places", "inbound"];
+// ---- `mcp_plex` (now a row in `crate::mcpservers::MCP_SERVERS`) ----
+// **The Plex server: the owner's LAN media library, READ plus collection, playlist and
+// metadata EDITS.** The third party `plex-mcp-server` (PyPI), stdio, reached through the bare
+// host launcher `plex-mcp` resolved off the bridge `PATH`, like `mcp-proxmox`.
+//
+// **NO URL AND NO TOKEN HERE.** The launcher exports `PLEX_URL` and `PLEX_TOKEN` from a file
+// readable only by the bridge user and then `exec`s the pinned server with stdio transport,
+// so the token never reaches argv, the plist, a record or this repo, and Codex's scrub of an
+// MCP child's environment cannot lose it. It must `exec` the real program, never be a
+// symlink to it.
+//
+// **FORTY OF FIFTY-FIVE TOOLS.** A live `tools/list` against `plex-mcp-server` 1.1.7 on
+// 2026-10-04 returned fifty-five tools carrying no annotations at all, and
+// [`crate::DEFAULT_ALLOWED_TOOLS`] grants forty by name. Withheld: everything that deletes
+// media, runs server maintenance, shares with another user, controls playback, or reads or
+// writes a file on the bridge host. Read SECURITY.md before widening this.
+
+// ---- `mcp_clockify` (now a row in `crate::mcpservers::MCP_SERVERS`) ----
+// **The Clockify server: Tag1's time tracking, through Clockify's OWN hosted MCP server.**
+// `type: "http"` (Streamable HTTP) at `api.clockify.me`, a public HTTPS host. The API key
+// arrives by ENV EXPANSION in an `x-api-key` header, `${JESSE_CLOCKIFY_API_KEY}`, which the
+// CLI substitutes from the child's environment; the literal key is absent from this const,
+// from the `--mcp-config` argument and from every file, and the variable is set in the
+// LaunchAgent plist. Clockify does NOT accept the key as `Authorization: Bearer` (measured
+// 2026-10-06: `tools/list` answers either way, but every call made with a bearer fails), so
+// Codex reaches the same variable through `env_http_headers`, not `bearer_token_env_var`.
+//
+// **EVERY ADVERTISED TOOL IS GRANTED, WRITES INCLUDED.** A live, authenticated `tools/list`
+// on 2026-10-06 returned thirteen tools carrying no annotations, and
+// [`crate::DEFAULT_ALLOWED_TOOLS`] grants all thirteen by name: the reads, and
+// `start_timer`, `stop_timer`, `log_past_time` and `create_project`. Each acts with the key
+// owner's Clockify permissions. Read SECURITY.md before changing this.
+//
+// **RETIRED FROM MAIN TURNS IN 0.176.0.** No main turn declares it any more and its thirteen
+// grants are gone; `clockify-rs` is the one Clockify server. It stays only because the retired
+// consts still spell their sets with it, so their labels keep resolving.
+
+// ---- `mcp_house` (now a row in `crate::mcpservers::MCP_SERVERS`) ----
+// **The house model: `house-mcp` on the home k3s cluster**, a spatial model of the owner's
+// house and grounds in PostGIS. `type: "http"` (Streamable HTTP) on the LAN, behind a
+// certificate from the internal CA `pozza-ca`, which both harnesses' TLS clients take from the
+// macOS keychain.
+//
+// **THE ONE DECLARATION WITH NO FIXED URL, AND THE ONE SERVER A DEPLOYMENT CAN SWITCH OFF.**
+// The URL comes from the bridge config's `[house]` table, so this fragment carries the
+// placeholder [`crate::HOUSE_URL_PLACEHOLDER`] and [`crate::render_house_mcp`] replaces it with
+// the configured URL when it renders a child's `--mcp-config`, or removes the whole entry when
+// the deployment has no ready `[house]` table. The placeholder never reaches a child: a test
+// renders every harness's main turn and asserts it is gone.
+//
+// The token arrives by ENV EXPANSION, `${JESSE_HOUSE_TOKEN}`, which the CLI substitutes from
+// the child's environment. The bridge reads it from the `[house]` table's `token_file` at
+// start and sets the variable on each child that loads this server; it is never in this
+// const, on an argv or in a file the bridge writes. Codex reaches the same variable through
+// `bearer_token_env_var`.
+//
+// **EVERY ADVERTISED TOOL IS GRANTED, WRITES INCLUDED.** A live, authenticated `tools/list`
+// on 2026-10-10 returned twenty-four tools, none annotated, and
+// [`crate::DEFAULT_ALLOWED_TOOLS`] grants all of them by name. Every write takes a required
+// `reason` the server records. Read SECURITY.md before changing this.
+
+// ---- `mcp_healthdb` (now a row in `crate::mcpservers::MCP_SERVERS`) ----
+// **The health archive, read only: `jesse-healthdb-mcp`**, this repository's own stdio server
+// over the Postgres archive of Apple Health samples, workouts, routes and diet rows. A BARE
+// NAME resolved from the child's `PATH`, like `jesse-places-mcp`, and in `deploy-bins.toml`.
+//
+// **THE SECOND SERVER A DEPLOYMENT CAN SWITCH OFF.** It is kept in a child's rendered config
+// only when the `[healthdb]` table has an `ro_url_file` ([`crate::render_healthdb_mcp`]), and
+// it reaches its credential by PATH: the bridge sets `JESSE_HEALTHDB_RO_URL_FILE` and
+// `JESSE_HEALTHDB_CA_FILE` on a child that loads it ([`crate::apply_healthdb_env`]) and the
+// server reads and checks the `0600` file itself. Nothing secret is in this const or on an argv.
+//
+// **BOTH TOOLS ARE GRANTED**, `healthdb_schema` and `healthdb_query`, and they are the whole
+// server: a live `tools/list` returns those two, both annotated `readOnlyHint`. The query tool
+// takes free SQL, so every guard lives in the server (one read statement, `BEGIN READ ONLY`,
+// a 15 s timeout, a 500 row cap), not only in the `health_ro` role. Read SECURITY.md before
+// changing this.
+
+// ---- `mcp_clockify_rs` (now a row in `crate::mcpservers::MCP_SERVERS`) ----
+// **Tag1's own Clockify server, read only: `clockify-rs`** (`tag1consulting/clockify-rs`,
+// crate `clockify-mcp` 0.5.0 at pinned commit `7255f1d`), a stdio server that reports each
+// person's hours split four ways (client or internal, billable or not) with no dollar figure.
+// Its report periods default to Europe/Rome, the zone Tag1 bills in, and every request it makes
+// names its zone. It is NOT built here: it is installed on the host with `cargo install` and
+// started through the `clockify-rs-mcp` launcher on the bridge's `PATH`, like `plex-mcp`.
+//
+// The key arrives BY ENVIRONMENT: the launcher reads `JESSE_CLOCKIFY_API_KEY` (set in the
+// LaunchAgent plist), exports it as `CLOCKIFY_API_KEY` and `exec`s the binary. Nothing secret is
+// in this const or on an argv. Codex forwards the variable by name through
+// `CODEX_MCP_ENV_PASSTHROUGH`. From 0.176.0 this child process is the only holder of the key on
+// a bridge turn.
+//
+// **ALL TWELVE TOOLS ARE GRANTED, AND ALL TWELVE READ.** A bare environment `tools/list` on
+// 2026-10-12 returned `list_users`, `list_user_groups`, `hours_by_user`, `monthly_hours`,
+// `detailed_entries`, `resolve_user`, `check`, `trend`, `audit`, `projects`, `daily` and
+// `team_summary`, every one annotated `readOnlyHint`, and [`crate::DEFAULT_ALLOWED_TOOLS`]
+// grants all twelve by name. From 0.176.0 it is the main turn's ONLY Clockify server: the hosted
+// `clockify` server, the one that could write, is retired. Read SECURITY.md before changing
+// this.
+
+// ---- `mcp_runn_rs` (now a row in `crate::mcpservers::MCP_SERVERS`) ----
+// **Tag1's own Runn server, read only: `runn-rs`** (`tag1consulting/runn-rs`, crate `runn-mcp`
+// 0.1.2 at pinned commit `c50fa5f1f23b2a2ecf1cd329852610d0c25a8bb1`), a stdio server over Tag1's
+// Runn account that answers who is booked, who is free, who is off, who has worked on a project
+// and who has a skill. It is NOT built here: it is installed on the host with `cargo install` and
+// started through the `runn-rs-mcp` launcher on the bridge's `PATH`, like `clockify-rs-mcp`.
+//
+// The token arrives BY ENVIRONMENT: the launcher reads `JESSE_RUNN_API_TOKEN` (set in the
+// LaunchAgent plist), exports it as `RUNN_API_TOKEN` and `exec`s the binary. The launcher also
+// PINS the Runn host (`https://api.runn.io`; the binary refuses any other) and the caller email
+// (`RUNN_MCP_USER_EMAIL`), so neither can be chosen by a turn. Nothing secret is in this entry
+// or on an argv. Codex forwards the token by name through `CODEX_MCP_ENV_PASSTHROUGH`.
+//
+// **ALL THIRTEEN TOOLS ARE GRANTED, AND ALL THIRTEEN READ.** A bare environment `tools/list` on
+// 2026-10-16 returned `whoami`, `find_people`, `person`, `projects`, `project`, `assignments`,
+// `availability`, `time_off`, `actuals`, `scheduled_vs_actual`, `utilization`, `skills` and
+// `open_demand`, every one annotated `readOnlyHint`, and [`crate::DEFAULT_ALLOWED_TOOLS`] grants
+// all thirteen by name. The server sends GET requests only. The token sees the whole account,
+// so the SERVER decides what reaches a turn: money follows the owner's own Runn financial
+// permission (none, charge only, or charge and cost), and free text notes are never read. Read
+// SECURITY.md before changing this.
+
+// ---- `mcp_kubernetes_cloud` (now a row in `crate::mcpservers::MCP_SERVERS`) ----
+// **The second Kubernetes server, for the cloud cluster `kc1`: `kubernetes-cloud`.** The same
+// binary as `kubernetes` (`containers/kubernetes-mcp-server` v0.0.67, pinned by the launcher),
+// the same `--toolsets core,config`, started through its own launcher, `jesse-k8s-cloud-mcp`,
+// which sets `KUBECONFIG` to `~/.kube/kc1-jesse.yaml` and `exec`s the binary. Host setup, not
+// repo content, exactly as `jesse-k8s-mcp` is.
+//
+// **THE IDENTITY IS WHAT DIFFERS, AND IT IS THE BOUNDARY.** The kubeconfig holds a 90-day bound
+// token for the ServiceAccount `jesse:jesse` on kc1, whose rights live in the cluster repository
+// (`cloud/infrastructure/jesse-access/`): everything on workloads, their Secrets and exec in the
+// `work` namespace, a read-only view of the rest without Secrets, and admission policy that
+// keeps every pod in `work` on a burst worker. Not `cluster-admin`. All twenty tools are granted
+// by name in [`crate::DEFAULT_ALLOWED_TOOLS`]; what each can do is the cluster's decision, not
+// the grant's. `nodes_log` and `nodes_stats_summary` return 403 there by design (no
+// `nodes/proxy`). Nothing secret is in this entry or on an argv. Read SECURITY.md before
+// changing this.
+
+// ---- `house_servers` (now a row in `crate::mcpservers::MCP_SERVERS`) ----
+// The five house servers, in order.
+// ---- `morning_servers` (now a row in `crate::mcpservers::MCP_SERVERS`) ----
+// The house set plus the six morning-routine servers.
+// ---- `messages_servers` (now a row in `crate::mcpservers::MCP_SERVERS`) ----
+// The fourteen servers that were the COMMON CORE of both harnesses' main turns from 0.73.0:
+// the morning set plus the two message sources and the second Google account. The main set
+// is still assembled from this — adding `build`, `places`, `inbound`, `kubernetes`, `rybbit`
+// and `tag1` — so it is no longer what either harness's turn carries on its own. It stays a
+// macro rather than being folded into its callers because `MESSAGES_MCP_CONFIG` is a RETIRED
+// ROW LABEL that must keep meaning what it meant.
 
 /// qmd + Slack + browser + Home Assistant + Roon — the main turn's server set from bridge
 /// 0.67.0 until the morning-routine servers were added in 0.68.0. No shipped spawn site uses
@@ -781,7 +943,7 @@ pub const CODEX_WITHHELD_MCP_SERVERS: [&str; 3] = ["build", "places", "inbound"]
 /// the two were the same string, so growing the main set in place would have silently
 /// re-pointed the `qmd+slack+browser+homeassistant+roon` row label at a set that also reads
 /// Jeremy's mail and holds full control of the network and the hypervisor.
-pub const HOUSE_MCP_CONFIG: &str = concat!(r#"{"mcpServers":{"#, house_servers!(), "}}");
+pub static HOUSE_MCP_CONFIG: LazyLock<String> = LazyLock::new(|| mcp_config_json(HOUSE_SET));
 
 /// The house set PLUS the six morning-routine servers — the main turn's server set from
 /// bridge 0.69.0 until the two message sources and the second Google account were added in
@@ -813,7 +975,7 @@ pub const HOUSE_MCP_CONFIG: &str = concat!(r#"{"mcpServers":{"#, house_servers!(
 /// write-capable by design and the granted tools include every mutator, up to
 /// `proxmox_execute_vm_command` (arbitrary command execution inside a guest). Read SECURITY.md
 /// before narrowing or widening this set.
-pub const MORNING_MCP_CONFIG: &str = concat!(r#"{"mcpServers":{"#, morning_servers!(), "}}");
+pub static MORNING_MCP_CONFIG: LazyLock<String> = LazyLock::new(|| mcp_config_json(MORNING_SET));
 
 /// The morning set PLUS **WhatsApp**, **iMessage** and a SECOND Google account — every main
 /// turn on every harness from bridge 0.73.0. Fourteen servers.
@@ -896,7 +1058,7 @@ pub const MORNING_MCP_CONFIG: &str = concat!(r#"{"mcpServers":{"#, morning_serve
 /// [`crate::CODEX_SHIPPED_ROWS`] still names it, because Codex's record was taken against
 /// exactly these fourteen servers and nothing here has re-probed it. See
 /// [`crate::CodexHarness::main_mcp_config`].
-pub const MESSAGES_MCP_CONFIG: &str = concat!(r#"{"mcpServers":{"#, messages_servers!(), "}}");
+pub static MESSAGES_MCP_CONFIG: LazyLock<String> = LazyLock::new(|| mcp_config_json(MESSAGES_SET));
 
 /// The fourteen-server set PLUS **`build`** — every **Claude Code** main turn from bridge
 /// 0.86.0 until `places` landed in 0.100.0. Fifteen servers.
@@ -935,13 +1097,8 @@ pub const MESSAGES_MCP_CONFIG: &str = concat!(r#"{"mcpServers":{"#, messages_ser
 /// command here, so this const reads identically on every deployment. Unlike the others it is
 /// THIS repository's own binary; installing it on the bridge's `PATH` is host setup,
 /// documented in SECURITY.md.
-pub const MESSAGES_BUILD_MCP_CONFIG: &str = concat!(
-    r#"{"mcpServers":{"#,
-    messages_servers!(),
-    ",",
-    mcp_build!(),
-    "}}"
-);
+pub static MESSAGES_BUILD_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| mcp_config_json(&messages_plus(&["build"])));
 
 /// The fifteen-server set PLUS **`places`** — every **Claude Code** main turn from bridge
 /// 0.100.0. Sixteen servers.
@@ -998,15 +1155,8 @@ pub const MESSAGES_BUILD_MCP_CONFIG: &str = concat!(
 /// keyed by those labels, and demand a live Codex battery this change does not run. The
 /// asymmetry is deliberate and recorded rather than quietly introduced. See
 /// [`crate::CodexHarness::main_mcp_config`].
-pub const MESSAGES_BUILD_PLACES_MCP_CONFIG: &str = concat!(
-    r#"{"mcpServers":{"#,
-    messages_servers!(),
-    ",",
-    mcp_build!(),
-    ",",
-    mcp_places!(),
-    "}}"
-);
+pub static MESSAGES_BUILD_PLACES_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| mcp_config_json(&messages_plus(&["build", "places"])));
 
 /// The sixteen-server set PLUS **`inbound`** — every **Claude Code** main turn from bridge
 /// 0.115.0. Seventeen servers.
@@ -1069,48 +1219,31 @@ pub const MESSAGES_BUILD_PLACES_MCP_CONFIG: &str = concat!(
 /// folding it into the current main set would silently re-point the
 /// `…+build+places+inbound` row label at a set that also holds `cluster-admin` on a
 /// Kubernetes cluster.
-pub const MESSAGES_BUILD_PLACES_INBOUND_MCP_CONFIG: &str = concat!(
-    r#"{"mcpServers":{"#,
-    messages_servers!(),
-    ",",
-    mcp_build!(),
-    ",",
-    mcp_places!(),
-    ",",
-    mcp_inbound!(),
-    "}}"
-);
+pub static MESSAGES_BUILD_PLACES_INBOUND_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| mcp_config_json(&messages_plus(&["build", "places", "inbound"])));
 
 /// The fourteen-server set PLUS **`kubernetes`** — every **Codex** main turn from bridge
-/// 0.146.0. Fifteen servers.
+/// 0.146.0 until 0.165.0. Fifteen servers.
 ///
-/// # This is the FIRST server the two harnesses gained in the same release since 0.73.0
+/// **RETIRED AS CODEX'S MAIN SET IN 0.165.0**, when Codex moved onto [`MAIN_CHILD_MCP_CONFIG`]
+/// and the two harnesses' main turns became one server set. It stays because
+/// [`crate::McpSet::MessagesKubernetes`] still names it, and a retired row label must keep
+/// meaning what it meant when somebody probed it.
 ///
-/// `build` (0.86.0), `places` (0.100.0) and `inbound` (0.115.0) each landed on Claude Code
-/// alone and are still withheld from Codex by [`CODEX_WITHHELD_MCP_SERVERS`], for a reason
-/// that was never about the servers: adding one moves Codex's row labels, and both operator
-/// `[[accepted]]` blocks in `containment-codex.toml` are keyed by those labels.
-///
-/// **THAT COST IS PAID HERE RATHER THAN AVOIDED.** Adding `kubernetes` to Codex's main set
-/// moves `read/…+google-perseido` and `write/…+google-perseido` to
-/// `read/…+google-perseido+kubernetes` and `write/…+google-perseido+kubernetes`, which
-/// orphans both blocks exactly as 0.66.0, 0.67.0, 0.69.0, 0.73.0 and 0.76.0 did. The owner
-/// took that decision on 2026-09-22 rather than accept a cluster capability that exists on
-/// one harness only; the blocks must be re-signed against a fresh live Codex battery before
-/// a Codex-backed turn is served. See [`CODEX_SHIPPED_ROWS`].
-///
-/// The three servers above stay withheld: this release pays the label cost once, for one
-/// server, and closing the rest of the gap is still a separate decision.
-pub const MESSAGES_KUBERNETES_MCP_CONFIG: &str = concat!(
-    r#"{"mcpServers":{"#,
-    messages_servers!(),
-    ",",
-    mcp_kubernetes!(),
-    "}}"
-);
+/// It was the first server the two harnesses gained in the same release since 0.73.0. Adding
+/// `kubernetes` moved Codex's labels from `…+google-perseido` to `…+google-perseido+kubernetes`
+/// on the owner's decision of 2026-09-22, rather than accept a cluster capability that existed
+/// on one harness only.
+pub static MESSAGES_KUBERNETES_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| mcp_config_json(&messages_plus(&["kubernetes"])));
 
 /// The seventeen-server set PLUS **`kubernetes`** — every **Claude Code** main turn from
-/// bridge 0.146.0. Eighteen servers.
+/// bridge 0.146.0 until `rybbit` landed in 0.163.0. Eighteen servers.
+///
+/// **RETIRED AS THE MAIN SET IN 0.163.0**, and split out rather than grown in place for the
+/// reason every predecessor was: [`crate::McpSet::MessagesBuildPlacesInboundKubernetes`] still
+/// names it, and growing it would silently re-point that row label at a set that also holds
+/// an analytics credential.
 ///
 /// # What it adds: `cluster-admin` on the home k3s cluster
 ///
@@ -1148,21 +1281,366 @@ pub const MESSAGES_KUBERNETES_MCP_CONFIG: &str = concat!(
 /// sandboxed unix user, which is still not implemented; the exposure is recorded and accepted
 /// rather than fixed.
 ///
-/// **UNLIKE ITS THREE PREDECESSORS THIS SET IS NOT CLAUDE CODE'S ALONE.** Codex gets the same
-/// server on [`MESSAGES_KUBERNETES_MCP_CONFIG`], at the cost of its two operator signatures.
-pub const MAIN_CHILD_MCP_CONFIG: &str = concat!(
-    r#"{"mcpServers":{"#,
-    messages_servers!(),
-    ",",
-    mcp_build!(),
-    ",",
-    mcp_places!(),
-    ",",
-    mcp_inbound!(),
-    ",",
-    mcp_kubernetes!(),
-    "}}"
-);
+/// Codex got the same server in the same release, on [`MESSAGES_KUBERNETES_MCP_CONFIG`].
+pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| {
+        mcp_config_json(&messages_plus(&[
+            "build",
+            "places",
+            "inbound",
+            "kubernetes",
+        ]))
+    });
+
+/// The eighteen-server set PLUS **`rybbit`** — every **Claude Code** main turn from bridge
+/// 0.163.0 until `tag1` landed in 0.164.0. Nineteen servers.
+///
+/// **RETIRED AS THE MAIN SET IN 0.164.0**, split out rather than grown in place for the reason
+/// every predecessor was: [`crate::McpSet::MessagesBuildPlacesInboundKubernetesRybbit`] still
+/// names it.
+///
+/// What it adds is READ access to tag1.com's web analytics on Rybbit's hosted service: one
+/// new credential (`RYBBIT_API_KEY`, in the plist, expanded by the CLI), one new public host
+/// (`app.rybbit.io`), and no write tool, withheld both by the key's scope and by the
+/// allowlist. See the `rybbit` row in `crate::mcpservers` declaration and SECURITY.md.
+///
+/// What it also adds is a new source of UNTRUSTED TEXT: page titles, paths, referrers, event
+/// names, search queries and user traits are written by whoever visits tag1.com, and they
+/// enter the turn at the same trust level as the message bodies this set already carries.
+pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| {
+        mcp_config_json(&messages_plus(&[
+            "build",
+            "places",
+            "inbound",
+            "kubernetes",
+            "rybbit",
+        ]))
+    });
+
+/// The nineteen-server set PLUS **`tag1`** — every **Claude Code** main turn from bridge
+/// 0.164.0, and every **Codex** main turn from 0.165.0, until `plex` landed in 0.166.0. Twenty
+/// servers.
+///
+/// **RETIRED AS THE MAIN SET IN 0.166.0**, split out rather than grown in place for the reason
+/// every predecessor was: [`crate::McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1`]
+/// still names it.
+///
+/// What it adds is READ access to Tag1 Consulting's public website through the site's own MCP
+/// server: one new public host (`www.tag1.com`), no credential, and six read tools, granted by
+/// name. See the `tag1` row in `crate::mcpservers` declaration and SECURITY.md.
+///
+/// What it also adds is a new source of UNTRUSTED TEXT: page bodies, search results and team
+/// bios are whatever is published on tag1.com, so anyone who can get content published there
+/// controls text the turn reads, at the same trust level as the message bodies this set
+/// already carries.
+///
+/// It was **BOTH HARNESSES' MAIN SET** from bridge 0.165.0 until 0.166.0.
+pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| {
+        mcp_config_json(&messages_plus(&[
+            "build",
+            "places",
+            "inbound",
+            "kubernetes",
+            "rybbit",
+            "tag1",
+        ]))
+    });
+
+/// The twenty-server set PLUS **`plex`**: every main turn on BOTH harnesses from bridge
+/// 0.166.0 until `clockify` landed in 0.167.0. Twenty-one servers.
+///
+/// What it adds is the owner's Plex media server on the LAN: one new credential (a Plex token,
+/// held by the `plex-mcp` launcher and never by the bridge), one new LAN host, read access to
+/// the library, watch history and server status, and the power to create, edit and delete
+/// collections and playlists and to edit item metadata. See the `plex` row in `crate::mcpservers` declaration and
+/// SECURITY.md.
+///
+/// What it also adds is a new source of UNTRUSTED TEXT: titles, summaries, tags and collection
+/// names are whatever the library's metadata agents fetched or anyone with write access to the
+/// server set, at the same trust level as the message bodies this set already carries.
+///
+/// **RETIRED AS THE MAIN SET IN 0.167.0**, split out rather than grown in place for the reason
+/// every predecessor was: [`crate::McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex`]
+/// still names it. It was **BOTH HARNESSES' MAIN SET** from bridge 0.166.0 until 0.167.0.
+pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| {
+        mcp_config_json(&messages_plus(&[
+            "build",
+            "places",
+            "inbound",
+            "kubernetes",
+            "rybbit",
+            "tag1",
+            "plex",
+        ]))
+    });
+
+/// The twenty-one-server set PLUS **`clockify`**: every main turn on BOTH harnesses from
+/// bridge 0.167.0 until `house` landed in 0.169.0. Twenty-two servers.
+///
+/// What it adds is Tag1's Clockify workspace through Clockify's own hosted MCP server: one new
+/// credential (`JESSE_CLOCKIFY_API_KEY`, in the plist, expanded by the CLI into an `x-api-key`
+/// header), one new public host (`api.clockify.me`), read access to time reports, clients,
+/// projects, tasks and tags, and the power to start and stop timers, log time and create
+/// projects, all with the key owner's Clockify permissions. See the `clockify` row in `crate::mcpservers`
+/// declaration and SECURITY.md.
+///
+/// What it also adds is a new source of UNTRUSTED TEXT: time entry descriptions and project,
+/// client, task and tag names are whatever anyone in the workspace typed, at the same trust
+/// level as the message bodies this set already carries.
+///
+/// **RETIRED AS THE MAIN SET IN 0.169.0**, split out rather than grown in place for the reason
+/// every predecessor was: [`crate::McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify`]
+/// still names it. It was **BOTH HARNESSES' MAIN SET** from bridge 0.167.0 until 0.169.0.
+pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_MCP_CONFIG: LazyLock<
+    String,
+> = LazyLock::new(|| {
+    mcp_config_json(&messages_plus(&[
+        "build",
+        "places",
+        "inbound",
+        "kubernetes",
+        "rybbit",
+        "tag1",
+        "plex",
+        "clockify",
+    ]))
+});
+
+/// The twenty-two-server set PLUS **`house`**: every main turn on BOTH harnesses from bridge
+/// 0.169.0. Twenty-three servers.
+///
+/// What it adds is the owner's house model, `house-mcp` on the home k3s cluster: one new
+/// credential (a read and write bearer token, read by the bridge from the `[house]` table's
+/// `token_file` and handed to the child as `JESSE_HOUSE_TOKEN`), one new LAN host behind the
+/// internal CA, read access to the spatial model of the house and grounds, and the power to
+/// create, edit, soft delete and restore sites, floors, spaces, objects, files and notes, every
+/// write with a recorded `reason`. See the `house` row in `crate::mcpservers` declaration and SECURITY.md.
+///
+/// What it also adds is a new source of UNTRUSTED TEXT: names, notes, attributes and stored
+/// files are whatever anyone holding the write token put there, at the same trust level as the
+/// message bodies this set already carries.
+///
+/// **THE SERVER IS CONDITIONAL; THE SET IS NOT.** This const always declares `house`, so the
+/// row label, the grant and the record are one fixed posture. [`crate::render_house_mcp`] fills
+/// in the URL when the deployment has a ready `[house]` table and drops the entry when it does
+/// not, so a deployment without the table runs this posture minus one server.
+///
+/// **RETIRED AS THE MAIN SET IN 0.173.0**, split out rather than grown in place for the reason
+/// every predecessor was: [`crate::McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse`]
+/// still names it. It was **BOTH HARNESSES' MAIN SET** from bridge 0.169.0 until 0.173.0.
+pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_MCP_CONFIG:
+    LazyLock<String> = LazyLock::new(|| {
+    mcp_config_json(&messages_plus(&[
+        "build",
+        "places",
+        "inbound",
+        "kubernetes",
+        "rybbit",
+        "tag1",
+        "plex",
+        "clockify",
+        "house",
+    ]))
+});
+
+/// The twenty-three-server set PLUS **`healthdb`**: every main turn on BOTH harnesses from
+/// bridge 0.173.0. Twenty-four servers.
+///
+/// What it adds is the owner's health archive, read only, through this repository's own
+/// `jesse-healthdb-mcp`: every Apple Health sample, workout, GPS route and diet row in Postgres
+/// on the LAN, reached as the `health_ro` role with verify-full TLS. One new credential, read by
+/// the server itself from the `[healthdb]` table's `ro_url_file` (the child gets the file's
+/// PATH, never the URL), one new LAN host, and no write of any kind: every guard (one statement,
+/// a read-only transaction, a timeout, a row cap) is enforced in the server as well as by the
+/// role. See the `healthdb` row in `crate::mcpservers` declaration and SECURITY.md.
+///
+/// **TWO SERVERS ARE NOW CONDITIONAL; THE SET IS NOT.** This const always declares `house` and
+/// `healthdb`, so the row label, the grant and the record are one fixed posture.
+/// [`crate::render_child_mcp`] fills in `house`'s URL or drops it, and keeps `healthdb` only
+/// when `[healthdb]` has an `ro_url_file`, so a deployment without either runs this posture
+/// minus that server, which is narrower than the record, never wider.
+///
+/// **RETIRED AS THE MAIN SET IN 0.175.0**, split out rather than grown in place for the reason
+/// every predecessor was: [`crate::McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb`]
+/// still names it. It was **BOTH HARNESSES' MAIN SET** from bridge 0.173.0 until 0.175.0.
+pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| mcp_config_json(&messages_plus(&["build", "places", "inbound", "kubernetes", "rybbit", "tag1", "plex", "clockify", "house", "healthdb"])));
+
+/// The twenty-four-server set PLUS **`clockify-rs`**: every main turn on BOTH harnesses from
+/// bridge 0.175.0 until 0.176.0. Twenty-five servers.
+///
+/// What it adds is Tag1's own read-only Clockify server, which answers what the hosted
+/// `clockify` server cannot: each person's hours over a period split four ways (client or
+/// internal, billable or not), paged in full, with no dollar figure in any output. No new
+/// credential (the same `JESSE_CLOCKIFY_API_KEY`, now also held by a local child process) and no
+/// new host (`api.clockify.me` and `reports.api.clockify.me`, reads only). See the
+/// `clockify-rs` row in `crate::mcpservers` and SECURITY.md.
+///
+/// **TWO SERVERS ARE CONDITIONAL; THE SET IS NOT.** As for its predecessor:
+/// [`crate::render_child_mcp`] fills in `house`'s URL or drops it, and keeps `healthdb` only
+/// when `[healthdb]` has an `ro_url_file`. `clockify-rs` is unconditional.
+///
+/// **RETIRED AS THE MAIN SET IN 0.176.0**, split out rather than shrunk in place for the reason
+/// every predecessor was: [`crate::McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs`]
+/// still names it. It was **BOTH HARNESSES' MAIN SET** from bridge 0.175.0 until 0.176.0.
+pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_CLOCKIFY_RS_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| mcp_config_json(&messages_plus(&["build", "places", "inbound", "kubernetes", "rybbit", "tag1", "plex", "clockify", "house", "healthdb", "clockify-rs"])));
+
+/// The twenty-five-server set MINUS the hosted **`clockify`** server: every main turn on BOTH
+/// harnesses from bridge 0.176.0 until 0.180.0. Twenty-four servers.
+///
+/// What it removes is Clockify's own hosted MCP server, the one Clockify server that could
+/// write: it could start and stop timers, log time and create projects with the key owner's
+/// permissions. `clockify-rs`, which only reads, is now the turn's one Clockify server, so a
+/// turn can no longer pick the server that cannot split hours per person, and no bridge turn
+/// can write to Clockify. One host fewer (`api.clockify.me/mcp-server`); the same key, now held
+/// only by the `clockify-rs` child process. See the `clockify-rs` row in `crate::mcpservers` declaration and
+/// SECURITY.md.
+///
+/// **TWO SERVERS ARE CONDITIONAL; THE SET IS NOT.** As for its predecessor:
+/// [`crate::render_child_mcp`] fills in `house`'s URL or drops it, and keeps `healthdb` only
+/// when `[healthdb]` has an `ro_url_file`. `clockify-rs` is unconditional.
+///
+/// **RETIRED AS THE MAIN SET IN 0.180.0**, split out rather than grown in place for the reason
+/// every predecessor was: [`crate::McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs`]
+/// still names it. It was **BOTH HARNESSES' MAIN SET** from bridge 0.176.0 until 0.180.0.
+pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| mcp_config_json(&messages_plus(&["build", "places", "inbound", "kubernetes", "rybbit", "tag1", "plex", "house", "healthdb", "clockify-rs"])));
+
+/// The twenty-four-server set PLUS **`runn-rs`**: every main turn on BOTH harnesses from bridge
+/// 0.180.0. Twenty-five servers.
+///
+/// What it adds is Tag1's own read-only Runn server: who is booked, who is free, who is off,
+/// who has worked on a project and who has a skill, with money shown only as the owner's own Runn
+/// financial permission allows. One new credential (a Runn account token, read scope, held in the
+/// plist and by a local child process) and one new host (`api.runn.io`, GET only). See the
+/// `runn-rs` row in `crate::mcpservers` and SECURITY.md.
+///
+/// **TWO SERVERS ARE CONDITIONAL; THE SET IS NOT.** As for its predecessor:
+/// [`crate::render_child_mcp`] fills in `house`'s URL or drops it, and keeps `healthdb` only
+/// when `[healthdb]` has an `ro_url_file`. `clockify-rs` and `runn-rs` are unconditional.
+///
+/// **RETIRED AS THE MAIN SET IN 0.182.0**, split out rather than grown in place for the reason
+/// every predecessor was: [`crate::McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs`]
+/// still names it. It was **BOTH HARNESSES' MAIN SET** from bridge 0.180.0 until 0.182.0.
+pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| mcp_config_json(&messages_plus(&["build", "places", "inbound", "kubernetes", "rybbit", "tag1", "plex", "house", "healthdb", "clockify-rs", "runn-rs"])));
+
+/// The twenty-five-server set PLUS **`google-sheets`**: every main turn on BOTH harnesses from
+/// bridge 0.182.0 until 0.188.0. Twenty-six servers.
+///
+/// What it adds is the first Google server that WRITES, and it writes Sheets only: a third
+/// `workspace-mcp` instance for the work account, `--tools sheets --tool-tier complete` with no
+/// `--read-only`, started through the `workspace-mcp-sheets` launcher, which gives it its own
+/// token cache. A turn can create a spreadsheet, write and format it and return its link; its
+/// eight write tools are granted on write turns only. No new host and no new plist credential:
+/// the same OAuth client as `google`, a separate consent with the Sheets scopes and
+/// `drive.readonly`. `google` and `google-perseido` are unchanged and read only. See the
+/// `google-sheets` row in `crate::mcpservers` and SECURITY.md.
+///
+/// **TWO SERVERS ARE CONDITIONAL; THE SET IS NOT.** As for its predecessor:
+/// [`crate::render_child_mcp`] fills in `house`'s URL or drops it, and keeps `healthdb` only
+/// when `[healthdb]` has an `ro_url_file`. `clockify-rs`, `runn-rs` and `google-sheets` are
+/// unconditional.
+///
+/// **RETIRED AS THE MAIN SET IN 0.188.0**, split out rather than grown in place for the reason
+/// every predecessor was: [`crate::McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets`]
+/// still names it. It was **BOTH HARNESSES' MAIN SET** from bridge 0.182.0 until 0.188.0.
+pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| mcp_config_json(&messages_plus(&["build", "places", "inbound", "kubernetes", "rybbit", "tag1", "plex", "house", "healthdb", "clockify-rs", "runn-rs", "google-sheets"])));
+
+/// The twenty-six-server set PLUS **`kubernetes-cloud`**: every main turn on BOTH harnesses from
+/// bridge 0.188.0. Twenty-seven servers.
+///
+/// What it adds is a second Kubernetes server, for the cloud cluster `kc1`: the same pinned
+/// `kubernetes-mcp-server` and the same twenty tools as `kubernetes`, started through the
+/// `jesse-k8s-cloud-mcp` launcher with a kubeconfig for the ServiceAccount `jesse:jesse` on kc1.
+/// That identity is fenced by the cluster's RBAC and admission policy: workloads in the `work`
+/// namespace, a read-only view of the rest, no Secrets outside `work`, no `nodes/proxy`. One new
+/// credential (a 90-day bound token in a mode 600 file, not in the plist) and one new host
+/// (kc1's MagicDNS name, port 6443, tailnet only). See the `kubernetes-cloud` row in
+/// `crate::mcpservers` and SECURITY.md.
+///
+/// **TWO SERVERS ARE CONDITIONAL; THE SET IS NOT.** As for its predecessor:
+/// [`crate::render_child_mcp`] fills in `house`'s URL or drops it, and keeps `healthdb` only
+/// when `[healthdb]` has an `ro_url_file`. `clockify-rs`, `runn-rs`, `google-sheets` and
+/// `kubernetes-cloud` are unconditional.
+///
+/// **RETIRED AS THE MAIN SET IN 0.208.0**, split out rather than grown in place for the reason
+/// every predecessor was: [`crate::McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud`]
+/// still names it. It was **BOTH HARNESSES' MAIN SET** from bridge 0.188.0 until 0.208.0. The
+/// in-process `devjob` row is not named: it renders nothing with the gateway off, so this is the
+/// string that set was spawned with, and only the live main set is re-rendered with it on.
+pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| mcp_config_json(&messages_plus(&["build", "places", "inbound", "kubernetes", "rybbit", "tag1", "plex", "house", "healthdb", "clockify-rs", "runn-rs", "google-sheets", "kubernetes-cloud"])));
+
+/// The twenty-seven-server set PLUS **`reminders`**, every main turn on BOTH harnesses from
+/// bridge 0.208.0 until 0.215.0. Twenty-eight servers.
+///
+/// **RETIRED AS THE MAIN SET IN 0.215.0**, split out rather than grown in place for the reason
+/// every predecessor was: [`crate::McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders`] still names it.
+pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| mcp_config_json(&messages_plus(&["build", "places", "inbound", "kubernetes", "rybbit", "tag1", "plex", "house", "healthdb", "clockify-rs", "runn-rs", "google-sheets", "kubernetes-cloud", "reminders"])));
+
+/// The twenty-eight-server set PLUS **`housedb`**, every main turn on BOTH harnesses from bridge
+/// 0.215.0 until 0.258.0. Twenty-nine servers. **RETIRED AS THE MAIN SET IN 0.258.0**, kept
+/// because [`crate::McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb`] still names it.
+pub static MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| mcp_config_json(&messages_plus(&["build", "places", "inbound", "kubernetes", "rybbit", "tag1", "plex", "house", "healthdb", "clockify-rs", "runn-rs", "google-sheets", "kubernetes-cloud", "reminders", "housedb"])));
+
+/// The twenty-eight-server set PLUS **`housedb`**: every main turn on BOTH harnesses from
+/// bridge 0.215.0. Twenty-nine servers.
+///
+/// What `housedb` adds is this repository's own `jesse-housedb-mcp`, the same read-only server
+/// as `healthdb` over Home Assistant's recorder on the home cluster, as `house_ro`
+/// ([`crate::HOUSEDB`]). What `reminders` added in 0.208.0 is this repository's own `jesse-reminders-mcp`: four tools that create, list,
+/// cancel and snooze timed reminders in `<state_dir>/reminders.json`, which the bridge's reminder
+/// ticker turns into pushes to the owner's phone at their minute. No credential, no host, no
+/// process: a BARE NAME on the child's `PATH`, like `jesse-places-mcp`, and in
+/// `deploy-bins.toml`. See the `reminders` row in `crate::mcpservers` and SECURITY.md.
+///
+/// **THREE SERVERS ARE CONDITIONAL; THE SET IS NOT.** [`crate::render_child_mcp`] fills in
+/// `house`'s URL or drops it, keeps `healthdb` only when `[healthdb]` has an `ro_url_file`, and
+/// keeps `housedb` only when `[housedb]` is ready. Every other server is unconditional.
+///
+/// **BOTH HARNESSES' MAIN SET**: Codex's main turn names this const too, so the two harnesses
+/// carry one server set and differ only in how each spells it on its command line.
+/// `codex_and_claude_code_main_turns_have_identical_servers_and_tools` fails the build if that
+/// ever stops being true.
+pub static MAIN_CHILD_MCP_CONFIG: LazyLock<String> = LazyLock::new(|| mcp_config_json(MAIN_SET));
+
+/// The `healthdb` entry exactly as [`MAIN_CHILD_MCP_CONFIG`] declares it, WITH its leading
+/// separator, for [`crate::render_healthdb_mcp`]: the same string surgery as
+/// [`HOUSE_MCP_ENTRY`], for the same reason.
+pub static HEALTHDB_MCP_ENTRY: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        ",{}",
+        render_entry(mcp_row("healthdb").expect("a shipped row"))
+    )
+});
+
+/// The `housedb` entry exactly as [`MAIN_CHILD_MCP_CONFIG`] declares it, WITH its leading
+/// separator, for [`crate::render_housedb_mcp`]: the same string surgery as `healthdb`'s.
+pub static HOUSEDB_MCP_ENTRY: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        ",{}",
+        render_entry(mcp_row("housedb").expect("a shipped row"))
+    )
+});
+
+/// The `house` entry exactly as [`MAIN_CHILD_MCP_CONFIG`] declares it, WITH its leading
+/// separator, so [`crate::render_house_mcp`] can remove it from a rendered config without
+/// parsing and re-serializing the JSON (which would reorder every other server's keys and move
+/// every argv fixture for nothing).
+pub static HOUSE_MCP_ENTRY: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        ",{}",
+        render_entry(mcp_row("house").expect("a shipped row"))
+    )
+});
 
 /// **The six servers the owner's own replies arrive on** — `google`, `google-perseido`,
 /// `fastmail`, `slack`, `whatsapp`, `imcp` — and nothing else. The TODAY-BRIEF child's set when
@@ -1175,21 +1653,7 @@ pub const MAIN_CHILD_MCP_CONFIG: &str = concat!(
 /// spelling and this set cannot drift from the main turn's.
 ///
 /// The declaration order matches [`McpSet::Replies`]'s label, which is the row key.
-pub const REPLIES_MCP_CONFIG: &str = concat!(
-    r#"{"mcpServers":{"#,
-    mcp_google!(),
-    ",",
-    mcp_google_perseido!(),
-    ",",
-    mcp_fastmail!(),
-    ",",
-    mcp_slack!(),
-    ",",
-    mcp_whatsapp!(),
-    ",",
-    mcp_imcp!(),
-    "}}"
-);
+pub static REPLIES_MCP_CONFIG: LazyLock<String> = LazyLock::new(|| mcp_config_json(REPLIES_SET));
 
 /// qmd PLUS slack PLUS browser — the main turn's server set from bridge 0.66.0 until Home
 /// Assistant and Roon were added in 0.67.0. No shipped spawn site uses it today; retained
@@ -1197,27 +1661,20 @@ pub const REPLIES_MCP_CONFIG: &str = concat!(
 /// than left as an alias of [`MAIN_CHILD_MCP_CONFIG`]: until 0.67.0 the two were the same
 /// string, so growing the main set in place would have silently re-pointed the
 /// `qmd+slack+browser` row label at a set that also actuates the house.
-pub const QMD_SLACK_BROWSER_MCP_CONFIG: &str = concat!(
-    r#"{"mcpServers":{"#,
-    mcp_qmd!(),
-    ",",
-    mcp_slack!(),
-    ",",
-    mcp_browser!(),
-    "}}"
-);
+pub static QMD_SLACK_BROWSER_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| mcp_config_json(&["qmd", "slack", "browser"]));
 
 /// qmd PLUS slack — the main turn's server set from bridge 0.57.0 until the browser was
 /// added in 0.66.0. No shipped spawn site uses it today; it is retained because
 /// [`McpSet::QmdSlack`] still names a posture a deployment can express, and because dropping
 /// it would silently re-point that label at a set containing the browser.
-pub const QMD_SLACK_MCP_CONFIG: &str =
-    concat!(r#"{"mcpServers":{"#, mcp_qmd!(), ",", mcp_slack!(), "}}");
+pub static QMD_SLACK_MCP_CONFIG: LazyLock<String> =
+    LazyLock::new(|| mcp_config_json(&["qmd", "slack"]));
 
 /// The qmd server ALONE — the main turn's server set before slack was added (bridge 0.57.0),
 /// and Codex's until 0.66.0. No shipped spawn site uses it today; retained for the same
 /// reason as [`QMD_SLACK_MCP_CONFIG`].
-pub const QMD_ONLY_MCP_CONFIG: &str = concat!(r#"{"mcpServers":{"#, mcp_qmd!(), "}}");
+pub static QMD_ONLY_MCP_CONFIG: LazyLock<String> = LazyLock::new(|| mcp_config_json(&["qmd"]));
 
 /// An EMPTY MCP server set, passed as `--mcp-config` alongside `--strict-mcp-config` so
 /// the child loads NO MCP servers at all. `--strict-mcp-config` tells the CLI to use only
@@ -1412,7 +1869,9 @@ mcp__qmd__query,mcp__qmd__get,mcp__qmd__multi_get,mcp__qmd__status";
 ///
 /// # What is withheld, per server, and why
 ///
-/// * **`slack`** — the same six read tools the main turn gets. Its posting tool
+/// * **`slack`** — six of the main turn's seven read tools. `conversations_unreads` (0.253.0)
+///   is the main turn's alone: it serves the hourly comms sweep, and a brief has no use for it.
+///   Its posting tool
 ///   `conversations_add_message` is NOT registered by the server at all (its opt-in variable
 ///   is deliberately never set), and the token holds no `chat:write` scope — so this list is
 ///   the third of three shut boundaries, not the only one.
@@ -1476,7 +1935,22 @@ pub fn read_allowed_tools(mcp: McpSet) -> &'static str {
         | McpSet::MessagesBuildPlaces
         | McpSet::MessagesBuildPlacesInbound
         | McpSet::MessagesKubernetes
-        | McpSet::MessagesBuildPlacesInboundKubernetes => READ_ALLOWED_TOOLS,
+        | McpSet::MessagesBuildPlacesInboundKubernetes
+        | McpSet::MessagesBuildPlacesInboundKubernetesRybbit
+        | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1
+        | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex
+        | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify
+        | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse
+        | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb
+        | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs
+        | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs
+        | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs
+        | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheets
+        | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud
+        | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudReminders
+        | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedb | McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloudRemindersHousedbSearch => {
+            READ_ALLOWED_TOOLS
+        }
         // THE ONE SET WHOSE READ GRANT IS NOT THE QMD-ONLY ONE. This is the line the whole
         // row-keyed argv exists for; see [`REPLIES_ALLOWED_TOOLS`].
         McpSet::Replies => REPLIES_ALLOWED_TOOLS,
@@ -1784,7 +2258,9 @@ pub fn build_claude_args(
             }
         }
     }
-    // THE VAULT WRITE LOCK'S HOOKS, on a write-capable turn only.
+    // THE BRIDGE-OWNED SETTINGS FILE: the vault write lock's hooks on a write-capable turn,
+    // and on every turn Claude Code's attribution off and the hook-skipping git spellings
+    // denied ([`crate::attribution`]).
     //
     // A bridge-OWNED settings file, outside the vault, rather than hooks added to the vault's
     // own `.claude/settings.json`. The deciding argument is self-disarming: the vault's
@@ -1797,7 +2273,12 @@ pub fn build_claude_args(
     }
     // ROOT MCP boundary, then the capability's toolset. Every spawn site assembles in
     // this order, which is what lets one builder serve all of them.
-    args.extend(mcp_args(mcp_config));
+    //
+    // RENDERED, not passed through: the `house` entry's URL is the deployment's, and a
+    // deployment with no ready `[house]` table gets no `house` entry at all; nor does one with
+    // no `[healthdb] ro_url_file` get `healthdb`. The SET below is still resolved from the
+    // shipped string, so the grant is the row's either way.
+    args.extend(mcp_args(&render_child_mcp(cfg, mcp_config)));
     // THE SET IS RESOLVED FROM THE CONFIG STRING, because that is what a spawn site carries.
     // A set the project does not ship (an operator's `JESSE_VAULTQA_MCP_CONFIG` file, say)
     // resolves to `None` and therefore to the standard Read grant — byte-for-byte the
@@ -1871,7 +2352,7 @@ pub fn install_write_lock_settings(cfg: &Config, wl: &WriteLockChild) -> Option<
         .join("claude-settings");
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(format!("{}.json", wl.turn));
-    let doc = json!({
+    let mut doc = json!({
         "hooks": {
             "PreToolUse": [{
                 "matcher": "Write|Edit|NotebookEdit|Bash",
@@ -1883,6 +2364,9 @@ pub fn install_write_lock_settings(cfg: &Config, wl: &WriteLockChild) -> Option<
             }],
         }
     });
+    // Claude Code's attribution off and the hook-skipping git spellings denied, as on every
+    // other turn: this file replaces the shared one for a write-capable turn.
+    crate::attribution::merge_into(&mut doc);
     std::fs::write(&path, serde_json::to_vec_pretty(&doc).ok()?).ok()?;
     Some(path)
 }
@@ -2425,7 +2909,8 @@ mod tests {
             "expected scoped Bash(...) entries: {tools:?}"
         );
 
-        // `node` is granted ONLY for the three named diet-cache scripts — never a
+        // `node` is granted ONLY for named scripts — the three diet-cache scripts
+        // asserted here and the strands sweep's exact daily roll — never a
         // bare `Bash(node:*)`, which would permit `node -e "<arbitrary JS>"` (RCE
         // from a phone request). Pin both the presence of the scoped scripts and
         // the absence of any broader node scope.
@@ -2433,6 +2918,7 @@ mod tests {
             "Bash(node vault/generate-diet-today.js:*)",
             "Bash(node vault/validate-diet-today.js:*)",
             "Bash(node vault/verify-diet-consistency.js:*)",
+            "Bash(node vault/roll-living-notes.js --daily)",
         ] {
             assert!(
                 tools.contains(&script),
@@ -2590,6 +3076,36 @@ mod tests {
         let mut routed = build_diet_child_command(&test_config(), "hi");
         apply_routed_env(&mut routed, &routed_pick("local-oss"));
         vec![ambient, routed]
+    }
+
+    /// With the gateway on, the CLI connects every stub at once rather than three at a time;
+    /// with it off, the variable is not set and the command is what it was.
+    #[test]
+    fn the_gateway_widens_the_cli_s_local_connect_batch_and_only_then() {
+        for enabled in [false, true] {
+            let mut cfg = test_config();
+            cfg.gateway.enabled = enabled;
+            let active = ActiveModel::ambient();
+            let req = main_turn_request(
+                &cfg,
+                "PROMPT",
+                None,
+                &active,
+                Capability::Write,
+                main_mcp_config(&cfg, &ClaudeCode),
+                BUILDER_TURN_ID,
+            );
+            let cmd = ClaudeCode
+                .build_turn(&cfg, &req)
+                .expect("claude never refuses");
+            let env = cmd_env_overrides(&cmd);
+            assert_eq!(
+                env.get(crate::gateway::CLAUDE_CONNECT_BATCH_ENV)
+                    .map(String::as_str),
+                enabled.then_some(crate::gateway::CLAUDE_CONNECT_BATCH),
+                "gateway enabled = {enabled}"
+            );
+        }
     }
 
     /// The routed applier layers exactly the three `ANTHROPIC_*` vars for a pick that
@@ -2790,10 +3306,66 @@ mod tests {
             // loads the new set.
             assert_eq!(
                 servers.len(),
-                18,
+                27,
                 "{label}: the main path must declare qmd, slack, browser, homeassistant, roon, \
                  google, github, fastmail, unifi, routeros, proxmox, whatsapp, imessage, \
-                 google-perseido, build, places, inbound and kubernetes and nothing else: \
+                 google-perseido, build, places, inbound, kubernetes, rybbit, tag1, plex, \
+                 clockify-rs, runn-rs, google-sheets, kubernetes-cloud, reminders and search \
+                 and nothing else: {mcp:?}"
+            );
+            // `reminders` is this repository's own server, a BARE NAME on the child's `PATH`
+            // with no argument, like `places`.
+            assert_eq!(
+                servers["reminders"],
+                serde_json::json!({"type": "stdio", "command": "jesse-reminders-mcp", "args": []}),
+                "{label}: reminders is the bare jesse-reminders-mcp: {mcp:?}"
+            );
+            // THE HOSTED CLOCKIFY SERVER IS RETIRED (0.176.0). `clockify-rs` is the one
+            // Clockify server, and it is the bare launcher: the key reaches it by environment,
+            // never on this config.
+            assert!(
+                !servers.contains_key("clockify"),
+                "{label}: the hosted clockify server is retired from main turns: {mcp:?}"
+            );
+            assert_eq!(
+                servers["clockify-rs"],
+                serde_json::json!({"type": "stdio", "command": "clockify-rs-mcp", "args": []}),
+                "{label}: clockify-rs is the bare launcher with no arguments: {mcp:?}"
+            );
+            // THE RUNN SERVER IS THE BARE LAUNCHER WITH NO ARGUMENTS (0.180.0). The token, the
+            // host and the caller email all live in the host launcher, never on this config.
+            assert_eq!(
+                servers["runn-rs"],
+                serde_json::json!({"type": "stdio", "command": "runn-rs-mcp", "args": []}),
+                "{label}: runn-rs is the bare launcher with no arguments: {mcp:?}"
+            );
+            // THE PLEX SERVER IS THE BARE LAUNCHER WITH NO ARGUMENTS. Its URL and token live in
+            // the host launcher; an argument here would be a value on argv, in `ps` and in the
+            // committed record.
+            assert_eq!(
+                servers["plex"],
+                serde_json::json!({"type": "stdio", "command": "plex-mcp", "args": []}),
+                "{label}: the plex server is the bare launcher with no arguments: {mcp:?}"
+            );
+            // THE TAG1 SERVER IS THE `www` HOST AND CARRIES NO CREDENTIAL. The bare `tag1.com`
+            // redirects and the connection fails; a header here would be a credential nobody
+            // decided to send to a public website.
+            assert_eq!(
+                servers["tag1"],
+                serde_json::json!({"type": "http", "url": "https://www.tag1.com/mcp"}),
+                "{label}: the tag1 server is the www host with no headers: {mcp:?}"
+            );
+            // THE RYBBIT KEY IS A PLACEHOLDER, NEVER A VALUE. The header must carry the
+            // literal `${RYBBIT_API_KEY}` for the CLI to expand from the child's environment;
+            // anything else is either a key baked into argv or a server with no credential.
+            assert_eq!(
+                servers["rybbit"],
+                serde_json::json!({
+                    "type": "http",
+                    "url": "https://app.rybbit.io/api/mcp",
+                    "headers": {"Authorization": "Bearer ${RYBBIT_API_KEY}"}
+                }),
+                "{label}: the rybbit server is declared with an unexpanded key placeholder: \
                  {mcp:?}"
             );
             // THE BUILD SERVER IS THE ONE THAT RUNS CODE, so it is asserted BY NAME on top of
@@ -2867,6 +3439,28 @@ mod tests {
                 "{label}: the kubernetes server ships at FULL control by decision — \
                  narrowing it is a posture change, not an edit: {mcp:?}"
             );
+            // THE CLOUD KUBERNETES SERVER (0.188.0) IS THE SAME BINARY AT THE SAME TOOLSETS,
+            // THROUGH ITS OWN LAUNCHER. Its argv must equal `kubernetes`'s exactly, so the two
+            // register the same twenty tools, and its command must differ, because the
+            // launcher is what picks the cluster and the identity: sharing `jesse-k8s-mcp`
+            // would point a cloud-fenced grant at the home cluster's `cluster-admin`.
+            assert_eq!(
+                servers["kubernetes-cloud"],
+                serde_json::json!({
+                    "type": "stdio",
+                    "command": "jesse-k8s-cloud-mcp",
+                    "args": ["--toolsets", "core,config"]
+                }),
+                "{label}: kubernetes-cloud is its own launcher at core,config: {mcp:?}"
+            );
+            assert_eq!(
+                servers["kubernetes-cloud"]["args"], servers["kubernetes"]["args"],
+                "{label}: both kubernetes servers register the same toolsets: {mcp:?}"
+            );
+            assert_ne!(
+                servers["kubernetes-cloud"]["command"], servers["kubernetes"]["command"],
+                "{label}: kubernetes-cloud must not share the home cluster's launcher: {mcp:?}"
+            );
             // BOTH GOOGLE SERVERS MUST STAY READ-ONLY AT THE SERVER LAYER. `--read-only` is
             // what deregisters their write tools (event create, send, Drive mutate) so they
             // are absent at the root rather than merely ungranted, and `--tools` is what
@@ -2894,6 +3488,24 @@ mod tests {
                     "{label}: the {name} server must scope --tools: {mcp:?}"
                 );
             }
+            // THE THIRD GOOGLE INSTANCE WRITES, SHEETS AND DOCS (0.182.0, 0.193.0). It is the
+            // one entry without `--read-only`, so what bounds it at the server layer is
+            // `--tools sheets docs drive`: no `gmail` or `calendar` may ever join it (Drive is
+            // loaded for one granted tool), and it must stay its own launcher (its own token
+            // cache), never the `google` command.
+            assert_eq!(
+                servers["google-sheets"],
+                serde_json::json!({
+                    "type": "stdio",
+                    "command": "workspace-mcp-sheets",
+                    "args": ["--single-user", "--tools", "sheets", "docs", "drive", "--tool-tier", "complete"]
+                }),
+                "{label}: google-sheets loads sheets, docs and drive alone: {mcp:?}"
+            );
+            assert_ne!(
+                servers["google-sheets"]["command"], servers["google"]["command"],
+                "{label}: google-sheets must not share google's launcher or token: {mcp:?}"
+            );
             // THE TWO MESSAGE SERVERS ARE PRESENT AND THEIR SEND TOOLS ARE NOT GRANTED.
             // Asserted together because the pair is the whole posture: loading a message
             // source is only acceptable while the sending half stays out of the allowlist,
@@ -2998,6 +3610,78 @@ mod tests {
                 "{label}: an expanded HA token has leaked into the child's argv: {mcp:?}"
             );
         }
+    }
+
+    /// The main path WITH THE GATEWAY ON and `[devjob]` registered: the same twenty-four plus
+    /// `devjob`, the first `in_process` row, and nothing else. The gateway-off count above stays
+    /// twenty-four, because an `in_process` row renders into no gateway-off config.
+    #[test]
+    fn main_turn_with_the_gateway_on_also_declares_devjob() {
+        struct Null;
+        impl crate::gateway::InProcessServer for Null {
+            fn tools(&self) -> Vec<serde_json::Value> {
+                Vec::new()
+            }
+            fn call<'a>(
+                &'a self,
+                _tool: &'a str,
+                _arguments: serde_json::Value,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a,
+                >,
+            > {
+                Box::pin(async { Err("unused".to_string()) })
+            }
+        }
+        let mut cfg = test_config();
+        cfg.gateway.enabled = true;
+        let off = arg_value(
+            &build_claude_args(
+                &cfg,
+                "hi",
+                None,
+                Capability::Write,
+                main_mcp_config(&cfg, &ClaudeCode),
+                None,
+                None,
+            ),
+            "--mcp-config",
+        )
+        .unwrap();
+        cfg.gateway.in_process.0.insert(
+            crate::devjob::DEVJOB_SERVER.to_string(),
+            std::sync::Arc::new(Null),
+        );
+        let args = build_claude_args(
+            &cfg,
+            "hi",
+            None,
+            Capability::Write,
+            main_mcp_config(&cfg, &ClaudeCode),
+            None,
+            None,
+        );
+        let mcp = arg_value(&args, "--mcp-config").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&mcp).unwrap();
+        let servers = parsed["mcpServers"].as_object().unwrap();
+        assert_eq!(
+            servers.len(),
+            28,
+            "with the gateway on, the main path must declare qmd, slack, browser, homeassistant, \
+             roon, google, github, fastmail, unifi, routeros, proxmox, whatsapp, imessage, \
+             google-perseido, build, places, inbound, kubernetes, rybbit, tag1, plex, \
+             clockify-rs, runn-rs, google-sheets, kubernetes-cloud, reminders, search and \
+             devjob and nothing else: {mcp:?}"
+        );
+        assert_eq!(
+            servers["devjob"],
+            serde_json::json!({ "type": "in_process" })
+        );
+        // Unregistered (`[devjob]` off), the gateway-on config is the gateway-off one.
+        let off_parsed: serde_json::Value = serde_json::from_str(&off).unwrap();
+        assert_eq!(off_parsed["mcpServers"].as_object().unwrap().len(), 27);
+        assert!(!off.contains("devjob"));
     }
 
     #[test]
@@ -3119,6 +3803,7 @@ mod tests {
             health: HealthConfig::default(),
             vision: Vec::new(),
             vision_complementary: false,
+            transcription: None,
         });
         cfg.model_registry = ModelRegistry { models };
         cfg.offload_order = vec!["local-oss".to_string()];
@@ -3249,7 +3934,7 @@ mod tests {
         };
         for (id, slug) in [
             ("glm", "accounts/fireworks/models/glm-5p3"),
-            ("kimi", "accounts/fireworks/models/kimi-k3"),
+            ("kimi", "accounts/fireworks/models/kimi-k3p1-pro"),
             ("qwen", "accounts/fireworks/models/qwen3p8-max"),
         ] {
             let entry = registry
@@ -3304,6 +3989,135 @@ mod tests {
         }
     }
 
+    /// THE KIMI DEFAULT SLUG IS K3.1 PRO, and it is what a turn's child runs. With only the
+    /// token exported (no `JESSE_MODEL_KIMI_MODEL`), a `kimi` turn must hand the CLI
+    /// `kimi-k3p1-pro` as `ANTHROPIC_MODEL`, not the K3 slug the entry used to default to.
+    #[test]
+    fn the_kimi_default_slug_reaching_the_child_is_k3p1_pro() {
+        let _g = crate::testutil::ENV_LOCK.lock_ok();
+        let vars = [
+            "JESSE_CONFIG",
+            "JESSE_STATE_DIR",
+            "JESSE_MODEL_KIMI_BASE_URL",
+            "JESSE_MODEL_KIMI_AUTH_TOKEN",
+            "JESSE_MODEL_KIMI_MODEL",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for k in vars {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("JESSE_CONFIG", "/nonexistent/jesse.local.toml");
+        std::env::set_var("JESSE_MODEL_KIMI_AUTH_TOKEN", "fw-test");
+
+        let registry = ModelRegistry::from_env("");
+        let cfg = test_config();
+        let Runner::Spawned(harness) = cfg.harnesses.fallback_harness().runner() else {
+            panic!("claude-code is a spawned harness")
+        };
+        let active = ActiveModel::from_registry(registry.get("kimi").expect("kimi registered"));
+        let req = main_turn_request(
+            &cfg,
+            "PROMPT",
+            None,
+            &active,
+            turn_capability(&active),
+            main_mcp_config(&cfg, &ClaudeCode),
+            BUILDER_TURN_ID,
+        );
+        let cmd = harness
+            .build_turn(&cfg, &req)
+            .expect("claude never refuses");
+        assert_eq!(
+            cmd_env_overrides(&cmd)
+                .get("ANTHROPIC_MODEL")
+                .map(String::as_str),
+            Some("accounts/fireworks/models/kimi-k3p1-pro")
+        );
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    /// THE MUSE SLUG REACHES THE CHILD on a turn, not only the health probe and the label —
+    /// the same chain as the Fireworks test above (entry → `ActiveModel::from_registry` →
+    /// `build_turn` → `apply_main_env`), started from the token an operator exports.
+    #[test]
+    fn the_muse_slug_reaches_the_claude_code_child_as_anthropic_model() {
+        let _g = crate::testutil::ENV_LOCK.lock_ok();
+        let vars = [
+            "JESSE_CONFIG",
+            "JESSE_STATE_DIR",
+            "JESSE_MODEL_MUSE_BASE_URL",
+            "JESSE_MODEL_MUSE_AUTH_TOKEN",
+            "JESSE_MODEL_MUSE_MODEL",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for k in vars {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("JESSE_CONFIG", "/nonexistent/jesse.local.toml");
+        std::env::set_var("JESSE_MODEL_MUSE_AUTH_TOKEN", "fw-muse");
+
+        let registry = ModelRegistry::from_env("");
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        let cfg = test_config();
+        let Runner::Spawned(harness) = cfg.harnesses.fallback_harness().runner() else {
+            panic!("claude-code is a spawned harness")
+        };
+        let entry = registry.get("muse").expect("muse registered");
+        assert_eq!(entry.harness, CLAUDE_CODE_ID, "muse is a claude-code entry");
+        let active = ActiveModel::from_registry(entry);
+        let req = main_turn_request(
+            &cfg,
+            "PROMPT",
+            None,
+            &active,
+            turn_capability(&active),
+            main_mcp_config(&cfg, &ClaudeCode),
+            BUILDER_TURN_ID,
+        );
+        let cmd = harness
+            .build_turn(&cfg, &req)
+            .expect("claude never refuses");
+        let env = cmd_env_overrides(&cmd);
+        let slug = "accounts/fireworks/models/muse-spark-open";
+        assert_eq!(
+            env.get("ANTHROPIC_MODEL").map(String::as_str),
+            Some(slug),
+            "the turn must run the slug the picker names, not the CLI's default"
+        );
+        assert_eq!(
+            env.get("CLAUDE_CODE_SUBAGENT_MODEL").map(String::as_str),
+            Some(slug),
+            "and so must the subagents it spawns"
+        );
+        assert_eq!(
+            env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("https://api.fireworks.ai/inference"),
+            "on the Anthropic surface, no `/v1` suffix"
+        );
+        assert_eq!(
+            env.get("ANTHROPIC_AUTH_TOKEN").map(String::as_str),
+            Some("fw-muse"),
+            "the token rides in the environment"
+        );
+        assert!(
+            !cmd_argv(&cmd).iter().any(|a| a == "fw-muse"),
+            "and never on the command line, where `ps` would show it"
+        );
+    }
+
     /// THE SUBSCRIPTION HALF. An entry on the bridge's own login that names a model reaches
     /// the child as `ANTHROPIC_MODEL` (and the subagent model) with NO base URL and NO token,
     /// so the turn stays on the login's credential and no metered key is involved. The
@@ -3316,6 +4130,7 @@ mod tests {
             "JESSE_CONFIG",
             "JESSE_STATE_DIR",
             "JESSE_MODEL_FABLE_MODEL",
+            "JESSE_MODEL_SONNET_MODEL",
             "JESSE_MODEL_OPUS_MODEL",
         ];
         let saved: Vec<(&str, Option<String>)> =
@@ -3325,6 +4140,7 @@ mod tests {
         }
         std::env::set_var("JESSE_CONFIG", "/nonexistent/jesse.local.toml");
         std::env::set_var("JESSE_MODEL_FABLE_MODEL", "claude-fable-5-1");
+        std::env::set_var("JESSE_MODEL_SONNET_MODEL", "claude-sonnet-5-5");
 
         let cfg = test_config();
         let Runner::Spawned(harness) = cfg.harnesses.fallback_harness().runner() else {
@@ -3369,6 +4185,22 @@ mod tests {
                 !env.contains_key(k),
                 "a subscription turn must not carry {k}"
             );
+        }
+
+        // Sonnet, the third entry on the same login: the same delivery, its own slug.
+        let sonnet = ActiveModel::from_registry(registry.get("sonnet").expect("registered"));
+        let env = env_of(&sonnet);
+        assert_eq!(
+            env.get("ANTHROPIC_MODEL").map(String::as_str),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(
+            env.get("CLAUDE_CODE_SUBAGENT_MODEL").map(String::as_str),
+            Some("claude-sonnet-5-5")
+        );
+        assert!(!env.contains_key("CLAUDE_CODE_SUBAGENT_MODEL_FORCE"));
+        for k in METERED {
+            assert!(!env.contains_key(k), "a Sonnet turn must not carry {k}");
         }
 
         // The unpinned default beside it: byte-for-byte nothing.
@@ -3513,6 +4345,58 @@ mod tests {
                 .any(|t| t.starts_with("Bash(") || t.starts_with("Skill")),
             "read-only allowlist must drop the scoped Bash/Skill grants: {tools:?}"
         );
+    }
+
+    /// A READ-ONLY MODEL TURN REACHES NO GOOGLE-SHEETS WRITE (0.182.0). The same shape as
+    /// `readonly_main_turn_allowlist_has_no_write_or_send_tools`: the eight Sheets writes are on
+    /// the writes-on allowlist and on no read-only one, and no Google send tool is on either.
+    #[test]
+    fn readonly_main_turn_allowlist_has_no_google_sheets_write() {
+        let cfg = test_config();
+        let allow_of = |active: &ActiveModel| -> Vec<String> {
+            let args = build_claude_args(
+                &cfg,
+                "make me a spreadsheet",
+                None,
+                turn_capability(active),
+                main_mcp_config(&cfg, &ClaudeCode),
+                None,
+                None,
+            );
+            arg_value(&args, "--allowedTools")
+                .expect("--allowedTools present")
+                .split(',')
+                .map(|t| t.trim().to_string())
+                .collect()
+        };
+        let read_only = allow_of(&glm_active()); // writes_allowed = false
+        let mut writes_on = glm_active();
+        writes_on.level = Capability::Write;
+        let writes_on = allow_of(&writes_on);
+
+        for t in crate::mcpservers::GOOGLE_SHEETS_WRITE_TOOLS {
+            let grant = format!("mcp__google-sheets__{t}");
+            assert!(
+                !read_only.contains(&grant),
+                "a read-only turn must not reach {grant}: {read_only:?}"
+            );
+            assert!(writes_on.contains(&grant), "a write turn reaches {grant}");
+        }
+        for list in [&read_only, &writes_on] {
+            assert!(
+                !list.iter().any(|t| t.starts_with("mcp__google")
+                    && [
+                        "send_",
+                        "draft_",
+                        "reply_",
+                        "manage_event",
+                        "create_calendar"
+                    ]
+                    .iter()
+                    .any(|w| t.contains(w))),
+                "no Google send or Calendar write on any main turn: {list:?}"
+            );
+        }
     }
 
     #[test]
@@ -3661,12 +4545,30 @@ mod tests {
     /// environment at startup, so none of it appears in the argv the containment record
     /// commits. That is what lets an operator repoint a backend without invalidating a
     /// record, and a flag appearing here would silently end that property.
-    const GOLDEN_QMD_MCP: &str = concat!(
-        r#"{"mcpServers":{"qmd":{"type":"stdio","command":"qmd","args":["mcp"]},"slack":{"type":"stdio","command":"npx","args":["-y","slack-mcp-server@latest","--transport","stdio"]},"browser":{"type":"stdio","command":"npx","args":["-y","@playwright/mcp@latest","--headless","--isolated","--output-dir","/tmp/jesse-browser","--output-max-size","104857600"]},"homeassistant":{"type":"http","url":""#,
-        home_assistant_mcp_url!(),
-        r#"","headers":{"Authorization":"Bearer ${HA_MCP_TOKEN}"}},"roon":{"type":"http","url":"http://10.40.0.2:8088/mcp"},"google":{"type":"stdio","command":"workspace-mcp","args":["--single-user","--read-only","--tools","calendar","gmail","drive"]},"github":{"type":"stdio","command":"github-mcp-server","args":["stdio","--read-only","--toolsets","repos,actions,issues,pull_requests"]},"fastmail":{"type":"stdio","command":"npx","args":["-y","github:jeremyandrews/jmap-mcp-server"]},"unifi":{"type":"stdio","command":"unifi-network-mcp","args":[]},"routeros":{"type":"stdio","command":"routeros-mcp","args":[]},"proxmox":{"type":"stdio","command":"mcp-proxmox","args":[]},"whatsapp":{"type":"stdio","command":"whatsapp-mcp","args":[]},"imcp":{"type":"stdio","command":"/Applications/iMCP.app/Contents/MacOS/imcp-server","args":[]},"google-perseido":{"type":"stdio","command":"workspace-mcp-perseido","args":["--single-user","--read-only","--tools","calendar","gmail","drive"]},"build":{"type":"stdio","command":"jesse-build-mcp","args":[]},"places":{"type":"stdio","command":"jesse-places-mcp","args":[]},"inbound":{"type":"stdio","command":"jesse-inbound-mcp","args":[]},"kubernetes":{"type":"stdio","command":"jesse-k8s-mcp","args":["--toolsets","core,config"]}}}"#
-    );
+    /// The golden lives beside the table it pins: [`crate::mcpservers::golden_main_config`].
+    static GOLDEN_QMD_MCP: LazyLock<String> = LazyLock::new(crate::mcpservers::golden_main_config);
     const GOLDEN_EMPTY_MCP: &str = r#"{"mcpServers":{}}"#;
+    /// The main set as a child renders it under the test fixture, which has no `[house]` table
+    /// and no `[healthdb] ro_url_file`: the twenty-one-server set (no hosted `clockify` since
+    /// 0.176.0) plus `clockify-rs`, `runn-rs`, `google-sheets`, `kubernetes-cloud` and
+    /// `reminders`, the five servers after the two conditional ones that are always kept.
+    static RENDERED_MAIN_WITHOUT_CONDITIONAL_SERVERS: LazyLock<String> = LazyLock::new(|| {
+        mcp_config_json(&messages_plus(&[
+            "build",
+            "places",
+            "inbound",
+            "kubernetes",
+            "rybbit",
+            "tag1",
+            "plex",
+            "clockify-rs",
+            "runn-rs",
+            "google-sheets",
+            "kubernetes-cloud",
+            "reminders",
+            "search",
+        ]))
+    });
 
     /// EVERY COPY OF THE CHILD MCP CONFIG SAYS THE SAME THING.
     ///
@@ -3685,7 +4587,8 @@ mod tests {
     #[test]
     fn every_copy_of_the_child_mcp_config_agrees() {
         assert_eq!(
-            MAIN_CHILD_MCP_CONFIG, GOLDEN_QMD_MCP,
+            MAIN_CHILD_MCP_CONFIG.as_str(),
+            GOLDEN_QMD_MCP.as_str(),
             "the golden copy of the main child MCP config has drifted from the shipped const"
         );
         assert_eq!(EMPTY_MCP_CONFIG, GOLDEN_EMPTY_MCP);
@@ -3702,40 +4605,142 @@ mod tests {
                 .cloned()
                 .expect("… with an mcpServers object")
         };
-        let main = servers(MAIN_CHILD_MCP_CONFIG);
-        for (label, older, added) in [
+        let main = servers(MAIN_CHILD_MCP_CONFIG.as_str());
+        // From 0.176.0 the shipped set also LOST a server: the hosted `clockify` server, which
+        // every retired set from 0.167.0 to 0.175.0 still declares. So each retired set is the
+        // shipped one minus the servers added after it, plus the servers removed after it, and
+        // every server they share must still agree byte for byte.
+        let retired_clockify = servers(&mcp_config_json(&["clockify"]));
+        for (label, older, added, removed) in [
+            (
+                "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_MCP_CONFIG",
+                &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_HOUSEDB_MCP_CONFIG,
+                vec!["search"],
+                vec![],
+            ),
+            (
+                "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_MCP_CONFIG",
+                &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_REMINDERS_MCP_CONFIG,
+                vec!["search", "housedb"],
+                vec![],
+            ),
+            (
+                "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_MCP_CONFIG",
+                &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_KUBERNETES_CLOUD_MCP_CONFIG,
+                vec!["search", "housedb", "reminders"],
+                vec![],
+            ),
+            (
+                "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_MCP_CONFIG",
+                &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_GOOGLE_SHEETS_MCP_CONFIG,
+                vec!["search", "housedb", "reminders", "kubernetes-cloud"],
+                vec![],
+            ),
+            (
+                "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_MCP_CONFIG",
+                &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_RUNN_RS_MCP_CONFIG,
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets"],
+                vec![],
+            ),
+            (
+                "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_MCP_CONFIG",
+                &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_HOUSE_HEALTHDB_CLOCKIFY_RS_MCP_CONFIG,
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs"],
+                vec![],
+            ),
+            (
+                "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_CLOCKIFY_RS_MCP_CONFIG",
+                &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_CLOCKIFY_RS_MCP_CONFIG,
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs"],
+                vec!["clockify"],
+            ),
+            (
+                "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_MCP_CONFIG",
+                &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_HEALTHDB_MCP_CONFIG,
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs"],
+                vec!["clockify"],
+            ),
+            (
+                "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_MCP_CONFIG",
+                &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_HOUSE_MCP_CONFIG,
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb"],
+                vec!["clockify"],
+            ),
+            (
+                "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_MCP_CONFIG",
+                &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_CLOCKIFY_MCP_CONFIG,
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house"],
+                vec!["clockify"],
+            ),
+            (
+                "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_MCP_CONFIG",
+                &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_PLEX_MCP_CONFIG,
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house"],
+                vec![],
+            ),
+            (
+                "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_MCP_CONFIG",
+                &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_TAG1_MCP_CONFIG,
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex"],
+                vec![],
+            ),
+            (
+                "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_MCP_CONFIG",
+                &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_RYBBIT_MCP_CONFIG,
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1"],
+                vec![],
+            ),
+            (
+                "MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_MCP_CONFIG",
+                &MESSAGES_BUILD_PLACES_INBOUND_KUBERNETES_MCP_CONFIG,
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit"],
+                vec![],
+            ),
             (
                 "MESSAGES_BUILD_PLACES_INBOUND_MCP_CONFIG",
-                MESSAGES_BUILD_PLACES_INBOUND_MCP_CONFIG,
-                vec!["kubernetes"],
+                &MESSAGES_BUILD_PLACES_INBOUND_MCP_CONFIG,
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit", "kubernetes"],
+                vec![],
             ),
             (
                 "MESSAGES_BUILD_PLACES_MCP_CONFIG",
-                MESSAGES_BUILD_PLACES_MCP_CONFIG,
-                vec!["kubernetes", "inbound"],
+                &MESSAGES_BUILD_PLACES_MCP_CONFIG,
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit", "kubernetes", "inbound"],
+                vec![],
             ),
             (
                 "MESSAGES_BUILD_MCP_CONFIG",
-                MESSAGES_BUILD_MCP_CONFIG,
-                vec!["kubernetes", "inbound", "places"],
+                &MESSAGES_BUILD_MCP_CONFIG,
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit", "kubernetes", "inbound", "places"],
+                vec![],
             ),
-            ("MESSAGES_MCP_CONFIG", MESSAGES_MCP_CONFIG, {
-                let mut v = CODEX_WITHHELD_MCP_SERVERS.to_vec();
-                v.push("kubernetes");
-                v
-            }),
-            // Codex's CURRENT set, which is the main set minus exactly the withheld three.
-            // Listed here rather than only in the harness-level form below because this loop
-            // also asserts every shared server is declared BYTE-IDENTICALLY, and Codex's set
-            // is now the one place `kubernetes` is spelled a second time.
             (
                 "MESSAGES_KUBERNETES_MCP_CONFIG",
-                MESSAGES_KUBERNETES_MCP_CONFIG,
-                CODEX_WITHHELD_MCP_SERVERS.to_vec(),
+                &MESSAGES_KUBERNETES_MCP_CONFIG,
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit", "inbound", "places", "build"],
+                vec![],
+            ),
+            (
+                "MESSAGES_MCP_CONFIG",
+                &MESSAGES_MCP_CONFIG,
+                vec!["search", "housedb", "reminders", "kubernetes-cloud", "google-sheets", "runn-rs", "clockify-rs", "healthdb", "house", "plex", "tag1", "rybbit", "kubernetes", "inbound", "places", "build"],
+                vec![],
             ),
         ] {
-            let older = servers(older);
+            let older = servers(older.as_str());
             for (name, spec) in &older {
+                if removed.contains(&name.as_str()) {
+                    assert!(
+                        !main.contains_key(name),
+                        "{label}: `{name}` was removed from MAIN_CHILD_MCP_CONFIG"
+                    );
+                    assert_eq!(
+                        retired_clockify.get(name),
+                        Some(spec),
+                        "{label} declares the retired `{name}` server differently"
+                    );
+                    continue;
+                }
                 assert_eq!(
                     main.get(name),
                     Some(spec),
@@ -3744,37 +4749,116 @@ mod tests {
             }
             assert_eq!(
                 older.len() + added.len(),
-                main.len(),
-                "{label} should be the main set minus {added:?}"
+                main.len() + removed.len(),
+                "{label} should be the main set minus {added:?} plus {removed:?}"
             );
         }
+    }
 
-        // THE HARNESS-LEVEL FORM: what each harness actually SPAWNS, not the consts they happen
-        // to name today. Every server Codex's main turn carries is declared byte-identically on
-        // Claude Code's, and the servers Claude Code's carries beyond it are exactly the named
-        // `CODEX_WITHHELD_MCP_SERVERS` — so a server added to one harness and not the other
-        // fails here unless somebody wrote down that it was withheld, and why.
-        let claude = servers(ClaudeCode.main_mcp_config());
-        let codex = servers(Codex.main_mcp_config());
-        for (name, spec) in &codex {
+    /// **CODEX AND CLAUDE CODE MAIN TURNS CARRY ONE SERVER SET AND ONE GRANT.** No exception
+    /// list and no allowlist: the two harnesses' main turns must name exactly the same MCP
+    /// servers, and at every capability grant exactly the same MCP tools.
+    ///
+    /// Every tool addition lands on both harnesses in the same change. Until 0.165.0 that rule
+    /// had a written exception, `CODEX_WITHHELD_MCP_SERVERS`, and it was used five times
+    /// (`build`, `places`, `inbound`, `rybbit`, `tag1`), each to avoid re-running the Codex
+    /// battery. This test is what removed it, so it must never grow one back: a server or a
+    /// tool on one harness and not the other fails here, and the only fix is to give it to both.
+    ///
+    /// It reads what each harness actually SPAWNS rather than the consts it happens to name
+    /// today: the server set from `main_mcp_config`, and the grant from the same
+    /// `capability_args` the containment record commits and the startup gate compares. Claude
+    /// Code's grant is the `mcp__*` entries of its `--allowedTools`; Codex's is its per-server
+    /// `enabled_tools`, rendered back into the same `mcp__<server>__<tool>` names.
+    #[test]
+    fn codex_and_claude_code_main_turns_have_identical_servers_and_tools() {
+        use std::collections::BTreeSet;
+
+        let server_names = |cfg: &str| -> BTreeSet<String> {
+            serde_json::from_str::<serde_json::Value>(cfg)
+                .expect("every MCP config const must be JSON")
+                .get("mcpServers")
+                .and_then(|v| v.as_object())
+                .expect("… with an mcpServers object")
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let claude_set = ClaudeCode.main_mcp_config();
+        let codex_set = Codex.main_mcp_config();
+        assert_eq!(
+            server_names(claude_set),
+            server_names(codex_set),
+            "Codex and Claude Code main turns must carry exactly the same MCP servers"
+        );
+        // Declared identically too, byte for byte: one entry per server, shared by both
+        // harnesses, which differ only in how each spells it on its own command line.
+        assert_eq!(
+            claude_set, codex_set,
+            "the two harnesses' main sets must be one const"
+        );
+
+        let claude_granted = |args: &[String]| -> BTreeSet<String> {
+            let at = args
+                .iter()
+                .position(|a| a == "--allowedTools")
+                .expect("Claude Code's capability argv always names --allowedTools");
+            args[at + 1]
+                .split(',')
+                .map(str::trim)
+                .filter(|t| t.starts_with("mcp__"))
+                .map(str::to_string)
+                .collect()
+        };
+        let codex_granted = |args: &[String]| -> BTreeSet<String> {
+            let mut out = BTreeSet::new();
+            for arg in args {
+                let Some(rest) = arg.strip_prefix("mcp_servers.") else {
+                    continue;
+                };
+                let Some((server, list)) = rest.split_once(".enabled_tools=") else {
+                    continue;
+                };
+                let parsed: toml::Value = toml::from_str(&format!("v = {list}"))
+                    .expect("an enabled_tools override is a TOML array");
+                for tool in parsed["v"].as_array().expect("… of strings") {
+                    let tool = tool.as_str().expect("… of strings");
+                    out.insert(format!("mcp__{server}__{tool}"));
+                }
+            }
+            out
+        };
+
+        let cfg = test_config();
+        let claude_mcp =
+            McpSet::from_config(claude_set).expect("Claude Code's main set is shipped");
+        let codex_mcp = McpSet::from_config(codex_set).expect("Codex's main set is shipped");
+        // Only the servers the config LOADS: an `in_process` row (`devjob`) is granted in the
+        // shared allowlist but rendered into no gateway-off config, so neither harness loads it
+        // here, and Codex's `enabled_tools` (one line per loaded server) cannot name it.
+        let loaded = server_names(claude_set);
+        let on_loaded = |t: &String| {
+            t.strip_prefix("mcp__")
+                .and_then(|r| r.split("__").next())
+                .is_some_and(|server| loaded.contains(server))
+        };
+        for capability in [Capability::Read, Capability::Write] {
+            let claude: BTreeSet<String> =
+                claude_granted(&ClaudeCode.capability_args(&cfg, capability, claude_mcp))
+                    .into_iter()
+                    .filter(on_loaded)
+                    .collect();
+            let codex = codex_granted(&Codex.capability_args(&cfg, capability, codex_mcp));
+            assert!(
+                !claude.is_empty(),
+                "{capability:?}: a main turn that grants no MCP tool proves nothing"
+            );
             assert_eq!(
-                claude.get(name),
-                Some(spec),
-                "the two harnesses declare the `{name}` server differently"
+                claude, codex,
+                "{capability:?}: Codex and Claude Code main turns must grant exactly the same \
+                 MCP tools (left: Claude Code, right: Codex)"
             );
         }
-        let mut only_claude: Vec<&str> = claude
-            .keys()
-            .filter(|k| !codex.contains_key(k.as_str()))
-            .map(String::as_str)
-            .collect();
-        only_claude.sort_unstable();
-        let mut withheld = CODEX_WITHHELD_MCP_SERVERS.to_vec();
-        withheld.sort_unstable();
-        assert_eq!(
-            only_claude, withheld,
-            "a server on one harness and not the other must be named in CODEX_WITHHELD_MCP_SERVERS"
-        );
     }
 
     /// The two argv strings a main-turn site now carries ahead of its MCP flags: the read
@@ -4197,7 +5281,11 @@ mod tests {
                 &[
                     "--strict-mcp-config",
                     "--mcp-config",
-                    GOLDEN_QMD_MCP,
+                    // The fixture has no `[house]` table, so the rendered set is the
+                    // twenty-one-server one plus `clockify-rs`, `runn-rs`, `google-sheets` and
+                    // `kubernetes-cloud`: `house` and `healthdb` are declared in the const and
+                    // dropped here.
+                    RENDERED_MAIN_WITHOUT_CONDITIONAL_SERVERS.as_str(),
                     "--allowedTools",
                     &allow,
                     "--disallowedTools",
@@ -4223,7 +5311,11 @@ mod tests {
                 &[
                     "--strict-mcp-config",
                     "--mcp-config",
-                    GOLDEN_QMD_MCP,
+                    // The fixture has no `[house]` table, so the rendered set is the
+                    // twenty-one-server one plus `clockify-rs`, `runn-rs`, `google-sheets` and
+                    // `kubernetes-cloud`: `house` and `healthdb` are declared in the const and
+                    // dropped here.
+                    RENDERED_MAIN_WITHOUT_CONDITIONAL_SERVERS.as_str(),
                     "--tools",
                     "Read,Grep,Glob",
                     "--allowedTools",
@@ -4266,7 +5358,7 @@ mod tests {
             golden(&[
                 "--strict-mcp-config",
                 "--mcp-config",
-                QMD_ONLY_MCP_CONFIG,
+                QMD_ONLY_MCP_CONFIG.as_str(),
                 "--tools",
                 "Read,Grep,Glob",
                 "--allowedTools",
@@ -4586,7 +5678,7 @@ mod tests {
         let cmd = build_vaultqa_child_command(&cfg, "hi");
         assert_eq!(
             cmd_arg_value(&cmd, "--mcp-config").as_deref(),
-            Some(QMD_ONLY_MCP_CONFIG),
+            Some(QMD_ONLY_MCP_CONFIG.as_str()),
             "the child must load the shipped const for the named set"
         );
         assert!(cmd_has_flag(&cmd, "--strict-mcp-config"));
@@ -4601,5 +5693,86 @@ mod tests {
         // nothing probed.
         cfg.vaultqa_mcp_config = Some("/etc/jesse/qmd.json".to_string());
         assert_eq!(vaultqa_mcp_config(&cfg), EMPTY_MCP_CONFIG);
+    }
+}
+
+#[cfg(test)]
+mod trace_signal_tests {
+    use super::*;
+
+    fn signals(line: &str) -> (StreamEvent, Vec<ToolTraceSignal>) {
+        let mut p = ClaudeCodeParser::default();
+        let ev = p.on_line(line);
+        (ev, p.take_trace_signals())
+    }
+
+    /// A tool start yields the SAME activity it always did, plus the call's id for the trace.
+    #[test]
+    fn a_tool_start_carries_its_call_id() {
+        let line = r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_01A","name":"Read","input":{}}}}"#;
+        let (ev, sig) = signals(line);
+        assert!(matches!(ev, StreamEvent::ToolActivity(ref a) if a == &ToolActivity::used("Read")));
+        assert_eq!(sig, vec![ToolTraceSignal::CallId("toolu_01A".into())]);
+        // Drained: a second take is empty, so a signal is never applied twice.
+        let mut p = ClaudeCodeParser::default();
+        p.on_line(line);
+        p.take_trace_signals();
+        assert!(p.take_trace_signals().is_empty());
+    }
+
+    /// Tool results name their call and carry the one bit; the content is never read.
+    #[test]
+    fn tool_results_carry_is_error_and_nothing_else() {
+        let line = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"SECRET FILE BODY","is_error":false},{"type":"tool_result","tool_use_id":"toolu_2","content":"Claude requested permissions to use Bash, but you haven't granted it yet.","is_error":true},{"type":"text","text":"ignored"}]}}"#;
+        let (ev, sig) = signals(line);
+        assert!(matches!(ev, StreamEvent::Ignore));
+        assert_eq!(
+            sig,
+            vec![
+                ToolTraceSignal::Outcome {
+                    call_id: "toolu_1".into(),
+                    outcome: ToolCallOutcome::Ok
+                },
+                ToolTraceSignal::Outcome {
+                    call_id: "toolu_2".into(),
+                    outcome: ToolCallOutcome::Error
+                },
+            ]
+        );
+    }
+
+    /// The terminal line's `permission_denials` marks those calls refused, and the line is
+    /// still the `Done` it always was.
+    #[test]
+    fn the_result_lines_permission_denials_are_refusals() {
+        let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1","permission_denials":[{"tool_name":"Bash","tool_use_id":"toolu_2","tool_input":{"command":"rm -rf /"}}]}"#;
+        let (ev, sig) = signals(line);
+        assert!(matches!(ev, StreamEvent::Done(_)));
+        assert_eq!(
+            sig,
+            vec![ToolTraceSignal::Outcome {
+                call_id: "toolu_2".into(),
+                outcome: ToolCallOutcome::Refused
+            }]
+        );
+    }
+
+    /// The parser's events are exactly `parse_stream_line`'s: the trace signals ride beside
+    /// them and change nothing the client sees.
+    #[test]
+    fn the_parser_and_parse_stream_line_agree_on_every_fixture_line() {
+        for fixture in [
+            include_str!("../../tests/fixtures/stream/success.ndjson"),
+            include_str!("../../tests/fixtures/stream/error_max_turns.ndjson"),
+            include_str!("../../tests/fixtures/stream/missing_result.ndjson"),
+        ] {
+            let mut p = ClaudeCodeParser::default();
+            for line in fixture.lines() {
+                assert_eq!(
+                    format!("{:?}", p.on_line(line)),
+                    format!("{:?}", parse_stream_line(line))
+                );
+            }
+        }
     }
 }

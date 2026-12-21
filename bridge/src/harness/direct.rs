@@ -3,8 +3,8 @@ use crate::*;
 use jesse_agent::budget::Budget;
 use jesse_agent::index::{GrepIndex, QmdIndex, SearchIndex};
 use jesse_agent::mcp::{
-    tool_name as mcp_tool_name, CompositeToolSet, McpToolSet, ServerGrant, DEFAULT_CALL_TIMEOUT,
-    DEFAULT_CONNECT_TIMEOUT,
+    tool_name as mcp_tool_name, CompositeToolSet, McpToolSet, McpTransport, ServerGrant,
+    DEFAULT_CALL_TIMEOUT, DEFAULT_CONNECT_TIMEOUT,
 };
 use jesse_agent::persona::{
     apply as apply_style_policy, check as check_style, regeneration_request,
@@ -90,9 +90,13 @@ pub static DIRECT_ATTACHMENTS: AttachmentSupport = AttachmentSupport {
 /// What did NOT change is the number of rows. The axis has exactly one value PER DEPLOYMENT —
 /// a deployment grants one set of servers, not a choice of sets, because unlike a claude-code
 /// call site there is no second spawn site here to pick a different one. So the rows are still
-/// one per level, and the label each carries comes from [`direct_mcp_label`]: `none` on a
-/// deployment that grants nothing (the shipped posture, and what the committed record holds),
-/// `qmd` on one that grants qmd, `a+b` on one that grants two.
+/// one per level, and the label each carries comes from [`direct_mcp_label`]: `house` on a
+/// deployment that grants nothing more (the shipped posture since 0.170.0, and what the
+/// committed record holds), `house+qmd` on one that also grants qmd.
+///
+/// The `mcp` field below stays [`McpSet::None`] because an [`McpSet`] names a `--mcp-config`
+/// this repository commits for a CLI child, and none applies here; the label the record keys a
+/// row on is [`Harness::record_mcp_label`], which this harness answers from its grants.
 ///
 /// The gate that makes this real is [`Harness::capability_args`], not the label: it carries
 /// the sorted granted `mcp__…` names and is compared to the record by strict equality.
@@ -229,26 +233,30 @@ impl Harness for Direct {
         // makes an MCP grant cost a record change: this vector is compared to the committed
         // record by STRICT EQUALITY at boot, so adding a server to `[[direct.mcp]]` and
         // restarting refuses to start until the battery has been re-run and the record
-        // re-committed. A deployment with no `[[direct.mcp]]` produces exactly the vector it
-        // produced before D10, which is why the shipped record still matches byte for byte.
+        // re-committed. The shipped `house` grant is always among them (see
+        // [`direct_record_grants`]), so the record names it on every deployment.
         //
         // Appended rather than merged into one sort so the two halves stay legible in a
         // record a person has to read: the tools this project wrote, then the tools it
         // borrowed.
-        let mut mcp: Vec<String> = cfg
-            .direct
-            .mcp
-            .iter()
-            .flat_map(|g| g.granted_names_at(level))
-            .collect();
-        mcp.sort_unstable();
-        mcp.dedup();
-        names.extend(mcp);
+        names.extend(direct_granted_mcp_names(cfg, level));
         vec!["--tools".to_string(), names.join(",")]
     }
 
     fn shipped_rows(&self) -> &'static [ContainmentRow] {
         &DIRECT_SHIPPED_ROWS
+    }
+
+    /// The grants' names, not the row's [`McpSet`]: see [`DIRECT_SHIPPED_ROWS`].
+    fn record_mcp_label(&self, cfg: &Config, _row: ContainmentRow) -> String {
+        direct_mcp_label(cfg)
+    }
+
+    /// A recorded label stands for this deployment's posture only when it names exactly this
+    /// deployment's grants. It resolves to [`McpSet::None`] because [`Direct::capability_args`]
+    /// ignores the set; the comparison that gates is the `--tools` token.
+    fn parse_record_mcp(&self, cfg: &Config, label: &str) -> Option<McpSet> {
+        (label == direct_mcp_label(cfg)).then_some(McpSet::None)
     }
 
     /// `None` — this harness writes no transcript in a directory layout the bridge scans.
@@ -441,9 +449,11 @@ impl DirectMcpGrant {
         }
         ServerGrant {
             name: self.name.clone(),
-            command: self.command.clone(),
-            args: self.args.clone(),
-            env,
+            transport: McpTransport::Stdio {
+                command: self.command.clone(),
+                args: self.args.clone(),
+                env,
+            },
             tools: self.tools.clone(),
             action_class_default: self.class,
             per_tool_class: self
@@ -477,16 +487,96 @@ pub fn direct_mcp_grants(grants: &[DirectMcpGrant]) -> Vec<ServerGrant> {
 /// closed list the project ships: an `McpSet` names a `--mcp-config` JSON this repository
 /// commits, and these servers come from an operator's own file. Inventing a variant per
 /// deployment is not a thing an enum can do.
+///
+/// Since 0.170.0 it always starts with `house`, the one grant this project ships for the
+/// harness, so the shipped label is `house` and a deployment with `[[direct.mcp]]` grants reads
+/// `house+<theirs>`. It never answers `none` any more.
+///
+/// SINCE 0.177.0 THE LABEL NAMES EVERY GATEWAY SERVER this harness may be granted
+/// ([`direct_gateway_servers`]) in the main set's order, `house` and `healthdb` among them, and
+/// then any operator grant not already named.
 pub fn direct_mcp_label(cfg: &Config) -> String {
-    if cfg.direct.mcp.is_empty() {
-        return McpSet::None.label().to_string();
+    let mut names: Vec<String> = direct_gateway_servers(cfg);
+    for g in direct_record_grants(cfg) {
+        if !names.contains(&g.name) {
+            names.push(g.name);
+        }
     }
-    cfg.direct
-        .mcp
+    names.join("+")
+}
+
+/// The gateway servers a `direct` turn may be granted on this deployment: the main set's
+/// gateway-placed servers that the write-level allowlist grants any tool on, in the set's
+/// order. (`qmd` is placed in the child and reached behind the store here, never as an MCP
+/// grant.)
+pub fn direct_gateway_servers(cfg: &Config) -> Vec<String> {
+    crate::mcpservers::MAIN_SET
         .iter()
-        .map(|g| g.name.as_str())
-        .collect::<Vec<_>>()
-        .join("+")
+        .filter_map(|n| crate::mcpservers::row(n))
+        .filter(|r| r.placement == crate::mcpservers::Placement::Gateway)
+        .filter(|r| !r.granted_tools(&cfg.allowed_tools).is_empty())
+        .map(|r| r.name.to_string())
+        .collect()
+}
+
+/// The `mcp__<server>__<tool>` names the GATEWAY gives a `direct` turn at `level`: the tools the
+/// allowlist grants a main turn at that level, on the main set's gateway servers, whose table
+/// class the level permits. Flag-independent, like the rest of the record: with the gateway off
+/// the live set is the narrower house-and-healthdb one, a subset of this.
+pub fn direct_gateway_mcp_names(cfg: &Config, level: Level) -> Vec<String> {
+    let capability = match level {
+        Level::Basic => return Vec::new(),
+        Level::Read => Capability::Read,
+        Level::Write => Capability::Write,
+    };
+    let main = main_mcp_config(cfg, &ClaudeCode);
+    let set = McpSet::from_config(main).unwrap_or(McpSet::None);
+    let allowed = row_allowed_tools(cfg, capability, set);
+    let mut out = Vec::new();
+    for name in crate::mcpservers::MAIN_SET {
+        let Some(r) = crate::mcpservers::row(name) else {
+            continue;
+        };
+        if r.placement != crate::mcpservers::Placement::Gateway {
+            continue;
+        }
+        for t in r.granted_tools(allowed) {
+            if level.permits(r.class_of(&t).agent_class()) {
+                out.push(mcp_tool_name(name, &t));
+            }
+        }
+    }
+    out
+}
+
+/// Every grant the `direct` record commits on this deployment: the shipped `house`, `healthdb`
+/// and `housedb` grants, then the operator's `[[direct.mcp]]` grants in order. CREDENTIAL-FREE:
+/// the shipped entries are [`house_grant_shape`] and [`healthdb_grant_shape`], which carry names
+/// and classes and nothing a turn could connect with.
+///
+/// Both are here whether or not the deployment has a `[house]` table or a `[healthdb]
+/// ro_url_file`, which is what lets one committed record boot every deployment.
+pub fn direct_record_grants(cfg: &Config) -> Vec<DirectMcpGrant> {
+    [
+        house_grant_shape(),
+        healthdb_grant_shape(),
+        housedb_grant_shape(),
+    ]
+    .into_iter()
+    .chain(cfg.direct.mcp.iter().cloned())
+    .collect()
+}
+
+/// The `mcp__<server>__<tool>` names the `direct` record commits at `level`, sorted.
+pub fn direct_granted_mcp_names(cfg: &Config, level: Level) -> Vec<String> {
+    let mut names: Vec<String> = direct_record_grants(cfg)
+        .iter()
+        .flat_map(|g| g.granted_names_at(level))
+        .chain(direct_gateway_mcp_names(cfg, level))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// The broker this process's direct turns take their write locks through.
@@ -594,6 +684,12 @@ impl DirectRuntime {
             // phone has never been shown, and a `ToolUse` block carries the model's arguments;
             // both are deliberately outside the mid-turn contract and neither belongs in a
             // transcript either. Only the visible text of a message survives.
+            // A message that carries a tool call was said on the way to it: narration.
+            let narration = msg.role == Role::Assistant
+                && msg
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
             let text: String = msg
                 .content
                 .iter()
@@ -625,6 +721,7 @@ impl DirectRuntime {
                 // within it, which is exactly what a client merging history needs.
                 turn_key: Some(format!("{session_id}:{i}")),
                 artifacts: Vec::new(),
+                narration,
             });
         }
         Some(out)
@@ -857,6 +954,20 @@ impl WriteGuard for BrokerGuard {
 }
 
 // ---- The sink ---------------------------------------------------------------
+
+/// The agent loop's per-call outcomes, in dispatch order, in the timing record's words. The
+/// loop's `failed` is the record's `error`; nothing else per call is taken.
+pub fn direct_tool_outcomes(trace: &jesse_agent::TurnTrace) -> Vec<ToolCallOutcome> {
+    trace
+        .tools
+        .iter()
+        .map(|t| match t.outcome {
+            jesse_agent::ToolOutcome::Ok => ToolCallOutcome::Ok,
+            jesse_agent::ToolOutcome::Refused => ToolCallOutcome::Refused,
+            jesse_agent::ToolOutcome::Failed => ToolCallOutcome::Error,
+        })
+        .collect()
+}
 
 /// The agent loop's [`EventSink`], forwarding into the bridge's [`TurnSink`].
 ///
@@ -1100,11 +1211,48 @@ impl Direct {
         // reports an unreachable server as a warning and exposes the rest; the direction is
         // what makes that safe, because the live set is then a SUBSET of the granted one and
         // the record commits the grant.
-        let mcp = if rt.settings.mcp.is_empty() {
+        //
+        // The configured stdio grants, then `house` when this deployment has a ready `[house]`
+        // table, then `healthdb` when `[healthdb]` has an `ro_url_file`, then `housedb` when
+        // `[housedb]` is ready. Without one the turn
+        // runs the recorded posture minus that server.
+        //
+        // WITH THE GATEWAY ON, `house` and `healthdb` are two of the gateway's servers rather
+        // than grants of this harness's own, and every other granted table server comes with
+        // them (see `crate::gateway::direct`). An operator `[[direct.mcp]]` grant that names a
+        // gateway server is dropped in its favour, so one name never has two sources.
+        let gateway_tools = crate::gateway::direct::direct_tool_set(
+            cfg,
+            req.turn_id,
+            req.capability,
+            DIRECT_ID,
+            Duration::from_secs(cfg.timeout_secs),
+        )
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "jesse-bridge: direct gateway tools unavailable ({e}); this turn runs without them"
+            );
+            None
+        });
+        if let Some(g) = &gateway_tools {
+            for line in g.report() {
+                eprintln!("jesse-bridge: direct gateway {line}");
+            }
+        }
+        let mut grants = direct_mcp_grants(&rt.settings.mcp);
+        if cfg.gateway.enabled {
+            grants.retain(|g| crate::mcpservers::row(&g.name).is_none());
+        } else {
+            grants.extend(direct_house_grant(cfg));
+            grants.extend(direct_healthdb_grant(cfg));
+            grants.extend(direct_housedb_grant(cfg));
+        }
+        let mcp = if grants.is_empty() {
             None
         } else {
             match McpToolSet::connect(
-                &direct_mcp_grants(&rt.settings.mcp),
+                &grants,
                 level,
                 DEFAULT_CALL_TIMEOUT,
                 DEFAULT_CONNECT_TIMEOUT,
@@ -1134,15 +1282,19 @@ impl Direct {
                 }
             }
         };
-        let tools: Arc<dyn ToolSet> = match &mcp {
-            None => Arc::new(vault_tools),
-            Some(set) => Arc::new(
-                CompositeToolSet::new(vec![Arc::new(vault_tools), set.clone()]).map_err(|e| {
-                    TurnFailure::Fatal {
-                        message: format!("tool set: {e}"),
-                    }
-                })?,
-            ),
+        let mut sets: Vec<Arc<dyn ToolSet>> = vec![Arc::new(vault_tools)];
+        if let Some(set) = &mcp {
+            sets.push(set.clone());
+        }
+        if let Some(g) = gateway_tools {
+            sets.push(Arc::new(g));
+        }
+        let tools: Arc<dyn ToolSet> = if sets.len() == 1 {
+            sets.remove(0)
+        } else {
+            Arc::new(CompositeToolSet::new(sets).map_err(|e| TurnFailure::Fatal {
+                message: format!("tool set: {e}"),
+            })?)
         };
 
         // ---- The thread ---------------------------------------------------
@@ -1221,6 +1373,9 @@ impl Direct {
             clock: Arc::new(jesse_agent::tools::SystemClock::new()) as Arc<dyn Clock>,
         };
         let mut out = agent_run_turn(input, &deps, &agent_sink, cancel.clone()).await;
+        // The loop's own per-call outcomes, in dispatch order, which is the order the sink was
+        // told about each call: onto the trace for the timing record's per-call `outcome`.
+        sink.tool_outcomes_in_order(&direct_tool_outcomes(&out.trace));
 
         // ---- The style check -------------------------------------------------
         //
@@ -1283,6 +1438,7 @@ impl Direct {
             // The rewrites' bills, folded into this turn's, so the badge's cost figure is
             // what the turn actually cost rather than what its first attempt cost.
             for again in extra.lock_ok().drain(..) {
+                sink.tool_outcomes_in_order(&direct_tool_outcomes(&again.trace));
                 out.usage = add_usage(out.usage, again.usage);
                 out.cost_usd += again.cost_usd;
                 out.tool_calls += again.tool_calls;
@@ -1823,23 +1979,53 @@ mod tests {
     /// before D10 — which is why `bridge/containment-direct.toml` still matches — and with a
     /// grant the granted names are appended, sorted, after the vault set's.
     #[test]
-    fn the_tools_token_is_unchanged_without_a_grant_and_carries_the_granted_names_with_one() {
+    fn the_tools_token_carries_house_and_healthdb_always_and_the_granted_names_with_a_grant() {
         let mut cfg = crate::testutil::test_config();
+        // The shipped grants at `read`: the house reads and both healthdb tools (egress),
+        // sorted together.
+        let mut house_reads: Vec<String> = HOUSE_READ_TOOLS
+            .iter()
+            .map(|t| format!("mcp__house__{t}"))
+            .chain(
+                healthdb_tool_names()
+                    .iter()
+                    .map(|t| format!("mcp__healthdb__{t}")),
+            )
+            .chain(
+                crate::HOUSEDB
+                    .tool_names()
+                    .iter()
+                    .map(|t| format!("mcp__housedb__{t}")),
+            )
+            .collect();
+        house_reads.sort();
+        // THE SHIPPED POSTURE NAMES HOUSE AND HEALTHDB, table or no table: the record commits
+        // both grants.
+        assert!(cfg.house.ready().is_none());
+        assert!(healthdb_mcp_ready(&cfg).is_none());
         assert_eq!(
             Direct.capability_args(&cfg, Capability::Read, McpSet::None),
             vec![
                 "--tools".to_string(),
-                "fetch_url,vault_list,vault_read,vault_search".to_string()
+                format!(
+                    "fetch_url,vault_list,vault_read,vault_search,{}",
+                    house_reads.join(",")
+                )
             ]
         );
 
         cfg.direct.mcp = vec![grant("qmd", &["query", "get"], ActionClass::Read)];
+        let mut mcp = house_reads.clone();
+        mcp.extend(["mcp__qmd__get".to_string(), "mcp__qmd__query".to_string()]);
+        mcp.sort();
         assert_eq!(
             Direct.capability_args(&cfg, Capability::Read, McpSet::None),
             vec![
                 "--tools".to_string(),
-                "fetch_url,vault_list,vault_read,vault_search,mcp__qmd__get,mcp__qmd__query"
-                    .to_string()
+                format!(
+                    "fetch_url,vault_list,vault_read,vault_search,{}",
+                    mcp.join(",")
+                )
             ],
             "the granted names are appended and sorted among themselves"
         );
@@ -1875,16 +2061,34 @@ mod tests {
         assert!(write.contains("mcp__notes__write_note"));
     }
 
-    /// The record's second key follows the grant, and is `none` on the shipped posture.
+    /// The record's second key follows the grant: since 0.177.0 every gateway server the
+    /// write-level allowlist grants a tool on, in the main set's order (`house` and `healthdb`
+    /// among them, `qmd` never), then operator grants not already named.
     #[test]
     fn the_records_mcp_label_names_the_granted_servers() {
         let mut cfg = crate::testutil::test_config();
-        assert_eq!(direct_mcp_label(&cfg), "none");
+        let shipped = "slack+browser+homeassistant+roon+google+github+fastmail+unifi+routeros+\
+                       proxmox+whatsapp+imcp+google-perseido+build+places+inbound+kubernetes+\
+                       rybbit+tag1+plex+house+healthdb+clockify-rs+runn-rs+google-sheets+kubernetes-cloud+\
+                       reminders+housedb+search+devjob";
+        assert_eq!(direct_mcp_label(&cfg), shipped);
+        assert_eq!(
+            Direct.parse_record_mcp(&cfg, shipped),
+            Some(McpSet::None),
+            "the shipped label resolves on this deployment"
+        );
+        for old in ["none", "house", "house+healthdb"] {
+            assert_eq!(
+                Direct.parse_record_mcp(&cfg, old),
+                None,
+                "an old label does not"
+            );
+        }
         cfg.direct.mcp = vec![
             grant("qmd", &["query"], ActionClass::Read),
             grant("notes", &["read_note"], ActionClass::Read),
         ];
-        assert_eq!(direct_mcp_label(&cfg), "qmd+notes");
+        assert_eq!(direct_mcp_label(&cfg), format!("{shipped}+qmd+notes"));
     }
 
     /// **NO SECRET IS EVER HELD IN `Config`.** The grant carries the NAME of an environment
@@ -1905,17 +2109,17 @@ mod tests {
         std::env::remove_var("JESSE_TEST_D10_UNSET");
         let resolved = g.resolve();
         std::env::remove_var("JESSE_TEST_D10_TOKEN");
+        let McpTransport::Stdio { env, .. } = resolved.transport else {
+            panic!("a configured grant is stdio");
+        };
 
-        assert_eq!(
-            resolved.env.get("SERVER_TOKEN").map(String::as_str),
-            Some("s3cr3t")
-        );
+        assert_eq!(env.get("SERVER_TOKEN").map(String::as_str), Some("s3cr3t"));
         assert!(
-            !resolved.env.contains_key("SERVER_OTHER"),
+            !env.contains_key("SERVER_OTHER"),
             "an unset variable is absent, never an empty string"
         );
         // The forwarded five, and nothing else this process happens to hold.
-        for k in resolved.env.keys() {
+        for k in env.keys() {
             assert!(
                 DIRECT_MCP_FORWARDED_ENV.contains(&k.as_str()) || k.starts_with("SERVER_"),
                 "{k} is neither forwarded by name nor named by the grant"
@@ -2058,5 +2262,36 @@ mod tests {
             "the size comes from the filesystem"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod tool_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn the_loops_outcomes_map_in_order_and_failed_is_error() {
+        let call = |name: &str, outcome| jesse_agent::turn::ToolTrace {
+            name: name.to_string(),
+            class: ActionClass::Read,
+            ms: 1,
+            outcome,
+        };
+        let trace = jesse_agent::TurnTrace {
+            iterations: 1,
+            tools: vec![
+                call("vault_read", jesse_agent::ToolOutcome::Ok),
+                call("vault_write", jesse_agent::ToolOutcome::Failed),
+                call("shell", jesse_agent::ToolOutcome::Refused),
+            ],
+        };
+        assert_eq!(
+            direct_tool_outcomes(&trace),
+            vec![
+                ToolCallOutcome::Ok,
+                ToolCallOutcome::Error,
+                ToolCallOutcome::Refused
+            ]
+        );
     }
 }

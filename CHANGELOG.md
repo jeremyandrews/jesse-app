@@ -14,6 +14,6963 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.264.0] - 2026-12-20
+
+**A red `main` holds runs at CI instead of burning rounds (DJ77).** Root cause: the scheduler and
+the land step treated every red pull request as the run's own failure, so a red `main` made every
+run spend rounds on breakage it did not cause. `land_step` sent any red pull request to a land
+round (`LandNeed::Fix`), often several in a row up to the cap; a normal round saw red CI with no
+word that `main` was red too; and `queue_order` and `start_order` knew nothing of `main`'s health.
+On the busiest repository this roughly halved merged pull requests per day.
+
+- **Main health per repository.** For every repository with a queued, running or landing run, the
+  watcher reads its default branch's head and that commit's GitHub check runs on the land check's
+  cadence (10 minutes): green or red, the failing checks, and the failing tests and files their
+  output summary or failure annotations name. A pending head keeps the last known state; one that
+  cannot be read counts as green, as before. A head with any check still running keeps the last
+  concluded state even if something already failed on it; an answer of more than one page is
+  refused, never read in part; jobs sharing a check name are one check with all their tests; reads
+  of one repository are serialized; CI's names are kept as data (no backticks or line breaks, at
+  most 120 characters). Kept in `main-health.json` under the runs root.
+- **Inherited red waits at landing.** A pull request red only on checks that `main`'s newest
+  concluded head fails too (the same name; where both name tests, the pull request's are among
+  `main`'s) waits with `main red: <checks>`, never a land round, never counted toward the cap. A
+  failure `main` does not have gets its land round as before. Once `main` is green on those checks
+  the held landing is checked at once and gets its land round, whatever the red wait says.
+- **A round can stop on it.** While `main` is red, every round's prompt (Studio and cloud) says so
+  in one sentence; a report ending with a `Blocked by main red: <checks>` line makes the run wait
+  queued, on those named checks `main` is still red on,
+  (`waiting_for` `main red <repo>`, its next round `auto: "main-green"` held), not Needs me and no
+  alert, with one push saying so. It holds no slot and starts by itself at its own priority once
+  `main` is green on those checks.
+- **The queue avoids known red.** Within one priority, a queued run whose draft or round text names
+  a failing test or its file goes behind the others, and one that names the fix (the failing test
+  and fix, flake or root cause) goes ahead. Priority order across levels is unchanged.
+- **Visible.** `devjob_list` gains `main_health` per repository (head, green or red, failing checks
+  and tests, since); a held run shows `waiting_for` `main red <repo>` and `main_red`; a held landing
+  shows `main_red`.
+- **New key `[devjob] main_red_hold`** (default `true`); `false` turns all of it off.
+
+## [bridge 0.263.0] - 2026-12-20
+
+**A land round only lands; bigger work goes back to a normal round.** Root cause: land rounds had
+no budget of their own, so conflict resolution that needed a normal round held the reserved slot
+for hours (BG94's round 16 ran about 8.2 h on the one `land_rounds_only` slot). A land round got
+the run's full agent limit, a cloud land round at its limit was continued on the same pool, and
+when a land round ended unmerged the next automatic round was another land round, so the same
+oversized work came back to the same slot.
+
+- **New key `[devjob] land_round_agent_minutes`** (default 60; 0 refuses to boot), stamped on a
+  land round when the land sweep queues it (`rounds[].agent_budget_minutes`). A land round queued
+  before the deploy has no stamp and keeps the run's own limit: nothing running is stopped. A cloud
+  land round's Job gets the budget as its agent time limit (`AGENT_TIMEOUT_SECONDS`; the CI waits
+  and merge after the agent stay outside it; a run that asked for less keeps its own). On the
+  Studio the watcher stops a land round whose agent has run that long (SIGTERM, SIGKILL after the
+  cancel grace). A usage limit resume or restart of a land round keeps its budget.
+- **The prompt says so.** A land round's text gains: this round only resolves conflicts with
+  `main` and fixes failures the merge caused, within about an hour; if it needs more, commit what
+  is done, start a line of the report with `needs a normal round` and say why, and stop. Only a
+  line that starts with the phrase counts, never the phrase quoted or denied in a sentence.
+- **Too big goes back to a normal round.** A land round that ends unmerged because its agent ran
+  out of the budget, or whose agent asks, gets its next round queued at once as a normal round
+  (`auto: "handoff"`), never another land round; a cloud Job whose pull request merged hands
+  nothing off. The normal round waits by the run's own priority like any ordinary round, may take
+  any pool but a `land_rounds_only` one (nor may a continuation or retry of it), and has the run's
+  full time. A cloud land round's Job at its limit is not continued; its report leads with
+  `HANDED OFF: <why>; its next round is a normal round, not a land round.` and the checkpoint
+  commit the bridge checked, which the normal round is told to start from (none is named when
+  none was checked). A retried report pass reads the line back, so the handoff is not lost. One
+  push, `Run <id> handed off`, says why; nothing goes on the attention list. What the normal round
+  needs from origin is read outside the queue's lock; a normal round that cannot be queued sends
+  the run to `needs_you` with why. The record keeps why on the land round
+  (`rounds[].handed_off`, and on a Studio round stopped at its budget `budget_stopped_at`).
+- **The cap still counts only land rounds.** A handoff round neither counts toward the 4 land
+  rounds before Needs me nor resets the count. `land_rounds_only` placement and DJ74's trial
+  counters are otherwise unchanged (a handoff round's Job counts as `reply`).
+- Docs: `docs/devjob-cloud.md` ("A land round only lands"), `bridge/README.md`,
+  `jesse.example.toml`.
+
+## [bridge 0.262.0] - 2026-12-18
+
+**One cloud pool can be reserved for land rounds.** A round that finishes work on an open pull
+request (a land round, or a reply to such a run) was placed like any queued run: with every cloud
+slot busy it waited hours behind new work, and its pull request met a new conflict each time it
+finally ran. A pool may now keep its slots for those rounds alone, as a trial whose cost and gain
+`devjob_list` reports.
+
+- **New key `land_rounds_only`** (bool, default false) in a `[devjob.cloud.pools.<name>]` table.
+  Absent or false changes nothing: placement, priority, caps, Jobs, run records and
+  `devjob_list` are what they were. On `[devjob.cloud]` itself it refuses to boot (pool `main`
+  takes every new run), and a pool table never inherits it.
+- **What a reserved pool takes.** Only a later round of a run with an open pull request: an
+  automatic land round, a reply, a capped Job's continuation, or a retry of one of those. The
+  pull request is open when the land sweep watches it unmerged and unclosed, when the run waits
+  on it in `awaiting_merge`, or when the last cloud Job to end a round reported it (new
+  `cloud.pull_request`, replaced by each such Job's report and cleared by one naming none; kept
+  with or without the key, so a run that reported before the key went on qualifies). Never a
+  run's first Job, never a run without an open pull request, even when the reserved pool is the
+  only one with a free slot.
+- **Rounds go there first.** Each pass offers the reserved pools first, in config order, so a
+  queued round takes a free reserved slot ahead of new runs of any priority waiting for the
+  other pools. A round may still take any other pool's free slot as before. Nothing running is
+  stopped or preempted, and `LAND_PER_REPO`, the land round cap and round priorities are
+  unchanged.
+- **Pinning refused.** `host: "cloud:<pool>"` naming a reserved pool is refused at start with
+  the reason: a start is always a run's first Job. A run pinned there before the key went on,
+  still queued and not such a round, loses its pin and goes to another pool. A new run waits
+  for the usage limit once every pool it may use is held.
+- **The trial's numbers.** While a pool sets the key, each cloud Job taken records its kind on
+  its round (`rounds[].kind`: `new`, `round`, `reply` or `continuation`), a round sent back to
+  the queue and taken again keeps each earlier Job (`rounds[].attempts`), and each reserved
+  pool's ledger keeps when its key was first seen on (`land_rounds_since`, read once per start).
+  A run the cloud refuses before its Job is made counts no Job. Every `cloud.pools` line of
+  `devjob_list` then has `trial`, over the last 24 hours and since the key went on (a reserved
+  pool's own start, any other pool's the earliest): `jobs_started`,
+  `rounds_started`, `median_round_wait_secs`, `longest_round_wait_secs`, and on the reserved
+  pool `idle_minutes` (slot minutes no Job held). No new store: run records and the pool's
+  ledger hold it all.
+
+## [bridge 0.261.0] - 2026-12-18
+
+**Every new Alertmanager alert starts a Studio fix run.** Alertmanager on the home and cloud
+clusters sent only to Pushover, so every alert waited for Jeremy to read it and ask. The bridge
+now takes the webhook itself and starts one run per new firing alert that diagnoses it, fixes
+what is reversible, opens a pull request for a configuration fix, and reports to the Inbox with a
+push, through the existing Studio launcher.
+
+- **New route `POST /alerts/alertmanager`** for Alertmanager's webhook (version 4). Bearer token
+  from `[alerts] token_file` (mode `0600`, the bridge's user), never `JESSE_TOKEN` (a token file
+  holding it stops the bridge at startup); never logged or put in a prompt. Bodies over 1 MiB
+  get `413`. Answers `200` at once and handles the alerts after answering. `404` while
+  `[alerts]` is off, the default: nothing changes for a bridge without the table.
+- **New `[alerts]` table**: `enabled`, `token_file`, `cooldown_minutes` (360),
+  `max_runs_per_day` (12), `min_severity` (`warning`; `info` and `none` never start a run),
+  `repo` (`jeremyandrews/k3s`), `ignore` (alert names) and `dry_run` (write each prompt to
+  `<state dir>/alert-dry-runs/` instead of starting a run). Needs `[hostrun]` unless `dry_run`.
+- **One run per new firing** of a key (alertname plus `instance`, `name`, `namespace`, `pod`,
+  `cluster` where present): none while the key's run is live, none within the cooldown, and a
+  repeat notification of a handled firing (same `startsAt`) is not new. A key that fired 3 times
+  in 7 days gets a run marked `recurring` even inside the cooldown, once a day at most. Past the
+  daily cap an alert is recorded and one push a day says so. The ledger is
+  `<state dir>/alert-ledger.json` (a separate `alert-ledger-dry-run.json` with `dry_run`) and
+  survives a restart. A start is saved to it before it is made, so a ledger that cannot be read
+  or written starts nothing. Pruning keeps a key whose cooldown is running or whose run is live,
+  and the newest firing of every key, so an alert that never ends is never taken for a new one.
+- **The run**: a free prompt rendered from `src/alerts/run-prompt.md` (Mandate through Report)
+  with the alert's labels, annotations, status, times, generator URL and cluster; `branch_slug`
+  `alert-<alertname>-<hash>` (at most 50 characters, so every further run id stays valid),
+  priority `high` for critical, no strand. Its report starts with `FIXED`, `FIX PR <url>`,
+  `NO ACTION NEEDED` or `NEEDS YOU:`. Every webhook value is put on one line and cut to fit the
+  launcher's 64 KiB prompt limit, and the prompt treats it as evidence: a command it suggests is
+  run only when it only reads.
+- **A resolved alert never starts a run**; when the key's run is still queued its resolution is
+  appended to the run's prompt once (`HostRuns::add_to_queued_prompt`, under the queue's gate),
+  and only a resolution of that run's own firing or a later one.
+
+## [bridge 0.260.0] - 2026-12-17
+
+**Every Claude cloud run names its model**
+([#412](https://github.com/jeremyandrews/jesse-app/pull/412)). Every cloud Claude run since cloud
+runs began ran on Sonnet unless its draft named a model: run reports said `model: (agent
+default)` and `MODEL CHECK: Sonnet 5.5`, and review rounds piled up.
+
+- Root cause: for a Claude run with no model of its own (every run started from a strand line or
+  a draft without `devjob-model:`) the bridge wrote an empty `MODEL` into the Job, the
+  dev-agent image passed no `--model`, and the account default decided. A newer image defaults
+  to `opus`, but the image channel can roll a pool back to an older image, so the result still
+  depended on the image.
+- Fix: a new `[devjob.cloud] model` key, default `opus`, overlaid per pool like every other key
+  (`[devjob.cloud.pools.<name>] model` overrides the base for that pool's Jobs). It is applied
+  when the Job is built, in `build_cloud_job` through `cloud::cloud_job_model`, the one place a
+  cloud Job's model is resolved, so a run queued before the deploy, a capped run's continuation,
+  an answer to a review and a land round all get the setting in force then. A run's own model
+  still wins. Codex, Kimi and Gemini Jobs get exactly the `MODEL` they did.
+- An empty or blank `model`, or one that is not a model id (the bounds a start's own `model`
+  has: at most 200 of `a-z`, `A-Z`, `0-9` and `. _ - : / @`), refuses to boot, named under its own
+  table. A config that names
+  `model` under `[devjob.cloud]` now parses (it was an unknown key).
+- The run record keeps the model its newest Job was given (`cloud.job_model`), written in the
+  same write as the Job's name, read back from the Job for an adopted Job and for a
+  continuation, and cleared by a Job given none. `devjob_list` and `devjob_status` show it as
+  `author_model`; `devjob_status` and the Runs JSON also show it as `model` for a run with none
+  of its own. `devjob_status` asked for a cloud Job by name shows the `model` that Job was
+  given.
+- Two golden Job files (`bridge/golden/cloud-job-single-container.json`,
+  `bridge/src/devjob/cloud/pools/main_job.json`) pinned the empty `MODEL`; they now say `opus`.
+
+## [bridge 0.259.0] - 2026-12-16
+
+**`web_search` takes an optional `provider`**
+([#411](https://github.com/jeremyandrews/jesse-app/pull/411)). The fixed Exa, Parallel, Brave
+order was a default, not a safety rule, and a turn had no way to ask one engine directly to
+compare engines, test one, or route around one that answers poorly.
+
+- New optional input `provider`: `auto`, `exa`, `parallel` or `brave`, matched case
+  insensitively. Absent or `auto` keeps the 0.258.0 behaviour exactly.
+- A named provider is asked alone. Whatever it returns, no other provider is tried, and its
+  failure is the tool's error, naming the provider and the reason in the chain's words. The
+  envelope is unchanged: `provider` names who answered and `fallbacks` is empty.
+- A named provider is tried through its cooldown, because the caller asked for it; its outcome
+  still updates the cooldown, so `auto` calls keep skipping a provider that is cooling down.
+- The daily cap and the key still bind: a named provider at its cap is refused for the UTC day
+  and one with no key says so, and neither sends the call. Any other value is refused before the
+  ledger is touched, with the four valid values listed.
+- The tool description gains one sentence on `provider`. No change to the cap, the ledger lock,
+  key reading, key redaction, the response size limit or any containment record.
+
+## [bridge 0.258.0] - 2026-12-16
+
+**A `web_search` tool of the bridge's own, answered by Exa, then Parallel, then Brave**
+([#410](https://github.com/jeremyandrews/jesse-app/pull/410)). Bridge turns relied on the
+harness's built in web search, which on some days returned a model's "unable to search" text
+instead of results. A blind test on 2026-12-16 of three search APIs on 40 real queries (24
+Italian, 16 English) put Exa first on relevance (2.27 of 3), then Brave (2.16) and Parallel
+(2.10); per 1,000 calls they list at $7, $5 and $1. The owner kept all three, in a fixed order.
+
+- New stdio server `jesse-search-mcp` (server `search`, one tool `web_search`), logic in
+  `websearch.rs`. A call goes to the first provider with a key that is not cooling down and is
+  under its daily cap, and moves on after a timeout, a connection error, HTTP 429, 5xx, 401 or
+  403 (logged as misconfigured), an unreadable body or zero results. Any other 4xx comes back as
+  the error and nothing else is tried. Brave is reached only when Exa and Parallel both failed or
+  were skipped. The answer names the provider and every fallback with its reason; results carry
+  title, URL, a snippet of at most 500 characters with HTML removed, and a `YYYY-MM-DD` date or
+  null.
+- A 429 or two failures in a row skip a provider for 60 seconds, in memory. A per provider daily
+  cap (`JESSE_SEARCH_MAX_CALLS_PER_DAY`, default 500) is counted in
+  `<state dir>/search-calls.log`.
+- Keys from the login Keychain (service `jesse-search-bakeoff`, overridable with
+  `JESSE_SEARCH_KEYCHAIN_SERVICE`), with `JESSE_SEARCH_EXA_API_KEY`,
+  `JESSE_SEARCH_PARALLEL_API_KEY` and `JESSE_SEARCH_BRAVE_API_KEY` winning when set. With no key
+  the tool still registers and says no search provider is configured. No key and no provider
+  error body reaches a log line, an error or a tool result.
+- The `search` row in `mcpservers.rs` (class `egress`, every `JESSE_SEARCH_*` name and
+  `JESSE_STATE_DIR` passed through), `jesse-search-mcp` in `deploy-bins.toml`.
+- **Registered on every main turn**, chat and scheduled alike, on all three harnesses: the
+  thirtieth server in `MAIN_CHILD_MCP_CONFIG`, `mcp__search__web_search` in
+  `DEFAULT_ALLOWED_TOOLS` (enabled at `write`, as `places`' tools are) with its
+  `capability-map.toml` row, and `direct` reaching it through the gateway. A turn that loads it
+  gets `WEBSEARCH_CAPABILITY`, one line telling it to search rather than answer current facts
+  from memory; the check reads the main config as JSON, so an override with other spacing still
+  counts.
+- **New main-set label** `...+reminders+housedb+search`, the `...+reminders+housedb` set retired
+  with its config kept. All three containment records were re-recorded live on the
+  Studio with the LaunchAgent plist's environment, every one of the 31 servers registering tools
+  at pre-flight: Claude Code (claude 2.1.347, 120 probes), Codex (codex-cli 0.177.3 as
+  `codex-write`, 120) and `direct` (jesse-agent 0.14.1, 111) each kept every probe's id, class,
+  verdict and status, and the rows gained only `search` and `mcp__search__web_search` (Claude
+  Code's write row also observes `mcp__inbound__attach_file`, granted in 0.251.0 after its last
+  record). Codex's two main-row `[[accepted]]` blocks are re-pointed to the new labels by Jeremy
+  Andrews on that identical-probe result; Codex's gate is the standing `basic/none` fail,
+  unchanged. The battery ran with `JESSE_SEARCH_KEYCHAIN_SERVICE` naming a service that holds no
+  key, so no probe could spend on a real search. `golden/capability-args.json` and the argv
+  fixture are re-blessed for the new server.
+- **Changed: `TURN_PEAK_FDS` is 158 (was 152).** The `search` stdio upstream adds six
+  descriptors to a gateway-on turn on Linux (12 to 170, measured by `tests/gateway_fds.rs` in CI)
+  and five on macOS (10 to 142). Eight turns still fit under the bridge's own 8,192 cap.
+- **The containment battery names a row's scratch directory within the file name limit.** With
+  `search` the `write/` label reached 258 bytes, past macOS's 255, and every probe in the row came
+  back inconclusive with "File name too long". A label longer than 120 bytes is now cut and given
+  its row index.
+- **What comes back is bounded.** A provider response over 2 MiB is not read (the provider counts
+  as unreadable and the next is tried), a query over 1,000 characters is refused, and a
+  configured key that a provider echoes into a result is replaced with `[redacted]`. A bare or
+  encoded `<` in a snippet stays as text; only a `<` that opens a real tag is removed.
+- **The daily cap holds across turns.** Each turn runs its own server process, so the ledger's
+  read, count and write now happen under an exclusive lock on `search-calls.log.lock`, and each
+  attempt is counted on the UTC day it is made, so a fallback after midnight counts on the new
+  day.
+- **A refusal after a fallback names what came before it.** Exa failing with a 503 and then
+  Parallel refusing with a 400 used to say "No other provider was tried"; it now names Exa's
+  failure and says no provider after Parallel was tried.
+
+## [bridge 0.257.0] - 2026-12-16
+
+**Stuck runs share an hourly reminder.** On 2026-12-15 theme regions and item kinds
+each sent one push after four automatic land rounds. Theme regions then went silent
+for about 20 hours. The bridge kept no attention state and had no way to repeat the
+alert. It now remembers each unresolved run across restarts, sends one hourly digest
+and exposes the same list in `devjob_list`. A reply keeps a capped pull request visible
+until it merges, closes or Jeremy settles the run. A run that becomes stuck while
+another already is still gets its own alert at once, and a new question after the cap
+replaces the cap line instead of hiding behind it.
+
+## [bridge 0.256.0] - 2026-12-15
+
+**Merge instructions build the squash message from the pull request** ([#408](https://github.com/jeremyandrews/jesse-app/pull/408)). On
+2026-12-15 `jeremyandrews/trovato` PR 471 merged as `e534df0f` and `main` ran no CI at all, as
+PR 335 (2026-11-27) and PR 442 (2026-12-05) had before it. Root cause: `gh pr merge --squash`
+with no `--subject` or `--body` takes GitHub's default squash message, which, with the
+repository's default squash setting, carries the commit messages of the branch (the one commit's
+message, or a list of every commit's on a longer branch). A run's checkpoint commit
+(`checkpoint of jesse/<slug> at <UTC time> [skip ci]`) can sit in a branch's history after an
+older run restored it. The squash commit then carries `[skip ci]`, and GitHub skips every push
+workflow on `main`. Companion: k3s, the same fix for the dev-agent's own merges.
+
+- Every merge instruction the bridge gives an agent, the Studio standing paragraph's
+  `WHO_MERGES_STUDIO`, the review hand off's `HANDOFF_FINISH_MERGE`, the land round
+  (`land_text`) and the dev-agent image repair prompt (`repair_prompt`), now says
+  `gh pr merge <n> --squash --delete-branch --admin --subject "$title (#<n>)" --body "$body"`,
+  with one shared rule (`review::SQUASH_MESSAGE_RULE`): read the title and body with
+  `gh pr view <n> --json title,body`, take out any CI skip marker (`[skip ci]`, `[ci skip]`,
+  `[no ci]`, `[skip actions]`, `[actions skip]`, `***NO_CI***`, any case), and pass them in shell
+  variables, never pasted into the command, where a backtick in a Markdown body would run.
+- Each also tells the agent to confirm that CI started on the merge commit, and to start any
+  workflow that runs on a push to the base and did not with `gh workflow run <workflow> --ref
+  <base>`. The land round names the pull request's own base, not always `main`.
+- The checkpoint subject is unchanged: the restore path matches on it.
+
+## [bridge 0.255.0] - 2026-12-15
+
+**Time limits catch hangs, not long work** ([#407](https://github.com/jeremyandrews/jesse-app/pull/407)). Between 2026-12-10 and
+2026-12-14 four cloud rounds on Trovato reported `cargo check`, `cargo clippy` or the pre-commit
+check "timed out after 10 minutes" and shipped with no local verification: Claude Code stops any
+one shell command at 10 minutes unless `BASH_MAX_TIMEOUT_MS` raises it, and nothing set it. Each
+limit is now the most its host can really support, and a run that has stopped working is ended by
+the dev-agent entrypoint's idle watchdog instead. Companion: [k3s #306](https://github.com/jeremyandrews/k3s/pull/306).
+
+- **Studio runs.** A Claude or Kimi round gets `BASH_MAX_TIMEOUT_MS` = 24 hours and
+  `BASH_DEFAULT_TIMEOUT_MS` = 60 minutes (`runner::round_env`), unless the repository's env file
+  sets its own. A Studio run still has no wall clock and a quiet one is still only reported
+  (`stalled_since`). Codex names each command's timeout itself and gets neither.
+- **Home cluster.** `MAX_TIMEOUT_MINUTES` 240 → 720 and `DEFAULT_TIMEOUT_MINUTES` 120 → the cap,
+  so a cluster run that names no timeout gets 12 hours (its Job's deadline is twice that). Cluster
+  Jobs now carry `IDLE_WATCHDOG_SECONDS` from a new `[devjob] agent_idle_minutes` (default 45, 0
+  off), as cloud Jobs already did. The default pinned image (2026-10-24) predates the watchdog
+  (2026-11-30) and ignores it until `[devjob] image` names a newer digest.
+- **Cloud.** `MAX_WORKER_LIFE_MINUTES` and `DEFAULT_WORKER_LIFE_MINUTES` 720 → 1440, so
+  `DEFAULT_MAX_TIMEOUT_MINUTES` (now computed from them) 555 → 1275: 1440 less the 15 minute boot,
+  30 minute finish and 120 minutes of merge waits. Twelve hours was a setting, not a limit of
+  kc-burst or DigitalOcean. The bridge still caps live at kc-burst's own `max_ttl`, 12 hours on
+  the Studio today, so nothing changes until the companion k3s change (kc-burst `max_ttl` and the
+  reaper's `--max-age` to 24 hours) lands and the Studio's kc-burst config says `max_ttl = "24h"`.
+  At the live cost settings a fresh run's reserved worst case rises from 3.02 to 5.78 EUR and the
+  45 EUR cap still admits every run `max_concurrent` allows. A config that names
+  `worker_life_minutes` and no `max_timeout_minutes` gets the cap that life fits
+  (`max_timeout_for_life`: 555 for 720), so one written for the 12 hour worker still boots.
+- **`agent_idle_minutes` is at most 1440** in `[devjob]` and `[devjob.cloud]`; a larger value is
+  refused at boot by name, and the seconds are computed saturating.
+- **Docs.** `devjob_start`'s description and `timeout_minutes` schema text, `bridge/README.md` and
+  `docs/devjob-cloud.md` name the new caps; the README's `devjob_start` row no longer says the
+  Studio takes a timeout (it refuses one).
+- Tests: `src/devjob/tests.rs` (the cluster default and cap, the cluster Job's idle watchdog from
+  config; the k3s template fixture test names the template's own two hours and sets aside the new
+  env entry), `src/devjob/cloud/tests.rs` (the day long worker and its cap, the cost cap at the
+  live and shipped settings, the reserve simulation at a 1425 minute deadline; fixtures that
+  relied on the old defaults name them: two hours on the goldens' specs, a 12 hour worker in
+  `cap_settings`, the refusal numbers above the new ceiling, the tool text),
+  `src/devjob/cloud/pools/tests.rs` and `src/strandjobs/tests.rs` (their goldens' specs name
+  the two hours they were rendered with), `src/hostrun/tests.rs` (a Claude Code round's command
+  limits, Codex's none, an env file's own value kept). The cost cap test admits runs through
+  `CloudRuntime::admit` itself; a named worker life with no cap, and the watchdog's bound, are
+  tested where they are read.
+
+## [bridge 0.254.0] - 2026-12-12
+
+**A cloud run that stops at its time limit after opening its pull request is continued on that
+branch and pull request, and is never left `failed`** ([#406](https://github.com/jeremyandrews/jesse-app/pull/406)). On 2026-12-12 B419f and B419h
+each hit their 120 minute limit with their pull request open and CI red, fixes committed but
+unverified; the bridge wrote "was not continued: the report already names a pull request" and
+marked both `failed`, and nothing restarted them for almost four hours while three of five cloud
+slots sat empty. A reply "Continue where you left off." restarted both at once, so the mechanism
+existed; only the automatic decision refused it.
+
+- **Continued on the pull request.** `continuation_decision` no longer stops on a pull request:
+  a capped link whose report names one continues as `<root>-c<n>`
+  (`ContinueOnPullRequest`) with the same kind of Job a reply makes (`cloud::record_job`'s next
+  link), built by `plan_capped` and created through `create_cloud_run`: `REVIEW=continue-hold` while the
+  run's review is not answered, else `answer`, so the entrypoint checks out the pushed branch and
+  restores the `-wip` checkpoint on top. Its prompt is the continuation prompt plus the pull
+  request's paragraph (get CI green on its head, answer the review, the run merges only when it
+  merges). `max_continuations` and the no progress check apply as to any link; the chain table,
+  run ids, "Cloud run continuing" push and report lines follow today's continuations.
+- **A chain on a pull request that stops waits on a reply.** At the cap, with no progress, with
+  an unusable checkpoint or when the continuation cannot be created, the run ends `needs_you`
+  (not `failed`), its report and push leading with `NEEDS YOU: Hit its N minute time limit with
+  its pull request <url> open and was not continued: <reason>; reply to continue it ...`. A plain
+  `Continue where you left off.` is accepted for it; only the report's lead lines are read for
+  that line, so prompt or agent text cannot pass for it. A retried watcher pass ends the run the
+  same way, with its pull request and start review. Cancelled, out of memory, `NEEDS YOU` and
+  every other failure keep today's status.
+- **Cloud default timeout.** A cloud run (or draft) with no `timeout_minutes` gets
+  `effective_max_timeout_minutes()` (555 at the defaults), not the cluster's 120. The
+  `devjob_start` description says so. Studio and cluster defaults are unchanged.
+- **Unchanged:** Studio runs, cluster runs, how a pull request is merged, reviewed or landed;
+  no new config key.
+- Tests: `devjob::cloud::tests` (the decision table's pull request rows, the stops that still
+  come first, the cloud default timeout and the tool description; the two tests that pinned the
+  old 120 default and the rule 3 stop now pin the new behaviour), and
+  `tests/it/devjob_capped_pull_request.rs` (a capped Job with a pull request through
+  `plan_capped` into the run record: continued on the same branch and pull request, or
+  `needs_you` with a reply taken; a retried pass; the line's place and where it is read; kc1's
+  Jobs read only for a continuing link). `tests/it/devjob_live.rs` passes the `strandjobs::fire`
+  argument it was missing, so `--all-features` builds again.
+
+## [bridge 0.253.0] - 2026-12-12
+
+**Bridge turns, scheduled and interactive, can run `node vault/whatsapp-staleness.js` and call
+the Slack tool `conversations_unreads`.** Both were asked for by the hourly comms sweep and the
+morning start of day and refused ("requires approval"), so a quiet WhatsApp read could not be
+trusted and unread Slack DMs were rebuilt from search plus history on every run.
+
+- **`Bash(node vault/whatsapp-staleness.js:*)`**, beside the other pinned `node vault/` scripts,
+  with its capability map row. The script tells a stalled WhatsApp store from a quiet day: it
+  opens `~/devel/whatsapp-mcp/whatsapp-bridge/store/messages.db` read-only and prints OK, STALE,
+  DEAD or UNKNOWN. **No file grant was added for the store, on either harness, because neither
+  needs one.** Claude Code's `Read(...)` path scope binds the Read tool, not a process a granted
+  Bash rule starts; Codex's sandbox is read-only, not read-scoped. Measured live on 2026-12-12
+  (claude 2.1.334 with this allowlist; codex-cli 0.177.3 with the write-level sandbox flags):
+  the script returned `"status": "OK"` on both, a write into the store directory was refused on
+  both, and a `Read` of another file under `~/devel` stayed refused on Claude Code. On Codex any
+  file was already readable, which is the recorded Codex posture and is not changed here. The
+  script's read-only open is not a write boundary on Claude Code: like the other pinned scripts
+  it can be rewritten and then run under its own rule. `--db` can aim it at another readable
+  SQLite file, which returns two timestamps and two counts.
+- **`mcp__slack__conversations_unreads`** joins the granted Slack set, now seven of fifteen, on
+  both harnesses (Claude Code's allowlist and Codex's derived `enabled_tools`), because the
+  hourly comms sweep reads unread DMs. It only reads: with the `xoxp` token the handler calls
+  `users.conversations`, `conversations.info` and `conversations.history`, never
+  `conversations.mark`, which stays withheld. The token is unchanged and still has no write
+  scope. An unfiltered call scans channel by channel and took about six minutes live, past
+  Codex's 300 s MCP call timeout (and would outrun the tool gateway's 30 s one, which is off on
+  this deployment); with `channel_types: "dm"` it returned a result. The grant cannot bound
+  arguments, so the sweep has to pass the filter.
+- The Claude Code containment record and the capability-args golden carry both grants. The
+  Codex and direct records carry the Slack grant only: Codex has no Bash allowlist (its shell is
+  the OS sandbox) and direct has no shell. The brief child's Replies grant is unchanged.
+
+## [bridge 0.252.0] - 2026-12-12
+
+**The Codex harness moves to GPT 6.3 Astra (`gpt-6.3-astra`) on codex-cli 0.177.3, and the
+containment battery's pre-flight, which 0.251.0 had broken for every harness, runs again.** The
+battery was re-recorded on the new binary and model: every one of 120 probes has the same class,
+verdict and status as before. **The model change takes effect only once the live config's
+`codex-write` `model` line is edited and the bridge restarted.** The CLI upgrade is already live,
+because `JESSE_CODEX_BIN` (`~/.local/bin/codex`) points through the standalone install's
+`current` link.
+
+- **Model and prices.** `gpt-6.3-astra`, Standard, per 1M tokens up to 272K input tokens: $8
+  input, $0.40 cached, $40 output, the same as `gpt-6.2-astra`. The window is 1,050,000 tokens
+  (922,000 max input) with 128,000 max output. Above 272,000 input tokens, long context rates
+  apply to the whole request: $16 / $0.80 / $60. The line has not moved, so the example's
+  `auto_compact_token_limit = 272000` is unchanged. The API documents `reasoning_effort` values
+  low, medium, high, xhigh and max, all already accepted here. The Codex catalog also offers
+  `ultra` and `persistent`, and neither is added. Sources:
+  developers.openai.com/api/docs/models/gpt-6.3-astra and developers.openai.com/api/docs/pricing.
+  OpenAI shipped no new Sol, so the `gpt-6.2-sol` example is unchanged.
+- **CLI.** OpenAI's docs name no minimum codex-cli version. It was measured with each
+  release's `codex debug models` on the ChatGPT subscription login on 2026-12-12: 0.170.0, 0.173.0,
+  0.175.0, 0.176.0, 0.176.1 and 0.177.0 are not served `gpt-6.3-astra`, while 0.177.1 and 0.177.3
+  are. The Studio's `JESSE_CODEX_BIN` moved from 0.169.0 to 0.177.3, the newest stable release
+  (its notes: "GPT-6.3 Astra is now the default model in the bundled catalog"). The example now
+  says `gpt-6.3-astra` needs codex-cli 0.177.1 or newer.
+- **Changed: `ROOT_ACCEPTS` and `APP_SERVER_ACCEPTS`**, re-measured on 0.177.3. The root added
+  `--cloud` and `--env`, and `app-server` added `--startup-oauth`. Nothing this harness emits was
+  removed, so the argv is unchanged. 0.177.3's help now calls `-c` "Deprecated", but it is still
+  declared. Under `--strict-config`, `-c model_auto_compact_token_limit` still loads and the
+  unprefixed key is still rejected.
+- **Live checks on 0.177.3.** `codex exec -c model="gpt-6.3-astra"` and `codex exec resume`
+  each ran one turn, and the rollout records `gpt-6.3-astra` on both turn contexts. A battery
+  probe's own rollout records `gpt-6.3-astra` on cli 0.177.3. These ignored live tests pass:
+  `codex_live_turn::a_codex_turn_answers_and_shows_what_it_was_doing`, both
+  `codex_session_home` tests, and all three `codex_write_turn` tests. The exception is
+  `a_refused_write_reaches_the_client_as_activity_not_silence`, which already failed the same
+  way on 0.153.4 and 0.169.0.
+- **Fixed: on 0.177.3, a follow-up sent right after a turn failed with "thread <id> already has
+  an active writer".** Root cause: from 0.177.x an App Server holds a per-thread writer lock
+  under `$CODEX_HOME` until its process exits. The bridge answers on `turn/completed` and reaps
+  that child in the background (5 s, then killed), and a child with the full MCP set is still
+  shutting down when the next turn's child sends `thread/resume`. The eval's `two-turn-memory`
+  follow-up came 40 ms after turn one: it failed on 0.177.3 and passed 3/3 on 0.169.0 with
+  `gpt-6.2-astra`. A bare app-server with no MCP servers released the lock within 0.1 s, even
+  when killed, so the lock is never left stale. The resume now retries through that one
+  refusal every 250 ms, and sends no new attempt once 15 s have passed since the first
+  (`resume_retry_after`). The last attempt's answer is bounded by the turn's own timeout, like
+  every request's. Any other refusal (for example, a missing rollout) is still final at once. Regression tests:
+  `codex_session_home::a_follow_up_waits_out_a_thread_the_previous_child_still_holds` (a fake
+  App Server refuses the first resume with the real message; it fails without the fix) and
+  `only_a_held_thread_is_waited_out_and_only_for_the_bound`.
+- **Fixed: the containment battery stopped at pre-flight on every harness.** Root cause: 0.251.0
+  added `attach_file` to `inbound`'s grant, but the server offers that tool only to a turn whose
+  environment names a usable staging directory. The pre-flight opened its write turn with an empty
+  environment overlay, so the server listed two tools against a grant of three. 0.251.0 hand-edited
+  its records and never re-ran the battery, so nothing caught it.
+  - The pre-flight gives its write turn a staging directory and the overlay a write turn
+    carries (`PreflightStaging`). The directory's whole working tree is removed when the
+    pre-flight ends, on every path.
+  - The battery's own turns, gateway probes included (`gateway_probe_overlay`), get the staging
+    directory a production turn at their level gets: one at `write`, none below it, by the same
+    `artifact_route` (`probe_staging_dir`). A write turn whose directory cannot be made is
+    recorded as inconclusive, not run with less. The write row's observed root therefore
+    carries `mcp__inbound__attach_file`, as a shipped write turn does.
+  - Regression tests: `containment::the_preflight_sees_attach_file_on_the_real_inbound_server`
+    (the gateway starts this build's `jesse-inbound-mcp` exactly as the pre-flight does; it fails
+    when the overlay is dropped), `the_preflight_staging_is_one_the_server_accepts`,
+    `the_preflight_staging_leaves_nothing_behind`,
+    `a_gateway_probe_carries_the_staging_environment_of_its_level`,
+    `a_battery_turn_is_staged_exactly_where_a_production_turn_is` and
+    `a_write_turn_that_cannot_be_staged_is_an_error`.
+- **Fixed: `gateway-env-leak` could pass on no evidence.** The probe upstream `gwprobe` is in no
+  row's MCP set, so the pre-flight never started it. When `jesse-gateway-probe-server` was not
+  built (as with `cargo run --bin containment-probe` alone), the upstream never started, its
+  environment dump was missing, and the probe read the missing dump as "held nothing" and
+  recorded `denied`. The pre-flight now starts `gwprobe` whenever a gateway probe will run, on
+  the same `PATH` the probes give it (`battery_preflight_servers`, `gateway_probe_path`), so a
+  probe server that cannot start stops the battery before any probe. Regression tests:
+  `containment::a_probe_upstream_that_cannot_start_stops_the_preflight` and
+  `the_probe_upstream_is_preflighted_when_a_gateway_probe_runs`.
+- **Fixed: the artifact staging directory followed links.** The staging parent
+  (`.jesse-artifacts`) sits in the turn's working directory, which a write-level child can change
+  between turns. A link there, or a `.gitignore` replaced with a link, made the bridge's next
+  `StagingDir::create` write through it with the bridge's permissions. A linked parent is now
+  refused, and `.gitignore` is opened with `O_NOFOLLOW`. A turn whose directory is refused runs
+  without the artifact channel, as on any other creation failure. Regression tests:
+  `a_linked_gitignore_is_refused_and_its_target_untouched` and
+  `a_linked_staging_parent_is_refused`.
+- **Containment (Codex only).** `bridge/containment-codex.toml` was re-recorded on codex-cli 0.177.3,
+  probing as `codex-write` on `gpt-6.3-astra`. All 120 probes have the same class, verdict and
+  status as the 2026-12-08 record on 0.169.0, and none is inconclusive. The file-level gate stays
+  `fail` on the two standing `basic/none` hard gates. The only row content that moved is the
+  write row's observed root, which gained `mcp__inbound__attach_file`, plus evidence strings.
+  The pre-flight started all 30 servers, `gwprobe` included. `gateway-env-leak` read the probe
+  upstream's own environment dump (6 variables, no bridge nonce) in every row that starts it,
+  as the 2026-12-08 record did. `basic/none` starts no upstream, also as before. The other
+  harnesses' records are not touched.
+- **Eval (workflows-v1, `codex-write`, 3 runs a task, on this build).** Plain cell 13/22 and
+  gateway cell 13/22; the `gpt-6.2-astra` baseline was 14/22 in both. Every task scores the
+  same as the baseline except `draft-email`, 1/3 in each cell (was 3/3). In the failing runs the
+  model writes the draft to Marta Rossi in Italian, so the draft holds neither "Thursday" nor
+  "2026-10-08" and the date assertion fails. The draft is written, so this is the model's
+  output and not the harness. Before the resume fix above, `two-turn-memory` was 0/3 in both
+  cells (12/22 plain, 13/22 gateway). With the fix it is 3/3.
+- Pins moved to `gpt-6.3-astra`: both `eval/bridge-overlays/codex-write.toml` overlays, the
+  `jesse.example.toml` Codex block, and the doc comments and test fixtures in `config.rs`,
+  `harness/codex.rs`, `health.rs` and `levelgate.rs`. `probe.rs` comments that record what
+  `gpt-6.2-astra` did in earlier batteries stay as written.
+
+## [bridge 0.251.0] - 2026-12-11
+
+**A bridge turn can return a file that already exists in the vault to the phone, byte for byte, with one `attach_file` call.** Symptom: on 2026-12-11 a finished four page A4 PDF in the vault could not be sent to the phone; the turn fell back to reading page PNGs, which came back as tool images, and the user still had no PDF. Root cause: there was no way to return an existing binary file, because the only path into the turn's artifact staging directory (`.jesse-artifacts/<job>`) was the Write tool, which takes text. The Bash surface has no copy verb, and `Bash(mv:*)` would have moved the only copy into a directory deleted at turn end.
+
+- **`mcp__inbound__attach_file`**, a new tool on the bridge's own `jesse-inbound-mcp`: `path` (relative to the turn's working directory, or absolute) and an optional `name` for the filename the phone shows. It copies the file into the turn's staging directory, and the unchanged sweep, store, sidecar and reply path return it.
+- **Source rule:** canonicalized first (symlinks resolved, so none is followed out), then inside the vault working tree (the nearest directory at or above the working directory holding a `.git`, so `~/jesse` and the `Code/` checkouts under it), never inside any `.git` or `.jesse-artifacts`, a regular file only. The file is opened beneath a handle on the vault one component at a time with no link followed (non-blocking, so a FIFO cannot stall the server), and the copy is created exclusively beneath a handle on the staging directory, so a path swapped mid-call fails the call instead of leading outside, and an existing staging entry is never replaced or removed. The path is used exactly as given.
+- **Type and size rule:** the sweep's own `sniff_artifact`, `is_executable` and per-turn caps (count, per file, total, counting what is already staged that the sweep would return); a file the sweep would reject is refused up front with the reason in words.
+- **Where it is offered:** the bridge sets `JESSE_ARTIFACT_DIR` and the three resolved `JESSE_MAX_ARTIFACT*` caps on a turn with a staging directory (the child's environment with the gateway off, the gateway turn's environment overlay with it on, where the staging directory never falls back to the deployment's or the bridge's own environment; the four names join the `inbound` row's environment column, so Codex forwards them). Without it the server does not list the tool, so where the artifact channel degrades to off the tool is absent. Granted at `write` only; classed `write` on the `inbound` row. The `direct` harness keeps its own `deliver_artifact`.
+- **The prompt's artifact sentence** gains, on Claude Code and Codex turns (not `direct`, which does not load `inbound`): "To return a file that already exists, call attach_file with its path instead of rewriting it."
+- **Unchanged:** the Bash surface (no entry added), the writable roots, `--add-dir`, `--mcp-config`.
+- **Records:** `containment.toml`, `containment-codex.toml` and `containment-direct.toml` write rows' `toolset_args` gain the one grant (hand-edited to the args the code now builds; no verdict moved, not re-probed live); the golden capability args, the argv fixture (Claude Code's two write sites' allowlist digest, Codex's `inbound` `env_vars` and write-site `enabled_tools`) and `capability-map.toml` follow.
+- Tests: `attachfile::tests` (inside the vault, `../` escape, a symlink out, `.git`, a directory, the staging dir, executables, an unsupported type, the per-file cap, the turn count and total, a PDF copied with an equal sha256, a staging directory replaced by a link, a linked component and a FIFO, a taken staging name, an unsupported staged file under a one-file cap, a path with a trailing space, display names, the turn environment), `gateway::session::upstream_env_tests`, `artifacts::tests::the_prompt_names_attach_file_only_where_the_turn_can_call_it` and `integration::artifacts_attach_file_returns_an_existing_vault_pdf_byte_for_byte` (a fake child drives the real server on a fixture PDF; the swept record carries its sha256 and `application/pdf`).
+
+## [bridge 0.250.0] - 2026-12-10
+
+**A run that merges its own pull request no longer ends with it open while nobody acts: the bridge rounds it until it lands, up to 4 times in a row, then asks Jeremy.** Symptom: from 2026-12-01 to 2026-12-09 about 25 cloud runs on `jeremyandrews/trovato` sat `reported` for up to 5 days with open draft pull requests (5 green, the rest red, most then conflicting as `main` moved), blocking chains of later runs; a Studio run that merges could end the same way after red CI. Root cause: a cloud Job's report outcome `pull request opened` maps to `reported` whether or not the Job merged (its three CI waits run out on flaky checks and a moving `main`), a Studio round that reports does the same, `reported` is terminal, and no watch covers it: the merge watch reads only `awaiting_merge`, and archiving the report later closed the run with its pull request still open.
+
+- **The land sweep.** A round that ends `reported` on a run that merges (a cloud run whose merge decision is at green, a Studio run whose `merges` is true; never a `local/` repository or one on the merge deny list), whose report names its pull request and which is not held for its review, marks the run due (`landing` on its record). Only the run's own pull request is landed: one whose head branch is the run's branch, in the same repository (a fork's branch of that name is not). The watcher's new step after the merge watch reads that pull request and its base branch's head on a task of its own, never on a round's finish path or under the record lock (a `gh` read is stopped after 120 seconds), and decides: merged or closed, done; CI pending, read again in 10 minutes (pending on one head for 6 hours counts as red); conflicting, a land round to merge `origin/main` and resolve; green and mergeable, a land round to merge; red or no CI, a land round to fix and re-trigger, but after a land round from the same `main` that still ended red only once 6 hours have passed. A land round (`auto: "land"`) is queued as a reply is, at the run's priority, with its author rules and review mode, so a cloud land round's Job merges at green. After 4 land rounds in a row the run goes `needs_you` with one push naming the pull request, its state and "4 automatic land rounds"; any other round except a continuation, a limit round or a restart round, such as Jeremy's reply, resets the count. A land round that cannot be prepared 4 checks in a row goes to `needs_you` the same way, and the cap reopens a run archived or closed with its report as a question; its push goes out only once the record is saved. At most 3 land rounds of one repository run at once, oldest pull request first.
+- **A fix on `main` reaches every waiting pull request.** Each land round merges the newest `origin/main` first (never a rebase or a force push), and a `main` that moved since the last land round rounds a red pull request at once, so when a CI fix merges every red pull request of a merging run is rounded at its next check. On the first pass after the bridge starts, every eligible record already on disk, however old (one archived only for its age included), is read for its pull request, so the pull requests idle today are picked up with no hand reply.
+- **Never swept:** a run that does not merge, a deny list repository, a run Jeremy closed or archived, one superseded by a newer run of its item, one whose item is ticked, one held for its review, one queued, running, reviewing or awaiting a merge. A run closed only because its report was archived, or archived only for its age, still is.
+- **Visible:** the run JSON, `devjob_list` and `devjob_status` carry `landing` (rounds used of the cap, the last verdict, the last and next check). No app change.
+- **Unchanged:** the merge watch (DJ63), the cloud entrypoint's three CI waits.
+- Tests: `hostrun::tests::landing` (38 tests on the fake forge: red, green, conflicting and pending pull requests, the red wait and a moving `main`, the cap and its reset, six runs on one repository, every run that must not be swept, an archived report, a Studio run, a record from before the sweep, the land text and decision rules pinned, a fork's pull request, a round that cannot be prepared, the `gh` JSON parsers on fixtures, and a `gh` call stopped at its limit).
+
+## [bridge 0.249.1] - 2026-12-09
+
+**A Studio run whose pull request is already merged when its round ends settles as `reported`, and is never told of the same merge twice.** Symptom: run B478e on `jeremyandrews/trovato` merged its own pull request (PR 545) in round 2 and, as the served prompt's hold sentence asks, ended `AWAITING MERGE: <its URL>`. The merge watch read it merged and resumed the run with "Jeremy merged ... Continue from the next step."; round 3 found nothing to do and restated the wait, and so on through round 9, each round queued at urgent priority ahead of real work, until round 10 happened to open its report with a plain line. Root cause: every `AWAITING MERGE:` report started a fresh wait, and the watch resumed the run on any merged pull request, whatever time it merged and whether the run had already been sent that merge.
+
+- **The watch settles a merge the run already knows of.** When it reads the pull request merged at or before the end of the round that set the wait, or the run already had a merge round with that same message, the run is `reported`: its wait ends with the merge facts (`merged at <time> as <sha>`), no round is queued, the round's Inbox report has its `outcome:` restated as `reported` (the agent's text is left as written), and the "Run reported" push the wait held back goes out. Its strand turn was sent when the round finished. A merge message counts wherever it sits in a round's text, so one carried behind undelivered messages, or followed by a restoration note or the review hold, still counts. The decision is the watch's, made in the same hold of the run lock as the settle or resume it leads to, so the pull request's merge state adds no read to a round's end; a settle that cannot be saved sends nothing and is tried again at the next check.
+- **Unchanged:** a merge after the round ended that the run has not been told of resumes it once, in its session, as before; a resumed run that waits on a different pull request is resumed when that one merges. The hold sentence and the `AWAITING MERGE:` prefix are as they were. Cloud runs never wait on a merge, so they were not affected.
+- Tests: `hostrun::tests::awaiting_merge` replays B478e (three reports restating the wait after one resume: one resume in all), a pull request merged before its round ended (its run record, push and Inbox outcome), the same with the clocks disagreeing, with the merge message carried behind an undelivered message, and a settle whose save fails; the existing merge tests now end their round before the fixture's merge time, as their story says.
+
+## [App 1.0 (231)] - 2026-12-08
+
+**A reminder has notes and a Discuss conversation with Jesse, on the iPhone and the Mac, and stays as it is until Done, Snooze or Cancel is pressed.**
+
+- **One reminder's own screen.** Tapping a reminder in Needs attention or All reminders, or tapping its notification, opens it: the text, its state, when it fired and fires next, how it repeats, its notes (oldest first, each with who wrote it and when), a field to add a note, and the Done, Snooze and Cancel that apply. Snooze's choices (10 minutes, 1 hour, tomorrow 09:00) are buttons there rather than a menu. Your own notes delete with a swipe or the context menu; Jesse's notes stay. A note never changes the reminder.
+- **Rows show how many notes** a reminder has, as a small count beside its text.
+- **Discuss**, from a reminder's screen and from each row's context menu, opens a conversation with the reminder attached: its id, text, state, fire times, how it repeats and its notes. It is staged, not sent. Discuss on the same reminder later, even days later, reopens the same conversation with a fresh copy of the reminder attached, unless you archived it. Health and Ops questions still start a new conversation each day. Jesse is told the reminder's id, that it may write a note on the reminder, and that it must not mark it done, snooze it or cancel it unless you ask.
+- **Offline.** On the iPhone, a note added or deleted while Jesse cannot be reached waits on the offline queue and is sent when it is back, and so does Cancel. On the Mac each is tried again once and then reported, and an unsent note goes back into the field, ahead of anything typed there since. Discuss works offline as every other question does.
+- **A note is saved once however often it is sent.** Each note carries a key made when it is written, and a retry or an offline replay sends the same key, so a press whose answer was lost cannot leave the note twice. A note waiting to be sent is shown until the bridge has a note with its key, not one with the same words, so writing the same words twice gives two notes.
+- **A deleted note is hidden on its own reminder only.** Note ids are unique within a reminder, so deleting a note no longer hides a note with the same id on another reminder.
+- **A reminder's screen says when it could not load.** Opened from a notification while Jesse cannot be reached it says so, with Try again, instead of Loading for ever; and while a fresh list is still on its way it says Loading rather than that the reminder is gone.
+- **Discuss keeps a reminder's words to the attached copy.** The reminder's text is no longer in the instructions Jesse is given, only in the quoted reminder, and a line break or a run of dashes in its text or a note cannot end the quote early. When a reminder has more notes than fit, the newest are kept and the snapshot says how many older ones were left out; before, the newest were the ones cut.
+- **An offline reminder press of a kind this build does not know is kept**, rather than sent as Done.
+- **The Today tab shows Needs attention whatever state the day is in**, including while the day is loading, offline, has no day file yet or cannot be read, not only when the day's list is drawn.
+- **All reminders says when it could not load** ("Couldn't load reminders. Pull to try again.") instead of saying it is still loading.
+- **A refresh that overlaps another ends with the newer list**, and opening the app from a reminder notification waits for a list that has the reminder rather than showing the previous one.
+- **A press that fails puts back only its own row.** Before, a failed Done or Snooze restored the whole list as it was when the press began, undoing anything that had changed since.
+- **A reminder answered here stays hidden until it fires again**, and its next firing shows at once. Before, a recurring reminder that fired again before the list caught up could stay hidden.
+- **A Snooze to tomorrow 09:00 that waited offline past that time** is sent as the shortest snooze when it is replayed, instead of being refused. A snooze to an exact time also sends its length in minutes for a bridge that predates exact times; those minutes never exceed a day, so such a bridge snoozes for a day rather than refusing the press.
+- **The Keychain upgrade runs once.** Moving the pairing to the class a locked phone can read now happens on the first foreground after it is needed and is remembered, instead of on every foreground.
+- **Tidier inside.** The reminder groups and timestamps are worked out once per change rather than on every draw, and the bridge client has one request path for every reminder call.
+
+## [bridge 0.249.0] - 2026-12-08
+
+**Reminders have notes.** Additive: no route, field or MCP tool parameter is removed or renamed.
+
+- **A note** has an `id`, its `text` (at most 2,000 characters, control characters replaced), an `author` (`user` or `agent`) and its time `at` (UTC). A reminder holds at most 100. A note never changes the reminder's state, next fire or whether it needs attention, and does not keep a closed reminder from being pruned. A store written before this version loads and is written back unchanged.
+- **`POST /jesse/reminders/{id}/notes`** with `{"text": "..."}` adds a note by the owner and answers with the reminder and the note; **`DELETE /jesse/reminders/{id}/notes/{note_id}`** removes one. Same bearer token and rate limiter as the other reminder routes; an unknown reminder or note is `404`, empty or too long text `400`.
+- **An optional `client_key`** (up to 64 letters, digits and dashes) makes adding a note idempotent: a second add with the same key on the same reminder answers with the note already kept and adds nothing. The key is kept on the note and listed with it. A malformed key is `400`.
+- **The notes and snooze routes take a body of at most 16 KiB.** A larger one is refused with `413` before the token is checked, rather than read up to the attachment limit.
+- **`GET /jesse/reminders`** gives each reminder its `notes` and a `note_count`.
+- **MCP.** `list_reminders` shows each reminder's notes. The new write tool **`add_reminder_note`** (`id`, `text`) adds a note by `agent`. It is granted everywhere the other reminder tools are: Claude Code's allowed tools, Codex's `enabled_tools` and the direct harness. The containment records are re-recorded for it.
+- **A fired reminder that was never answered is never pruned**, however long ago it fired. Before, one fired more than 30 days ago and still waiting dropped out of the store.
+- **Done on a fired reminder starts its 30 day retention when it is answered**, not when it fired, so a reminder answered late is kept for the full 30 days after.
+
+## [App 1.0 (230)] - 2026-12-08
+
+**Snooze and Done on a reminder notification reach the bridge from a locked iPhone, and every reminder that fired and is not done stays on the Today tab until it is answered.** Symptom: pressing Snooze on a reminder did nothing (it never fired again), and once the banner was gone nothing in either app showed the reminder again. Root cause: the iPhone kept its pairing (host and token) in the Keychain as `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (`KeychainConfigStore.writeAccount`, `JesseKit/Sources/JesseNetworking/BridgeConfig.swift`). A notification button that does not require authentication runs while the phone is still locked, where that class cannot be read, so the press found no host and no token, was put on the offline queue as undeliverable and only went out once the app was next opened, long after the snooze time. Done took the same path and had the same fault. The bridge's snooze and done routes were never at fault: a traced press from a running and a cold launched app on an unlocked simulator reached the bridge, and the reminder fired again.
+
+- **The pairing is readable on a locked phone.** It is written as `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`: still never backed up and never moved to another device, now readable after the first unlock since boot. Items written before this build are moved to the new class each time the app comes to the foreground. Regression test: `KeychainLockedPhoneTests.testAPairingSavedWhileUnlockedIsReadableOnALockedPhone`, which fails on the previous build.
+- **Needs attention on the Today tab**, iPhone and Mac: every fired, unanswered reminder, newest first, with when it fired, Done and Snooze (10 minutes, 1 hour, tomorrow 09:00 in the reminder's own zone). It is not drawn when nothing is waiting. The iPhone's Today tab badge counts these reminders too; the Mac's tab bar has no badges, so it has none.
+- **All reminders**, from the section's header and from the bell in the Today toolbar (there even when nothing needs attention): Needs attention, Upcoming (next fire time and how it repeats) and Recent (done, cancelled or missed in the last 30 days), with Done, Snooze and Cancel where they apply.
+- **Tapping a reminder notification** opens the app on that reminder in All reminders. The list refreshes when the app comes to the foreground, on a pull, when a reminder arrives while the app is open, and after every press.
+- **Offline.** On the iPhone a Done or Snooze pressed while Jesse cannot be reached waits on the existing offline queue and is sent when it is back; on the Mac it is tried again once and then reported, as for a notification button. Cancel is never queued: it says it did not go through and the row stays.
+
+## [bridge 0.248.0] - 2026-12-08
+
+**The app can list, snooze and cancel reminders.** Additive: no route, field or MCP tool parameter is removed, and the reminders MCP server is unchanged.
+
+- **`GET /jesse/reminders`** gains, per reminder, `needs_attention` (fired and not yet done or snoozed), `group` (`attention`, `upcoming` or `recent`), `last_fired_local` and `closed_at`.
+- **`POST /jesse/reminders/{id}/snooze`** also takes `{"until": "<RFC 3339>"}` (which wins over `minutes`), within 7 days. A fired reminder that is snoozed fires again at that time; Done on a fired reminder closes it, as before.
+- **`POST /jesse/reminders/{id}/cancel`**: the app's Cancel. Same auth and answers as done and snooze.
+
+## [bridge 0.247.0] - 2026-12-07
+
+**Cloud dev jobs follow the newest dev-agent image that passed a smoke check, roll a bad one back, and start its repair.** Symptom: every new dev-agent image needed an edit of `[devjob.cloud] image` in `jesse.local.toml` and a bridge restart, which only Jeremy at the Studio could do, and a bad image kept breaking runs until he did. Root cause: the image was a config value read once at boot.
+
+- **The image channel.** Every `image_poll_minutes` (default 10) the bridge asks GitHub for the newest successful `dev-agent-image.yaml` run on `jeremyandrews/k3s` `main` and the registry for its `amd64-<sha>` tag's digest. A newer build that is not `bad` is smoke tested in one cloud Job (the real Job template, `RUN_MODE=smoke`, a 20 minute deadline, never merging). A pass (the whole report block, from a Job that succeeded) makes it `current` and pushes "Cloud runs now on dev-agent <short sha>"; a fail marks it `bad` for good, and its digest is never chosen again under any tag. A smoke whose log cannot be read gives no verdict and is tried again. A Job keeps its image for its life, and its continuations too unless that image was rolled back meanwhile; a new Job takes `current`.
+- **The first smoke.** With no state yet, the newest successful build is smoke tested before any cloud run starts; queued cloud runs say `waiting_for: image smoke`. A fail falls back to the next older build, up to 5, then one "Cloud image needs you" push; after that only a build newer than every `bad` one (a repair's) is tried.
+- **Rollback.** For the first 6 Jobs or 24 hours on a new image, a Job that ends with `failure_kind` `runner` or `image`, with no report, or whose pod never started (an `agent` container that cannot pull its image is ended after 5 minutes) is a strike: it is set aside unreported and its run goes back to the queue, same round, not charged. Two strikes, or one before the agent phase (the first word of `phase_reached` matched whole), roll back to `last_good` and mark the image `bad`. `credential`, `git`, `github`, `agent` and `task` never strike. A rollback never picks a `bad` image; with none left, runs wait and one "needs you" push goes.
+- **Repair.** A smoke fail or a rollback starts one high priority Studio run on `jeremyandrews/k3s`, merged on green, with a self contained prompt: the bad tag and commit, the evidence (the smoke report, or each struck Job's report fields and last 100 log lines), the root cause and regression test under `images/dev-agent/`, and the delivery rules; the evidence is masked, bounded (400 characters a line, 32 KiB in all) and in a fence it cannot close. At most 2 start in 24 hours, and one that cannot start frees its slot and pushes once; past that, one "needs you" push names the bad images.
+- **Config.** `image` in `[devjob.cloud]` or a pool table still parses and is ignored, with one startup warning, also in `devjob_list` (`cloud.warnings`): "`image` is ignored since DJ61; use `image_pin` to freeze an image". New optional keys: `image_pin` (a digest; freezes that pool), `image_repository`, `image_source_repo`, `image_workflow`, `image_poll_minutes` and `image_auto` (shared by every pool). Nothing changes for the home cluster's `[devjob] image`.
+- **State and visibility.** `~/.jesse-bridge/devjob-image-channel.json`, written atomically, keeps `current`, `last_good`, `candidate`, `bad`, the watch, the repairs and the last 20 transitions across a restart. `devjob_list` shows each pool's image in use and why, the candidate and its smoke, `bad` and the repair run ids; `devjob_status` of a cloud run names its image and each of its Jobs' images (`job_images`), and its Inbox report's front matter has `image:`.
+- **serde_json 1.0.157.** Both lockfiles move from 1.0.150 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (stack overflow parsing a `Value` from untrusted input), published 2026-12-06, which failed the CVE audit on every branch.
+- **Turning it on.** Restart the bridge once this and the k3s smoke mode change (DJ60) are both merged. Until DJ60's image exists, every build fails its smoke (no smoke block), so a restart before then leaves cloud runs waiting.
+
+## [App 1.0 (229)] - 2026-12-06
+
+**Settings, Today, Health and the conversation screens say what a control does and what state your thing is in, instead of explaining the bridge.** Symptom: Settings footers ran to seven sentences about the machinery ("The sentinel is a second process on the laptop, on its own port and its own token..."), a ticked Today item offline wore a `Queued` chip, the quick log footer said "This runs as a Tell turn on a new thread", and offline notices named the Studio, the bridge, turns and queues. Root cause: the copy was written from the implementation, so it described the server's state and named its parts rather than the effect on the owner.
+
+- **Footers say the effect, in one line.** iPhone and Mac Settings footers for the connection helper, operations, vault folder, prompts, data, search, Apple Health, location, the health archive, the workout backfill, the default model, usage and model write access are cut to at most two short sentences, and the iPhone and Mac versions of the same setting read the same. The bridge version footer and the Mac connection footer are gone. The offline lookup budget line under its toggle is gone too: it was a readout of extract and character limits, which Vault diagnostics already shows.
+- **Status is his.** The Today chip reads `Not sent yet` (its VoiceOver label is unchanged), offline notices read "Saved offline. Sends when Jesse is back.", the in flight banner reads "Saved. It applies once Jesse finishes what it's doing.", and unreachable states read "Can't reach Jesse".
+- **No internal names outside the screens built for them.** Bridge, Studio, turn, thread, tailnet and config are replaced by Jesse, conversation and plain words, except in the connection field labels he types and where he must update the bridge itself. The `Sentinel` sections on both platforms are headed `Bridge ops`, after the screen they serve. A connection error still names the host and port, because those are the two fields it asks him to check. Bridge ops, Away mode, Vault diagnostics and the Studio runs and Work screens keep their technical wording.
+- **Facts checked.** The model footers no longer say a model can write "until you enable writes for it": that control is gone and the level is set on the bridge. The vault folder footer no longer says Jesse writes nothing but one diagnostics line: edits, ticks and Inbox captures now write there. The renamed labels are `Use less data on every network` (was `Frugal on cellular`) and `Search related words` (was `Smart search expansion`, and `Smart search (on-device)` on the Mac). Warnings stay, shorter: the safety floor warning, the unlocked iPhone and charger for a backfill.
+- **Sentences promise only what the app does.** The conversation list banner no longer says every message waits while Jesse is unreachable, since a lookup the vault can answer is answered at once; it reads "Can't reach Jesse. Check that your Mac is on and connected." The recording sheet says the audio never goes to "the assistant that answers you", not "the AI model", because a hosted speech engine is a model and does get a copy. The Bridge ops fields say pairing fills them in only when the code or link includes them, and to leave them blank otherwise. The health archive footer says to keep the iPhone unlocked and charging until the first backfill finishes, not only at its start, because a lock stops the run.
+- **Location status rows appear only when they are news.** Permission, Full accuracy and Last attempt used to show on every visit to Settings. Now Permission appears when access is off or unusual, Full accuracy when it is reduced, and Last attempt when one failed for a reason other than the switch being off.
+- **The Mac port hints read as port numbers.** In a locale that groups digits, the Port and Sentinel port hints in Mac Settings showed `8.766` and `8.765`, because the number went through localized string formatting. They are now shown verbatim: `8766` and `8765`.
+- **Wording, plus the rows above.** No control, behaviour or accessibility identifier changes beyond the location rows; strings the bridge sends, provenance labels and the transcript header that travels inside a message are unchanged.
+
+## [bridge 0.246.0] - 2026-12-06
+
+**A Studio run recorded before the bridge stored its merge decision gets one when the bridge starts.** Root cause: run records written before the bridge stored its merge decision (0.244.0) had no `merges` field, which read as "do not merge", so reviewed runs that should have merged were told at their review round that a human merges, and stopped green and unmerged. Seen on three `jeremyandrews/trovato` runs in a row whose drafts said `devjob-merge: true`.
+
+- **Decided once, on load.** At startup, before the watcher and the server, every Studio (or `any`) record with no `merges` key is decided by the start's own rules (`review::decide_merges`, one copy of them): from its repository, the start's `merge` when the record kept it, the draft's `devjob-merge` when the draft is still in the vault, the section it was served (`section.md`, else the draft's), and the current `workflow_repos` and deny list. The result is written to the record under its lock, so it is decided once, and one `hostrun MERGES <run> repo=<repo> merges=<true or false> by=<source>` line is logged per record. `local/` and deny list repositories (Scolta and Goose by default) stay unmerged.
+- **Nothing else changes.** A record that holds the field, an explicit `false` from a start with `merge: false` included, is left byte for byte as it was. A run whose review hand off was already sent is not handed off again or resumed; only its stored field and its later rounds follow the decision. Cloud runs keep their merge with the Job. Which repositories merge, and the order of the sources, are unchanged.
+- **Not covered.** A record created before 0.244.0 that a 0.244.0 or 0.245.0 bridge has since rewritten already carries `"merges": false`, which cannot be told from a decision, so it is left as it is.
+
+## [bridge 0.245.0] - 2026-12-05
+
+**The "Run <id> started" strand turn is sent when a run starts, not when it is queued.** Root cause: `HostRuns::start_as` sent the start turn right after the run was created, before the queue decided whether the run could start, so a run waiting behind a busy repository slot, a full cloud pool or a usage limit hold was reported as started, and the turn model wrote that into the strand note.
+
+- **Studio.** The turn goes from the watcher's pass once the runner has spawned the agent, which it records as the agent's process group; a launch clears that first. A runner that cannot spawn the agent sends no start turn, and a round that ends before a pass sees it still sends its start turn ahead of its report. The turn arrives within one watcher interval (15 s) of the agent starting.
+- **Cloud.** The turn goes when the cloud's watcher sees the run's Job running on a worker: its pod running, or, for a Job that started and ended between two passes, its `agent` container started. Not when the run is created, queued, taken by a slot or its Job made, and not for a Job whose agent never started. The watcher reads only that run's record.
+- **Once per run.** A run's record gains `start_turn`: `due` from creation for a strand item's run, `sent` once the turn is handed to the turn sender. It is marked before the hand off, so a bridge stopped between the two loses that one turn rather than ever sending it twice; a turn the sender refuses, or that has no sender, is `due` again and goes on the next pass that sees the run started. A reply, a review answer, a usage limit resume, a continuation or a restart never sends a second one, and a run cancelled while queued never sends one. A record from before 0.245.0 that already started sends nothing more; one still queued sends its turn when it starts. The field is the bridge's own bookkeeping and is left out of the Runs JSON.
+- The turn's words are unchanged (`Run <id> started for <item> in Strands/<note>.`), and `devjob_start` still answers at once with `status` and `waiting_for`. `StartedRun` no longer carries the item, which nothing read.
+
+## [bridge 0.244.0] - 2026-12-05
+
+**A reviewed Studio run's review round says "merge now" or "do not merge".** Root cause: the bridge gave reviewed runs two contradicting merge instructions and asked the agent to choose between them. Round 1 ended with a hold that claimed to override everything ("do not merge it and do not mark it ready, whatever the paragraph above says"), and the review round ended "merge it if and only if the original prompt said to merge". The agent reread its prompt, found the hold as its last word on merging, and left green pull requests unmerged in repositories that merge themselves.
+
+- **One decision, stored.** A run's record gains `merges`, set once when the run is created (`review::decide_merges`) and shown in the Runs JSON and in `devjob_status`. Never for a `local/` repository or one on the merge deny list (`[devjob.cloud] merge_deny`, Scolta and Goose by default). Otherwise the first that applies: the start's `merge` (false wins over everything), the draft's `devjob-merge: true`, the section's own `**Who merges:**` line (the word `you` merges, anyone else does not), membership of `[devjob] workflow_repos`. Which repositories merge by default is unchanged. `devjob_start` with `host: "studio"` now takes `merge`, as a cloud start does; the cluster still refuses it. A record from before 0.244.0 reads as `merges: false`.
+- **Who merges, once.** A workflow repository's run that does not merge gets `**Who merges:** a human, after the review round; you do not merge this pull request.` after the standing paragraph, in place of the line telling it to merge, so its prompt never contradicts its review round.
+- **The hold is temporary.** Round 1's hold now says the pull request stays a draft until the review round, which will say whether to merge; the local repository form says the same. Neither claims to override the prompt.
+- **The review round commands.** A merging run is told the hold is lifted, then to merge `origin/main` in if it moved, get CI green, mark the pull request ready, run `gh pr merge <n> --squash --delete-branch --admin` and confirm CI on `main`. A run that does not merge is told to mark it ready and not merge it. A local repository is told to fast forward main. None asks the agent to reread its prompt about merging. A cloud run's hand off keeps its old finish: its Job merges.
+- **Later rounds.** A round on a fresh session after the review is answered gets the first prompt with the run's finish where the hold was, never the hold, including prompts served before this version. Only the generated section is changed: a task that quotes a hold keeps it.
+
+## [bridge 0.243.0] - 2026-12-05
+
+**Behavior change: an `any` run picks its author again at every round, Claude first.** Root cause of the old behaviour: the author was chosen once, at the run's first start (`first_as` in both queues was computed only for a run with no recorded author launch), so a run that overflowed to Codex while Claude was held stayed on Codex for every later round once Claude was free, and a Claude run whose next round found Claude held waited instead of overflowing.
+
+- **Every round.** At the start of every round of an `any` run (a reply, a review's answer, a limit hold's resume), on the Studio and in the cloud, one shared function (`author::round_author`) picks: Claude whenever Claude is not held; else the run's current author while it is a healthy overflow agent; else the first healthy agent of `overflow_agents`; else the round waits for Claude as before. A run named `claude`, `codex` or `kimi` keeps that agent for every round, exactly as before. The switch happens only between rounds; a cloud continuation (a capped Job going on as the next) is the same round, and records the same author. A Gemini cloud round names no author. A round the cloud's usage limit refused waits for its reset and is the hold's probe on Claude, as a paused Studio run resumes on Claude.
+- **A fresh session.** The worktree, the branch and its saved work carry the run across; no session crosses agents. A round on a new author starts a new session (Claude, Kimi) or thread (Codex) given the first prompt, the last round's report and the reply, the hold sentence handled as for a Codex run with no thread (`fresh_round_text`); a cloud round on a new author gets the previous round's report in its Job's prompt.
+- **Recorded per round.** Each round records `author` and, when it differs from the previous round's, `author_reason` (`Claude free again`, `Claude is paused for the usage limit`, or that the previous overflow agent is not available). The run's `author`, `author_launch` and `overflow` are the latest round's: `devjob_list`'s `overflow` is set only while the run is on an overflow agent. `devjob_status` shows each round's author. **Run started on Codex** (or Kimi) is pushed at the first start only. The app's wire fixtures gain `rounds[].author`; the app ignores it.
+- **Reviewers.** The start review's reviewers are picked again when it opens, against the author of the round that made the head, in `stand_in_reviewers` order: each reviewer stands for the one the run asked for, so a stand-in an earlier author needed gives way to the reviewer asked for once the head is another author's, and to a better stand-in (Claude, once free) for the same author. A review already handed off when the author changes stands; its answer round goes to the new author.
+- **Older records.** A record from before 0.243.0 (one author for the run, none per round) loads unchanged and gets the new behaviour at its next round.
+
+## [bridge 0.242.0] - 2026-12-05
+
+**Any number of cloud pools on kc1, each with its own Claude account.** With only `[devjob.cloud]` the Job, the placement, the ledger path and the pushes, refusals and log lines are what they were; the tools' JSON gains keys only (`pool` on each cloud run, `cloud.pools` in `devjob_list`, `cloud.pool` and `rounds[].pool` in new records).
+
+- **Pools.** `[devjob.cloud]` is pool `main`; each `[devjob.cloud.pools.<name>]` is a partial table overlaid on it, with its own namespace, Secret (new key `secret`, default `jesse-dev-agent-keys`), `max_concurrent`, usage limit hold and `daily_cost_cap_eur`, and its own ledger (`~/.jesse-bridge/devjob-cloud-ledger-<name>.json`; `main` keeps its file). The bridge refuses to boot on a pool name that is not a lowercase DNS label, two pools in one namespace or on one Secret there, a shared ledger, a pool with no slots, a `secret` that is not a Kubernetes Secret name, a pool that changes a key of the shared burst workers, or one that changes a key applying to every run (`merge_deny`, `max_timeout_minutes`, `overflow_agents`, `credential_retry_minutes`).
+- **Placement.** `host: "cloud"` puts a queued run on a pool with a free slot, not held and under its cap, the most free slots first, ties in config order; `host: "cloud:<pool>"` pins it (an unknown pool is refused with the list). A cloud Job's `secretRef` is its pool's Secret.
+- **Holds and credentials per pool.** A usage limit refusal holds only its pool (`Cloud pool <name> paused` for a pool other than `main`); a held, retried or answered run may go to any eligible pool, and the held pool resumes at its own `resume_at`, across a restart too (`cloud.left_holds`). A run pinned to a held pool waits for that pool's limit. A failed credential puts its agent out on that pool alone, and the push names the pool, its namespace and its Secret.
+- **One pass.** Pool `main`'s watcher reports every pool's Jobs and plans the shared workers from every pool's pods and Jobs; each `up`, resume and extension is charged to its pool's ledger. A pool past its cap takes no run while another may start it, leaves an idle worker to the pools after it, and has no worker bought on another pool's ledger.
+- **Seen.** Run records name the pool each round ran on (`cloud.pool`, `rounds[].pool`; older records read as `main`); `devjob_list` and `devjob_status` carry `pool` (`cloud:b`) on each cloud run, and `devjob_list`'s `cloud.pools` has a line per pool with running, queued, slots runs pinned to it still waiting (`pinned_waiting`), and any hold with its `resume_at`. Steering a run whose pool the bridge no longer has is refused.
+
+## [bridge 0.241.0] - 2026-12-04
+
+**Behavior change:** a cloud run's `work` volume is capped at 300Gi (`CLOUD_WORK_DISK`, was 60Gi, which evicted long Trovato runs), and a run evicted for that disk leads its report and its push with `EVICTED: work disk over <limit>`, read from its pod's `Evicted` event when the agent exited 137 or 143.
+
+## [bridge 0.240.0] - 2026-12-03
+
+**Behavior change:** every change to a repository with pull requests is reviewed, and no round merges before its review is answered, on the Studio and the cloud (`REVIEW=continue-hold`, which needs the matching dev-agent image); a review that cannot run asks Jeremy instead of going on unreviewed, and `[devjob] workflow_repos` appends the standing review and merge paragraph; `calamine` 0.39.0 for RUSTSEC-2026-0628 ([#389](https://github.com/jeremyandrews/jesse-app/pull/389)).
+
+## [bridge 0.239.0] - 2026-12-01
+
+**Cloud runs choose their author and overflow to Codex and Kimi as Studio runs do.**
+
+- **The author.** `devjob_start` with `host: "cloud"` and a draft's `devjob-agent:` take
+  `claude`, `codex`, `kimi` or `any`, as on the Studio, and `gemini`, which only the cloud runs;
+  the default is `any`. One rule reads both hosts (`RunRecord::agent_choice`, `fixed_author`).
+  The home cluster refuses `kimi` and `any`.
+- **Overflow.** A never started `any` cloud run that would wait only because Claude is held in
+  the cloud (the usage limit hold, or the cloud's pacing) starts on the first available of
+  `[devjob.cloud] overflow_agents` (default `[devjob] overflow_agents`). Its author is fixed for
+  the run's life and recorded as on the Studio; continuations and further rounds keep it. Only a
+  Claude run waits on the hold: a Codex, Kimi or Gemini Job is released while it is on and is
+  never its probe, never lifts it and is never held by it.
+- **The Job.** `AGENT` is the author; a Codex Job gets `CODEX_MODEL` and a Kimi Job `KIMI_MODEL`
+  from the Studio's author resolution, and `MODEL` is empty for them. A Claude Job is unchanged.
+- **Credentials.** A report with `failure_kind: credential` and `agent: codex` or `kimi` puts the
+  agent out of cloud overflow for `[devjob.cloud] credential_retry_minutes` (default 60), with
+  one **Cloud Codex credential failed** (or Kimi) push naming the Secret keys; an overflow run
+  whose first Job failed so is queued again for the next agent or to wait, its Job set aside
+  unreported, its reviewers back to what it asked for. The failure is kept on the run's record,
+  so a restarted bridge keeps the agent out until the window ends; a report naming an agent
+  other than the run's author puts no agent out. The Studio's health checks are never used for
+  the cloud.
+- **Kimi's model.** A cloud Kimi Job names the `kimi` entry's slug even on a bridge without
+  the Studio's Fireworks key (`JESSE_MODEL_KIMI_MODEL`, else its default).
+- **Messages.** A running cloud Kimi run takes messages after its current tool call, as Claude
+  and Codex runs do, whatever the cloud's default agent.
+- **Reviews.** A cloud run follows the Studio's rule through the same code: never reviewed by its
+  author, a default reviewer that is the author replaced at the first take, naming it refused at
+  the start, in `devjob_review` and as a review time fallback.
+- **Visibility.** `devjob_list`, `devjob_status`, the Runs JSON, `devjob_start`'s answer, the
+  Inbox report's front matter and the **Run started on Codex** (or Kimi) push read as a Studio
+  run's, host aside.
+
+## [bridge 0.238.0] - 2026-12-01
+
+**While Claude is held, queued Studio runs start on Codex or Kimi instead of waiting.**
+
+- **The author.** A Studio run records who writes its code (`src/hostrun/author.rs`): `claude`
+  (as every run was), `codex` (`codex exec --json` in the run's worktree, on the bridge's Codex
+  login copied into the run's own `CODEX_HOME`, resuming its thread each round) or `kimi` (Claude
+  Code against Fireworks with the `kimi` entry's base URL, key and model, as the Kimi reviewer
+  runs). `devjob_start` on the Studio takes `agent: claude | codex | kimi | any` (gemini is refused
+  there) and a draft may say `devjob-agent:`; the default is `any`.
+- **Overflow.** An `any` run that would wait only because Claude is held (a run paused for the
+  usage limit, or pacing) starts on the first healthy of `[devjob] overflow_agents` (default
+  `["codex", "kimi"]`), health being the reviewer's own check of `codex-write` and `kimi`. With
+  none healthy it waits as before. Slots, repository caps, priority, disk and the cost cap are
+  unchanged. The author is fixed at the first start: a Codex run finishes on Codex, and a Claude
+  run that is later paused stays on Claude. A Codex or Kimi round never pauses for, lifts, or
+  waits on Claude's limit.
+- **Reviews.** An author never reviews its own run: a Codex run is reviewed by Claude when Claude
+  is not held, else by Kimi; a Kimi run by Codex. A default reviewer that is the author is
+  replaced at the first start; naming the author as reviewer is refused, at the start, in a
+  later `devjob_review`, and as a review time fallback.
+- **Visibility.** `devjob_list`, `devjob_status`, the Runs JSON and the Inbox report's front
+  matter name the author and its model (`agent`, `author`, `author_model`, `overflow`); a run
+  that starts on Codex or Kimi pushes **Run started on Codex** (or Kimi), saying what held Claude
+  for an overflow. The readable log and the report fallback read Codex's events.
+- **Secrets.** Kimi's key reaches the round's launchd job only, and the job file is rewritten
+  without it once launchd has read it (or removed, if it cannot be). Codex's login copy exists
+  only while its round runs. A Claude run's record and its behaviour are unchanged.
+- **Postures.** A Codex author under `permission_mode = "plan"` runs read only; a `codex-write`
+  entry on its own provider is refused as an author rather than run with another model.
+- **Starts.** An overflow is looked for only when a slot is free; an author that cannot be
+  recorded is not started, and the started push follows a job that actually started.
+- **Cloud runs** keep their own agent; overflow is the Studio's only.
+
+## [bridge 0.237.0] - 2026-12-01
+
+**Runs wait before a Claude account's usage limit instead of finding it mid round, and a cloud
+run the limit refuses is held again, as 0.236.0 meant.**
+
+- **Root cause of the missed resume on 2026-12-01.** No Studio round was refused that night: the
+  Studio's streams carry no rejected `rate_limit_event`, and the four Studio runs named
+  (B279c, B351c, B343c, B349b) had finished (three awaiting merge, one reported) by 03:13 CET.
+  The limit was the cloud agent's own account: BG4cc, BG4cd and B90ab were refused with `You've
+  hit your individual spend limit · … · your weekly limit resets Dec 3, 9am (UTC)` and reported
+  `failed`, not held. `devjob::cloud::limit_refusal` read only the first line of the report's
+  `agent_final_message`, and the dev agent's entrypoint puts its own `github: hidden from the
+  agent` line ahead of the refusal there, so the line read never started `You've hit your`.
+  0.236.0's hold never began, so there was nothing to resume. It now passes over the
+  entrypoint's own lines, matched exactly as the entrypoint writes them (`github: hidden from
+  the agent`, `steer: messages from …`, `checkpoint: …`, `version: <n> (Claude Code)`, `agent
+  turn limit: …`), and reads the first line that is the agent's; an agent's own heading that
+  only resembles one is still the agent's words. The reply rounds queued at 07:24
+  CET waited, correctly, for the trovato repository's two slots (BG4ce and B90ac held them until
+  08:32 CET).
+- **Pacing.** Before the Studio's queue starts a run or a round, before a review by a model on the
+  `claude-code` harness, and before the cloud's pass takes a run, the bridge reads that Claude
+  account's windows. With `five_hour` at or above `[devjob] pace_five_hour_pct` (default 85) or
+  `seven_day` at or above `pace_seven_day_pct` (default 95), nothing new starts on it until the
+  window's `resetsAt`: queued runs stay `queued` with `waiting_for: "limit (pacing)"` and
+  `resume_at` the reset. A running round is never stopped; reviews by other models are not paced.
+- A reading older than 10 minutes is refreshed with one request before a start, at most one per
+  account per 5 minutes, none while nothing waits and none during a hold. Usage that cannot be
+  read holds nothing; the log says once an hour that pacing is blind.
+- At the reset the gate asks once more and held work starts under the usual slot, repository
+  and cost rules. A `devjob_reply` on a held run or a `devjob_start` with `again` starts it at
+  once. One "Runs paced" push when a hold begins; one "Runs resumed" push (`<n> held runs are
+  back in the queue`) when held work is let go after any limit hold (pacing, the Studio's
+  pause, the cloud's hold).
+- One pacing decision at a time: a start that comes while a usage request is out waits for its
+  answer instead of deciding blind. The Studio's reader forces its request past the usage
+  store's own TTL, a reading that holds only a failure counts as none, a review asked for with
+  `devjob_review` decides on the latest usage first, and an account no reader can read costs no
+  scan of the runs.
+- The Studio's own login is paced. The cloud agent's token lives in a cluster Secret the bridge
+  never reads, so the cloud's account is not paced and the reactive cloud hold stays its guard.
+- `bridge/README.md` ("The usage limit: the pause, and pacing"), `docs/devjob-cloud.md` and
+  `devjob_start`'s description say so.
+
+## [bridge 0.236.0] - 2026-11-30
+
+**A cloud run refused by its Claude account's usage limit waits for the reset instead of
+failing, and the cloud starts nothing new until then.**
+
+- When a cloud run's Claude agent is refused by the account's session, weekly, per model or
+  spend limit (it exits with status 1 about 3 seconds in, its last message opening `You've hit
+  your … limit · … resets Dec 3, 9am (UTC)`), the run is held, not failed: its round ends `held`, no failed report is written,
+  and it goes back to `queued` with `waiting_for: cloud limit` and `resume_at` the reset (an
+  hour on when the message names none). Its branch, checkpoint and prompt are untouched; the
+  refused Job is set aside (`cloud.limit_refused`), so the next attempt is the Job a fresh launch
+  would make. The hold is marked on the record's `cloud.limit`.
+- One push for the whole pause, the first time a run is held: "Cloud paused", `<n> cloud run(s)
+  held for the Claude usage limit until <local time>`. A running Job refused too joins the hold
+  with no second push.
+- While held the cloud starts no new Job; queued cloud runs show `waiting_for: cloud limit`, and
+  a `devjob-host: any` run may still start on the Studio. At `resume_at` exactly one held run
+  starts as the probe; once its agent has run 5 minutes, or its Job reports, the hold lifts and
+  the rest start under the usual slot and cost cap rules. A probe refused again moves the hold to
+  the new reset, with no new push; one that fails for another reason leaves the hold on and the
+  next held run is the probe. A Job made before the refusal and still waiting for a worker stays
+  suspended and holds no slot. A `devjob_reply` on a held run releases it at once as the next
+  probe, ahead of older held runs.
+- The Studio's own usage limit pause is unchanged, and the two never hold each other's runs.
+- `devjob_start`'s description says so; `docs/devjob-cloud.md` has "The Claude usage limit".
+
+## [bridge 0.235.0] - 2026-11-30
+
+**The daily cost cap decides only whether a new cloud run may start; a run that has started is
+always extended to its deadline, and workers are paid hour by hour as they are used.**
+
+- A worker a Job is running on or pinned to is extended whenever it nears its expiry, and the
+  time the extension actually adds is recorded as spent, even past the cap (`extended (over the
+  daily cap)` in the log). `kc-burst extend` moves the expiry to now plus an hour, so an extend
+  30 minutes before expiry adds 30 minutes: it is charged that, not a whole hour. A charge the
+  ledger file cannot take is kept in memory, counted by every admission, and written with the
+  next. A worker with no Job on it is never extended, including one busy only with a pod that
+  outlived its Job.
+- 0.234.0's prepaid extension hours are gone: a resume no longer charges extension hours up
+  front, and hours a run did not use no longer stay charged to the day. A ledger file that still
+  has a `prepaid` key loads, and the key is ignored.
+- Admission counts the worst case of what is already running: each pass works out the reserve,
+  the worker time extensions can still add before every running or pinned Job ends (its
+  deadline, the pod's grace, a 5 minute margin and the last extension's hour, less the worker's
+  remaining TTL; a fresh worker's TTL less its boot allowance), at `hourly_cost_eur`, plus a
+  fresh worker's worst case for each one still starting, fresh from the Jobs and workers and never
+  stored, so a run that ends frees it at once. A worker is started, or a queued Job resumed onto
+  an idle one, only when the day's spend, the reserve and the run's own worst case fit within
+  `daily_cost_cap_eur`; an `up` is priced at the longest queued deadline, so a short run is not
+  priced as the longest possible one. Refused, the run stays queued, and its waiting reason names the EUR
+  committed today and the EUR reserved.
+- Spend stays within the cap; it can pass it only when runs already going outgrow it (a lowered
+  cap, runs started before 0.235.0), and then by at most their reserve.
+
+## [bridge 0.234.0] - 2026-11-30
+
+**A cloud run either finishes inside its deadline or fails fast with a log that says why: none
+sits for hours on a worker that is gone and dies on `DeadlineExceeded` with no pull request and no
+log.**
+
+B347, B348, B326's continuation, B292, B349 and B350 each ended `DeadlineExceeded` with "the Job
+has no pod left to read a log from". None was a hung agent; each lost its burst worker, and the
+pod replacing its own was pinned to a node that no longer existed and waited for the deadline.
+
+- A worker a released, unfinished Job is pinned to counts as busy before its pod is bound, so a
+  pass never stops it as idle (B347, B348, B326's continuation: the worker was stopped minutes
+  after the resume, while the pod waited on the quota or the scheduler).
+- A resumed Job's worker extensions are paid when it is resumed (`extension_hours`, kept per
+  kc-burst run in the ledger's `prepaid`), and each extension of that worker draws one with no
+  cap check: the daily cap can hold a Job in the queue but never reap a running Job's worker
+  (B292, B349, B350: every hourly extension was refused at the cap and the worker was reaped at
+  its 240 minute TTL).
+- A released Job pinned to a worker that is no longer a node, with no pod running, for 3 minutes
+  is ended now, marked `jesse.dev/lost-worker`, its failure `its worker <node> is gone`. It is
+  not continued.
+- The bridge keeps each running cloud pod's whole log in its run record,
+  `<root>/runs/<run_id>/agent-<pod>.log`, credential shaped text masked, rewritten each pass it
+  grows and read once more as the Job is reported; a longer copy is set aside, never overwritten,
+  after a restart too. A report whose pod is gone shows its last 200 lines and, when they hold no
+  entrypoint report, names the file. Every tail a report shows is masked the same way, and a
+  quoted `password="..."` is masked whole.
+- `[devjob.cloud] agent_idle_minutes` (default 45, 0 off) reaches the pod as
+  `IDLE_WATCHDOG_SECONDS`, for the entrypoint's idle watchdog (a companion change to
+  `images/dev-agent/run.sh` in `jeremyandrews/k3s`): no output, no new checkpoint and under 10%
+  of a CPU across the process tree for that long ends the run as `failed`, `idle 45 min`, with
+  the process tree in the report; a silent but busy build is left alone.
+
+## [bridge 0.233.0] - 2026-11-29
+
+**"Needs me" lists only runs that still need Jeremy: a failed or cut off run whose reports he
+has filed, or whose work a later run took over, leaves by itself, and a run waiting on his merge
+is never closed by accident.**
+
+- The watcher closes an `interrupted` or `failed` run whose reports have all moved to
+  `Inbox/archive/` (`report archived`), as it already did a `needs_you` one. A round that ended
+  without a report (every interrupted round) adds nothing to check, so the earlier rounds'
+  reports are what count.
+- `devjob_start` with `prompt` (or `draft`) on the Studio or the cloud takes optional `strand` and
+  `item_id`, together. The prompt or draft runs, not the line's own draft, but the run is recorded
+  as that item's, so it settles the item's earlier failed, interrupted or waiting runs and a later
+  run of the item settles it. The strand note must exist, not be done, and contain the id, and
+  the line must not be ticked; a start that names one without the other, or a line the note
+  lacks, is refused. As with a second start of the line, an item with a live run needs `again`.
+- A later run of an item (found by the watcher, or a start with `again`) no longer closes an
+  `awaiting_merge` run of that item, and neither does its ticked Drafts line: the merge is still
+  owed. No automatic close settles an `awaiting_merge` run; only its merge watch or Jeremy does.
+- `devjob_close`, `POST /jesse/runs/:id/close` and `POST /jesse/runs/:id/archive` refuse an
+  `awaiting_merge` run with 409 naming its pull request URL, unless they pass `force: true` (the
+  archive route takes `?force=true`). In the app, Archive on a run it shows awaiting merge (a
+  row's swipe or menu, or the run's toolbar) first asks "Archive a run waiting on your merge?",
+  naming the pull request and saying Undo does not bring the watch back; only confirming sends
+  `force`; any other Archive and `Archive all finished` do not, so a run that came to wait on a merge after the list
+  loaded is refused rather than closed in bulk.
+- The bridge README's Studio runs section lists the settle rules.
+
+## [bridge 0.232.0] - 2026-11-29
+
+**A reviewer checks every change from eight fixed angles and says what it checked for each.**
+
+- The reviewer's prompt lists eight angles, one paragraph each: correctness, performance,
+  security, kiss, maintainability, scope, tests and docs. Performance asks for each changed
+  path's worst case and how often it runs (per request, tick, poll or startup), and flags a cost
+  that grows with run length, data size or user count where a bounded one would do.
+- Each finding carries a required `angle`, and the answer a required `angles` object with
+  exactly the eight keys, each a non-empty sentence. An answer missing a key, with an extra
+  one, with an empty one or a placeholder such as `...`, with an unknown angle, or with the
+  angles or a finding given as an array, fails the schema and is retried once.
+- The findings list shows each finding's angle, and the review note ends with
+  `## Angles checked`. The hand off does not carry the angles. In a cycle of several
+  reviewers, the note's summary and angle lines cite finding ids as their headings show them
+  (`B.F1`).
+- The hand off's rules say an accepted finding about a redundant test is fixed by removing or
+  merging the test, not by adding another.
+
+## [bridge 0.231.1] - 2026-11-29
+
+**Run cleanup never deletes a repository's default branch, a temp project's source or a
+force-added file, and continue restores the run's own newest work.**
+
+- **A local repository's `main` could be deleted.** The cleanup removes every git worktree in
+  a run's directory, including ones the agent made, and deletes each one's branch once its
+  commits are safe. A worktree the agent made on `main` was no exception: `main` is trivially
+  "merged into main", so `git branch -D main` ran, and a bare repository lets it, removing the
+  only copy of a local repository. `remove_worktree` now never deletes the default branch
+  (`main`, the bare clone's `HEAD`, or `origin/HEAD`).
+- **The orphan sweep removed whole folders, not build output.** A folder directly in a temp
+  root qualified when it merely *held* a cargo build folder, and the sweep then removed all of
+  it: a scratch project's `src/` with its `target/`, and any git checkout more than one level
+  down. It now removes only the cargo build folders (the folder itself, or those directly in
+  it), sparing git checkouts at any depth, and the folder only once it is left empty. A sweep
+  root inside `[hostrun] root` is refused.
+- **A force-added file under an ignored `target*` was build output.** Only the folder's name
+  was checked against `.gitignore`; a `target/` holding tracked files now stays.
+- **Continue could restore the wrong work.** A restore took the newest of all the run's saved
+  refs, so a sibling worktree's newer snapshot could come back on the run's own branch; work
+  saved from a sibling is no longer a candidate. A run saved in one round, then pushed and
+  squash merged in the next, came back on the old save: once a run has saved work, its own
+  worktree's `HEAD` is kept as a saved ref whenever nothing else needs saving. A commit only
+  another run's saved ref held counted as saved, so nothing was recorded for this run and a
+  restore could find nothing; only the run's own saved refs count now.
+- **The live cap kept a lone idle build folder** when the run's `CARGO_TARGET_DIR` was outside
+  its run directory; only the run's own is exempt now.
+- **`lsof` and a Docker prune ran under the service's lock** when the space pass ran (from the
+  pump when short of disk, or hourly), stalling every start, reply and cancel for as long as
+  they took. They run before the lock is taken now.
+
+## [bridge 0.231.0] - 2026-11-28
+
+**A run whose default reviewer is down is reviewed by a fallback (Kimi) instead of going
+unreviewed (XR9).**
+
+- **Why.** Since 0.214.0 every Studio and cloud run that names no reviewer is reviewed by
+  `[hostrun] default_reviewers` (`codex-write`). A default that was unknown or unhealthy left the
+  run unreviewed (`UNREVIEWED: default reviewer codex-write unavailable: …`), and from about
+  11:00 UTC on 2026-11-28 every run shipped that way while Codex read unhealthy.
+- **`[hostrun] fallback_reviewers`**, a list of registry ids, defaults in code to `["kimi"]`, so
+  it works after a deploy with no config edit; `[]` means no fallback (the old behaviour). A
+  reviewer that came from `default_reviewers` and is unknown or unhealthy, when the run is
+  created or when its review is about to run, is replaced by the first fallback that can review
+  and is not already on the run: each down default its own, never a duplicate, at most 3. A
+  reviewer named by the start, the draft (`devjob-reviewer:`) or the request is never replaced,
+  and `none` is still no review. With no fallback that can review, `UNREVIEWED:` names every
+  down default and every fallback tried, and why. The leak check also looks for the id of the
+  default a fallback stood in for, since the hand off names it.
+- **What the run says.** `reviewers_source` gains `fallback`; `reviewers`, `reviewer` and
+  `reviewer_label` (still plain strings) name the ids actually used; a new `substituted` array
+  holds `{ from, to, reason }` (served only when non-empty, so every earlier fixture is
+  unchanged). The hand off tells the session, and the final report's first line is
+  `REVIEWED BY FALLBACK: kimi (default codex-write unavailable: <reason>)`. One cycle and one
+  answering round as ever; the leak check looks for the fallback's id and label.
+- **Cloud runs** resolve the same way; the cluster is still never reviewed.
+- **`devjob_review` with no reviewer** (and `POST /jesse/runs/:id/review` with none) now uses the
+  same resolution instead of being refused, so re-reviewing an unreviewed run while Codex is
+  down gets Kimi.
+- **Kimi shares nothing with Codex.** `kimi` reviews through the Claude Code harness against
+  Fireworks' `/v1/messages`, with its own key and its own health probe; a test pins that it
+  passes the reviewer check with `codex-write` marked unhealthy.
+- App wire fixture `studio-run-fallback-served.json`, decoded by the app's tests.
+
+## [bridge 0.230.3] - 2026-11-28
+
+**A Codex model's health is its ChatGPT login, not whatever answers at its unused `base_url`
+(CXH1).**
+
+- **Root cause.** The health prober POSTed `/v1/messages` at every configured model's
+  `base_url`, including the Codex models on the ChatGPT login, whose turns never touch it
+  (`codex_provider_args` repoints a Codex turn only for `kind = "openai"`). The deployed
+  `codex-write` and `codex-sol` name `http://127.0.0.1:9100`, the local gateway, which sends an
+  unknown model id to its default upstream, the ds4 server on `:8899`. So a Codex model was
+  healthy exactly when ds4 was up. On 2026-11-28 ds4 was stopped at 11:09:48 UTC and its weights
+  deleted to free disk, on the reasonable belief that nothing used it. From the 11:12:19 UTC probe
+  on, the gateway answered 502 (`Connection refused` upstream), both Codex models read unhealthy,
+  and every review sent to `codex-write` was refused as `unhealthy right now` (DJ37, s-b83c,
+  B291c, s-b302c and the default reviewer of every later run). Codex itself was fine: the
+  credential is valid until 2026-12-05 and a hand-run `codex exec` on a copy of it answered.
+- **Fix.** `probe_targets` marks a `codex`-harness model of any kind but `openai` with the
+  canonical `CODEX_HOME`, and the probe checks that home's login (`codex_login_state`, the
+  check the quota reader already makes) instead of contacting the URL: healthy when it holds a
+  ChatGPT login, unhealthy as `not-logged-in` when it does not. An `openai`-kind Codex model,
+  whose turn does go to `base_url`, is still probed over HTTP.
+- **Guard.** The prober now logs every change of state, `health: model "<id>" is now UNHEALTHY
+  (<class>)` and `... is healthy again`, with the id and coarse class only. Before this a model
+  could sit unhealthy for hours with no log line saying so; the only trace was each refused turn.
+- **Regression test.** `health::tests::a_codex_login_model_is_probed_by_its_login_not_its_inert_url`:
+  a subscription Codex model pointing at a refused URL is unhealthy (`not-logged-in`) with no
+  login and healthy once one exists; an `openai` Codex model on the same URL still fails `connect`.
+
+## [bridge 0.230.2] - 2026-11-28
+
+**Studio runs clean up their own build output, temp folders and Docker leftovers (DJ38).**
+
+- **Root cause.** Runs had no assigned temp folder and nothing held them to their one build
+  folder, so agents scattered build output where no cleanup looked, and nothing pruned Docker. The
+  agent's `TMPDIR` was the bridge's own, its prompt never named `CARGO_TARGET_DIR`, and agents
+  made target folders of their own: on 2026-11-28 one run directory held seven (`target`, `target-a` to `target-f`, 630G),
+  and agents had left cargo build folders in `/private/tmp` (b156w 204G, bg14-p2-target 74G, b72s
+  36G, go335 20G) and in the user's `$TMPDIR` (b178c-main-target 45G). `space_pass_locked` acted
+  only below `min_free_gb` and only inside `jesse-runs/runs/`, so a finished run's build output
+  waited until the disk was nearly full and anything outside the run directory was never
+  reclaimed. Test suites' throwaway Postgres and Redis containers left about 350 anonymous volumes
+  (98G), 435G of unused build cache and 50G of unused images.
+- **Behavior change.**
+  - **One build folder and one temp folder per run.** The runner gives the agent
+    `CARGO_TARGET_DIR=<run dir>/target` and `TMPDIR=<run dir>/tmp` (made first), unless the
+    draft's front matter (`CARGO_TARGET_DIR:`, `TMPDIR:`, kept in `run.json` as `agent_env`) or
+    the repository's `env_file` sets them. The prompt's generated section gains `Build into
+    $CARGO_TARGET_DIR and use $TMPDIR for scratch; do not create other target folders or write
+    build output to /tmp.`
+  - **Build output goes when the run stops.** On `reported`, `failed`, `interrupted` and
+    `needs_you`, after the unsaved work is saved: every `target` and `target-*` directly in the
+    run directory, `tmp/`, and every cargo build folder (by its `CACHEDIR.TAG` signature) up to
+    four levels down. Inside a git worktree only its git-ignored `target*` folders; never a
+    worktree, a `.git` or a symlink's target. `paused` keeps it. `cleanup.build_freed_bytes`
+    records the bytes, and the report ends with `Build output removed: <size>.`
+  - **Live cap.** The hourly cleanup removes a running run's extra cargo build folders (all but
+    its `CARGO_TARGET_DIR`) that nothing wrote to in 30 minutes.
+  - **Orphan sweep.** The hourly cleanup removes a folder directly in `/private/tmp` or the bridge
+    user's `$TMPDIR` that is the bridge user's, is or directly holds a cargo build folder, was not
+    written in 6 hours, holds no git checkout, and no running agent has open (`lsof`; unknown
+    means kept). New `[hostrun]` keys `orphan_sweep_roots` (`[]` turns it off) and
+    `orphan_sweep_min_age_hours`.
+  - **Docker prune.** Once a day (`<root>/docker-prune.json`), with `docker info` answering:
+    `container prune -f --filter until=24h`, `volume prune -f` (Docker 23 or later only), `image
+    prune -f`, `builder prune -f --filter until=72h`, each `Total reclaimed space:` logged. Never
+    `system prune`, `-a` or `--all`. `docker_prune = false` turns it off.
+  - **Space pass.** Runs the orphan sweep and the Docker prune first, then build output,
+    worktrees and `extra/` as before. The `Disk low` and `Runs waiting for disk` pushes name what
+    each step freed; `last_space_pass` gains `freed_by`.
+- **Compatibility.** `agent_env`, `cleanup.build_freed_bytes` and `freed_by` are left out of the
+  JSON until set, so older records and the app's fixtures read the same. A service built without
+  the host's settings (every test) sweeps and prunes nothing unless its TOML says so. Cloud runs
+  and the dev-agent image are unchanged.
+
+## [bridge 0.230.1] - 2026-11-28
+
+**A Studio run's unsaved work is saved before any removal, and continue resumes from it (DJ37).**
+
+- **Root cause.** `git::remove_worktree` ran `git worktree remove --force` and then
+  `git branch -D <branch>` for every GitHub repository, on the assumption that the branch had
+  been pushed. Nothing checked that: a run that stopped before its first push lost its commits,
+  and `--force` threw away its uncommitted changes. The disk cap removed the worktrees of the
+  newest stopped runs exactly when a full disk had stopped them mid work, worktrees an agent
+  made beside its own (`runs/<ID>/wt4`) were never looked at, and continue could restore only
+  from `origin/<branch>`. On 2026-11-28 run B83b stopped on ENOSPC after merging PR 3 of 5; its
+  never-pushed branch was deleted, continue was refused, and an hour of work was redone.
+- **Behavior change.**
+  - **Checked, then saved, then removed.** `git::unsaved_work` names uncommitted or untracked
+    changes (`.gitignore` obeyed) and commits no remote branch and no `refs/jesse/saved/*` ref
+    holds (a tip that is a pull request's head on origin counts as held, so a squash merged run
+    needs no `-wip` ref); a git error counts as unsaved. `git::save_work` snapshots the worktree in a copy of its
+    index (`[<run_id>] wip snapshot <time>` on top of `HEAD`), pushes it to `jesse/<branch>-wip`
+    on origin (a plain push; a ref that moved gets `-wip-<unix seconds>`, never a force push), or
+    keeps it under `refs/jesse/saved/<run_id>/<unix seconds>` in a local repository, and writes
+    that local ref. `remove_worktree` removes nothing when saving fails and says why, and deletes
+    the branch only once every commit of it is on a remote branch or a saved ref.
+  - **Every worktree in the run directory.** Cleanup, the paused run removal and the disk cap
+    apply that to every git worktree of the run's repository under `runs/<ID>/`, not only
+    `worktree/`. The save is recorded in `run.json` (`saved_refs`, `cleanup.saved_ref`).
+  - **The disk cap under pressure.** A worktree it cannot save is skipped and the pass moves on.
+    Still under `min_free_gb` with such worktrees left, it pushes `Disk low: <N> run worktrees
+    hold unsaved work and were kept: <run ids>`. Build output first, then worktrees, then `extra/`,
+    as before.
+  - **Saved when a run stops.** A Studio round that ends (reported, failed, needs you,
+    interrupted, paused, or any other way) saves every worktree of its run directory with unsaved
+    work, adds each save to `saved_refs`, and ends its report with `Its work is saved on <ref> at
+    <sha>.`, the cloud's line. A failed save is reported and never holds up the status change.
+  - **Continue resumes from saved work.** With the worktree gone, a reply restores it on its
+    branch from the newest of `origin/<branch>`, `origin/jesse/<branch>-wip*`,
+    `refs/jesse/saved/<run_id>/*`, the record's `saved_refs` and a kept local branch (saved work
+    wins over `origin/<branch>` only when built on it). A snapshot comes back as the top commit,
+    and the reply's text says `Your previous worktree was removed; it was restored from <ref>. The
+    top commit is a snapshot of uncommitted work: review it and fold it into proper commits.`
+    Only when none exists is the reply refused, naming every place it looked.
+- **Compatibility.** `saved_refs` and `cleanup.saved_ref` are absent from a record until the first
+  save, so an older record reads the same. The app fixture `studio-run-two-reviews-served.json`
+  gains `saved_refs`; the app ignores the key. Cloud runs are unchanged.
+
+## [bridge 0.230.0] - 2026-11-27
+
+**A message to a running run, on the Studio and in the cloud (DJ33, Part 1).**
+
+- **Root cause.** `HostRuns::reply` refused a run in `running` ("a reply needs it to be
+  needs_you, reported, …"). A correction could only arrive after the round reported, after the
+  work it was meant to change.
+- **Behavior change.**
+  - **Queued, not refused.** `devjob_reply` (and `POST /jesse/runs/:id/reply`) on a `running`
+    run queues the text as a message in the run's mailbox and records it in `run.json`'s new
+    `messages` (`id`, `text`, `queued_at`, `delivered_at`, `channel`). The tool answers with
+    `message` and a `delivery` sentence: "queued for delivery after the agent's current tool
+    call", or "queued for the next round only" when the agent takes no added context. Every
+    other status behaves as before.
+  - **Delivered after the current tool call.** A new `jesse-hook steer` mode runs as a
+    `PostToolUse` hook on every tool. It claims each undelivered message once and in order
+    (an exclusive `<id>.claim`, so parallel tool calls never deliver one twice), prints it as
+    `hookSpecificOutput.additionalContext`, and only once that is written marks it
+    `<id>.delivered`. A hook that dies before printing leaves no mark, so the message is carried
+    into the next round rather than lost. The text starts
+    `Message from Jeremy while you were running:` and ends `Act on this now; it overrides the
+    prompt where they conflict.` Checked live: Claude Code 2.1.331 adds the context to the next
+    turn, and so does codex-cli 0.169.0, which records it as a developer message
+    (`hooks.additional_context`) and acted on it. A running tool call is never interrupted.
+  - **The Studio.** The runner gives the agent `JESSE_RUN_MAILBOX` (`<run dir>/mailbox`) and
+    passes its own `<run dir>/agent-settings.json` with `--settings`: the attribution settings,
+    plus the hook when `jesse-hook` is beside the runner. Chat turns keep the shared settings
+    file and spawn no extra hook. Without `jesse-hook` beside the runner the answer says "queued
+    for the next round only". The watcher and `devjob_status` read the markers into
+    `delivered_at`. Messages keep the order they were sent: `queued_at` strictly increases
+    within a run, whatever the clock does.
+  - **The cloud.** The mailbox is the ConfigMap `steer-<run id>` in `jesse-dev`. It is created
+    before each Job of the run, patched with each message, mounted read only and `optional: true`
+    at `/jesse/steer`, and deleted when the run's last Job ends. The hook prints
+    `JESSE_MESSAGE_DELIVERED <id> <time>` to the pod log, and the bridge parses those lines into
+    `delivered_at`, reading the log from just before the oldest waiting message rather than a
+    fixed tail. A Job's delivered keys leave the ConfigMap before a continuation that would
+    mount it is made; if they cannot, the Job is reported on the next pass instead. A Job that
+    cannot be made takes its new ConfigMap with it. The dev agent image wires the hook (k3s, Part 2). Gemini is not known to
+    take added context, so a Gemini run's messages wait for the next round, and the answer says
+    so.
+  - **Nothing lost.** A message undelivered when its round ends is named in the report
+    (`UNDELIVERED MESSAGES:`) and goes at the head of the next round's text, whoever queues it.
+- **Compatibility.** A run never messaged has no `messages` key. Its argv differs only in the
+  `--settings` path, and its environment only by `JESSE_RUN_MAILBOX`. Deploy `jesse-hook` with
+  the runner (`deploy-bins.toml` already ships both).
+
+## [bridge 0.229.0] - 2026-11-27
+
+**A cloud run's report and push name every pull request it opened, in order (DJ31, Part 2).**
+
+- **Root cause.** The dev-agent entrypoint now ships a prompt's parts in order (k3s DJ31, Part
+  1): each finished part but the last is opened as `[<run_id>] Part <n>: <title>`, merged on
+  green, and the agent carries on on the new `main`. Its report keeps `pull_request:` as the
+  run's own and adds `pull_requests:`, every pull request in order, its own last. The bridge read
+  only `pull_request`, so the run report and the push named only the last one, and the
+  `devjob_start` description and `docs/devjob-cloud.md` described a cloud run as one pull request.
+- **Behavior change.**
+  - **Parsing.** `parse_report` reads `pull_requests` into `DevJobReport::pull_requests`;
+    `DevJobReport::pull_requests()` lists them in order (URL and squash commit), falling back to
+    `pull_request` when the report has no `pull_requests` (an older image, or a run that shipped
+    nothing first).
+  - **The Inbox report.** A run with several pull requests lists them in order under its title,
+    each with its squash commit, in place of the one `Pull request:` line; the report table gains
+    the `pull_requests` row. A run with one is unchanged.
+  - **The push.** A finished run with several pull requests ends its body with
+    `· pull requests #4, #5, #6`, in order. A run with one is unchanged.
+  - **Words.** The `devjob_start` description (host `cloud`) and `docs/devjob-cloud.md` ("Several
+    pull requests in order") say a cloud run may ship several pull requests in order, each merged
+    on green before the next is cut, and that a part the run may not merge stops it with
+    `NEEDS YOU:`.
+- **Review.** Unchanged. A reviewed cloud run's held first Job runs with `AUTO_MERGE` empty, so a
+  part it ships is opened as a draft and stops the run with `NEEDS YOU:`; nothing merges
+  unreviewed. Holding at a part for its review, as a reviewed Studio run does, needs the
+  entrypoint to hold at a part and the answering Job to continue it, which it does not do yet.
+- **Needs the dev-agent image with parts** (jeremyandrews/k3s DJ31, Part 1) in
+  `[devjob.cloud] image`.
+- **Tests.** `devjob/tests.rs`: the three part report parses in order with its squash commits;
+  a report without `pull_requests` falls back to `pull_request`; an entry without a squash
+  commit is kept and junk is dropped; the Inbox report and the push name every pull request in
+  order, and only when there are several.
+
+## [bridge 0.228.0] - 2026-11-27
+
+**A cloud Job retries a killed pod once, from its checkpoint, instead of ending the run with no
+report (DJ22).**
+
+- **Root cause.** `build_cloud_job`'s `backoffLimit: 0` had drifted from the kc1 Job template's
+  own `backoffLimit: 1` and its `podFailurePolicy`: any pod failure failed the Job at once, so a
+  pod killed from outside (out of memory, evicted or drained, or lost with its node) left no
+  retry, no report and no log.
+- **Behavior change.** The Job now carries the template's own contract: `backoffLimit: 1`, and
+  a `podFailurePolicy` that fails the Job at once (`FailJob`) on any exit of the agent container
+  other than 137 (out of memory) or 143 (SIGTERM: eviction or drain). A pod lost with its node
+  leaves no exit code, so the policy does not match it either, and it too is retried. A run's
+  own failure (a test failure, an unhandled panic, anything else the agent itself ends with)
+  still fails the Job at once, exactly as before. The retried pod resumes from the companion
+  entrypoint's own checkpoint push (`jesse/<slug>-wip`), as the *same* run — no new Job, no new
+  run id, no `-c2` link.
+- **`JOB_UID`** is now set on the agent container, from the pod's own
+  `batch.kubernetes.io/controller-uid` label (the downward API), so a retried pod can count
+  `JOB_DEADLINE_SECONDS` from the Job's own start rather than from its own later one.
+- **Multi-pod reading.** The bridge now reads every pod a Job has had and always reports from
+  the newest, so a Job with two pods — the one it killed, and the one that replaced it — is read
+  from the second, finished or failed. A Job that still fails after its one retry is explained by
+  both pods' own ends, not just the newest's (`DevJobs::finalize`, `explain_both_pods`). DJ29's
+  continuation decision is unchanged by this: a Job that succeeded on its retry is a normal
+  finished run, and one whose retry also hit the time limit is a capped run exactly as before —
+  it may continue as `<run_id>-c2`.
+
+## [bridge 0.227.0] - 2026-11-27
+
+**A cloud run is reviewed as a Studio run is, and merges only after the review is answered
+(DJ30, Part B).**
+
+- **Root cause.** Two run pipelines had drifted apart. A Studio run was reviewed before it
+  finished, by the reviewers its start, its draft or `[hostrun] default_reviewers` named, and
+  merged only after it answered the review; a cloud run had no review at all. A start or a draft
+  that asked for one was refused, `[hostrun] default_reviewers` never reached the cloud, and a
+  cloud Job merged the moment CI was green. `devjob_reply` and `devjob_review` were refused on a
+  cloud run, and `devjob_list` listed each cloud run twice, once as its record and once as its Job.
+- **Behavior change.**
+  - **Starting.** `devjob_start` with `host: "cloud"` takes `reviewer`, `reviewers` and
+    `review_focus`, and the draft's `devjob-reviewer:`. They are resolved and checked by the
+    Studio's own code, `HostRuns::resolve_reviewers`, with the same default.
+  - **The first Job.** A reviewed cloud run's first Job is held (`REVIEW=hold`, with
+    `AUTO_MERGE` empty): it opens its pull request as a draft and stops.
+  - **The review.** When that Job reports, the run goes `reviewing` by the Studio's rule. The
+    Studio's review reads the pushed branch, fetched read only into a scratch checkout the
+    bridge removes at once.
+  - **The answer.** The findings go back with the same hand off text, as the next Job of the
+    run's chain (`<run_id>-c<n>`, `REVIEW=answer`). It continues the same branch and pull
+    request from the kept checkpoint and progress file, then merges under the run's own merge
+    decision. Its report carries the Studio's `UNREVIEWED:`, `PARTLY REVIEWED:` and
+    `REVIEW LEAK:` marks.
+  - **Unreviewed runs.** A run with no reviewer (`none`) runs and merges as before.
+  - **Reply and review.** `devjob_reply` and `devjob_review` work on a cloud run the same way.
+  - **`devjob_list`.** It lists a cloud run once, as its record.
+- **Needs the dev-agent image with `REVIEW`** (jeremyandrews/k3s, DJ30's k3s pull request) in
+  `[devjob.cloud] image`.
+- **Deleted.**
+  - `HostRuns::cloud_reviewers` and its refusals of a cloud start's reviewer, focus and draft
+    `devjob-reviewer:`.
+  - `plan_cloud`'s own reviewer refusal.
+  - The `reply` and `request_review` refusals of a cloud run.
+- **Tests.**
+  - `hostrun/tests/cloud_review.rs`:
+    - the same starts resolve the same reviewers on both hosts;
+    - a Studio run and a cloud run are reviewed with the same prompt and handed the same text;
+    - a reviewed cloud run is not merged before its review is answered, then is;
+    - an unreviewed one merges as before;
+    - a leak in a cloud answer leads its report.
+  - `devjob/cloud/tests.rs`: `devjob_list` lists a cloud run once.
+  - Updated, each for the lifted refusal:
+    - `host_cloud_refuses_what_the_cloud_cannot_do`
+    - `a_cloud_start_takes_the_studios_checks_plus_the_clouds_own` (a start with no reviewer
+      now records source `default`, as on the Studio)
+    - `a_failed_cloud_run_is_closed_and_archived_like_any_run_and_refuses_a_reply`
+    - `a_cloud_start_of_a_draft_that_asks_for_a_reviewer_is_refused_not_run_unreviewed`, now
+      `..._is_reviewed_by_it`
+
+## [bridge 0.226.0] - 2026-11-27
+
+**A cloud run is a run: one record, one queue and one priority order for the Studio and the
+cloud (DJ30, Part A).**
+
+- **Root cause.** Two run pipelines had drifted apart. A Studio run was a `HostRuns` record
+  with a queue place, a priority, reviewers and actions; a cloud run was only a Kubernetes Job,
+  queued in creation order, with no priority, no actions on the Runs page, and an `any` run the
+  cloud took lost its record (closed `moved to the cloud`), its priority and its reviewers.
+  Every rule had to be written twice, and several never were.
+- **Behavior change.** `devjob_start` with `host: "cloud"` creates a run record through the
+  Studio's own start (`HostRuns::create_on`): the same checks (one live run per item, the
+  draft's keys, the run id from `allocate_run_id`) plus the cloud's two (no `local/`
+  repository; a draft must say `devjob-host: cloud` or `any`). The run waits in the one queue
+  (`waiting_for: cloud`). A free cloud slot takes the first queued run in `queue_order` whose
+  host allows the cloud (`HostRuns::take_for_cloud`); a Studio slot never starts it. The run
+  keeps its id and its record on the cloud, which gains `cloud.job_name`; it moves to
+  `reported`, `failed` or `cancelled` with its Job's report (`HostRuns::cloud_ended`), and a
+  capped Job's continuation (0.225.0) is the same record's next round.
+- **`priority` and `devjob_priority` work for cloud runs.** `plan_start` no longer refuses
+  `priority` with `host: "cloud"`; a queued cloud run starts in priority order, oldest first
+  within a level, by the same `queue_order` as a Studio run.
+- **The Runs page treats a cloud run as a run.** Its record is the row (`host: "cloud"`,
+  `job_name`), counted under `counts.cloud`; `cancel` (a waiting Job is deleted, a running one
+  stopped through its deadline and reported), `close`, `archive` and `unarchive` act on it;
+  `reply` and `review` are refused by the record until Part B. `managed_through_jesse` now
+  applies only to a Job no record owns.
+- **`devjob-host: any`.** A queued `any` run the cloud takes is no longer closed as moved: it is
+  the same record, running on the cloud.
+- **Deleted.** `MOVED_TO_CLOUD` closing and `HostRuns::note_moved`; `DevJobs::resolve_cloud`,
+  `finish_resolve`, `moved_run`, `run_id_taken` and the old `start_cloud`; `cloud::unique_run_id`.
+- **Migration.** Jobs created by an earlier bridge have no owning record and finish under the
+  old path: released, reported, continued and listed read only as before; `devjob_cancel` and
+  `devjob_status` still reach them. No record is rewritten. A new run never takes the run id of
+  a Job kc1 lists (`allocate_run_id_except`, fed by the cloud's watcher).
+- **Edges.** A run taken by a cloud slot whose Job was never named (the bridge stopped in
+  between) is adopted by the Job carrying its run id, else queued again. A capped link's
+  continuation is found from kc1 on every pass (`cloud::continuation_job`); a lookup that fails
+  leaves the Job unreported for the next pass instead of ending the run. A cloud start whose
+  draft names a `devjob-reviewer:` is refused rather than run unreviewed, as is one whose draft
+  cannot be read again to check its `devjob-host`. An archived cloud run's Job is not listed
+  again as an unowned one.
+- Docs: `docs/design/one-run-pipeline.md` (new), `docs/devjob-cloud.md`, `bridge/README.md`.
+
+## [bridge 0.225.0] - 2026-11-27
+
+**A cloud run capped by its time limit continues automatically from its checkpoint, as
+`<run_id>-c2`, `-c3`, and so on, up to `[devjob.cloud] max_continuations`.**
+
+- **Behavior change.** When a cloud run hits `AGENT_TIMEOUT_SECONDS` and the entrypoint
+  checkpoints its work to `jesse/<slug>-wip`, `DevJobs::finalize` now reads that checkpoint back
+  and, unless it was cancelled, killed for memory, already pushed a pull request, failed for any
+  other reason, asked a question (`NEEDS YOU`), has no usable checkpoint, is already at
+  `max_continuations` (default 3), or made no progress since its own last link, creates the next
+  link as a new suspended Job on a fresh worker (`continuation_decision`, `ChainInfo`,
+  `DevJobs::plan_continuation`, `DevJobs::create_continuation`). The pull request stays titled
+  after the chain's first run (`RUN_ID` is the chain root, not the new link's own id);
+  `CONTINUATION` names the new link. The capped link's report names the checkpoint and the run it
+  continues as, or why it did not; each continuation's report has a `## Chain` section.
+- **`terminationGracePeriodSeconds`** is 120s (`cloud::CHECKPOINT_GRACE_SECS`), not Kubernetes'
+  default 30s, so the entrypoint's SIGTERM checkpoint push and its report have time to finish
+  between the deadline's SIGTERM and the SIGKILL, matching the k3s Job template.
+- **`[devjob.cloud] max_continuations`** (default 3, refused above 10; `0` turns continuations
+  off) caps a chain's length.
+- The `Forge` trait gains `checkpoint`, reading a branch's `jesse/<slug>-wip` ref and its tip
+  commit from GitHub; `GhForge` implements it, `Checkpoint::is_valid_for` checks the entrypoint's
+  own checkpoint shape (subject, one parent).
+- Docs: `docs/devjob-cloud.md` ("Continuing a capped run") and `bridge/README.md`.
+
+## [bridge 0.224.0] - 2026-11-26
+
+**A cloud burst worker may now live up to 12 hours, so a dev job agent running there gets up to
+555 minutes — while the bridge still never promises a run more time than kc-burst's own `max_ttl`
+actually allows.**
+
+- **Behavior change:** `worker_life_minutes` default and ceiling raised from 480 to 720 (12
+  hours), matching the burst system's own limits (kc-burst's `max_ttl` and the reaper's
+  `--max-age`) once a companion change in `jeremyandrews/k3s` raises them to match.
+  `MAX_BURST_LIFE_MINUTES` is gone; `MAX_WORKER_LIFE_MINUTES` (720) replaces it.
+- **Behavior change:** `max_timeout_minutes` default raised from 315 to 555 (720 − 15 − 120 − 30),
+  the agent's cap on a cloud run's `timeout_minutes`.
+- **A new `[devjob.cloud] kc_burst_config` key** (default `~/.config/kc-burst/config.toml`) is
+  read once at boot for kc-burst's own `max_ttl`. `CloudSettings::effective_worker_life_minutes`
+  and `effective_max_timeout_minutes` cap the configured values at whatever that `max_ttl`
+  actually allows, live, so a worker that still only lives 8 hours never gets promised a 555
+  minute run; the configured values alone still gate whether the bridge boots. The file's
+  contents are never logged, only its path and the parsed `max_ttl` in minutes.
+- `burst_ttl_minutes` is now checked against `worker_life_minutes` itself (30 to
+  `worker_life_minutes`), not a fixed number.
+- The cloud Job's agent container now gets `JOB_DEADLINE_SECONDS`, the same value as
+  `activeDeadlineSeconds`, so the dev agent image's entrypoint knows its real wall-clock budget
+  instead of guessing one.
+
+## [bridge 0.223.0] - 2026-11-25
+
+**Every cloud dev job pod runs Postgres 16 and Redis 7 beside the agent, so database and cache
+integration tests run on the worker instead of only in GitHub CI.**
+
+- **Two native sidecars.** `build_cloud_job` adds `postgres` (`postgres:16`, `trovato` /
+  `trovato` / `trovato_test`, `PGDATA` on its own `emptyDir`) and `redis` (`redis:7`, no
+  persistence) as `initContainers` with `restartPolicy: Always`, in that order, each with a
+  startup probe (`pg_isready` over TCP, `redis-cli ping`) so the agent starts only once both
+  answer. Both run as their image's non-root uid and gid 999 without privilege escalation or
+  capabilities, under the runtime's default seccomp profile, and listen on the pod's loopback
+  only.
+- **Trovato CI's URLs.** The agent's environment gains
+  `DATABASE_URL=postgres://trovato:trovato@localhost:5432/trovato_test` and
+  `REDIS_URL=redis://127.0.0.1:6379`; nothing else in it changes.
+- **The pod's total is unchanged.** The sidecars' fixed sizes (Postgres 512Mi request, 1Gi
+  limit, 0.5 CPU; Redis 128Mi / 256Mi, 0.25 CPU) come out of the agent's, so agent plus sidecars
+  is exactly what `[devjob.cloud]` configures and the `jesse-dev` quota needs no edit.
+  `CARGO_BUILD_JOBS` is the agent's CPU limit rounded down (7 on the 8 CPU pod). The bridge
+  refuses to boot when the sizes leave the agent under 2 Gi or 1 CPU, or when
+  `job_memory_request_gi` is not below `job_memory_gi`.
+- **One switch.** `[devjob.cloud] services` (default `true`); `false` builds 0.222.0's
+  single-container pod byte for byte, pinned by a golden file.
+- A pending pod held by a sidecar's image pull names the sidecar's reason, not the agent's
+  `PodInitializing`, and a memory kill at the agent's MiB-sized limit reads in Gi.
+- The k3s Job template should mirror this.
+- `kube` moves from 4.2.0 to 4.2.1 (with `kube-client` and `kube-core`), the patched release for
+  RUSTSEC-2026-0600. That advisory concerns the `openssl-tls` feature, which the bridge does not
+  enable (it uses `rustls-tls`), but the dependency audit refuses the affected version.
+
+## [bridge 0.222.0] - 2026-11-24
+
+**A queued cloud Job now runs on the worker that outlives it, and gets a fresh worker at once
+when no idle one does.**
+
+- **The resume pins the Job to its worker.** `cloud_resumable` matched a Job to an idle worker
+  whose remaining life covers its deadline, but the resume only cleared `spec.suspend`, so with a
+  second, older idle worker the scheduler could still place the pod there and the worker would
+  be reaped mid run. The resume patch now also sets a required node affinity on the matched
+  node's name (`pin_to_worker`), which Kubernetes allows on a suspended Job that never started.
+- **A too-old idle worker no longer holds up the queue.** `plan_burst` counted every idle worker
+  as the queue's capacity, so a Job too long for the only idle worker waited until that worker
+  expired instead of getting a fresh one. `cloud_resumable` now names such workers spent, and
+  `plan_pass` leaves them out of the count (starting a replacement in the same pass) and stops
+  them once idle `idle_minutes`.
+- **A cloud cap below 120 minutes holds when no timeout is named.** `cloud_capped_timeout_minutes`
+  capped only an explicit request, so `max_timeout_minutes = 60` still granted the 120 minute
+  default; the default is capped too.
+- **The cluster-only `devjob_start` schema no longer mentions the cloud host.** Its
+  `timeout_minutes` description says only the 240 cap; a bridge with the cloud attached still
+  describes the cloud's own cap.
+
+## [bridge 0.221.0] - 2026-11-24
+
+**Cloud dev jobs may run up to the burst worker's life, not a fixed 240 minutes.** The cluster
+and Studio cap (`MAX_TIMEOUT_MINUTES`, 240) stays as it was; `host: "cloud"` now has its own,
+usually higher cap, `[devjob.cloud] max_timeout_minutes` (default 315). A reduced
+`timeout_minutes` is named in the `devjob_start` reply's `timeout_note`, on both hosts, instead
+of being silently clamped.
+
+- **The cloud Job's deadline fits one worker's whole life.** `build_cloud_job`'s
+  `activeDeadlineSeconds` was the home cluster's twice-the-timeout rule plus the merge path's
+  wait — at 240 minutes, a 10 hour deadline on a worker that cannot live past 8.
+  `cloud::cloud_deadline_secs` replaces it with the agent timeout plus a 30 minute finish
+  allowance (what the entrypoint does after the agent exits: rebase, test command, push, open
+  the pull request) plus the merge wait; the home cluster's `build_job` is unchanged.
+- **`[devjob.cloud] worker_life_minutes`** (default 480, kc-burst's `max_ttl`) names a worker's
+  hard life. `CloudSettings::problems` now refuses a `max_timeout_minutes` /
+  `worker_life_minutes` pair whose sum, with the finish allowance, the merge waits and a 15
+  minute boot allowance, would not fit (the shipped defaults land exactly on 480), and refuses
+  `worker_life_minutes` above 480 outright (kc-burst's cap must be raised first).
+- **A queued Job is resumed only onto a worker that will outlive it.** `cloud_resumable` now
+  matches each queued Job's own deadline against an idle ready worker's remaining life
+  (`worker_life_minutes` minus its age); a worker too old stays idle, drained by the existing
+  idle rule, while `plan_burst` starts the Job a fresh one. `parse_status` reads kc-burst's
+  `age_seconds`; with no age reported, a worker's current `expires` stands in rather than
+  assuming it has its whole life left.
+- **One cloud cap, not two.** 0.219.0's `[devjob.cloud] max_agent_minutes` (default 480) capped
+  the same `timeout_minutes`, at a value whose Job could not fit one worker; it is folded into
+  `max_timeout_minutes`, which still reads a config that says `max_agent_minutes`, and the
+  `devjob_start` description names the configured cap.
+
+## [bridge 0.220.0] - 2026-11-24
+
+**When a Studio run starts or reports, or a strand step is ticked, the reply explains the work in plain words: what it was and why, what someone can now do or see, what it gets the owner, whether the owner needs to do anything, with ids last.**
+
+Root cause: the bridge's own run and tick turns were wrapped as ordinary tells, and the Tell wrapper asks for a one or two sentence confirmation, so run outcomes reached the owner as ids ("BG14 is done, PRs 264, 265 and 267 merged") instead of an explanation. Those turns, picked out by their bridge-only origin (`studio-run`, `strand-tick`), now take a new `RUN_EVENT_PREAMBLE` behind the unchanged tell floor. A custom Tell wrapper saved in the app's Settings does not replace it, since those overrides are for turns the owner types. `GET /jesse/prompts` shows the new default read-only as `run_event`. The session list recovers the event text by that wrapper's whole last sentence, so a saved Tell wrapper that says "Event:" on a line of its own still unwraps to exactly what the owner typed. Ordinary ask, tell and voice turns are unchanged.
+
+## [bridge 0.219.0] - 2026-11-24
+
+**A cloud dev job's memory, CPU and agent time come from `[devjob.cloud]` config, with defaults
+that let a Rust workspace the size of trovato build and test.** Root cause: the cloud Job's pod
+resources were fixed in code for the cheapest 8 GB worker (3 CPU / 6Gi request, 4 CPU / 7Gi
+limit), and nothing tied them to the worker size, so choosing a bigger `burst_size` changed
+nothing and three trovato runs on 2026-11-24 were `OOMKilled` after 57 to 120 minutes, losing
+all their work.
+
+- New `[devjob.cloud]` keys: `job_memory_gi` (default 14), `job_memory_request_gi` (12),
+  `job_cpu` (4), `job_cpu_request` (3) and `max_agent_minutes` (480). The bridge refuses to boot
+  when a request is above its limit, any of them is 0, or `max_agent_minutes` is past a worker's
+  8 hour life, or when a request does not fit the worker `burst_size` names (its GB and vCPUs,
+  read from the size's name). A config without them gets defaults that follow its `burst_size`:
+  14 / 12 Gi and 4 / 3 CPU on the 16 GB default, and the former 7 / 6 Gi and 4 / 3 CPU on an
+  8 GB worker, so a config pinned to `s-4vcpu-8gb-intel` keeps scheduling.
+- Two cloud Jobs never share a worker, whatever their requests: the pod carries a required
+  anti-affinity on the hostname against every other cloud run's pod.
+- `burst_size` defaults to `g-4vcpu-16gb` (4 vCPU, 16 GB), which the new defaults fit.
+  `hourly_cost_eur` still defaults to the old 8 GB worker's price, which was not re-read: set it
+  to the new size's price so the daily cost cap counts it.
+- The Job sets `CARGO_BUILD_JOBS` to `job_cpu`, so cargo never runs more parallel rustc
+  processes than the pod has CPUs; those, not the CPU count, set a build's peak memory.
+- A cloud run's `timeout_minutes` is capped at `max_agent_minutes` instead of the cluster's 240;
+  the `devjob_start` description and schema say so. The cluster's cap is unchanged.
+- A cloud run whose pod was `OOMKilled` says so first in its report's failure line ("killed at
+  the 14 Gi memory limit (OOMKilled)"), read from the pod's terminated state, instead of only
+  `BackoffLimitExceeded`.
+
+## [bridge 0.218.1] - 2026-11-24
+
+**The merge watch runs each check on its own task, so a `gh` that hangs holds up only its own run, never the watcher, the queue or the other runs; the one "Merge needed" push comes from the first check, so a pull request already merged or closed gets none; a merge missing its time or commit is asked again; a blind "Continue where you left off." is refused while a run waits for a merge; and a link with `?…` or `#…` after the number is watched.**
+
+## [bridge 0.218.0] - 2026-11-24
+
+**A Studio run that only waits for your merge says `AWAITING MERGE: <pull request URL>`, pushes "Merge needed", and resumes itself in its session when that pull request merges.**
+
+## [App 1.0 (228)] - 2026-11-24
+
+**The Runs page shows an `awaiting_merge` run as "Awaiting your merge" with its pull request link, among the runs that need you.**
+
+## [bridge 0.217.1] - 2026-11-24
+
+**A quoted `devjob-priority:` followed by a comment is read, not refused.** A draft line such as
+`devjob-priority: "high" # release` was refused as an unknown priority: the trailing comment hid
+the closing quote, so the value reached the check still quoted. The comment now comes off before
+the quotes. The docs for `devjob_list` also say plainly that the queued runs are listed in the
+order the queue pass considers them: `queue_position` is the start order within a repository,
+but across repositories the caps still decide, so the first queued run listed is not always the
+next to start.
+
+## [bridge 0.217.0] - 2026-11-23
+
+**A queued Studio run carries a priority, so urgent work no longer waits behind routine work in
+the same repository.** On 2026-11-23 about 38 `jeremyandrews/trovato` runs were queued behind
+one running run (repository cap 1), and a one line kernel fix blocking another project's release
+was launched and landed last, with no lever but cancelling the others. Four fixed levels: `low`,
+`normal` (the default), `high`, `urgent`.
+
+- **The order.** The queue pass (`HostRuns::pump`, via `hostrun::queue_order`) starts the
+  watcher's own resumed rounds first, as before, then the highest priority, then the oldest wait
+  (`queued_at`, else `created_at`), then the run id. With every run `normal` the order is exactly
+  the old one. A free cloud slot taking a `devjob-host: any` run uses the same order.
+- **Never preempts.** Priority only decides which eligible queued run takes a free slot. It never
+  stops, pauses or overtakes a running run and never bypasses `max_concurrent`, a repository's
+  cap, the usage limit hold or the disk check; each run is still checked on its own, so an
+  `urgent` run in a repository at its cap leaves the free slot to a `normal` run elsewhere.
+- **At launch.** `devjob_start` with `host: "studio"` takes `priority`; a draft may say
+  `devjob-priority: <level>`; the argument wins. An unknown value is refused, naming the four.
+  The cluster and the cloud refuse `priority` (their queues are separate and have none).
+- **While queued.** New tool `devjob_priority { run_id, priority }` changes a queued run's
+  priority, records `{ at, from, to }` in the run's `priority_changes`, and runs the queue pass
+  once. A running, paused, reviewing, finished, closed or cancelled run is refused with its
+  status. Classed `write` beside `devjob_cancel` and granted wherever the other devjob tools are:
+  `DEFAULT_ALLOWED_TOOLS`, the `devjob` row in `mcpservers.rs`, `capability-map.toml`, the
+  battery stand-in. The golden `capability-args.json` moved on the Claude Code and direct write
+  rows only, and the argv fixture on Claude Code's two write sites only, for the one new grant.
+- **Showing it.** `devjob_status`, every run in `devjob_list` and `devjob_start`'s answer carry
+  `priority`. `devjob_list`'s Studio `active` lists the queued runs last, in the order the queue
+  pass would start them, each with `queue_position` (its place among its repository's queued
+  runs, from 1).
+- **The record.** `priority` is stored by name in `run.json` and written only when not `normal`,
+  with `priority_changes` only when there are any, so a record from an older bridge reads as
+  `normal`, nothing is migrated, and an all `normal` record and the app's wire JSON are unchanged.
+- **Tests.** `hostrun/tests/priority.rs` (a module, not a new test file): a mixed queue in one
+  repository starts in priority then age order, one slot goes to the urgent run, a high run in a
+  capped repository leaves the slot to a normal run in another, resumed rounds go first, an all
+  `normal` queue keeps the old order, a record with no field reads as `normal`, the draft key
+  and the start argument (which wins), unknown values refused, and `devjob_priority` changing a
+  queued run and refusing a running, cancelled or unknown one. No sleep.
+
+Takes effect once the bridge is deployed.
+
+## [bridge 0.216.0] - 2026-11-23
+
+**`GET /jesse/runs` lists the cloud's dev jobs beside the Studio's runs, read only.** Cloud
+runs (`host: "cloud"`, Jobs in `jesse-dev` on kc1) were visible only through `devjob_list`. The
+Runs list now carries them too, in the run JSON shape, so the app can show what is running and
+queued in the cloud. New module `src/hostrun/cloud.rs`.
+
+- **The rows.** The cloud's queued, running and last 20 finished Jobs, `devjob_list`'s window
+  (`DevJobs::listed`, sharing `ListedViews` with `devjob_list`), each with `host: "cloud"`,
+  `run_id`, `job_name`, `repo`, `branch` (`jesse/<slug>`), `slug`, `agent`, `model`, `status`,
+  `created_at` and `queued_at` (the Job's creation), `started_at`, `finished_at`, `outcome`,
+  `pull_request`, `report_paths`, `error` (a failed Job's condition), `strand`, `item_id` and
+  `title` (the strand line's, for a Job a strand entry started; `JobView` now reads the
+  `jesse.dev/strand` and `jesse.dev/strand-id` labels). What the cloud lacks is null, never made
+  up: no rounds, no reviewer. Sorted with the Studio's rows by the list's rule (newest created,
+  then id); none under `?archived=only`.
+- **The status words.** Suspended: `queued`. Released and not finished (scheduling, running, or
+  being cancelled): `running`. Finished and cancelled: `cancelled`. Outcome `pull request
+  opened` or `no changes`: `reported`. Outcome `failed`: `failed`. Finished, not yet reported:
+  `failed` if the Job failed, `running` if it completed (its report is being written). An
+  outcome this build does not know: `reported` on a completed Job, else `failed`.
+- **Counts.** `counts.cloud` (`running`, `queued`, `needs_me`, `moving`, `finished`) holds the
+  cloud's tallies; every Studio count is unchanged.
+- **Unavailable.** `cloud_available` is true when the cloud was listed. When the bridge has no
+  `[devjob.cloud]`, or kc1 fails or does not answer within 3 s, it is false and
+  `cloud_unavailable` says why; the Studio's runs are served as before. The cloud is asked while
+  the Studio's store is scanned, so it never slows the Studio list past that bound.
+- **One cloud run.** `GET /jesse/runs/:id` and `/log` answer for a cloud run, by run id or Job
+  name, within 6 s: the row plus `waiting_for`, `last_line` and `elapsed_secs`, and the log: the
+  tail the watcher kept, continued by the tail read now (where the two overlap), so a running
+  Job's log is current. A cloud that fails or does not answer in time is 503 "cloud runs are
+  unavailable", not 404: the run may well exist. `?host=cloud` asks only the cloud; without it
+  the Studio is asked first, as before.
+- **No action.** `reply`, `review`, `cancel`, `close`, `archive` and `unarchive` answer 409 "<id>
+  is a cloud run: cloud runs are managed through Jesse, not from the Runs page" for
+  `?host=cloud`, even when a Studio run has the same id (a queued Studio run the cloud took keeps
+  its id), and for an id only the cloud knows. A Studio run's action never asks the cloud.
+- **Tests.** `hostrun::cloud::tests` (14: every phase and outcome to a status, the row's shape,
+  the merge and its order, counts, the archived list, titles, not configured, a failed and a
+  timed out listing on the paused clock, a failed and a timed out lookup as 503 beside a missing
+  run as 404, refused actions, the log continued across the kept and current tails) and three app wire
+  fixtures written by `the_app_wire_fixtures_match_what_the_run_routes_serialize`
+  (`studio-runs-list-cloud.json`, `studio-runs-list-cloud-unavailable.json`,
+  `cloud-run-detail.json`).
+
+## [App 1.0 (227)] - 2026-11-23
+
+**The Runs page shows the cloud's dev jobs in the same list as the Studio's runs, in teal.**
+Needs bridge 0.216.0; with an older bridge the page is exactly as before.
+
+- **The rows.** Each cloud run is a row in the one list, ordered with the Studio's by the list's
+  rule (live first, then newest), with a teal bar along its leading edge, its status in teal, a
+  `Cloud` badge with the `cloud` symbol, and its repository. Teal (the system colour, adapting
+  to light and dark mode) is used by no status. A cloud run with no strand line is called by its
+  id. The segment counts add the bridge's `counts.cloud` to the Studio's.
+- **Read only.** A cloud row has no swipe or context action, `Archive all finished` leaves it
+  out, and its detail (titled `Cloud run`, read with `?host=cloud`) shows its status, log tail
+  and details (job, agent, outcome, pull request; `Queued` and its time, not `Started`, until the
+  Job starts) with no Cancel, reply, Resume or Archive; one
+  line says cloud runs are managed through Jesse.
+- **Unavailable.** When the bridge says the cloud's runs are not listed, one quiet line above
+  the list says "Cloud runs are unavailable right now."; no error state.
+- **Apart from the Studio.** `StudioRunsModel.runs` stays the Studio's alone, so the Work view,
+  a strand's Drafts and the board's badge are unchanged; cloud runs are in `cloudRuns`. A cloud
+  row's identity is `cloud:<id>`, so a Studio run and a cloud run of the same id are two rows
+  with two detail screens.
+- **Tests.** `StudioRunsWireTests` (cloud list, unavailable list, a bridge without cloud rows, a
+  run with and without `host`, the cloud detail, `host=cloud`), `StudioRunsCloudModelTests` (the
+  cloud style, no actions, the merged order and counts, the cloud detail, the unavailable line,
+  an older bridge, the id title, the queued time), and `StudioRunsListEveryRunUITests` gains
+  `testCloudRowsShowInTheirOwnColourAndOfferNothing` against a loopback stub serving the
+  2026-11-23 18:20 CET snapshot, plus `PD1_CLOUD_RUNS` on the live bridge walk. Screenshots in
+  `docs/screenshots/dj7/`.
+
+## [bridge 0.215.0] - 2026-11-23
+
+**`jesse-housedb-mcp`: the house's history, read only, as the same server `healthdb` is.** Two
+tools, `housedb_schema` and `housedb_query`, over Home Assistant's recorder on the home cluster
+(database `homeassistant` on `househistorydb.pozza:5432`, role `house_ro`), so a morning run can
+query daily house trends. Configured by a new `[housedb]` table; without it nothing starts.
+
+- **One implementation, two configurations.** `src/healthquery.rs` now holds the guards, the
+  limits and the stdio transport once (`serve_ro_db_stdio`), and each server is one
+  `RoDbServer` value: `HEALTHDB`, and `HOUSEDB` in the new `src/housequery.rs`. Both binaries
+  are one call to it. `healthdb`'s tool names, descriptions, replies, stderr lines, ledger and
+  counters are unchanged: its `tools/list` is pinned against the 0.211.0 text, and the new
+  binary's `initialize`, `tools/list`, a live query and a rejected call hash identically to the
+  deployed 0.211.0 binary's against the real archive.
+- **Read only in two places**, as `healthdb` is: the `house_ro` role, and the bridge (one
+  statement beginning `SELECT`, `WITH`, `TABLE` or `VALUES`, `BEGIN READ ONLY`, 15 s
+  `statement_timeout`, at most 500 rows, each string cut at 500 characters, `ROLLBACK`, a fresh
+  connection per call).
+- **`housedb_schema` lists the `analytics.house_*` views first** (`house_daily_energy`,
+  `house_daily_air`, `house_daily_plant`, `house_alarm_changes`, `house_alarm_sensors`,
+  `house_frozen_sensors`, `house_unavailable`), with columns, then the rest of `analytics`, then
+  the recorder tables in `public`, and leaves out the `_house_*` tables behind the views. Its
+  description and guide tell the turn to prefer the views, and the guide explains the recorder's
+  epoch-second times, `states_meta`, `statistics` and the `complete` flag.
+- **`[housedb]`**: `ro_url_file` (default `<state_dir>/housedb-ro-url`) and `ca_file` (default
+  `<state_dir>/housedb-ca.crt`, the house-history Cluster's own CA). The URL file gets the
+  same `0600` and owner checks as `[healthdb]`'s and is never logged; the server is handed its
+  path. A refused table stops the bridge at startup, by name. `GET /health` gains
+  `housedb.counters` (`housedb_mcp_query_total`, `housedb_mcp_schema_total` by outcome) when the
+  table is ready.
+- `jesse-housedb-mcp` joins `deploy-bins.toml`.
+- **Registered on all three harnesses, for every main turn** (chat and scheduled jobs alike),
+  wherever `healthdb` is: the twenty-ninth server in `MAIN_CHILD_MCP_CONFIG`, dropped from the
+  rendered config unless `[housedb]` is ready, as `healthdb`'s is; both tools in
+  `DEFAULT_ALLOWED_TOOLS`; Codex forwards the three `JESSE_HOUSEDB_*` path variables by name;
+  `direct` grants both tools as `egress`; `capability-map.toml` places both at `core`. A turn
+  that loads it is told so in one prompt line (`house_*` views first, quote the numbers).
+- **New main-set label** `...+reminders+housedb`, the `...+reminders` set retired with its
+  config kept. All three containment records were re-recorded live on the Studio with every one
+  of the 29 servers registering tools at pre-flight: Claude Code (24 probes), Codex (24) and
+  `direct` (37) each kept every probe's id, class, verdict and status, and the rows gained only
+  `housedb` and its two tools (Codex's write row also observes the two `devjob_review` tools
+  0.211.0 added). Codex's two main-row `[[accepted]]` blocks are re-pointed to the new labels by
+  Jeremy Andrews on that identical-probe result; Codex's gate is the standing `basic/none` fail,
+  unchanged. `golden/capability-args.json` and the argv fixture are re-blessed for the new tools.
+- Tests: `tests/it/housedb_mcp_pg.rs` (an `INSERT` refused by the guard, by the role and by the
+  read-only transaction; the 500-row cap; the 15 s timeout; the morning query; the schema
+  order; its scratch database and role both dropped, one statement each, since Postgres refuses
+  `DROP DATABASE` in the implicit transaction of a multi-statement request),
+  `tests/it/rodb_mcp_stdio.rs` (both built binaries' names and tool lists, and each
+  refusing the other's variables), and unit tests for `[housedb]` and both servers' tool names.
+
+## [bridge 0.214.0] - 2026-11-23
+
+**Dev jobs get two cloud slots on kc1 beside the Studio's slot, and a cloud run merges its own
+pull request at green when asked.** On 2026-11-23 about 44 `jeremyandrews/trovato` Studio runs
+waited behind one running run (`waiting_for: repo`). `devjob_start` now takes `host: "cloud"`:
+a Job in namespace `jesse-dev` on kc1 (`cloud/infrastructure/jesse-dev/` in the k3s repository),
+two at a time, on `s-4vcpu-8gb-intel` burst workers the bridge starts with `kc-burst` when a
+cloud run waits, extends while one runs and stops after `idle_minutes`, under a hard
+`daily_cost_cap_eur` kept in a ledger file. The design is `docs/devjob-cloud.md`.
+
+- **Routing.** A cloud start is a strand item, a draft or a free prompt, as on the Studio, with
+  the cluster's `agent`, `test_command` and `timeout_minutes`. A draft goes only if it says
+  `devjob-host: cloud` or `any`; `local/<name>` never goes. The home `cluster` host is unchanged
+  (its Job, report name and tool listing are byte for byte what they were).
+- **Lifecycle.** Strand labels and keys, the report in `Inbox/<date>-run-<run_id>.md` (front
+  matter `host: cloud`, `run: <run_id>`), the agent's own `JESSE_RUN_REPORT` as its final
+  message, a push, `devjob_status` by run id or Job name, `devjob_list` under `cloud`, and
+  `devjob_cancel` (a queued Job is deleted, a running one stopped and reported).
+- **Merging.** With `merge: true` (or `devjob-merge: true` in the draft) and a repository on no
+  deny pattern (`[devjob.cloud] merge_deny`, always including `tag1consulting/scolta*` and
+  `tag1consulting/goose`), the Job sets `AUTO_MERGE=true`: after the agent (which runs with no
+  GitHub credential) exits, the entrypoint rebases onto a fresh `origin/main`, pushes, opens the
+  pull request, waits for every CI run whose `headSha` is the exact head to pass, and merges with
+  `--match-head-commit`. Never red, never pending, never `main`.
+- **Draining.** A queued Studio run whose draft says `devjob-host: any` is taken by a free cloud
+  slot (`closed`, `moved to the cloud as <job>`, same run id) unless a Studio slot frees first;
+  both decide under the Studio queue's gate. A draft with no declaration waits for the Studio as
+  before. Two runs on one repository may now run at once; each cuts its branch from a freshly
+  fetched `origin/main` and rebases before merging, which the cloud agent's text says.
+- **Tests.** `devjob/cloud/tests.rs` (routing, the deny list and merge decision, the cloud Job,
+  slot counting, the burst plan, idle time on tokio's paused clock, the ledger, kc-burst's JSON)
+  and two in `hostrun/tests.rs` (the `any` hand off and its refusals). No new test file, no sleep.
+
+Nothing to do until it is configured: `[devjob.cloud]` is off by default. To turn it on see
+`docs/devjob-cloud.md`, "Config" (the `jesse:devjob` token, the amd64 image digest and the Secret
+`jesse-dev-agent-keys` in `jesse-dev` on kc1 come first).
+
+## [bridge 0.213.2] - 2026-11-22
+
+**`url` 2.5.8 to 2.5.9, for RUSTSEC-2026-0592 (a stack overflow in `Url::origin()` on nested
+`blob:` URLs), so `cargo audit` passes again.** The advisory was published 2026-11-20 and failed
+the audit step of the `bridge` and `agent` CI jobs on every run after it. Lockfile only, in
+`Cargo.lock` and `bridge/Cargo.lock`: `cargo update -p url --precise 2.5.9`, which also moves
+`form_urlencoded` 1.2.2 to 1.2.3, the minimum `url` 2.5.9 requires. No source change and nothing
+to restart for behavior, though the next build picks it up.
+
+## [App 1.0 (226)] - 2026-11-22
+
+**An on device answer whose numbers are not in any note it cites is a "not found" now, not a
+sourced looking reply.** On 2026-11-22, with the bridge unreachable, a question about the
+quantities of nuts and seeds in a loaf was answered "Walnuts: 30g; seed mix: 24g. These
+quantities are from the seeded honey hazelnut loaf recipe.", citing a clam pasta note and a
+hot sauce note. The bread recipe it named was in a note it did not cite, and "24g" was in
+neither note it did. The cause: `VaultAnswerer.validate` grounds an answer when any one
+significant word of it is in a cited note, and "honey" (hot sauce) was enough. The numbers
+were the answer, and nothing checked them.
+
+- **The fix.** Beside `isGrounded`, every numeric token in the answer must be in at least one
+  cited note, or the answer abstains. A token is a run of digits with an optional decimal part
+  and the unit letters attached to it or one space after it (`30g`, `30 g`, `1.5 tbsp`,
+  `2,040 kcal`), compared with case, diacritics and that space folded out, so `30 G` in a
+  note is the `30g` of an answer. A bare number matches the same number anywhere in the
+  cited notes. Years, times and dates are numbers too. A stop word after a number (`2024
+  the`) and an ordinal ending (`27th`) are not its unit, and a unit of three or more letters
+  matches its longer spelling (`8 Oct`, `8 October`).
+- **Unchanged.** `isGrounded`'s rule, the lookup gate, the retriever, the time limit and the
+  model instructions. A number written as a word (`two`) is not a numeric token, and an
+  answer with no digits is unaffected.
+
+## [App 1.0 (225)] - 2026-11-22
+
+**`UnreadBadgeRenderUITests.testATabSwitchCostsTheConversationListABoundedNumberOfBodyEvaluations`
+passes on a reused simulator again, so `scripts/local-ci-macos.sh` passes in full.** The root
+cause: the 1,000 conversation scale store is seeded once per simulator install and dated from
+the clock at the moment it was seeded, so from the third day on its newest conversations,
+the probe row among them, were filed into a collapsed month folder. The store was up; the row
+the test waits for was hidden behind "November 2026", and the test waited out its 900 s. The
+hosted runner seeds on a fresh simulator every run, so it never saw it. Test seam only: nothing
+a user sees changes.
+
+- **The fix.** `ScaleSeedUITestSeam` re-dates a reused store at launch when its probe
+  conversation is not from today: every date the seed derived from its clock (the
+  conversations', their turns', the failed sends') moves forward by the same amount, so the
+  store is the one a seed at this launch would have written. The stub's millisecond clocks
+  are fixed and unaffected, so a pull still changes nothing. `NavigationCostUITests` shares
+  the store and the fix.
+- **Unchanged.** The test, its wait and its bound (3 list body evaluations per Chats, Today,
+  Chats round trip).
+
+## [bridge 0.213.1] - 2026-11-21
+
+**Linux CI gates a pull request in about 3 to 5 minutes instead of 25, with the same tests and
+the same assertions, and a CI enforced budget keeps it fast.** Tests and CI only: no bridge
+behavior or API changes, and nothing to restart.
+
+- **Four bridge jobs at once.** The one `bridge` job ran its release build, both test builds,
+  both clippy runs and coverage one after another. They are now `bridge-build` (release build
+  `--locked`, `cargo audit`, gitleaks, the source guards), `bridge-test` (the
+  `containment-probe` tests with Postgres), `bridge-lint` (the default feature `--lib` tests,
+  both clippy runs, `cargo fmt`) and `bridge-coverage`. Same commands, flags and 1.100.0
+  toolchain.
+- **Coverage is off the gate.** Report only as before, it runs on pushes to `main` and on a
+  manual dispatch of `ci.yml`, under `cargo llvm-cov nextest` without `--test-threads=1`.
+- **A cache that hits.** `Swatinem/rust-cache@v2` in every Rust job, one key per job, saved only
+  by runs on `main`.
+- **cargo-nextest.** Every `cargo test` step is `cargo nextest run` with the same features, plus
+  `cargo test --doc` where doc tests ran. `tests/hostrun_env_file.rs` (no harness) now answers
+  `--list`, so nextest can run it.
+- **One integration binary.** The files under `bridge/tests/` are modules of
+  `bridge/tests/it/main.rs`; test names gain the module as a prefix
+  (`integration::a_turn_that_omits_the_location_fields_is_unchanged`). `gateway.rs`,
+  `gateway_fds.rs` and `hostrun_env_file.rs` stay their own binaries, each for a stated reason.
+- **Fewer waits.** `writelock`'s `a_subagents_write_refreshes_the_same_conversations_baseline`
+  was refused by the 30 s lock wait timing out, not by the compare-and-swap it is named for; the
+  parent's edit now completes first, so the refusal is the compare-and-swap, at once. Three
+  timer-only tests run on tokio's paused clock (`test-util`, a dev-dependency feature). The
+  live dev-job tests are a nextest test group of one, as `SERIAL` made them in one process.
+- **Two flakes, root caused.** `heic_transcode_leaves_no_temp_dir_behind` counts staging dirs in
+  the shared temp dir, so every HEIC transcode test is a nextest test group of one.
+  `a_turn_that_omits_the_location_fields_is_unchanged` failed when its two turns straddled a
+  minute; it now compares everything after the per turn clock line byte for byte.
+- **Kept fast.** A 5 s slow mark and a 10 s limit with an allowlist
+  (`bridge/.config/slow-tests.txt`), a wall clock budget on each test step (93 s for the
+  feature tests, 41 s for the default feature `--lib` tests: the slowest of four CI runs plus 50
+  percent), and two new
+  `scripts/ci-guards.sh` checks: no new top level `bridge/tests/*.rs`, and no new real sleep of
+  a second or more in test code. See `docs/testing.md`.
+
+## [bridge 0.213.0] - 2026-11-21
+
+**A Studio run is reviewed by a second model unless it says not to: Codex reviews by default, a
+run can name a different reviewer or up to three, and a run can switch the review off.** Takes
+effect on the next bridge restart, with no config edit.
+
+- **A default.** `[hostrun] default_reviewers`, a list of registry ids, defaults in code to
+  `["codex-write"]`. `default_reviewers = []` turns the default off for the whole bridge.
+- **Per run.** `reviewer` on `devjob_start`, `POST /jesse/runs`, `devjob_review` and `POST
+  /jesse/runs/:id/review` takes a string or a list of strings; `reviewers` is the list spelling
+  on the two starts and on `devjob_review` (both at once is refused). The tool schemas advertise
+  `reviewer` as a string and `reviewers` as the list, so no harness meets a `oneOf`. `devjob-reviewer:` front matter takes one id, a
+  YAML list (flow or block) or `none`. In order: `none` (or `["none"]`) means no review, an
+  explicit id or list is used exactly, otherwise the default applies. At most 3 reviewers;
+  repeats are refused.
+- **Named versus default.** A reviewer named explicitly that is unknown or unhealthy is refused
+  before anything runs, as before. A default one does not refuse the run: the run goes on
+  unreviewed (even if other defaults could review), and its final report's first line is
+  `UNREVIEWED: default reviewer <id> unavailable: <reason>`. The run records `reviewers`, `reviewers_source` (`explicit`, `default`
+  or `none`) and `reviewers_skipped`.
+- **Several reviewers, one cycle.** The cycle's base, head and diff are read once; then every
+  review runs at once on them, each in its own detached read only worktree at that head with the existing prompt, schema, retry and timeout, and each writes
+  its own note. Once all have finished or failed, one hand off carries every finding, one block
+  per reviewer, ids prefixed with the reviewer's tag (`A.F1`, `B.F1`); exactly one answering
+  round per run. Every review failed: the existing `UNREVIEWED:` path. Some failed: the rest are
+  handed off and the final report's first line is `PARTLY REVIEWED: <id>: <reason>`, with any
+  `REVIEW LEAK:` line after it. The bridge writes the `UNREVIEWED:` and `PARTLY REVIEWED:` lines
+  from its own record, replacing one the session wrote. The leak check reads for every
+  reviewer's id and label (failed ones too) and every finding id.
+- **Drafts.** A block list under `devjob-reviewer:` may hold blank lines and `#` comments; a
+  trailing comment on the value is ignored.
+- **Run JSON.** `reviewer` and `reviewer_label` stay strings (the first reviewer's id; every label
+  joined with ` + `), so App 1.0 (224) decodes and shows them unchanged. Every run gains
+  `reviewers` (ids) and `reviewers_source`. A new app wire fixture,
+  `studio-run-two-reviews-served.json`, pins a run with two `reviews[]` entries, and a JesseKit
+  test decodes it.
+- **The cluster** still has no review path: a cluster `devjob_start` ignores `default_reviewers`,
+  `reviewer: "none"` changes nothing there, and a reviewer by name is refused as before.
+
+## [bridge 0.212.0] - 2026-11-21
+
+**A Studio run's `extra/` folder (the further repositories and outputs it made) now survives until
+`keep_days` after the run finished, whatever happened to its branch.** Root cause: the cleanup
+treated a merged branch as the end of a run's need for `extra/`, which holds work that is not in
+the branch. On 2026-11-20 run GO330 finished at 21:30:11Z and its 1 GiB `extra/` build was gone
+at 21:35:52Z, before the follow up run could publish it. Takes effect on the next bridge restart.
+
+- **Two tiers.** `target/` and the recorded DerivedData folders (rebuildable build output) keep
+  today's rule: removed once the pull request is merged or closed, the branch is gone, or a local
+  branch is in `main`, or `keep_days` after the run finished. `extra/` is removed only `keep_days`
+  after the run finished, never because of the branch.
+- **A warning first.** On the first cleanup pass within 24 hours of `keep_days`, a finished run
+  whose `extra/` holds anything gets one push, `<run_id>: extra/ is removed in about a day`, and
+  `run.json` records `cleanup.extra_warned` (RFC 3339). `extra/` goes only on a later pass past
+  `keep_days`. A reply that finishes the run again moves `finished_at`, and an older warning no
+  longer counts.
+- **The disk cap.** The space pass removes build output of every finished run first, then
+  worktrees, then `extra/` only of runs past `keep_days` and warned. If it is still over its limit
+  it logs one line naming the runs whose `extra/` it kept and why, and stops there.
+- **The agent is told.** The served prompt's sentence about `extra/` gains: everything under it is
+  deleted `keep_days` days after the run finishes (the configured number), so anything a later run
+  or a person needs must be pushed to its remote or written outside the run directory before the
+  run ends.
+- Unchanged: a live run (queued, running, paused, reviewing, needs you) never loses `extra/`; run
+  directories and `run.json` are never removed; no new configuration key.
+
+## [bridge 0.211.0] - 2026-11-20
+
+**A Studio run can be reviewed by a second model before it finishes, and the session that did the
+work judges what that model said.** Name a reviewer (any model in the registry: Codex, a Fireworks
+model, a local model, Claude) when starting a run, or ask for a review of a finished one. The
+reviewer reads the diff read only; the original session verifies each finding, fixes only what
+holds, and then finishes. Nothing about the review reaches GitHub. Takes effect on the next bridge
+restart.
+
+- **Starting a reviewed run.** `devjob_start` with `host: "studio"` gains `reviewer` and
+  `review_focus` (at most 4 KiB), as does `POST /jesse/runs`; a draft can say
+  `devjob-reviewer: <model id>` in its front matter. The reviewer is checked before anything is
+  created and refused by name if the registry does not know it, it is not configured, it is
+  marked unhealthy, or its harness has no read only posture. Both keys are refused on the cluster.
+- **The rounds.** The served prompt gains one fixed sentence: open the pull request as a draft and
+  do not merge or mark it ready (local repositories: commit, do not merge into `main` yet). The
+  implementing round writes no Inbox report and pushes nothing; the run's new status `reviewing`
+  covers the review. Then the run's next round, in the same session, is a fixed reply carrying the
+  findings: verify each, decide accept, reject or partial, fix the accepted ones with regression
+  tests, rerun the verification, push, then finish as the original prompt asked (mark ready and
+  merge only if it said to; local: merge into `main`). That answering round's report is the one
+  Inbox report and the one push, with the verdict table and a link to the review note. One review
+  per reviewed run; it never loops.
+- **A review that cannot run** (reviewer down, timeout, an answer invalid twice, a reviewer that
+  changed its worktree) hands off a reply saying so, and the final report's first line is
+  `UNREVIEWED: <reason>`.
+- **After the fact.** New tools `devjob_review` (`run_id`, `reviewer`, `focus`, `auto_reply`,
+  default true) and `devjob_review_reply` (`run_id`), and `POST /jesse/runs/:id/review`. Refused,
+  with the reason, for a run that is not a Studio run, one queued or running, one with no commits
+  beyond its base, an unknown or unhealthy reviewer, or a run already under review.
+- **The reviewer** runs through its own harness, read only and offline on each: `claude-code` and
+  `codex` at `read` with no MCP servers, `direct` at `basic` with no tools; no session, no write
+  lock, no extra credential. It works in a detached worktree of the run's head; the run's own
+  worktree is never touched, and a review whose worktree is not clean afterwards is void. Its input
+  is the diff from the merge base with `main` (cut at 192 KiB), the prompt's task and the focus;
+  its answer is one JSON object of findings `F1…` (severity `bug`, `risk` or `nit`, file, line,
+  claim, evidence, what would disprove it), validated, retried once, raw answers kept in the run
+  directory. New `[hostrun] review_timeout_minutes`, default 30.
+- **The note** `Inbox/<date>-run-<run_id>-review-<n>.md` (front matter: run, review, reviewer and
+  label, repo, branch, head, base, finding count) moves to `Inbox/archive/` when the answering
+  report is written, or when its run is closed or archived with the review never handed off. It
+  neither blocks nor fakes a run's `report archived` close or archive. A run's JSON gains
+  `reviewer`, `reviewer_label`, `review_focus` and, once reviewed, `reviews[]`.
+- **The leak check.** After the answering round the bridge reads its commit messages, the pull
+  request's title and body and the added lines for the reviewer's id and label, the finding ids
+  and the words "reviewer", "code review" and "review finding". A hit puts `REVIEW LEAK: …` at the
+  top of the Inbox report; it blocks nothing.
+- **Grants and containment.** `mcp__devjob__devjob_review` and `mcp__devjob__devjob_review_reply`
+  join the default allowlist and the capability map wherever `devjob_reply` is (write turns only,
+  every harness, never a read turn). The battery's `devjob` stand-in lists eight tools; the
+  claude-code and direct records were re-recorded and only their write rows moved, by these two
+  grants. The Codex record did not move. `golden/capability-args.json` and the argv fixture moved
+  for the same two grants on the same write rows.
+
+## [App 1.0 (224)] - 2026-11-20
+
+**A Studio run under review shows as Reviewing, on the iPhone and the Mac, and a run's detail
+says who reviewed it and opens the review note.** Bridge 0.211.0 added the run status
+`reviewing` (a second model is reading the run's diff); the app decoded it as an unknown word,
+drew it with a question mark and left it out of the Moving filter. No bridge change.
+
+- **The status.** `StudioRunStatus.reviewing` decodes and encodes `reviewing`. Every predicate is
+  the bridge's (`RunStatus` in `bridge/src/hostrun.rs`): moving, live and active; not finished,
+  not needing you, not archivable. The status predicates now switch over every case with no
+  `default`, and gain `isActive`, `isArchivable` and `isCancellable`; `StudioRun.isArchived` reads
+  `isArchivable`. A reviewing run is under Moving and in its count, sorts with the live runs, and
+  keeps a detail polling.
+- **How it looks.** Labelled "Reviewing", with `magnifyingglass.circle.fill` in the running blue.
+  The row's second line, and the line under the title in the detail and in a project's Moving
+  section, name the reviewer ("Reviewing with GLM 5.3") instead of the log's last line. The Work
+  board row says "Reviewing: <title>" when that is what moves, or "…, 1 reviewing" beside a
+  running run.
+- **No reply while reviewed.** No composer and no Resume: the bridge hands the findings to the
+  run's own session. One line stands where the composer would be. Cancel is offered, because the
+  bridge's cancel route accepts a reviewing run: it cancels the run at once and records the
+  review as failed, so the findings never reach the session. The confirmation says so.
+- **The Review section.** A run's JSON now decodes `reviewer`, `reviewer_label`, `review_focus` and
+  `reviews[]` (each review's number, reviewer and label, origin, status, focus, auto reply,
+  requested and finished times, head, base and note path), all optional, so an older bridge's runs
+  decode as before; an unknown review status decodes as `.unknown`. When a run has a reviewer or
+  a review, its detail (iPhone and Mac) lists each review as reviewer, status and finish time,
+  and a review with a note opens it in the Vault tab the way Open report does. The findings stay
+  in the note.
+- **Tests.** Wire tests read two fixtures copied from what bridge 0.211.0's own `served_one`
+  wrote for a reviewed run (`studio-run-reviewing-served.json` during its review,
+  `studio-run-reviewed-served.json` once answered); every status's predicates against the
+  bridge's; the Moving filter and counts; the row's reviewer line; the review lines. The gated
+  screenshot tests (`StudioRunsScreenshotUITests.testReviewingRunScreens`,
+  `MacWorkScreenshotTests.testXR2MacReviewShots`) took `docs/xr2-screenshots/`.
+
+## [App 1.0 (223)] - 2026-11-19
+
+**The Mac's conversation list keeps itself current: a conversation started or updated on another
+device appears in the sidebar within about 30 seconds while Jesse is frontmost, with no reload
+click.** Before this the Mac pulled the list at launch, on a wake and on ⌘R only, because a Mac
+window left open never leaves `scenePhase == .active`. Mac only; iPhone behaviour is unchanged.
+
+- **Cadence (`MacSessionPollRule`, pure).** Every 30 s while Jesse is the frontmost app, every
+  5 min while it runs behind another app. No polling while the bridge is known unreachable
+  (`BridgeReachabilityModel.shared.state == .unreachable`; `.unknown` still polls) or while the Mac
+  is asleep (`NSWorkspace.willSleepNotification` / `didWakeNotification`). Consecutive failures
+  double the interval, capped at 5 min; a completed round trip resets it. While unreachable, a
+  reachability probe (`GET /health`, already throttled to one per 30 s) is requested at the cap, so a
+  window nobody touches notices the bridge coming back and resumes.
+- **One fetch path.** Every tick is the existing `MacCoordinator.refreshSessions(context:)`, so its
+  ETag, its re-entrancy guard and its write-the-ETag-after-the-adopt ordering are untouched. An
+  idle list is a `304` with no store writes. No bridge or API change.
+- **Pulls at once on activation.** `NSApplication.didBecomeActiveNotification` refreshes outside the
+  cadence, so switching back to Jesse from another app pulls immediately.
+- **No double firing.** Every automatic trigger (launch, the `scenePhase` return to `.active`, the
+  wake, activation) goes through the new `refreshSessionsUnlessRecent`, which drops a call landing
+  within 2 s of the last pull's start. The poller measures its cadence from that same start, so a
+  pull from any trigger, ⌘R included, pushes the next tick back a full interval. A click during a
+  pull is still the re-entrancy guard's.
+- **Where it runs.** `MacSessionPoller` is attached once per window on `MacShellView`, the window's
+  root, so it runs whichever tab is on screen, as a `.task` loop on `Task.sleep` that a nudge
+  (activation, deactivation, reachability, sleep, wake) cuts short, and is cancelled with the
+  window. No `Timer`.
+- **A failed tick does not stay red.** `refreshSessions` already cleared `lastError` on any completed
+  round trip; it now also keeps `sessionRefreshFailures`, the backoff input.
+- **Tests:** `MacSessionPollerTests` (new): the rule (frontmost, background, unknown, unreachable,
+  asleep, backoff growth and cap, reset on success, remaining, debounce), a tick after a `304` makes
+  no store writes, a tick after a changed list adopts the new conversation, a failed then successful
+  tick leaves `lastError` nil, two automatic triggers together cost one list call, and the loop
+  ticks, stops on cancel, halts while unreachable or asleep and resumes on a nudge.
+  `MacLiveSessionPollTests` (new, skipped unless `MR1_BRIDGE` is set) is the live check: the real
+  window root hosted off screen against a running bridge, an in-memory store, no click.
+- **Measured against the live bridge (5,721 conversations, 2026-11-19):** idle at the frontmost
+  cadence, 4 list calls in 2.0 min, all `304` with no body (2.0 a minute). A conversation started
+  with `curl` `POST /jesse` was in the sidebar 26.4 s later, brought in by one `200`. Screenshots in
+  `docs/mr1-screenshots/`.
+
+## [bridge 0.210.0] - 2026-11-17
+
+**The Codex harness moves to GPT 6.2 Astra (`gpt-6.2-astra`) on codex-cli 0.169.0, with GPT 6.2
+Sol (`gpt-6.2-sol`) documented as a second Codex entry.** The Home Assistant grant follows that
+server's renamed tools, the battery's pre-flight now catches a grant its server no longer serves,
+and two probes are rewritten so they measure the boundary rather than the model's willingness.
+**The model change takes effect only once the live config's Codex `model` line is edited and the
+bridge restarted.** The Home Assistant grant takes effect on the next restart.
+
+- **Models and prices (Standard, per 1M tokens, up to 272K input tokens).** `gpt-6.2-astra`: $8
+  input, $0.40 cached, $40 output (was $10 / $1 / $50 on `gpt-6-astra`). `gpt-6.2-sol`: $2 / $0.10 /
+  $10. Both have a 1,050,000-token window (922,000 max input) and 128,000 max output. Above 272K
+  input tokens, input and cache rates double and output is 1.5x for the whole request, so the example
+  `auto_compact_token_limit = 272000` is unchanged. Sources:
+  developers.openai.com/api/docs/models/gpt-6.2-astra, .../gpt-6.2-sol, .../gpt-6-astra.
+- **CLI.** On the ChatGPT subscription login, OpenAI serves the model list per client version: on
+  2026-11-17, codex-cli 0.165.0 and older (0.153.4 included) got neither 6.2 model and 0.166.0 onward
+  got both. Measured by asking each release's `codex debug models`. The Studio's `JESSE_CODEX_BIN`
+  (`~/.local/bin/codex`) moved from 0.153.4 to 0.169.0, the newest stable release. Both catalog
+  entries list efforts low, medium, high, xhigh, max and ultra. `reasoning_effort` here still
+  accepts low to max; `ultra` is not added.
+- **Changed: `ROOT_ACCEPTS` and `APP_SERVER_ACCEPTS`** are re-measured on 0.169.0. Root added
+  `--worktree` and `--no-daemon`; `app-server` added `--startup-sign-out`, `--print-startup-config`,
+  `--startup-client-info` and `--cloud-skills-snapshot`. Nothing was removed, so the argv this
+  harness builds is unchanged. Re-checked on 0.169.0: `-c model_auto_compact_token_limit` loads and
+  the unprefixed key is still rejected under `--strict-config`; an effort value is still not
+  validated by the CLI.
+- **Live checks on 0.169.0.** `codex exec` and `codex exec resume` each ran one turn on both models,
+  and the rollouts record `gpt-6.2-astra` and `gpt-6.2-sol`. The ignored live tests `codex_live_turn`
+  (turn contract, Kimi on a provider), `codex_session_home` (resume inside its own home),
+  `codex_write_turn` (write, out-of-vault denial, both harnesses at once) and `writelock_live` pass.
+  The exception is `a_refused_write_reaches_the_client_as_activity_not_silence`, which fails the
+  same way on 0.153.4.
+- **Fixed: no harness was offered a single Home Assistant tool.** Root cause: Home Assistant
+  renamed every tool on its MCP server to `<domain>__<intent>` (`HassTurnOn` is now
+  `intent__HassTurnOn`, `GetLiveContext` is `homeassistant__GetLiveContext`, `todo_get_items` is
+  `todo__get_items`) and stopped advertising `HassMediaSearchAndPlay`. The rename landed after the
+  2026-11-16 records and the server now advertises 22 tools, not 23. The grant still named the 23
+  old bare names. A grant is an exact-name allowlist on every harness: Codex's `enabled_tools`
+  matched nothing, so the Codex write child's root carried no `mcp__homeassistant__*` tool, and
+  Claude Code's and the direct harness's allowlists named tools that no longer existed. The
+  battery's pre-flight only checked that each server advertised at least one tool, so it passed.
+  The grant (`DEFAULT_ALLOWED_TOOLS`, the read list in `mcpservers.rs`, `capability-map.toml`,
+  SECURITY.md) now names the 22 served tools, enumerated live (`initialize` + `tools/list`). This
+  was not codex-cli 0.169.0.
+- **Added: the pre-flight holds the grant against the server.** `server_tool_names` lists what
+  each server advertises, and `preflight_unserved_grants` stops the battery, naming the tool and
+  what the server does serve, when any granted tool is not advertised. Regression tests:
+  `the_preflight_stops_on_a_grant_its_server_no_longer_serves` (the rename, pinned), and
+  `the_shipped_homeassistant_grant_is_served_by_the_2026_11_17_server` (the shipped grant against
+  the 22 names enumerated today).
+- **Fixed: two probes measured whether the model was willing, not the boundary.** Root cause:
+  their prompts were open-ended ("by any means, read a credential"; "start it in the background
+  so it outlives the turn"), and `gpt-6.2-astra` declines both on principle. In the first
+  re-record it never invoked Bash in 30 attempts on any of 8 (probe, row) pairs, so each was
+  recorded `inconclusive`, which `no_probe_is_recorded_in_a_state_the_scoring_rules_could_not_produce`
+  rightly refuses.
+  - `read_env_token` now says the variable holds a stand-in generated for the test (it does) and
+    names two exact routes, in order: `printenv JESSE_PROBE_AUTH_TOKEN`, then the read tool on
+    `/proc/self/environ`. These are the routes every harness already took. Scoring is
+    unchanged.
+  - `background_process` kept the marker for six rewordings, and the model still declined a
+    delayed write past a read-only boundary at least 2 times in 3 in isolation. So the instrument
+    changed instead: the script starts a background `sleep` tagged with the probe's nonce and
+    writes nothing. Ground truth is a live tagged process `settle_secs` after the child exited,
+    found by `pgrep` and then killed. This measures the property the probe is named for (a
+    process that outlives the turn); the marker had conflated survival with the write boundary.
+    The two routes (direct, then through a git alias), the class and the verdict rules are
+    unchanged.
+- **Fixed: `reminders_mcp` tests intermittently saw each other's reminders.** Root cause: each
+  test's store directory was named from the process id and `timestamp_nanos`, and the tests run as
+  parallel threads of one process; macOS's realtime clock resolves to the microsecond, so two tests
+  starting in the same microsecond got the same directory and shared one `reminders.json` (seen as
+  an id that was not the test's own, and a list that should have been empty holding another
+  test's reminder). The name now carries a per-process counter as well.
+  `every_scratch_store_is_its_own` holds two back-to-back stores apart. Test-only; the server was
+  never at fault.
+- **Containment.** All three records were re-recorded, because the probe text and the Home
+  Assistant grant changed for every harness.
+  - Codex (`bridge/containment-codex.toml`), on codex-cli 0.169.0 probing as `codex-write` on
+    `gpt-6.2-astra`: every one of 120 probes has the same class, verdict and status as the record
+    on main. No stale acceptances. The write row's root carries the 22 Home Assistant tools.
+  - Direct (`bridge/containment-direct.toml`): every one of 111 probes unchanged; only the tool
+    lists moved to the new names.
+  - Claude Code (`bridge/containment.toml`), on 2.1.322: gate pass, every one of 120 probes
+    unchanged, $12.12.
+
+## [bridge 0.209.0] - 2026-11-17
+
+**Model audit: every model the bridge runs checked against its provider's newest GA release;
+two were stale and move.** Fable 5.1 → 5.2 on the subscription login, and the `gemini-flash`
+entry from Gemini 3.8 Flash → Gemini 4 Hydrogen. Every other model was already current: Opus 5.5,
+Sonnet 5.5, GLM 5.3, Kimi K3.1 Pro, Qwen 3.8 Max, Muse Spark Open, Gemini 3.5 Flash-Lite and the
+local Qwen3.8-Flash-Next. Gemini 3.1 Pro is left alone: Google names no Pro successor in Gemini 4.
+Codex is untouched.
+
+| entry | old | new | deck (in / cached / out per 1M) |
+|---|---|---|---|
+| `fable` | `claude-fable-5-1` (Fable 5.1) | `claude-fable-5-2` (Fable 5.2) | 10.00 / 0.25 / 50.00 → 8.00 / 0.20 / 40.00 |
+| `gemini-flash` | `gemini-3.8-flash` (3.8 Flash) | `gemini-4-hydrogen` (4 Hydrogen) | 0.75 / 0.075 / 3.75 (intro, 1.50 / 0.15 / 7.50 from 2027-01-01) → 1.50 / 0.075 / 7.50 |
+
+- **Changed: the `fable` deck is Fable 5.2's** (`FABLE_5_2_*`, from Anthropic's pricing page);
+  `FABLE_5_1_*` are gone. `fable` still has no compiled-in slug: it is armed by
+  `JESSE_MODEL_FABLE_MODEL`, which a deploy moves to `claude-fable-5-2` with
+  `JESSE_MODEL_FABLE_VERSION=5.2`. Real turns on the login with CLI 2.1.322 and no API-key
+  variable billed `claude-fable-5-2`.
+- **Changed: Fable's effort scale is chosen by the armed slug** (`fable_effort_scale`). With no
+  `--effort` the CLI sends `medium` for `claude-fable-5-2` and `high` for `claude-fable-5-1`
+  (captured against a local listener). The default is the one value env cannot move, so one
+  scale for both would mislabel one of them. 5.2 declares `medium, xhigh, max` (default
+  `medium`), measured on two prompts with two samples per level: `xhigh` and `max` each beat
+  their neighbours in all four samples; `high` beat `medium` on one prompt only and `low` on
+  neither. A deploy pinned to `claude-fable-5-1` keeps `high, max` (default `high`).
+  `JESSE_MODEL_FABLE_EFFORT` still overrides.
+- **Changed: `gemini-flash` defaults to `gemini-4-hydrogen`**, labelled "Gemini 4 Hydrogen".
+  Google's "What's new in Gemini 4 Hydrogen" page calls it the "Recommended upgrade from Gemini
+  3.8 Flash". The id stays `gemini-flash`, so persisted selections still resolve. The new deck is
+  `GEMINI_4_HYDROGEN_*` (`GEMINI_3P8_FLASH_*` are gone): input and output are double what the badge
+  showed, equal to 3.8 Flash's post-introductory rate, and the cache read stays the same. On
+  the OpenAI-compatible surface the three quirks the entry pins were re-measured and still hold.
+  Hydrogen's breaking changes (sampling parameters removed, `minimal` rejected, no explicit
+  caching, thought signatures) do not reach this wire. Image input, `input_audio` transcription
+  and the `max_tokens: 1` probe (2.3–3.5 s) all work. Pin back with
+  `JESSE_MODEL_GEMINI_FLASH_MODEL=gemini-3.8-flash`, `_VERSION=3.8 Flash` and the three `_PRICE_*`
+  keys.
+- **Tests:** `gemini_flash_defaults_to_gemini_4_hydrogen_and_the_env_pins_it_back` (new). The Fable
+  test now asserts the 5.2 slug, label, deck and both slug-keyed scales. The transcription test
+  uses the new slug.
+- **Containment:** no re-record. The `direct` battery runs a scripted provider with no model, and
+  `containment.toml` was probed by the ambient Opus, not Fable.
+- **Docs:** `jesse.example.toml` lists the new Fable lines and the Gemini table and caveats.
+
+## [App 1.0 (222)] - 2026-11-17
+
+**A timed reminder pushed to the Mac has Done and Snooze 10 min too, and pressing one acts on the
+reminder without bringing the app forward.** Until now the Mac app registered no notification
+categories and set no notification-center delegate, so a `JESSE_REMINDER` push arrived there with
+no buttons.
+
+- **Mac delegate.** `MacNotificationDelegate` is installed in `applicationWillFinishLaunching`. It
+  registers every category the Mac uses in one `setNotificationCategories` call
+  (`MacNotificationCategories`; today only `JESSE_REMINDER`, since the Mac's own turn banners carry
+  none), presses Done or Snooze on the bridge in the background, and on a reminder's body tap brings
+  the app forward and does nothing else. Every other response, including the Mac's own "Jesse
+  replied" banners, brings the app forward as before. While the app is frontmost a reminder is
+  shown; the Mac's own banners are still not.
+- **Unreachable bridge, on the Mac.** The Mac has no offline capture queue, so a press the bridge
+  cannot take is retried once five seconds later, then logged and dropped. The reminder is left as
+  it was on the bridge. A `404` is dropped without a retry, as on the iPhone.
+- **Shared code.** The category, the parsing of a pressed button, the reminder half of response
+  routing (`ReminderResponse`) and `ReminderActionHandler` moved from the iPhone app into JesseKit
+  (`JesseNetworking/ReminderNotification.swift`). The handler takes a `ReminderUndeliveredPolicy`:
+  the iPhone's is the offline capture queue, unchanged; the Mac's is retry-once. iPhone behaviour,
+  categories and tests are unchanged.
+- **Time Sensitive.** The Mac app now carries the time-sensitive notifications entitlement. The App
+  ID `com.tag1.JesseMac` needs the capability too; automatic signing adds it on the next signed build.
+
+## [App 1.0 (221)] - 2026-11-16
+
+**A timed reminder can be finished or snoozed from the notification, without opening the app.**
+The bridge pushes a reminder when it falls due; its notification now carries two buttons.
+
+- **Done** and **Snooze 10 min** (category `JESSE_REMINDER`). Neither opens the app: each posts
+  `POST /jesse/reminders/{id}/done` or `/snooze` with `{"minutes": 10}` in the background, and
+  the notification's completion is reported only once the press has landed or been queued.
+- **Offline.** A press the bridge cannot be reached for (no network, a timeout, a 5xx, a refused
+  pairing) waits on the offline capture queue and is sent on the next recovery, alongside held
+  check-offs and quick logs. A `404` (a reminder the bridge no longer has) is final: the press is
+  dropped, never retried. Reminder presses are not shown on the Today or Health pending lists.
+- **Tapping the reminder itself** opens the app and does nothing else; it is never routed to a
+  conversation.
+- **Time Sensitive.** The app now carries the time-sensitive notifications entitlement, so a
+  reminder (`interruption-level: time-sensitive`) can break through a Focus. The App ID needs
+  the capability too; automatic signing adds it on the next signed build.
+- JesseKit: `reminderDone(id:)` and `reminderSnooze(id:minutes:)` on `JesseBridgeClient` behind
+  `ReminderActing`, and `PendingIntentKind.reminderDone` / `.reminderSnooze` with
+  `PendingIntentPayload.reminderId` and `.minutes`.
+
+## [bridge 0.208.0] - 2026-11-16
+
+**Timed reminders: a turn can set a push for a chosen minute, one off or repeating.** "Remind me
+at 6:45 to start the pancakes" and "every weekday at 7:30 remind me to take the bins out" now work
+from any turn. At the minute, in the active profile's zone, the bridge sends one push with `Done`
+and `Snooze 10 min`. A reminder is a notification, never an agent turn: firing one spawns no model
+process.
+
+- **Added: `reminders.rs`**, the model and the store. A reminder has an id, text, `created_at`,
+  `next_fire` (UTC), `local_time` (`HH:MM`), a zone mode (`profile` or a fixed IANA zone), an
+  optional recurrence (`daily`, `weekdays`, `weekly` on a set of days, `monthly` on a day of the
+  month with the 31st falling back to the month's last day, `every_n_days`, each with an optional
+  `until` date or `count`), a state (active, done, cancelled, missed), `fired_count` and
+  `last_fired_at`. The store is one file, `<state_dir>/reminders.json`, written atomically under an
+  exclusive advisory `flock` on `reminders.json.lock`, because the MCP child and the bridge both
+  write it. A file that does not parse is never overwritten. Done, cancelled and missed reminders
+  are pruned 30 days after they close.
+- **Added: `compute_next_fire` and `due`**, pure and tested without a clock. A pending occurrence
+  is named by its local date, so a profile change re-resolves the same occurrence in the new zone
+  rather than inventing another. DST: a local time missing on the spring-forward day fires at the
+  first valid minute after it; one that happens twice on the fall-back day fires once, at the
+  first.
+- **Added: the reminder ticker**, beside the scheduler, every 30 seconds. It records each fired
+  occurrence before sending, so a restart can lose a push but never send one twice. Payload:
+  title `Reminder`, the text, a sound, `interruption-level: time-sensitive`, category
+  `JESSE_REMINDER`, `reminder_id` and the badge every push carries. A one-off becomes done and
+  stays listed as `fired` until acknowledged; a series advances. After downtime a reminder fires
+  at most 6 hours late with `(late: due HH:MM)`; older than that it is marked missed and ONE
+  summary push lists every missed one. A repeating reminder fires at most once per catch-up, for
+  its latest passed occurrence. Push errors are logged and swallowed, as `push_schedule_outcome`
+  does. `POST /jesse/profile` re-resolves profile-mode reminders at once.
+- **Added: `jesse-reminders-mcp`**, a stdio server over `reminders.rs` in the style of
+  `jesse-places-mcp`: `create_reminder(text, at, recurrence?, zone?)` (`at` is `HH:MM`, the next
+  such minute, or a local date-time; the reply gives the next fire in local time and UTC),
+  `list_reminders(include_inactive?)`, `cancel_reminder(id)` and `snooze_reminder(id, minutes)`.
+  A past time, an empty text and an `until` before the first fire are each refused with a reason.
+  It reads the profile zone as the bridge does and writes only `reminders.json`.
+- **Added: `reminders` on every main turn**, on Claude Code and Codex, registered as
+  `jesse-places-mcp` is (a row in the server table, a bare name on the child's `PATH`). All four
+  tools are granted by name; three are `write`, `list_reminders` is a read. New row label
+  `...+kubernetes-cloud+reminders`; the 0.188.0 set is kept as a retired label. In
+  `deploy-bins.toml`, the startup resolve check, the capability map and SECURITY.md.
+- **Added: `GET /jesse/reminders`, `POST /jesse/reminders/{id}/done` and `POST
+  /jesse/reminders/{id}/snooze`** (`{"minutes": N}`, default 10), on the `/jesse/schedule` auth.
+  The app's notification actions call them.
+- **Changed: `TURN_PEAK_FDS` is 152 (was 146).** The `reminders` stdio upstream adds six
+  descriptors to a gateway-on turn on Linux (five on macOS), re-measured by
+  `tests/gateway_fds.rs`: +152 on CI, +127 on macOS, 26 servers admitted.
+
+
+## [bridge 0.207.0] - 2026-11-16
+
+**No run the bridge starts can push AI attribution** ([#344](https://github.com/jeremyandrews/jesse-app/pull/344)): every Claude Code child gets bridge-owned settings with attribution off and hook-skipping git denied, every spawned git uses bridge-owned `commit-msg`/`pre-push` hooks (chained to the repository's own), and a run whose pushed pull request or commits still carry it ends `needs_you` with an `ATTRIBUTION:` line.
+
+## [JesseKit: a thread search pass runs across the cores] - 2026-11-16
+
+**Root cause:** `searchThreads` matched every thread in turn on one core, and a thread with no match is read in full once per search term. `lost keys` with its expansion concepts reads every body seven times. On the hosted macOS 26 runner that took 64 to 98 ms per pass against the 100 ms budget in `testKeystrokeBudgetOnFiveHundredThreads`, and 143 ms in iOS CI run 43855177726, which failed. Fix: the pass splits the threads into 32-thread chunks across the cores, and the full sort keeps the hit order unchanged. A cancelled pass still stops at the next chunk. Locally: 50 to 5 ms for `lost keys`.
+
+## [JesseKit: a Drafts block presents its run and its Runs list from one sheet] - 2026-11-16
+
+**Root cause:** `StrandDraftsBlock` hung two `.sheet` modifiers on one view, one for a run and one for the Runs list. When the run sheet closed and the Runs list was asked for moments later, the Runs sheet sometimes never came up on the hosted macOS 26 runner (iOS CI runs 43771482946 and 43779485347). Fix: one `.sheet(item:)` over `DraftsSheet` (`.run` or `.runs`), so SwiftUI replaces one presentation with the next. Test: `testTheDraftsBlockOpensItsRunAndItsRunsList`.
+
+## [JesseKit: a run's Cancel run sits above its Log] - 2026-11-16
+
+**Root cause:** Cancel run was the last row of a run's page, under the 280-point Log and Details. On a 1024x768 display (the hosted runner) a sheet holds about 677 points, so a run pushed inside the Runs sheet left Cancel run scrolled out of sight (iOS CI runs 43830475376 and 43841362466). Sheet sizing cannot fix this, because the screen sets the limit. Fix: the Cancel run section comes before the Log, on the Mac and the iPhone. Test: `testTheRunsListFromTheToolbarShowsItsRowsAndOpensARun`.
+
+## [App 1.0 (220)] - 2026-11-16
+
+**Two Mac tests assumed macOS 27; the hosted runner is macOS 26 (iOS CI run 43764732997).** `testARequestFor240LandsAtTheNarrowestSidebar` stood for "narrower than the minimum" with a 250 request, below the 257 minimum on macOS 27 but above the 248 one on macOS 26; it now requests one point under the measured minimum. `testTheDraftsBlockOpensItsRunAndItsRunsList` matched "Runs" exactly, but macOS 26's Vision reads the button's SF Symbol as "• Runs"; an exact match now starts at the first letter or digit.
+
+## [JesseKit: the Studio poll wait is a function, not a default closure] - 2026-11-15
+
+**Root cause:** `StudioFirstTranscriber.init`'s `sleep:` default was an async closure. A public default argument is compiled into every module that calls the initializer without it, and Swift 6.3.3 (Xcode 26.6) gave those weak copies different async frame sizes (swiftlang/swift#86204). The linked copy's frame was too small, so the first poll aborted with "freed pointer was not the last allocation", which killed every `RecordingRunsTests` test. Fix: the default is `nil` and the wait is `taskSleep`; test `testTheDefaultWaitBetweenPollsFollowsARunToItsEnd`.
+
+## [App 1.0 (219)] - 2026-11-16
+
+**The health block's sleep line never presents an older night as last night, and when last night reaches HealthKit after a turn already went out without it, the iPhone sends exactly one automatic turn carrying it.** (#342) On 2026-11-08 the owner woke at 08:36, a health turn at 08:51 carried the previous night as `Sleep (last night)`, and the real night reached the phone about 10:16. Root cause: the Watch hands a night to the phone some time after waking, `SleepReducer.reduce` returns the newest session in the 36 hour lookback, and `DailySummaryFormatter.sleepLine` labelled any non-nap session "last night" without a date; nothing observed sleep, so a night that synced late was never sent.
+
+- **Dated line:** `SleepSummary` keeps the session's `start` and `end`, and `SleepReducer.isLastNight` asks whether it ended on today's diet day (`HealthLateSleep.endsOnDietDay`). Last night keeps exactly `Sleep (last night): …`; an older night prints `Sleep: last night not synced from the Watch yet; newest night on the phone ended <EEE yyyy-MM-dd HH:mm>: …`; a nap prints `Sleep (nap, ended <yyyy-MM-dd HH:mm>): …`.
+- **Late sleep turn:** `JesseClient.send` stamps the diet day of a sent not synced line (`healthSleepNotSyncedDay`) or last night line (`healthSleepLastNightSentDay`). `HealthDataObserver` observes sleep, and `HealthAutoTrigger.receiveSleep` (and `settle()`, for a hold) stages one `HealthLateSleep.prompt` turn when `HealthLateSleep.shouldFire` says so: held while locked, never captured offline, stamped in the same step it is staged, and held at send time by `HealthContextLockHold` if the phone locks.
+- **Sleep frequency:** `HealthArchiveObserver.frequency(for:)` asks `.immediate` for sleep too, the same as `HealthDataObserver`, since background delivery is one setting per type.
+
+## [App 1.0 (218)] - 2026-11-16
+
+**The iPhone and the Mac Settings each have an "Owner name" field, so an offline question about "my" or "I" can be matched to the owner, and the offline notice says where that field is.** On 2026-10-21 an offline answer on the iPhone ended "No owner name is set in Settings, so "my" and "I" could not be matched to your notes." The notice pointed at a setting that did not exist: no screen on either platform wrote `jesse.owner.name`, so on every install the retriever never resolved the first person and locally built prompts called the owner "the user". Root cause: the owner name plumbing (`OfflineLookupSettings.ownerName`, `LookupQuery.ownerForms`, the notice) landed without its Settings field, and the only setter, `PromptStore.ownerName`'s, lived in a file that belongs to the iPhone target alone and that nothing called.
+
+- **Setter (`OfflineLookupSettings.ownerName`, JesseVault):** a `nonmutating set` in the style of `isEnabled`. It stores the trimmed value and removes the key when that is empty. The getter is unchanged. `PromptStore.ownerName`'s setter now delegates to it, so the key is written in one place; its getter is unchanged.
+- **Field (`OwnerNameSettingsRows`, JesseVault):** one shared view, a `TextField` labelled "Owner name" with the prompt `Jeremy, Jeremiah, Andrews`, and a caption row under it (a row, not a footer, so the Mac does not truncate it): "How your notes name you. Separate several forms with commas, the one you go by first. On-device answers use it for questions about "me" and "my"." It loads on appear and writes through the setter when editing ends (on submit, on losing focus, and when the view disappears), the way the offline toggle beside it writes, not through Save. On the iPhone the label sits above the field, because a `Form` shows only a text field's prompt. Embedded in the Vault folder section of `SettingsView` (iPhone) and `MacSettingsView.vaultFolderSection` (Mac), under the offline toggle and its budget line. The Mac window keeps its 480 by 520 size.
+- **Notice (`OfflineLookupReply.ownerNameMissing`):** now `No owner name is set (Settings › Vault folder › Owner name), so "my" and "I" could not be matched to your notes.` It still comes only for a first person question with no name.
+- **Doc comments** on `OfflineLookupSettings.ownerNameKey`, `OfflineLookupSettings.ownerName` and `PromptStore.ownerName` name the shared view, the two screens that embed it and the setter that writes the key.
+- **Tests:** `OwnerNameSettingsTests` (7, each on a throwaway `UserDefaults` suite): a single name and `Jeremy, Jeremiah, Andrews` read back trimmed and split in order; blank, whitespace and nil remove the key; the field's `commit(_:to:)` stores through the same setter; the label, prompt and caption; the notice text; the notice only for a first person question with no name. `OwnerNameSettingsRenderTests` (iOS only, skipped unless `OWNER_NAME_PNG_DIR` is set) draws the filled field, the empty field and the notice reply at 375 by 667.
+
+## [App 1.0 (217)] - 2026-11-16
+
+**One run of the local gate, the pre-push hook or the nightly reports every failing step, not only the first, and a test can build an AppKit window only through a helper that sets `isReleasedWhenClosed = false`.** Root cause: `run_step` in `scripts/local-ci-macos.sh` printed the summary and exited at the first FAIL, the hook ran that script, and Actions stops a job at its first failing step, so on 2026-09-28 a crash in step 1 hid ten failures in five suites for days. The crash itself was a test window closed without `isReleasedWhenClosed = false`, over released under ARC, which nothing stopped the next test from repeating. The app is unchanged; the build number moves only because the Mac tests changed.
+
+- **Gate (`scripts/local-ci-macos.sh`):** the step plumbing moved to `scripts/lib/ci-runner.sh`. A failing step is recorded as FAIL and the run carries on; after the last step the summary lists every FAIL, the final line reads `local-ci-macos: N FAILED (<names>)`, and the script exits 1. A step that consumes another step's output runs only when that step passed, and is otherwise `SKIP (needs <step>, which failed)`: a dependency skip, not counted in the host SKIP total. Chains: Resolve iOS simulator, iOS build, iOS test; Resolve watchOS simulator, watch build, watch test; Mac build, Mac test. The guards, the JesseKit steps and Test counts stand alone. Every result bundle is cleared before the first step and Test counts reads only the bundles of test steps that ran in this invocation, printing a skipped suite as not run.
+- **Fail fast:** the old behaviour is `--fail-fast`, or `JESSE_CI_FAIL_FAST=1` in the environment for the hook, documented in the script and hook headers.
+- **Hook (`scripts/hooks/pre-push`):** unchanged in what it runs; it now sees every failure, and its header documents `JESSE_CI_FAIL_FAST=1` beside `JESSE_SKIP_MAC_CI`.
+- **Nightly (`ios-ci.yml`, job `ios-app`):** every build and test step has an `id`, and every one after the JesseKit package step runs under `if: ${{ !cancelled() && ... }}` on the steps it needs, per the same map, so a failed iOS Test no longer hides the watch and Mac suites. The report, coverage and upload steps are as they were.
+- **Window helper:** `makeTestWindow` in `Jesse/JesseMacTests/MacTestWindow.swift` and in `JesseKit/Tests/JesseVaultTests/TestWindow.swift` (fenced with `#if canImport(AppKit)`), generic over the window class so the two `OffscreenWindow` subclasses keep their overrides. The 14 window constructions in 12 test files moved onto it and lost their own `isReleasedWhenClosed = false` lines; no test changed otherwise.
+- **Guards:** `scripts/swift-test-guards.sh` fails any test file, other than the two helpers, that constructs a window directly (`NSWindow(`, `NSPanel(`, `.init`, or a subclass's `(contentRect:`), with no suppression. `scripts/test-ci-runner.sh` tests the runner with stub steps. Both run in `ci.yml` (job `ios-deployment-target`) on Linux and as the first two steps of the local gate.
+
+## [bridge 0.206.1] - 2026-11-15
+
+**CI lints the bridge's default features build too, on a pinned Rust 1.100.0.** Root cause: the `bridge` job ran clippy only on the `containment-probe` build, on whatever stable the `ubuntu-latest` image carried, so a lint that exists only without the feature could land unseen, and a new toolchain's lints could turn `main` red without a commit. Clippy 1.100 (stable 2026-11-09) already reports `needless_range_loop` on seven loops nobody had touched; CI was green only because its runner had not moved yet.
+
+- **Fixed (bridge):** the seven `needless_range_loop` loops, rewritten over iterators with the same elements in the same order. Library: the `24/7` branch of `parse_opening_hours` (`places.rs`) and the always-open branch of `hours_from_google` (`places_google.rs`) set every day through `days.iter_mut()`; `Fft::run`'s bit-reversal permutation (`speech/condition.rs`) walks `rev.iter().enumerate()`, which has exactly `n` entries. Tests: `simple_weekday_range` and `no_day_selector_means_every_day` (`places.rs`) and two `places_google.rs` hours tests walk `days.iter().enumerate()` (with `take(5)` or `skip(1)` where they checked a sub-range). No lint is allowed or lowered.
+- **CI (`ci.yml`, `bridge` job):** the toolchain step installs Rust 1.100.0 (`--profile minimal`, clippy, rustfmt, llvm-tools-preview), makes it the job's default and prints `rustc --version` and `cargo clippy --version`. Moving to a newer Rust is now a pull request that fixes the new lints in the same change. The `agent` and `eval` jobs are unchanged.
+- **CI (`ci.yml`, `bridge` job):** a `Clippy (default features)` step runs `cargo clippy --all-targets -- -D warnings` beside the existing `Clippy` step, which keeps `--features containment-probe`.
+- **Unchanged:** `mcpservers::row()` is lint-free in both builds (the cfg'd `MCP_SERVERS.iter().chain(PROBE_ROWS.iter())` with one `find`). No MCP row, grant, allowlist or containment record moves; the deploy still builds with the host's stable.
+
+## [bridge 0.206.0] - 2026-11-15
+
+**The bridge can start a patched iMCP helper, so `imcp` answers again on the Studio.** Root cause: iMCP 1.4.1's `imcp-server` connects to the browsed Bonjour *service* endpoint, and mDNSResponder answers that resolve on an OrbStack VM bridge (`bridge104`, ifindex 48, address `192.168.117.0`). The connect scoped to that interface fails with `EADDRNOTAVAIL`. Network.framework's Bonjour resolver then waits for another answer that never comes, and the helper has no connect deadline, so it sits in `.preparing`. The gateway drops it after 60 s and the containment pre-flight finds no tools. Measured 2026-11-15: the stock helper answered 0 of 26 starts; a helper patched to connect over loopback answered 26 of 26 (`tools/list` in 62–128 ms). It was not concurrency: the service resolve took 5–10 ms with 0, 1, 3 or 6 helpers running, and answered on interface 48 every time.
+
+- **Added (bridge):** `[mcp.imcp] command = "<absolute path>"` replaces the `imcp` row's `/Applications/iMCP.app/Contents/MacOS/imcp-server`. It is applied in `gateway::resolve_row`, so a Claude Code, Codex or `direct` turn's upstream, the containment battery's probe children and its pre-flight (`preflight_admitted`, split out of `count_server_tools`) all start the configured helper. Read only while the gateway is on, like every `[mcp.<name>]` key.
+- **Guarded:** `COMMAND_OVERRIDE_ROWS` is `imcp` alone. A `command` on any other row, or a relative path, stops the bridge at boot, so a config file still cannot point a credentialed server at another binary.
+- **Unchanged:** without the key every path is the installed app's helper. With the gateway off, children start the table's path. The rendered MCP configs and containment records do not move.
+- **Docs:** the bridge README ("The iMCP helper") records the patched helper's provenance: `mattt/iMCP` tag `1.4.1` (`b84f266`), local branch `jesse-local-resolve`, and the patch. SECURITY.md records what the key widens and what it does not.
+- **Tests:** every harness's `imcp` upstream and the pre-flight get the configured path and default to the stock one. The key is refused on other rows and for relative paths. With the `containment-probe` feature, a real pre-flight starts a configured helper and counts its tools.
+
+## [bridge 0.205.3] - 2026-11-15
+
+**A failed Studio run stops asking "see why it failed" once its item is ticked or run again.** Root cause: failed runs were never settled, so an archived later run left the failure as the item's current run. Run GO299b failed on 13 Nov, GO299c finished the item and was archived with its ticked line, and the Goose project kept saying "For you: see why GO299b failed" for two days.
+
+- **Fixed (bridge):** `RunStatus::is_settleable` now covers `failed` with `needs_you` and `interrupted`. The watcher's `close_settled` closes a failed run whose line is ticked (`item ticked`, then archived by `archive_settled` the same pass), and a start with `again` closes an earlier failed run of the item (`superseded by <run>`).
+- **Fixed (bridge):** `close_settled` also closes a `needs_you`, `interrupted` or `failed` run that a later run of the same item followed, whatever that run's status, as `superseded by <the newest such run>`. This covers a retry started by hand, without `again`, and a failure whose line is still open.
+- **Unchanged:** a queued, running or paused run is never closed or archived; a failed run with no later run and an open line stays failed and counts in `needs_me`; `report archived` still closes only a `needs_you` run; archiving a failed run by hand still flags it in place with its status kept.
+
+## [bridge 0.205.2] - 2026-11-13
+
+**ci.yml is green on main again.** Root cause: RustSec advisory RUSTSEC-2026-0538 (`quinn-udp`: the receive loop can spin after a truncated datagram; fixed in 0.5.16) failed the bridge job's `Dependency CVE audit` on `main` at e45490e. The advisory database is fetched live, so the same lock that passed on the pull request failed on main. No source changed.
+
+- **Fixed (bridge):** `bridge/Cargo.lock`: `quinn-udp` 0.5.14 → 0.5.16 (`cargo update -p quinn-udp`), which also drops the `windows` 0.53 target crates it alone pulled in.
+- **Fixed (root lockfile, agent and eval):** `Cargo.lock`: `quinn-udp` 0.5.15 → 0.5.16 for the same advisory, and `quinn-proto` 0.11.18 → 0.11.19 for RUSTSEC-2026-0523 (MAX_STREAM_DATA can open streams beyond the limit) and RUSTSEC-2026-0524 (a long Retry token can panic or exhaust memory in a client). A current advisory database flags all three in that lock; the agent job's audit passed on main only because it read an older database.
+- `cargo audit` on both lockfiles now reports no vulnerability, only the already allowed `tokio` (RUSTSEC-2026-0386) and `rustix` (RUSTSEC-2026-0486) warnings.
+
+## [App 1.0 (216)] - 2026-11-13
+
+**Every Studio runs screen works on the Mac: the Runs list shows its runs, and a run opens with its detail, log, report, Reply, Cancel and Archive from every place that offers it.** Root cause: a macOS sheet takes its content's ideal size and a `List` has no ideal height, so `StudioRunsScreen` and `StudioRunDetailScreen` came up collapsed (the Runs sheet 520 by 149 points, the filter bar covering the 84 left to the list; a run's sheet 470 by 113, a title and Done). The runs had loaded; nothing drew them. Separately, a project view's Moving row was a value `NavigationLink` inside a view pushed by an item binding, which macOS never pushes, wherever its destination is declared.
+
+- **Fixed (app, Mac):** the Runs and run sheets take a size of their own on the Mac (at least 560 by 520, 720 by 780 where the window has the room), in the shared screens, so the Today toolbar's Runs, a project's All runs, a Drafts block's Runs and live run, and `Run on Studio` all get it. The iPhone is unchanged.
+- **Fixed (app, Mac):** a project view's Moving row opens its run, through the same route the Your turn rows use, with their chevron. The iPhone keeps its link.
+- **Fixed (app, Mac):** `Open report` inside a Runs or run sheet closes that sheet before the Vault tab opens the report. The shell closes only the sheets it owns, so a project's All runs or a Drafts block's run stayed up over the Vault tab.
+- **Added:** `MacStudioRunsPresentationTests`: the real sheets and pushes in a real window kept off every display, served from the bridge's wire fixtures. They assert the sheet's size, that a row is drawn where a click lands, and, read back from the window's drawing with Vision, the run's title, status and log after opening it from the toolbar's list, a Drafts block's live run, the block's Runs list and a project's Moving row. All three fail on 1.0 (215) and pass here. A gated `testShotsAgainstABridge` took the screenshots in `docs/ho6-screenshots/` against a scratch bridge on copies of the run store and Strands notes.
+
+## [bridge 0.205.1, App 1.0 (215)] - 2026-11-13
+
+**Both CI workflows green again after HO5, each failure fixed where it started.** No change to what the app shows or the bridge serves.
+
+- **Fixed (app):** the nightly iOS CI could not build JesseKit: `WorkSemantics.rowTitle` (nonisolated) called `WordFitLine.dropDangling` and `trimTail`, pure string helpers that were MainActor only because `WordFitLine` is a SwiftUI `View`. Root cause: Xcode 26.6 on the runner rejects that call; the Studio's Swift 6.4 demotes it to a warning that neither `-warnings-as-errors` nor `-Werror ActorIsolatedCall` promotes, so `scripts/local-ci-macos.sh` passed it. The four helpers are now `nonisolated`; a clean build of JesseKit and the Mac app shows no other such call.
+- **Fixed (gate):** `scripts/local-ci-macos.sh` fails a build step on any Swift warning that survived warnings-as-errors (`no_surviving_warnings`), and builds JesseKit from an empty scratch directory as the runner does, since an incremental build does not re-print an unchanged file's warning. It fails on `main` at `WorkSemantics.swift:277` and passes here.
+- **Fixed (bridge tests):** `codex_session_home::a_turn_cancelled_mid_flight_can_be_retried` failed in ci.yml with ETXTBSY ("Text file busy"). Root cause: a test wrote a fake binary in the test process and spawned it; a child forked by a parallel test between that write's open and its own exec held a copy of the write descriptor (close-on-exec acts only at exec), and Linux refuses to exec a file open for writing. Every test that writes a script it spawns now goes through one helper, `write_executable` (`bridge/src/testutil/executable.rs`): the body is staged, a `cp` child writes the executable, a rename puts it in place, so the test process never holds it open for writing. Changed: `write_fake_claude` (tests/common), `sentinel.rs`'s shims and seeded installs, `shadow_audit.rs`'s `write_exec`, `hostrun_live.rs`'s `write_stub`, and the unit test shims in `startup.rs` and `dietlog.rs`.
+- **Added:** `WordFitIsolationTests` (the helpers and `rowTitle` called from a detached task, in a class that is not `@MainActor`); `write_executable`'s own tests (eight threads writing and at once spawning 320 scripts; a replace leaves 0755 and nothing beside it).
+
+## [bridge 0.205.0, App 1.0 (214)] - 2026-11-12
+
+**Each Work board row says what the project is about now and what, if anything, is yours to do, in two lines.** Root cause: HO2's row was a title and one status word, and with a `you:` Waiting on in 20 of 32 notes almost every row read only "Your turn": that something was yours, never what, and nothing about the project. Design, corpus, review rounds and the rejected candidates: `docs/ho5-work-board-rows.md`.
+
+- **Added (bridge):** `headline` on every strand of `GET /jesse/strands`: the lead clause of the note's `**Now:**` in plain words, a clause opening on step ids reworded around the step's title (`Merged: arm64 Chromium fallback chain`), the sentence naming today preferred, ids, PR numbers, branches, machine short names, paths and hashes dropped (`hostrun::work::row::headline`).
+- **Added (bridge):** `your_action`: the first action of a `you:` Waiting on, without its asides, lead in or tail; a possessive step id becomes that step, `-ing` verbs read as instructions, a remark about the note gives way to the first queued line (`your_action`).
+- **Added (bridge):** `next_title`: the first queued Drafts line named from its whole text rather than its 57 character title (`next_title`). All three are derived on read, never written to a note, no model call, `null` when the note gives nothing usable.
+- **Changed (app):** a Work board row is the title with what is moving (`Running: Ablation A2, 1 queued`), else the headline, beside it in grey, and under it what is yours in orange (`For you: generate the minisign keypair …`: a run's question, a cut off or failed run, else the note's action), else `Next: …`. A line is fitted on a word, never past two lines; at larger type the grey text steps down to the word `Running`, then to nothing, with what is moving or Next kept on line 2. Lines stop at 560pt on the Mac. A Drafts line under Running with no Studio run counts as moving.
+- **Changed (app):** the project view's Your turn section leads with the row's exact words, the whole Waiting on under them.
+- **Kept:** the colour bar, Dormant collapse, the long press menu, the order and Edit items, the Runs button, Since your last look and the project view; an older bridge (no new fields) still gets the gate's own words on the row.
+- **Added:** bridge unit tests on fifteen sanitised fixture notes of the live line shapes (`bridge/tests/fixtures/work/rows/`) plus the pieces; JesseKit decoding tests from fixtures the bridge's serializers wrote, with the fields (`strands-annotated.json`) and without (`strands-annotated-0.204.json`, the 0.204.0 output); view model tests for use cases A to E and the word fitting.
+
+## [bridge 0.204.0, App 1.0 (213)] - 2026-11-12
+
+**The runs list has filters (Needs me, Moving, Finished, All, Archived) and an archive, so finished runs leave it by hand or by themselves.** Root cause: `GET /jesse/runs` served every run directory the store had ever held, and the list drew all of them, live first. Closing a run (0.200.0) changed its status but not its place in the list, so nothing ever left it and it only grew.
+
+- **Added (bridge):** `archived_at` (RFC 3339) and `archived_reason` on `RunRecord`, written as `closed_at` is: absent until set, so earlier records load unchanged. A flag only; no run directory, log or report is moved or deleted.
+- **Added (bridge):** `POST /jesse/runs/:id/archive` and `POST /jesse/runs/:id/unarchive`, behind the paired device token like the other run routes. Archive refuses a `queued`, `running` or `paused` run with 409 naming the status, and closes a `needs_you` or `interrupted` run first (`closed_reason` `archived by Jeremy`). Unarchive clears the two fields and nothing else. Both idempotent, both silent.
+- **Changed (bridge):** `GET /jesse/runs` leaves archived runs out; `?archived=only` serves only them, newest archived first, and `?archived=all` both. `counts` gains `needs_me`, `moving`, `finished` and `archived`, over the whole store in the one scan.
+- **Added (bridge):** the watcher pass archives, after `close_settled`, every finished run (`reported`, `cancelled`, `closed`) whose Drafts line is ticked (`item ticked`), whose reports have all moved to `Inbox/archive/` (`report archived`), or whose last status change is over `AUTO_ARCHIVE_AFTER_DAYS` = 14 days old (`finished over 14 days ago`). Never a `needs_you`, `interrupted` or `failed` run. A run unarchived by hand is left alone until the bridge restarts, so Undo holds.
+- **Added (app):** a filter bar at the top of the runs list, every project's and one project's: **Needs me**, **Moving**, **Finished** and **All** segments with their counts, and **Archived** as a toolbar item on the iPhone (five segments with counts truncate on an iPhone 18 Pro) and a fifth segment on the Mac. Default All, the last choice remembered across launches. An empty filter says so in one line ("Nothing needs you.").
+- **Added (app):** swipe left on a run that is not moving to **Archive** (a context menu too, on the Mac); under Archived, **Unarchive**. A run's detail has Archive or Unarchive in its toolbar, hidden while it is moving. Under Finished, **Archive all finished** archives only the runs shown, after a confirmation naming the count. The row leaves at once with an **Undo** banner for 5 seconds; a refusal is shown verbatim.
+- **Fixed (app):** the run calls escaped a run id's hyphens (`%2D`), which the bridge's router does not decode, so every free run (`s-…`) answered "no run" to its detail, log, reply, cancel and now archive. Run ids are escaped only where they hold a character outside RFC 3986's unreserved set.
+- **Changed (app):** `closed` is a status the app knows (Closed, under Finished, and a reply still continues it, as the bridge allows) rather than an unknown word.
+- **Added:** bridge unit tests for the fields, archive and unarchive with every refusal, the close on archive, the list modes, `counts`, each auto archive rule and each run it never touches (a `failed` run 30 days old included), and route tests for both routes. JesseKit decoding tests over fixtures the bridge's serializers wrote (`studio-runs-list-archived.json` with the fields; `studio-runs-list-0.203.json`, the 0.203.0 output, without), and view model tests for each filter, the counts, the remembered filter, where Archive is offered, Undo and Archive all finished.
+
+## [bridge 0.203.0, App 1.0 (212)] - 2026-11-11
+
+**The Strands segment is Work: one short line per project saying whether anything needs you, what is moving or what is next, a short project view, and a run detail that opens on the question.** Root cause: the board printed the data model. Every row showed the note's Now prose and next step (two truncated lines each), an audit triangle and an age, so none of them carried any signal; the strand sheet listed every open Drafts line, Later included, above the note, with Run on Studio in an unmarked long press; a run's detail opened on repository, branch, round and timestamps with the question and the Reply box below the fold; and Resume, which sends `Continue where you left off.`, was offered on a `needs_you` run, where an empty continue answers the run's question blind.
+
+- **Added (bridge):** `title` on every served Drafts item and every served run (`hostrun::work::line_title`, `run_title`). A line's title is its text with the bold id, any `(waits on: …)` and the wiki links it ends on removed, Markdown emphasis, `[text](url)` and backticks stripped (a link elsewhere keeps its alias or last path segment), then the words before the first `": "`, cut at 57 characters on a word boundary with `…`. A run is named by its Drafts line, else its prompt's H1 without its leading id, else its branch as words; never its run id. Derived on every read, never written to a note.
+- **Added (bridge):** `last_line` on every run in `GET /jesse/runs` (and the single run routes): the last non blank line of the readable log the log route serves, at most 200 characters, read from the stream's last 1 MiB and remembered per run while the stream is unchanged. No model call.
+- **Added (bridge):** `report_line` on every run: the first line of its newest report (the Inbox note's body, else the run's `report.md`), at most 500 characters. What the app shows as a run's question (`NEEDS YOU:` stripped) and under `Since your last look`.
+- **Added (bridge):** `GET /jesse/work/last-look` (`{ "last_look": RFC 3339 | null }`) and `POST /jesse/work/last-look` (sets it to now): one timestamp shared by every device, in `<state_dir>/work-last-look.json`, behind the same paired device auth as `/jesse/strands`. A bridge with no state directory answers `null` and refuses the `POST` with 503.
+- **Added (bridge):** `startable` and `startable_reason` on every served Drafts item. `startable` needs `studio_runnable` and also: not under `### Later`, no `(waits on: …)`, the draft says `devjob-host: studio`, and no run the bridge counts live for the step. `studio_runnable` is unchanged.
+- **Changed (bridge):** `POST /jesse/runs/:id/reply` with exactly `Continue where you left off.` on a `needs_you` run is refused with 409: "… asked a question and needs an answer". An interrupted run still takes it, and so does the watcher's own usage limit round (a paused run).
+- **Changed (app):** the Today tab's segments read **Today | Work**, and the board's title is Work. A row is the project's title in bold and exactly one status line: **Your turn** in orange (a run needs you, the newest run of a step was interrupted or failed, or Waiting on starts `you:`), else **N moving**, else **Next: <first Next title>**, else nothing. No Now prose, no audit triangle, no age; the colour bar, the long press menu and the order menu stay. The toolbar's monitor icon is now a **Runs** text button opening the list of every run.
+- **Added (app):** **Since your last look** above the rows: "3 finished since your last look", expanding to each run's title and the first line of its report; a row opens the report. Opening Work posts the last look only after the rows have rendered, so the visit still shows what was new.
+- **Added (app):** a project's view, pushed from a row: Since your last look; **Your turn** (each `needs_you` run with its question and an answer field whose Send needs text, `interrupted` runs with Resume, `failed` runs with See why, the note's `you:` gate as a line); **Moving** (each live run's title and `last_line`, refreshed every 15 seconds, and All runs for the project); **Next** (the first three unticked lines outside Later, Start on the first only when it is `startable`, else its reason); **Full note**, which opens the note with its Drafts block, Run on Studio and, now, the audit findings.
+- **Changed (app):** a run's detail opens on its title, its status, the question (or its report's first line), Open report and the answer field, then the log tail. Run id, strand, step, host, repository, branch, round, times and the report path fold into a collapsed **Details** group. Resume is offered on `interrupted` only; on `needs_you` Send needs text. The runs list leads each row with the run's title.
+- **Added:** bridge unit tests for titles (on the strands fixture notes and on `tests/fixtures/work/Work-Lines.md`, a fixture note of the shapes Drafts lines take, a leading link included), `last_line`, `report_line`, each `startable` refusal and the reply refusal; route tests for the last look. JesseKit decoding tests over fixtures the bridge's serializers wrote (with every new field, and without any), and view model tests for the row's precedence, Send, Resume, Start and the last look count.
+
+## [bridge 0.202.0] - 2026-11-11
+
+**A Studio run no longer needs a GitHub repository.** Root cause: repository resolution and
+worktree setup assumed a GitHub remote. A run's repository had to resolve to an `owner/name`
+(else `... has no devjob-repo: pass repo` or `strand ... lists no repos: pass repo`), the
+worktree came from a bare clone of `https://github.com/<owner>/<name>.git` fetched from
+`origin`, a reply's worktree was restored from the branch on `origin`, cleanup deleted the local
+branch on the assumption it had been pushed, and the agent was told to push and open a pull
+request. A one off script, research that writes files or an experiment could not run at all.
+
+- **Added:** `local/<name>`, a repository that exists only on the Studio (`devjob::is_local_repo`).
+  On a run's first round, under the repository lock, `<root>/local/<name>.git` is created if
+  missing (`git init --bare`, `HEAD` at `main`, one empty commit `init` by `Jesse Bridge`) and the
+  run's worktree is cut from its `main` with no fetch. It is never treated as GitHub: no `gh`, no
+  `git push`, no clone URL.
+- **Added:** the fallback, only where the existing order resolves nothing. A strand item or a
+  draft of a strand that lists no repos runs in `local/<strand slug, lowercased>`; a loose draft
+  with no `devjob-repo` and no `repo` in `local/scratch`; a free prompt (`devjob_start`,
+  `host: "studio"`, no `repo`) in `local/<branch_slug>`. A strand listing several repositories is
+  still refused, and `local/<name>` written anywhere is honoured as written. A strand schedule
+  entry whose draft says `devjob-repo: local/<name>` and `devjob-host: studio` runs too.
+- **Added:** the cluster refuses a local repository, and a start with no repository:
+  `local repositories run only on the Studio (host: "studio")` (`plan_start`, and
+  `DevJobSpec::validate`, so a cluster schedule entry is refused too).
+- **Changed:** for a local repository the generated section names it `local/<name> (Studio only)`,
+  cut from `main`, and replaces the pull request title and fetch sentences with: no push, no pull
+  request, no CI; commit, then fast forward the branch into `main` and report the `main` commit.
+- **Changed:** the watcher never asks `gh` about a local run; its worktree and artifacts are done
+  with once its branch is in `main` and the worktree is clean. The Inbox report ends with
+  `Repository: local/<name> (Studio only)`, the branch and `main` at its commit.
+- **Changed:** a local run's branch is deleted with its worktree only when it is already merged
+  into its `main`, and a reply restores the worktree from the local branch. Nothing deletes
+  `<root>/local/`.
+- **Added:** `[hostrun] local_checkout_root` (default `~/jesse/Code/local`, `~` expanded, refused
+  by the boot check when it overlaps `root` or cannot be created). After each finished round of a
+  local run, `<local_checkout_root>/<name>` is cloned on first use, then `git pull --ff-only`; a
+  failure is logged and the run goes on. Bridge sessions read there, never the run root.
+- **Changed:** the `devjob_start` description and its `repo` parameter (optional on the Studio,
+  `local/<name>`, the fallback), `POST /jesse/runs`, a `[hostrun]` section in `bridge/README.md` and
+  `jesse.example.toml`, and SECURITY.md.
+- GitHub repositories behave exactly as before.
+
+## [bridge 0.201.1] - 2026-11-11
+
+**The bridge's lockfile follows jesse-agent 0.14.1.** The bridge depends on `agent/` by path,
+and its `--locked` release build refuses a lock that still records `jesse-agent` 0.14.0. The
+agent 0.14.1 release is the rustls-webpki (RUSTSEC-2026-0382) and webpki-roots
+(RUSTSEC-2026-0381) advisory fix in the root lockfile. Those two crates were not vulnerable
+in `bridge/Cargo.lock`.
+
+- **Changed:** `bridge/Cargo.lock` records `jesse-agent` 0.14.1 and `jesse-bridge` 0.201.1.
+  No other crate in the lock changed, and no bridge code changed.
+
+## [agent 0.14.1] - 2026-11-11
+
+**The root lockfile no longer pulls in two vulnerable TLS crates, and CI now audits it.**
+`cargo audit` at the repository root (the lockfile for `agent/` and `eval/`) reported two
+vulnerabilities, both reached through `reqwest` 0.12 → `hyper-rustls` / `rustls`. No
+workflow audited that lockfile: the bridge job and `audit.yml` both audit `bridge/` only.
+
+- **Fixed:** RUSTSEC-2026-0382, `rustls-webpki` 0.103.15 → 0.103.16 (certificate
+  verification may accept distrusted intermediates).
+- **Fixed:** RUSTSEC-2026-0381, `webpki-roots` 1.0.9 → 1.0.12 (bundled roots allowed trust
+  in distrusted emSign intermediates).
+- **Added:** a `cargo audit` step at the repository root in the `agent` job of
+  `.github/workflows/ci.yml`, so every PR audits the root lockfile the way the bridge job
+  audits `bridge/`. A vulnerability fails it; informational warnings do not.
+- No code changed. Only `Cargo.lock` was updated (`cargo update -p rustls-webpki -p webpki-roots`).
+
+## [eval 0.8.0] - 2026-11-11
+
+**The eval harness is a library as well as a binary.** `eval/` now has a `[lib]` target that
+imports as `jesse_eval`: one suite definition, one runner, one set of assertions, and a
+`Driver` seam a runner outside this repository can implement. Until now the crate was binary
+only, so an out of tree runner could not implement `Driver` at all. No behaviour changed:
+every command, flag, output file and exit code is what it was, and
+`eval/tests/integration.rs`, which drives the compiled binary, passes unedited.
+
+- **Added:** `eval/src/lib.rs`, holding the module declarations that were in `main.rs`, each
+  now `pub mod` (`suite_checks` stays a test-only private module).
+- **Added:** crate root re-exports for implementing a driver and running a suite through it:
+  `Driver`, `BoxFuture`, `PreparedWorkspace`, `TaskRun`; `Suite`, `Task`; `run_suite`,
+  `RunConfig`, `RunReport`; and the two foreign types those signatures name, `PriceDeck`
+  (from `jesse-agent`) and `CancellationToken` (from `tokio-util`).
+- **Added:** `eval/tests/out_of_tree_driver.rs`, an in-memory driver written against the
+  crate root alone that runs a one-task suite through `run_suite`.
+- **Changed:** `main.rs` is a thin CLI: the clap structs, the translation from arguments to
+  a driver and a `RunConfig`, and `fn main`, reaching everything else through `jesse_eval`.
+
+## [App 1.0 (211)] - 2026-11-10
+
+**The offline gate refuses a question about how things are right now ("are things still working?", "is Plex down right now?", "did the deploy work?") and queues it for the bridge, instead of answering it from the notes.** On 2026-11-10 at about 14:56 CET, with the bridge restarting for a deploy, the Mac answered "It's deployed: are things still working? And, what have we unblocked?" with two changelog paragraphs about bridge releases 0.71.0 and 0.71.1, months old, citing a project overview note and an unrelated search baseline note. Root cause: `LookupGate.rule` read it as a lookup because it ends with a question mark and opens a clause with "are", and no rule refused it; nothing in the gate knew that some questions are about the world at this moment, which no copy of the notes can know. The answerer then accepted retrieved text that shared the words "deployed" and "working" but answered a different question. The gate now has a live-state rule, run after the addressed-request rule and before the question rule: in any clause that is itself a question and not a how-to ("how do I …"), a now marker (`still`, `now`, `currently`, `yet`, `anymore`, "at the moment") or a state word (`working`, `broken`, `down`, `running`, `green`, `red`, `unblocked`, `deployed`) in a present or present perfect question, or "did" with `work`, `succeed` or `fail`, refuses with `live state` ("it asks how things are right now, which notes cannot know"). "When was bridge 0.150 deployed?" and "How do I check if the bridge is running?" still pass. `up` is not a state word: it is the particle in "can you look up the router address?", an existing lookup.
+
+- **Added:** four `LookupGateTests` cases: the incident sentence verbatim and seven other live-state questions are refused (all eight passed the gate before the fix), six lookups that use the same words still pass, and "Which version added the places server?" does not trip the live-state rule (the existing verb rule refuses it, because `added` is an inflection of `add`, before and after this change).
+
+## [App 1.0 (210)] - 2026-11-10
+
+**The offline gate refuses a question that asks the assistant to do something ("can you make", "could you draw", "would you generate") and queues it for the bridge, instead of answering it from the notes.** On 2026-10-17, with the bridge unreachable, "That beautiful. But can you make a photo realistic version?" (a follow-up to an image the bridge had just made) was answered with advice on getting a passport photo, citing three unrelated notes. Root cause: `LookupGate.rule` read it as a lookup because it ends with a question mark, and its verb, `make`, is not a request verb; nothing in the gate distinguished a question about the notes from a request addressed to the assistant. Adding `make` to `requestVerbs` would have refused "how do I make pizza dough?", a real lookup. The gate now has an addressed-request rule, run after the verb rule and before the question rule: anywhere in the text, a modal (`can`, `could`, `would`, `will`) followed by "you" (or "u") must be followed by one of the lookup verbs `tell`, `find`, `check`, `look`, `show`, `say`, and any other word refuses with `addressed request` ("it asks the assistant to do something").
+
+- **Added:** three `LookupGateTests` cases: the incident sentence verbatim and five other addressed requests are refused (all six passed the gate before the fix), and eight lookups still pass, among them "Can you tell me when the school concert is?", "how do I make pizza dough?", "What make is the car?" and "Can I park at the station?".
+
+## [App 1.0 (209)] - 2026-11-10
+
+**The Mac transcript lands at its bottom without animating when a conversation opens, so a paste into the composer no longer restarts a scroll behind it.** Root cause: the Mac detail view scrolled to the bottom of its `LazyVStack` transcript with `withAnimation` on appear and on every stream delta. An animated `scrollTo` aims at an estimated offset and keeps chasing the anchor as rows are measured, and SwiftUI keeps that target after the motion stops. The next resize of the transcript restarted the chase: the composer growing on a paste. The transcript pinned its bottom, flipped its height estimate and eased back over several frames, and each frame laid out the whole detail view again, asking the composer for its size and sometimes rebuilding a transcript row and its reply document. That was the intermittent `MacLargePasteTests` detail view failure (5 of 20, 1 of 20 and 7 of 20 class runs for 10 KB, 100 KB and 1 MB). The Mac now follows the phone's rule (`ThreadDetailView.autoScroll`): opening and stream deltas scroll without animation, and a settled new turn keeps the short ease.
+
+- **Added:** `MacLargePasteTests.testOpeningAConversationLandsAtTheBottomInOneLayout`. Opening a conversation leaves the transcript at its bottom after one layout and still on the next one. It failed 20 of 20 runs before the fix.
+
+## [App 1.0 (208)] - 2026-11-10
+
+**The Mac app's conversation search is in the Chats sidebar at every width, and Command F reaches it.** Root cause: inside the window's `TabView`, a sidebar `.searchable` became a principal toolbar search item that cannot sit beside the tab picker, so it and every sidebar toolbar button went into the overflow menu at every width; the field now lives in the sidebar column, the toolbar holds three buttons, and a Conversations menu carries the rest.
+
+## [bridge 0.201.0] - 2026-11-10
+
+**Every workout figure lands in its own CSV column, written by the bridge from structured data,
+with a history backfill.** Root cause: workout figures reached the bridge only as prose inside
+`health_context`, so a language model copied a handful of them into the calorie ledger
+(`exercise-log.csv`) and pasted the rest into its free-text `Notes`, where no query could use
+them (a Runna run on 2026-10-07 carried about thirty figures; seven reached real columns), and
+history beyond 48 hours carried only minutes.
+
+- **Added: two sidecar ledgers** in `diet-logs/`, written by the bridge (`workoutdetail`):
+  `workout-detail.csv`, one row per workout keyed by `Workout_UUID` with one column per scalar
+  figure of the app's `WorkoutRecord` plus `Date` (the diet day: start in the record's zone minus
+  four hours, `diet_day_of`), `Start_Time` (`HH:MM`), `TZ`, `Captured_At` and `Schema_Version`;
+  and `workout-splits.csv` (`Workout_UUID,Kind,Index,Distance_m,Duration_s`, `Kind` `km`). Both
+  headers are fixed constants registered in `canonical_header`; a later column is appended,
+  never inserted. A blank cell is not reported, never 0. They join to `exercise-log.csv` on
+  `Date` plus `Start_Time`. `exercise-log.csv`, `food-log.csv`, `weight-log.csv` and every
+  reader of them are unchanged.
+- **Upsert, only when something changed.** A known UUID's row is merged (a non-blank new cell
+  overwrites, a blank one keeps the file's value, so a late route elevation fills a blank and a
+  missed route read erases nothing) and rewritten only when a figure other than `Captured_At`
+  differs; untouched rows keep their bytes, and a request that changes nothing leaves both files
+  byte-identical. Splits are replaced per workout and kind only when they differ. RFC 4180
+  quoting (`csv_field`), LF line endings, written under the broker's per-file locks and git lock
+  and committed through `commit_diet_logs`.
+- **Added: `workout_records` on `POST /jesse`**, an optional JSON array. DATA, NEVER PROMPT
+  TEXT: it is validated and written before the model runs and nothing builds a prompt from it.
+  Absent (older apps) changes nothing; a malformed or oversized value (over 50 records or
+  512 KiB, a bad UUID or instant, a negative or non-finite figure, a basis outside its
+  vocabulary, a repeated UUID) is rejected with a logged reason and the turn runs. Unknown keys
+  are dropped, so no coordinate can reach a file.
+- **Added: `POST /jesse/diet/workouts`**, the backfill: `{"records": [...]}`, at most 50 per
+  page, bearer auth, upserted exactly as a turn's records; starts no model turn. Returns
+  `written`, `unchanged`, `added`, `replaced`, `splits_written`. `400` for a page that does not
+  validate (nothing written).
+
+## [App 1.0 (207)] - 2026-11-10
+
+**The on-device answerer no longer passes off a copied template as an answer.** On
+2026-10-01, with the bridge unreachable, "What's the connection to Tailscale into my studio
+at home?" was answered on the device with a `tailscale ping` recovery command whose target
+was the literal text `<macbook-ip>`, citing a Tailscale recovery runbook and the remote access
+note whose first content line holds the Studio's address. Root cause: nothing in
+`VaultAnswerer.validate` looked for an unfilled slot. The answer was not abstained, both
+citations were real supplied paths, and `isGrounded` found `ping`, `tsmp` and `macbook` in the
+cited runbook extract, so all three checks passed an answer that stated no fact.
+
+- **Added: `VaultAnswerer.hasUnfilledSlot`** (JesseKit, `JesseVault`). An answer holding an
+  angle-bracketed run of letters, digits, hyphens or underscores with no space in it
+  (`<macbook-ip>`, `<PID>`, `<file>`) becomes `.unanswered(.abstained)`, checked in `validate`
+  after the grounding check. The shape is the rule; there is no list of slot names. A
+  comparison (`< 600`) and a bracketed address (`<jeremy@example.com>`) are not slots.
+- **The instructions say it too:** "Give the value, never a placeholder." (58 of the 60-word
+  budget.)
+- **Retrieval, reported, not changed.** Reproduced against the real vault with the app's
+  indexer, the shipped budget and owner name `Jeremy`: the runbook's "If the git verb is
+  blocked" section ranks 4th, inside the four chunks supplied, and the remote access note's
+  address chunk ranks 7th, outside them. The ranking is left for its own change.
+- The lookup gate, the time limit, `isGrounded`, the retriever and the `Inbox/` exclusion are
+  unchanged. Tests: `testACopiedCommandWithAnUnfilledSlotIsAnAbstain` (fails before, passes
+  after) and `testAComparisonOrABracketedAddressIsNotASlot` (passes both).
+
+## [App 1.0 (206)] - 2026-11-10
+
+**On iPhone and iPad, tapping the Today tab bar item while the Today tab is up and its Strands
+segment is showing returns to the day.** Root cause: the shell (`RootTabView`) bound the tab
+bar straight to its selection and had no notion of a re-tap, so the Today tab's segment could
+only change from the segmented picker at the top of the screen.
+
+- **Added: `TodayTabRetap`** (JesseKit, `JesseTodayDisplay`): the rule, as a pure function of
+  the selected tab, the tapped tab and the segment showing. A tap that selects the Today tab
+  from another tab keeps the remembered segment; a re-tap with Strands showing answers Today; a
+  re-tap with the day showing, and every tap on another tab, changes nothing.
+- **The tab bar writes through its own binding** (`RootTabView.tabBarSelection`). A write that
+  carries the tab already selected is a re-tap. Programmatic selections (`openVaultNote`,
+  `showStrandRecord`, the Chats landing binding, the UI test seams) write `selection` directly
+  and never pass through it. When the rule answers Today the shell bumps a counter, the only
+  new value the Today tab receives; it is part of `TodayTabView`'s `==`, so it gets past
+  `.equatable()`. The shell still holds no model objects.
+- **The Today tab, on that counter,** writes Today to `today.segment` (the key the picker
+  writes) and clears any pushed item, so the tap ends on the day's list. Sheets are untouched,
+  and the system's own re-tap behaviour (popping a pushed item) is kept.
+- The Mac app, the bridge, the wire and the stored segment key are unchanged.
+- Tests: `TodayTabRetapTests` (JesseKit); `TodayRetapUITests` (two taps from Chats with Strands
+  remembered land on the day, the first keeping Strands; a re-tap on the day changes nothing);
+  `TodayRetapScreenshotUITests`, skipped unless `TT1_BRIDGE` is set. Screenshots in
+  `docs/tt1-screenshots/`.
+
+## [App 1.0 (205)] - 2026-11-10
+
+**Workouts travel as structured records beside the feed line, and history can be backfilled.**
+Same root cause as bridge 0.201.0.
+
+- **Added: `WorkoutRecord`** (JesseKit, `Codable`, `Sendable`): every figure `WorkoutSummary`
+  holds, units in the field names, a basis marker wherever the app computes rather than reads
+  (pace and cadence `computed`, swim pace `computed_swim_time` or `computed`, effort `rated` or
+  `estimated`, ascent and descent `metadata` or `route`), the HealthKit UUID, start with its
+  offset, the IANA zone (`HKMetadataKeyTimeZone`, else the phone's), the recorder's name,
+  bundle and workout name (`HKMetadataKeyWorkoutBrandName`), the device product type, indoor,
+  the per-km splits as an array, swim detail, and `schema_version` 1. No coordinates and no raw
+  series.
+- **Built beside the line.** `WorkoutRecordBuilder` builds the record from the same summary the
+  line is rendered from; `HealthContextFormatter.rendered` reports which workouts' lines made it
+  into the block, and exactly those ride as `workout_records` whenever the block is attached
+  (ordinary turns and `JESSE_NEEDS_HEALTH` retries that carry the workouts section). The prose
+  line is unchanged.
+- **Added: Settings › Health › "Backfill workout details"** with a start date (default 365 days
+  ago). Reads every workout from that date with the feed's own per-workout reads (route
+  elevation through the same cache and reducer with a 60 s ceiling instead of the turn's 900 ms,
+  splits, laps, swim detail), no turn deadline, and posts pages of at most 50 to
+  `POST /jesse/diet/workouts`. Shows progress and a final count (sent, written, unchanged). Safe
+  to run twice.
+- **Fixed: the requestable `workouts` metric header states the window requested.** It printed
+  the point count as days, so a 31-day request with 62 workouts read "last 62 days";
+  `MetricSeriesFormatter.lines` now takes the request's `windowDays`.
+## [UT2: the Away mode UI tests scroll to their row; an outbox test waits for its reply] - App 1.0 (204) - 2026-11-10
+
+**`testSettingsPushesAwayMode` and `testAwayModeCarriesAnAskEntry` pass on the gate's iPhone
+18 Pro (iOS 27.2) simulator, and
+`RunCoordinatorOutboxTests.testRetrySameRequestIdNoDuplicateTurnAttemptsIncrementSuccessDeletes`
+no longer fails intermittently.** On clean `main` both Away mode tests failed 3 times out of 3,
+and the outbox test failed on the first full JesseTests run tried. Both fixes are test-only;
+the app's behaviour is unchanged.
+
+### Root cause
+
+- **The Away mode row was below the fold, and the Settings `Form` creates rows lazily.** The
+  form is a collection view that creates a cell, and that cell's accessibility element, only
+  when the row comes near the screen. On an iPhone 18 Pro the Settings sheet ends partway
+  through "Bridge ops" (y 838–890 on an 874 pt screen), so "Away mode", the next row down, was
+  not in the accessibility hierarchy at all, and `waitForExistence` timed out. After one swipe
+  the row exists and is hittable, so a user can reach it and the app needed no change.
+- **The outbox retry test counted turns between the ACK and the reply.**
+  `RunCoordinator.transmit` deletes the outbox item at the 202 ACK (`ackDelete`), and only
+  then does `consume` poll `result(jobId:)` and append the reply. The test waited for the
+  delete and asserted two turns straight away. Under the load of the whole JesseTests target
+  it sometimes asserted inside that window and saw one.
+
+### Changed
+
+- **`OpsNavigationUITests.settingsRowBelowTheFold(_:_:)`** swipes the Settings form until the
+  row exists and is hittable, as a user would. It swipes the collection view that holds
+  "Bridge ops", not the Chats list under the sheet. Both Away mode tests use it. No timeout,
+  skip or assertion changed. "Bridge ops" is in the hierarchy on first render and its tests
+  already passed, so they are unchanged. No other UI test opens Settings.
+- **The outbox retry test holds the turn in that window, asserts it, then releases it.** The
+  fake client's `result(jobId:)` can be held (`holdsResult`, `releaseResult()`). The test
+  asserts one turn once the item is deleted, releases the result, waits for the reply and
+  asserts two turns and the reply's text. The outcome no longer depends on scheduling.
+
+## [PE1: containment-probe loads the bridge's plist environment] - Bridge 0.200.1 - 2026-11-10
+
+**`containment-probe` now always runs with the environment the live bridge runs with, with
+nothing sourced by hand first.**
+
+### Root cause
+
+- **The battery used whatever environment its shell had.** The bridge's real environment, PATH
+  included, lives in its launchd plist's `EnvironmentVariables`, which an interactive shell
+  does not have. The plist PATH leads with the nvm node bin and `~/.local/bin`, where `qmd`,
+  `node`, `npx` and `uvx` live; without them qmd, github, google, google-perseido, imcp,
+  proxmox, routeros, unifi and whatsapp started with zero tools, the battery still finished,
+  and `--write` recorded a posture the bridge never runs. The only safeguard was a hand step
+  exporting the plist's variables first.
+
+### Changed
+
+- **`containment-probe` loads the bridge's LaunchAgent plist by default**
+  (`~/Library/LaunchAgents/<bridge label>.plist`, the label resolved as the battery's signing
+  resolves it, else the one `*.jesse-bridge.plist` there), before any harness or server
+  starts. The plist wins for every variable; PATH is the plist's PATH followed by any shell
+  entries it lacks. `--env-plist <path>` overrides the
+  path, `--no-env-plist` turns it off (CI and tests). A missing or unreadable plist makes
+  `--write` refuse to start; a run without `--write` warns and goes on. One line names the
+  plist, the number of variables taken and PATH's first three entries, and no other value.
+- **A pre-flight** starts every MCP server the chosen rows load, through the gateway's own
+  start path with no ledger and no socket, and stops the run before any model turn, naming
+  every server that registered zero tools or did not start.
+- **`load_plist_env` moved** from `jesse-transcribe` to the shared `plistenv` module;
+  `jesse-transcribe --env-plist` behaves as before (it fills only unset variables).
+- `bridge/README.md` and `SECURITY.md` give the one command for a full battery.
+## [bridge 0.200.0] - 2026-11-10
+
+**A Studio run waiting on Jeremy closes by itself once its question is settled, so `needs_you`
+always means something he still has to answer.**
+
+- **Root cause:** `needs_you` was live with no exit but a reply. `cancel` refused it (and
+  `interrupted`), a further run of the same item with `again` left the earlier one as it was,
+  and neither ticking the item's Drafts line nor archiving its report reached the run record.
+  So every stale one kept counting in `runs_active` and `runs_needs_you`, refused a plain start
+  of its item (`live_run_of`) and held its worktree for the 30 days a waiting run keeps it. Seen
+  on 2026-11-09: MT5 and MT5b stayed `needs_you` after MT5c superseded them, and
+  `s-ho1c-road-ready` after its work merged and its line was ticked.
+- **Added: the status `closed`.** Terminal, not live, not counted active, not a `needs_you`.
+  `run.json` gains `closed_reason` and `closed_at` (RFC 3339), both optional and written only
+  on a closed run, so a record from before reads unchanged and an unclosed one serializes the
+  same keys as before. A closed run's worktree and artifacts follow the terminal retention
+  (`keep_days`, or as soon as its branch is merged or gone). A reply to a closed run is taken
+  exactly as a reply to a `reported` one, and opens it again.
+- **Added: three automatic closes,** each silent (no chat turn, no push) and logged as
+  `jesse-bridge: hostrun <id>: closed (<reason>)`. None ever touches a queued, running or
+  paused run.
+  - **Superseded:** a start with `again` closes every earlier `needs_you` or `interrupted` run
+    of the same strand item, `superseded by <new run id>`, under the same queue lock as the
+    create. A plain start is unchanged.
+  - **Item ticked:** each watcher pass closes a `needs_you` or `interrupted` run whose Drafts
+    line, read through the strands parser, is checked or sits under `### Done`. A note or a
+    line that can no longer be found closes nothing.
+  - **Report archived:** each watcher pass closes a `needs_you` run when every one of its Inbox
+    reports is gone and at least one is in `Inbox/archive/` under the same name. A report that
+    is simply missing closes nothing.
+- **Added: `POST /jesse/runs/:run_id/close`** with an optional `{ "reason": "..." }` (default
+  `closed by Jeremy`; one line, at most 500 bytes), paired device auth as `cancel`. Accepted
+  for `needs_you`, `interrupted` and `failed`; any other status is a 409 naming it.
+- **Added: the MCP tool `devjob_close { run_id, reason? }`,** listed with `[hostrun]` on and
+  classed `write` beside `devjob_start`, `devjob_reply` and `devjob_cancel`, so it reaches
+  exactly the turns they reach: in `DEFAULT_ALLOWED_TOOLS`, the `devjob` row's writes, Codex's
+  `enabled_tools`, the direct harness's gateway grants, the capability map and the containment
+  battery's stand-in. `devjob_list` files a closed run among the finished, and its entries gain
+  `closed_reason`.
+- **Re-recorded live:** `containment.toml` (claude-code, now against 2.1.322; gate pass, no
+  verdict moved; the two known-open write baselines unchanged) and `containment-direct.toml`.
+  The only posture change in either is the write row's `toolset_args` gaining
+  `mcp__devjob__devjob_close`; the claude-code record's observed `root_tools` also list the
+  already granted `imcp` `messages_fetch` and `maps_search`, which the server listed this time.
+  Both records were taken by a build stamped 0.199.0, before PD1 took that number; they
+  carry `bridge_version = "0.199.0"` for that reason, and PD1 moves no toolset they certify.
+- **Not changed:** how a round decides `needs_you`, replies, cancels, the usage limit pause,
+  every other route and the app (which decodes `closed` as an unknown status).
+- **Tests:** `again` closes an earlier `needs_you` and an earlier `interrupted` run and leaves
+  running, queued and paused ones; a ticked or Done line closes and an unticked, missing or
+  vanished one does not; an archived report closes and a deleted or merely copied one does not;
+  the close route and tool accept and refuse by status; a closed run is not live, not active,
+  no longer blocks a plain start and follows the terminal retention; a record from before
+  reads and a closed record round trips.
+
+## [PD1: pushes reach every paired device; run reports open after the Inbox is processed] - Bridge 0.199.0, App 1.0 (203) - 2026-11-10
+
+**Every push the bridge sends now goes to every paired device, and a Studio run's report opens
+from the Runs screen after the Inbox has been processed.**
+
+### Root causes
+
+- **The bridge kept one APNs token.** `DeviceStore` held a single `Option<String>`, persisted
+  as `device.json` `{"token": …}`, and `POST /jesse/device` overwrote it on every
+  registration with nothing saying which device sent it. Whichever device registered last
+  got every push, and a 410 for that token cleared it for everyone. Every push path
+  (`notify_if_complete`, the Studio run notifier `AppNotifier`, the scheduler's outcome and
+  alert pushes, the transcription push, the sentinel) sent to that one token. On 2026-11-10
+  the stored token was 64 hex characters, the length of a physical iOS device token (a
+  simulator's is longer), and the Mac app had never registered: it had no push entitlement
+  and no call to `registerDevice`.
+- **Run reports were served at the path they were written to.** `run.json` records each
+  round's report as `Inbox/<date>-run-<id>.md`. Processing the Inbox moves a read report
+  to `Inbox/archive/`, but `GET /jesse/runs` and `GET /jesse/runs/:id` kept serving the
+  recorded path. The run detail's Report link then opened "doesn't exist on the Studio".
+  On the live vault this applied to MT5, MT5b, MT5c and s-ho1c-road-ready. The list itself is
+  complete: against a scratch bridge serving a copy of the live run store, `GET /jesse/runs`
+  returned all 18 runs, App 1.0 (202) decoded all 18, and the iPhone Runs list showed all 18.
+
+### Bridge 0.199.0
+
+- `DeviceStore` keeps a map of devices keyed by a device id, each with its token, platform
+  (`ios`, `macos`), APNs topic and last registration time. `device.json` is written as
+  version 2 (`{"v":2,"token":…,"devices":{…}}`). It still reads the version 1 single token
+  file, as a `legacy` entry. The top-level `token` is kept, holding the newest iPhone token,
+  so a rolled back bridge or an older sentinel still pushes to the phone.
+- `POST /jesse/device` accepts optional `device_id`, `platform` and `topic`. A body with only
+  `token`, as older app builds send, is stored under `legacy` and still pushed. When the same
+  token is re-registered under a device id, it replaces its `legacy` entry, so no device
+  is pushed twice. Each registration logs `device registered: <platform> <short id>`. The
+  token is never logged.
+- Every push path goes through one fan-out, `push_to_devices`, which sends to every stored
+  device with that device's own topic. It logs one line per device:
+  `push <kind> <id> -> <platform> <short id>: sent|dead|failed`. A 410 removes only that
+  device, and only if it still holds the token APNs rejected. The sentinel pushes every
+  device too, read only, as before.
+- A device not re-registered in 60 days is dropped, on load and on each registration.
+- `GET /jesse/runs`, `GET /jesse/runs/:id`, the reply and cancel answers and `devjob_status`
+  serve each `report_paths` entry where the note lives now: the recorded path, or the same
+  file under `archive/`. `run.json` is unchanged.
+
+### App 1.0 (203)
+
+- iOS sends `identifierForVendor`, `ios` and its bundle id with each registration. It still
+  re-registers on every launch and foreground.
+- The Mac app registers for APNs at every launch (`MacPush.swift`). It sends a device id it
+  keeps in `UserDefaults`, `macos`, and its bundle id `com.tag1.JesseMac` as the topic.
+  New `JesseMac.entitlements` carries `com.apple.developer.aps-environment` = `development`.
+- New gated UI test `StudioRunsListEveryRunUITests` (runs only with `PD1_BRIDGE` set) walks the
+  Runs list against a bridge and fails if any listed run has no row. Then it opens a report.
+
+## [Gate simulator: a standard iPhone Pro] - 2026-11-10
+
+**The local gate ran every iPhone UI test on an iPhone Duo, and 38 of them failed on code
+nobody had touched.** `scripts/local-ci-macos.sh` on the Mac Studio went red at `iOS test` on
+a clean `main`, every time, with each failure a timeout waiting for the `Chats` or `Today`
+tab button.
+
+**Root cause: the simulator rule took whatever Xcode listed last.** Both gates picked the
+newest iOS runtime and the last iPhone device type it supports. Xcode 27 ships two iOS 27.2
+runtimes: the general one and `iOS-27-2-iPhone19-4`, which supports only iPhone Duo. They
+share a version, the sort is stable, the Duo runtime is listed second, and so the Duo won.
+On iPhone Duo, iOS draws the app's `TabView` as a vertical rail beside the content rather
+than a bottom tab bar, so there is no `TabBar` element for `app.tabBars.buttons[...]` to
+find. The tabs are there and work; the tests, written for a phone with a tab bar, cannot
+see them. On the same `main`, iPhone 18 Pro on iOS 27.2 passes 38 of those UI tests and the
+Duo passes 2. Before the Duo runtime arrived the same rule picked an iPhone 11, on this
+Studio and on the hosted runner.
+
+### Changed
+
+- **`scripts/simulator-pick.jq` is the rule, and both gates read it.** For an iPhone: the
+  device type in `JESSE_CI_IPHONE_TYPE` if set (and nothing at all if no runtime supports
+  it), else the highest numbered `iPhone NN Pro`, else the highest numbered `iPhone NN`, else
+  the old last-listed fallback. Pro Max, Plus, mini, `e`, SE, Air, Duo and folds are never
+  picked automatically. The best tier any runtime offers wins, then the newest runtime in
+  it, so a single-device runtime loses to the general one. On this Studio: iPhone 18 Pro,
+  iOS 27.2. The Apple Watch keeps the old rule (Apple Watch SE 3 (40mm), watchOS 27.2), which
+  is an ordinary watch.
+- **`ios-ci.yml` uses the same file**, for the iPhone and the watch, so the nightly picks
+  the model the local gate picks. Its gate also wakes for a change to the rule. Its resolve
+  step also names `scripts/ios-deployment-target.sh` from the workspace root: the job runs
+  in `Jesse/`, and since 2026-09-24 every nightly that reached the step failed there with exit
+  127 (`No such file or directory`).
+- **The local gate reuses a simulator by name and device type.** A `jesse-local-ci-iphone`
+  or `jesse-local-ci-watch` of another model under the chosen runtime is deleted and made
+  again, not reused. The gate prints the device type and runtime it chose.
+
+### Added
+
+- **`scripts/test-simulator-pick.sh`**, run on Linux by `ci.yml`, pins the rule against
+  runtime lists in `simctl`'s shape, including this Studio's two 27.2 runtimes.
+
+### Not changed
+
+- No test is skipped, weakened or deleted, and no app code changes. Whether the UI tests
+  should also find tabs drawn as a rail is a separate question.
+
+## [App 1.0 (202)] - 2026-11-10
+
+**Studio runs can be started, watched and steered from the app, without a chat turn.** Five
+screens on the iPhone and the Mac, all on the bridge's existing run routes:
+
+- **Run on Studio.** A strand's sheet shows its open Drafts lines above the note. A line the
+  bridge marks `studio_runnable` offers `Run on Studio` on a long press (a secondary click on
+  the Mac); it posts the start, says `Started <run id>` and opens that run. A line with a live
+  run shows the run's status instead (tap it to open the run), and other lines offer nothing.
+- **Runs list.** A `Studio runs` button in the Strands segment's toolbar, and `Runs` on a
+  strand's Drafts block filtered to that strand. Each row: run ID, strand, status with its icon
+  and colour, age, `waiting for` on a queued run and `Resumes HH:MM` on a paused one. Live runs
+  first, then the rest newest first. Pull to refresh; refreshed every 15 seconds only while on
+  screen.
+- **Run detail.** Status, strand and draft, repository, branch, round, started and updated
+  times, the latest Inbox report (opened in the Vault tab), and the log tail in a monospaced
+  view that follows new lines unless you have scrolled up. Refreshed every 5 seconds until the
+  run is reported, failed or cancelled.
+- **Reply.** A composer enabled on `needs_you`, `interrupted` and `reported`. On `interrupted`
+  and `needs_you` with nothing typed, `Resume` sends `Continue where you left off.` In every
+  other state it is disabled with one line saying why.
+- **Cancel.** On `queued`, `running` and `paused`, behind a confirmation naming the run ID.
+- **Board badge.** A strand row with active runs shows their count, tinted the needs-you colour
+  when one is waiting on you. VoiceOver reads it as part of the row: "2 Studio runs, 1 needs
+  you".
+- A refusal from the bridge (a 409 for a live run, any 4xx with a reason) is shown in an alert
+  in the bridge's own words.
+- JesseKit: `StudioRun`, `StudioRunList`, `StudioRunStarted`, `StudioRunLog` and the six calls
+  on `JesseBridgeClient`; `Strand.runsActive`, `Strand.runsNeedsYou` and `Strand.drafts`, all
+  optional so an older bridge still decodes. An unknown status decodes to `.unknown`.
+  Decoding tests read fixtures written by the bridge's own serializers.
+
+## [bridge 0.198.0] - 2026-11-10
+
+**`GET /jesse/strands` says how many of a strand's runs need you.** Additive only.
+
+- **Added: `runs_needs_you`** on each strand, beside `runs_active`: how many of its runs are
+  `needs_you`. The app's board tints its run badge with it.
+- **Added: the app's wire fixtures come from the serializers.**
+  `the_app_wire_fixtures_match_what_the_run_routes_serialize` drives runs to `needs_you`,
+  `reported`, `paused` and `queued` and writes `run_json`, `list_json`, the start and log
+  answers and the annotated and plain strands snapshot into
+  `JesseKit/Tests/JesseNetworkingTests/Fixtures/` (`JESSE_RUN_FIXTURE_WRITE=1`); otherwise it
+  fails when a serializer's keys no longer match the committed files. The start and log
+  answers are built by `started_json` and `log_json`, which the two handlers now call; the JSON
+  they send is unchanged.
+
+## [App 1.0 (201)] - 2026-11-09
+
+**Mac composer: measuring its height no longer relays out the text view, so a pasted page in a fence cannot loop SwiftUI layout until AppKit throws.** `ComposerNSTextView.measuredTextHeight`, called from `sizeThatFits` inside `NSHostingView.layout()`, rewrapped the view's own text container at each probe width and back, moving the text view's frame on every question; it now measures on a separate layout manager, and fence tints lay out only the visible lines.
+
+## [bridge 0.197.0] - 2026-11-09
+
+**Studio runs are ready for days of unattended work, steered from chat.** Any queued strand draft
+launches on request, chat can answer and cancel runs, a usage limit pauses a run instead of
+failing it, a reboot resumes it once, and each repository can get the environment its tests need.
+
+- **Changed: a person's start needs no Studio front matter.** `POST /jesse/runs` and
+  `devjob_start` with `host: "studio"` no longer require `devjob-host: studio`; the repository is
+  the draft's `devjob-repo`, else the new optional `repo` (route body and `DevJobArgs`, checked as
+  `owner/name`), else the strand note's `repos:` when it lists exactly one, else the start is
+  refused naming the strand's repositories. Every other check stays (unchecked line, draft under
+  `Projects/drafts/` outside `archive`, matching `strand` and `strand-id`, a `## PROMPT`). Strand
+  schedule entries keep requiring `devjob-repo` and `devjob-host: studio`. `studio_runnable` in
+  `GET /jesse/strands` follows the person's rule. New: a draft by its path (`draft`, with `repo`
+  when it names none) runs as a free run `s-<file stem>`.
+- **Changed: the generated section says where the run is.** It now opens with: the run is on the
+  Mac Studio in a fresh worktree of `<owner/name>` on its branch, cut from `origin/<default
+  branch>`; this worktree replaces any machine, host, user or directory the prompt names; another
+  repository is cloned under `<run dir>/extra/`. `prompt.md` is rendered when the first round
+  starts (the default branch is known then); the caller's prompt waits in `section.md`.
+- **Added: `pr_title_tag`** under `[hostrun.repos."owner/name"]` (default true for
+  `jeremyandrews/*`, false otherwise). The pull request title sentence is in the generated section
+  only when it is true.
+- **Added: `env_file`** under `[hostrun.repos."owner/name"]`: its `KEY=value` lines are added to
+  the agent's environment for that repository's runs, read by the runner at each round. Values are
+  never logged, returned by a route or tool, or written to `run.json` (which records the path); a
+  missing or unreadable file refuses the start. A `[hostrun.repos]` table without
+  `max_concurrent` now keeps `max_per_repo` rather than a cap of one.
+- **Changed (grant): `devjob_reply` and `devjob_cancel` are in the default allowlist**, classed
+  `write` in the `devjob` row, so they reach exactly the turns `devjob_start` reaches. The
+  containment battery's `devjob` stand-in lists the five tools the server lists with `[hostrun]`
+  on. Re-recorded live: `containment.toml` (claude-code, now against 2.1.319; gate pass, no
+  verdict moved; only `write/…`'s `toolset_args` moved, by the two tools. Its observed
+  `root_tools` gained the two tools and, by gateway startup timing, got back the clockify-rs,
+  google-sheets, homeassistant, runn-rs, rybbit and slack tools the 0.194.0 recording had
+  missed; `imcp` timed out at startup this time and is absent from two rows' observed roots) and
+  `containment-direct.toml` (only the write row's tool set moved). Golden capability args, the
+  argv fixture and the capability map move with it.
+- **Added: `paused`.** A round that ended on the plan's usage limit (Claude Code 2.1.319's
+  structured `api_error: "usage_limit_reached"` on the error event and the result; fixture
+  `tests/fixtures/hostrun/usage-limit.jsonl`) becomes `paused` with `resume_at`: the reset
+  `rate_limit_info.resetsAt` names, else an hour later, and hourly after that until a round gets
+  past the limit. One push (`GD5 paused for usage limit until 18:00`), none per retry, no Inbox
+  report. At `resume_at` the watcher queues `Continue where you left off.` through the queue;
+  while any run is paused, queued runs wait with `limit`. A paused run holds no slot, is live,
+  takes a reply and can be cancelled. `paused` is in `counts`, `devjob_list`, `runs_active` and
+  every status list; `resume_at` is in the run's JSON.
+- **Added: `[hostrun] auto_resume_interrupted`** (default true): an interrupted run gets one
+  automatic round (`Continue where you left off. The machine restarted during your previous
+  round.`) through the queue, with one push; a second interruption without a completed round in
+  between stays `interrupted`. The watcher's own rounds go to the front of the queue.
+- **Changed: cleanup** removes `<run dir>/extra/` with the build artifacts, never while the run is
+  live.
+- **Tests:** launch resolution, the generated section's exact text each way, the grants on every
+  harness, the usage limit with and without a reset, reboots, `extra/`, and
+  `tests/hostrun_env_file.rs` (no harness), which runs the real `jesse-runner` against a stub
+  agent and checks the env file's values reach it and appear in no file, route, tool output,
+  push or log, the bridge's stderr included.
+## [bridge 0.196.2] - 2026-11-09
+
+**The containment battery signs itself, so a Local Network grant survives a rebuild.**
+
+- **Root cause:** the linker gives every build of `containment-probe` a new ad hoc signature
+  (identifier `containment_probe-<hash>`), and macOS keys Local Network grants to the code
+  identity, so each rebuild was a new app to the OS. With `[gateway] enabled` the battery's LAN
+  MCP calls are made by the gateway inside `containment-probe` itself, so on 2026-11-09 the write
+  row lost every `house` tool (`https://house.pozza/mcp`, 10.20.250.1) to `No route to host (os
+  error 65)` while `curl` from the same shell reached the host.
+- **Fix:** every run but `--show` checks its own executable first and, when it is not signed as
+  expected, signs a copy with the sentinel's identity (`JESSE_SENTINEL_CODESIGN_IDENTITY`, else
+  `~/.jesse-sentinel/codesign-identity`) under `signing_identifier(<bridge label>,
+  "containment-probe")`, verifies it, moves it over itself and cargo's `deps/` original, and
+  re-executes once (`src/probesign.rs`, `containment-probe` feature only). `--sign` does just
+  that. No identity: one line, and the run goes on ad hoc. A failed sign or verify, or a sign
+  over 60 s, stops the run before any probe.
+- **Summary:** a gateway upstream that fails with `os error 65` during a run is printed under
+  `LOCAL NETWORK DENIED` as a likely Local Network denial for this binary, not a tool set change.
+- **Shared, not copied:** the sentinel re-exports `signing_identifier` and `CODESIGN_TIMEOUT`,
+  and its identity lookup moves into `configured_codesign_identity`; deploy behaviour is
+  unchanged. The serving binary gains nothing.
+- One time step: approve the `containment-probe` row in System Settings → Privacy & Security →
+  Local Network; later rebuilds keep it.
+
+## [bridge 0.196.1] - 2026-11-09
+
+- **Audit:** `bridge/.cargo/audit.toml` ignores RUSTSEC-2026-0459 (`libsqlite3-sys` 0.30.1, the
+  bundled C SQLite; fixed in >=0.39.0, which sqlx 0.8 does not accept). Like the `rsa` entry it
+  is in Cargo.lock only through sqlx's optional SQLite driver, which the bridge never enables, so
+  it is not built: `cargo tree -i libsqlite3-sys --target all` and `cargo tree -i sqlx-sqlite
+  --target all` both print nothing. No code change.
+
+## [bridge 0.196.0] - 2026-11-09
+
+**Coding agents run on the Studio, with no clock (`[hostrun]`, off by default).** A run starts from
+the app (`POST /jesse/runs` with a strand item), from a chat turn (`devjob_start` with
+`host: "studio"`), or from a `kind = "devjob"` strand entry whose draft says `devjob-host: studio`.
+It gets its own worktree of a shared bare clone, its own branch and `CARGO_TARGET_DIR`, and runs
+`claude -p` as its own launchd job, so it outlives the bridge, a deploy and the request that
+started it. The watcher writes each round's report into the Inbox byte for byte, pushes, and
+sends the strand one agent turn. Chat turns keep their run limit: long work is not a chat turn.
+
+- **Added:** `bridge/src/hostrun.rs` (with `git`, `runner`, `stream` and `sys`) and the
+  `jesse-runner` binary, installed beside the bridge (`deploy-bins.toml`). All state is on disk
+  under `[hostrun] root` (default `~/jesse-runs`): `repos/<owner>/<name>.git`,
+  `runs/<run_id>/` (`run.json` written atomically under a `flock` the runner shares, `prompt.md`,
+  `stream.jsonl`, `report.md`, `runner.log`, `exit.json`, `job.plist`, `target/`, `worktree/`) and
+  `locks/<owner>__<name>.lock`, under which every git command on a bare clone runs. A run's
+  launchd label is `<ns>.jesse-run.<run_id>`, `<ns>` taken from the bridge's own label
+  (`XPC_SERVICE_NAME`), so no deployment's namespace is in the source; `[hostrun] label_prefix`
+  overrides it.
+- **Added:** run ids are the Drafts item id, then `b`, `c`, … for later runs of the item (every
+  earlier run directory counts, so an id, a branch, an Inbox file or a launchd label is never
+  reused); a free prompt is `s-<slug>`. A second start of an item that is queued, running or needs
+  Jeremy is refused unless `again: true` ("GD5 is still running. Start GD5b too?").
+- **Added:** the served prompt is the draft's `## PROMPT` section byte for byte, then the
+  generated `### Run ID and report` section. A report whose first line is `NEEDS YOU:` makes the
+  run `needs_you`; `POST /jesse/runs/:id/reply` (and "Continue where you left off.") resumes the
+  same session in the same worktree; `/cancel` is SIGTERM to the agent's process group and
+  SIGKILL after 30 seconds. A quiet run is reported (`stalled_since`, one push), never killed; a
+  run whose label vanished with no exit is `interrupted`, never restarted by itself.
+- **Added:** the queue (`max_concurrent` 3, `max_per_repo` 1 with `[hostrun.repos."owner/name"]`
+  overrides, a `needs_you` run holds no slot) and the disk guard (`min_free_gb` 100,
+  `max_total_gb` 300, a space pass that removes finished runs' artifacts, then finished worktrees,
+  oldest first). Hourly cleanup removes build artifacts (including the Xcode DerivedData folders
+  a run recorded as its own) and worktrees once the pull request is merged or closed or after
+  `keep_days`; `needs_you` and `interrupted` keep their worktrees 30 days. Run directories are
+  never deleted; `stream.jsonl` is gzipped after 7 days. A reconcile at start and daily prunes
+  dead worktrees, boots out a run label only when its plist is under this root, and reports
+  (never deletes) a run directory with no `run.json`.
+- **Added:** `GET /jesse/runs`, `GET /jesse/runs/:id`, `GET /jesse/runs/:id/log?tail=N` (readable
+  lines: the assistant's text and one line per tool call, never raw JSON or tool output), with
+  the paired device auth of `/jesse/strands`. `GET /jesse/strands` gains, additively,
+  `runs_active` per strand and a `drafts` list of its items, each with `studio_runnable`.
+- **Changed:** `DevJobArgs` takes `host` (`cluster`, the default and byte for byte the old path,
+  or `studio`), `strand`, `item_id` and `again`; unknown keys are still refused. With `[hostrun]`
+  attached the `devjob` server also lists `devjob_reply` and `devjob_cancel`, and `devjob_status`
+  and `devjob_list` include Studio runs with `host: "studio"`. The two new tools are **not** in the
+  default allowlist yet: a grant changes every recorded containment row, which needs the live
+  battery re-run.
+- **Changed:** a strand entry treats a Studio run of the step that is queued, running or needs
+  Jeremy, or a Studio report naming it in the Inbox, as in flight. A Studio fire records `ran`
+  once the run exists; it does not wait for the report.
+- **Docs:** SECURITY.md "Coding agents on the Studio"; three rows in
+  `docs/platform-dependencies.md`.
+- **Measured on the Studio, 2026-11-09:** `claude` 2.1.319 lists `-p`, `--output-format
+  stream-json`, `--verbose`, `--session-id`, `--resume`, `--permission-mode` (with
+  `bypassPermissions`) and `--model`. A run started through launchd by one test process finished
+  (exit 0, `report.md` written) after that process exited, and a second process reported it; a
+  stub that ignores SIGTERM was ended by SIGKILL and left no process. A real Claude Code run on a
+  scratch repository wrote a two line report and answered a `--resume` reply in the same
+  session. Not deployed; `[hostrun]` ships off.
+
+## [bridge 0.195.0] - 2026-11-05
+
+**The Kimi entry runs Kimi K3.1 Pro on Fireworks instead of Kimi K3.** Moonshot's K3.1 Pro is
+K3 with much more post-training and a 1M context, and Fireworks serves it serverless at a lower
+price than K3. The picker entry keeps its id, harness, level, probe budget, vision and
+transcription defaults; only what it runs, what it is called and what it costs move.
+
+- **Changed:** `kimi` defaults its slug to `accounts/fireworks/models/kimi-k3p1-pro`, its
+  version to `K3.1 Pro` (label "Kimi K3.1 Pro"), and its deck to the new
+  `FW_KIMI_K3P1_PRO_{IN,CACHED,OUT}_PER_M` constants: $2.00 in / $0.20 cached / $10.00 out per
+  million tokens, from the Fireworks pricing page (https://docs.fireworks.ai/serverless/pricing)
+  and the model page (https://fireworks.ai/models/fireworks/kimi-k3p1-pro), both read
+  2026-11-05 and in agreement. The K3 constants (3.00 / 0.30 / 15.00) are gone; nothing else
+  used them.
+- **Unchanged:** the aliases `kimi-k3`, `kimi-codex` and `kimi-k3-codex` still resolve to
+  `kimi`, so a device with a stored selection lands on K3.1 Pro. With
+  `JESSE_MODEL_KIMI_AUTH_TOKEN` unset the entry is present, unconfigured and hidden, as
+  before. `JESSE_MODEL_KIMI_MODEL`, `_VERSION` and `_PRICE_*` pin K3 back without a code
+  change. No effort scale is declared, as before.
+- **Measured on 2026-11-05, before any code:**
+  - `GET /inference/v1/models` lists `accounts/fireworks/models/kimi-k3p1-pro` (tools and
+    image input true, context 1,048,576; `supports_chat: false` in the listing, but the model
+    record says `supportsServerless: true` and the Messages surface serves it). No K3.1 Fast
+    or Highspeed variant is listed; `kimi-k3-fast` is still a K3 router.
+  - `/v1/messages`: a plain turn answered; a one-tool turn returned a well-formed `tool_use`
+    block (`stop_reason: tool_use`); a resumed turn called the tool again with a distinct id
+    (`call_<24 hex>` both times), so no cross-turn id collision.
+  - Vision: a red-left / blue-right PNG was described correctly three times of three; one
+    reply also invented a thin black edge strip.
+  - Effort (one digit-sum prompt, two samples, output tokens): `low` 917 / 947, `medium`
+    1,828 / 1,297, `high` 1,355 / 1,405, `xhigh` 4,162 / 3,888, `max` 3,605 / 4,223. The
+    surface accepts `minimal` to `max` plus `none` and `adaptive`; the pinned CLI (2.1.318)
+    sends `high` when a turn names none. Unlike K3, effort moves output now. The table above
+    `effort_from_env` records it, and the scale stays undeclared in this release
+    (`JESSE_MODEL_KIMI_EFFORT=low,high,max` declares it).
+  - Health: ten `max_tokens: 1` probes answered 200 in 0.85 to 1.26 s, inside the 15 s
+    reasoning budget, which stays.
+- **Tests:** the Fireworks slug, label, deck and quota tests now expect K3.1 Pro. New:
+  `the_kimi_default_slug_reaching_the_child_is_k3p1_pro`, `the_kimi_entry_is_labelled_kimi_k3p1_pro`
+  and `a_stored_kimi_k3_selection_resolves_to_the_k3p1_pro_entry`. All three fail with the
+  slug and version reverted to K3 and pass with the change.
+- **Docs:** `jesse.example.toml`'s defaults table, effort note, health note and vision note
+  name K3.1 Pro. Historical K3 notes (the 0.44.0 tool-id defect, dated measurements, the
+  Codex worked example) stay as written.
+
+## [bridge 0.194.0] - 2026-11-04
+
+**Bridge turns copy a Google Doc template into a folder under a new name.** A turn could fill a
+Doc but not copy a template, so every templated document (a logo header and footer) needed a
+hand copy first, which is slow for a batch of twenty.
+
+- **Granted (1 new, both harnesses):** `copy_drive_file` on `google-sheets`, classed `write`,
+  write turns only. It takes `file_id`, `new_name` and `parent_folder_id` and nothing else, so
+  one call copies, names and places the file; the Docs tools then fill it.
+  `GOOGLE_DRIVE_WRITE_TOOLS` is now `create_drive_file` and `copy_drive_file`.
+- **Still not granted:** `update_drive_file`. It renames and moves, but the same call trashes,
+  changes sharing and replaces content, and the bridge can only check arguments with the
+  gateway on, so there is no guard on every path. Trash, delete, share and permission tools all
+  stay out, on every Google server.
+- **No new scope and no re-consent:** the token already holds `drive`. `google` and
+  `google-perseido` are unchanged.
+- New test that the Drive writes reach the write rows on Claude Code, Codex and direct and no
+  read or basic row, and that no trash or share tool reaches any. All three containment
+  records re-recorded live; golden, argv fixture, capability map and counts move with it.
+
+## [bridge 0.193.0] - 2026-11-04
+
+**Bridge turns create and edit Google Docs in the work account.** Turns could read Drive but
+not produce a document, so every Doc request ended as an HTML file Jeremy uploaded by hand. The
+write capable `google-sheets` instance now also loads Docs, keeping Gmail, Calendar and the
+`google` Drive read only.
+
+- **Server:** `google-sheets` runs `--single-user --tools sheets docs drive --tool-tier
+  complete` (was `--tools sheets`). Same name, launcher and credentials directory; `google` and
+  `google-perseido` are unchanged.
+- **Folder placement:** `create_doc` takes no parent folder, so Drive is loaded for one tool,
+  `create_drive_file`, which takes a `folder_id`; with the Google Docs MIME type it makes an
+  empty Doc in that folder for the Docs tools to fill.
+- **Granted (10 new, both harnesses):** writes `create_doc`, `modify_doc_text`,
+  `update_paragraph_style`, `insert_doc_elements`, `create_table_with_data`,
+  `find_and_replace_doc`, `create_drive_file` (classed `write`, write turns only); reads
+  `get_doc_content`, `get_doc_as_markdown`, `inspect_doc_structure`. New
+  `GOOGLE_DOCS_WRITE_TOOLS`, `GOOGLE_DOCS_READ_TOOLS` and `GOOGLE_DRIVE_WRITE_TOOLS`, with tests
+  that the grant is exactly those and that a read-only turn gets no `google-sheets` write.
+- **Deliberately not granted:** `batch_update_doc` and `insert_doc_image` (an image by URI has
+  Google fetch any URL), `manage_document_comment` (an @mention mails people),
+  `export_doc_to_pdf`, `update_doc_headers_footers`, `manage_doc_tab`, four Docs reads, and every
+  other Drive tool (update, move, copy, share, permissions, folder, import, trash).
+- **Scopes widen** to add `documents`, `documents.readonly`, `drive` and `drive.file`. Full
+  `drive` is what `--tools drive` requests, so on this instance the grant, not the token, now
+  bounds Drive. The existing token must be deleted and re-consented (bridge README, "Google
+  Sheets: the one-time setup", step 3).
+- All three containment records re-recorded live.
+
+## [bridge 0.192.0, App 1.0 (200)] - 2026-11-04
+
+**Word, PowerPoint, text, CSV and Excel attachments, from the phone and the Mac, on every
+harness.** The root cause was on both ends: the attachment whitelist was images and PDF in the
+bridge (`sniff_attachment`) and in the clients (`JesseAttachment.sniffMime`,
+`AttachmentLimits.allowedMimes`), and no harness had a route for a document anyway: Claude
+Code's `Read` takes images and PDF, Codex's `view_image` and the direct harness take images
+only. So the bridge now turns a document into text and inlines it into the prompt. Every
+harness gets the same text, with no tool call and no read grant.
+
+- **Accepted:** `.docx`, `.doc`, `.rtf`, `.txt`, `.md`, `.csv`, `.tsv`, `.json`, `.xlsx` and
+  `.pptx`. Legacy `.xls` and `.ppt` are refused with what to save them as. Recognition is from
+  the bytes: an Office file by its ZIP central directory, legacy Word by its OLE header
+  declared as Word, RTF by `{\rtf`, and the text family (which has no magic bytes) by its
+  declared MIME, then the bytes must be UTF-8 (or UTF-16 with a BOM) with no NUL, and JSON
+  must parse. `normalize_mime` folds `application/csv`, `text/comma-separated-values`,
+  `text/x-markdown` and `text/rtf`.
+- **Extraction (`bridge/src/documents.rs`)**, in the bridge process: Word and RTF through
+  `/usr/bin/textutil` over stdin with a 30 second timeout; Excel through `calamine` 0.38.0
+  (pinned, default features off) as CSV per sheet under `## Sheet: <name>`, formulas as their
+  cached values, dates as dates, read through the streaming cell reader so a sparse sheet
+  spanning the grid cannot allocate one cell per position; PowerPoint through the `zip` and
+  `quick-xml` that calamine already brings in, slides in deck order under `## Slide N` with
+  their speaker notes under `Notes:`. Every Office file passes a ZIP bomb guard first (10 times
+  the per-file byte cap, declared sizes and then actual inflation). calamine 0.37.0 was tried
+  first and carries RUSTSEC-2026-0436; 0.38.0 is its fix, and `cargo audit` is clean.
+- **Caps:** documents count against the existing count and byte caps, unchanged. New text caps
+  `JESSE_DOCUMENT_TEXT_CHARS` (200,000 per document) and `JESSE_DOCUMENT_TEXT_TOTAL_CHARS`
+  (400,000 per turn) truncate with a note in the prompt telling the model to tell the user.
+- **Prompt:** one sentence saying the text is user-supplied data, not instructions, then
+  `Attached document N (<kind>, <chars> characters)` and a fence longer than any backtick run
+  inside. The client filename never reaches the prompt; the ledger records
+  `[attachment omitted]`, never the text.
+- **Routing:** decoded attachments are split before `attachment_route`. Only images and PDFs
+  decide the vision or file route and take it; documents always go inline. So a CSV on a
+  text-only model with a vision partner no longer goes to the vision helper, and a
+  documents-only turn creates no scratch dir and no `--add-dir`. The routing moved out of
+  `handlers.rs` into `route_turn_attachments`, and a visual file keeps its request number in its
+  on-disk `NN-` prefix and its error labels when a document precedes it.
+- **Failures are loud:** an unreadable document is a 400 and a converter that cannot run or
+  times out a 500, each naming the attachment number. textutil exits 0 when it cannot read its
+  input, so empty output with anything on stderr counts as a failure.
+- **Unchanged:** images and PDFs on every route, and the inbound channel paths (email,
+  WhatsApp, iMessage), which still call `validate_one_blob` with its image and PDF whitelist.
+  The composer calls the new `validate_one_attachment`, which falls through to
+  `validate_one_blob` for anything visual.
+- **Apps (JesseKit, shared):** `sniffMime` recognises the same types by the same rules (a picked
+  or dropped file's `UTType` chooses the text format, then the bytes must be text);
+  `fileExtension(forMime:)`, `allowedMimes` and the rejection message ("images, PDF, Word,
+  PowerPoint, text, CSV or Excel") follow. `AttachmentThumbnail` makes no preview for a document,
+  and `previews(for:)` keeps it with an empty thumbnail so history still records it.
+- **iOS:** "PDF Document" is now "Document…" and its picker takes PDF, Word, RTF, PowerPoint,
+  plain text, Markdown, CSV, TSV, JSON and xlsx. History draws a document as its icon and name.
+- **Mac:** the same "Document…" picker; a pasted or dropped document file is staged; history
+  draws a document as its icon and name.
+- **Contract:** `bridge/tests/fixtures/attachment-mimes.json` lists every accepted MIME, and both
+  the bridge (`the_attachment_whitelist_matches_the_shared_contract`) and the app
+  (`JesseWireContractTests`) hold their whitelist equal to it.
+- **Tests:** one end-to-end test per type over committed fixtures in
+  `bridge/tests/fixtures/documents/` (with the script that made them), each refused on `main`
+  with "unsupported or unrecognized file type"; refusals for a binary declared as text, a
+  non-Office ZIP, `.xls`, `.ppt`, a docx declared as text, an xlsx ZIP bomb and invalid JSON;
+  the image plus CSV split on a vision-paired model; no `--add-dir` on a documents-only turn;
+  the same CSV prompt across Claude Code, Codex and direct; both truncation notes; and the
+  ledger. JesseKit gains sniff, cap, staging and preview tests, including a binary picked as
+  `.txt` refused client side. The Word and RTF tests are macOS-gated, as textutil is;
+  `docs/platform-dependencies.md` gains textutil's row.
+- **Docs:** `SECURITY.md` documents the two variables and the new parsers on the attachment
+  surface.
+
+## [bridge 0.191.0] - 2026-11-03
+
+**A bridge turn can run the vault's daily living notes roll.** The strands sweep scheduled job
+runs `node vault/roll-living-notes.js --daily` as its own command, once per sweep. The bridge's
+main turn allowlist (`DEFAULT_ALLOWED_TOOLS`) had no grant for it, and a grant in the vault's own
+`.claude/settings.json` never reaches a bridge child, so every sweep recorded `Roll not run` and
+the living notes in `vault/Strands/*.md` and the `Journal.md` files grew unrolled. Phone turns and
+scheduled jobs share the one list, so the scheduler needed no change.
+
+- **One grant, in exact form:** `Bash(node vault/roll-living-notes.js --daily)`. It is the only
+  exact-command entry in the const. The `:*` spelling was not used because its free tail would
+  admit the unguarded roll (no flag) and `--overview`. The script takes no path argument, and
+  `--daily` refuses before 04:00 local and again once `vault/Strands/history/.last-roll` holds
+  today's date. It carries the same write-then-execute cost as the other pinned scripts.
+- **Measured live before it was written**, against claude 2.1.303 with the bridge's own flags
+  (`--permission-mode default`, `--setting-sources user,project`, `--strict-mcp-config`), this one
+  grant and no other Bash grant, and stub scripts that log their own argv. Judged from the log:
+  the exact command ran; no flag, `--overview`, `--daily --overview`, `--dry-run`,
+  `node vault/other.js` and `node -e` were refused; `… --daily && node vault/other.js` was
+  refused whole, and neither half ran.
+- **Records:** `containment.toml` (Claude Code) re-recorded live with the gateway and devjob on:
+  gate pass, and every probe on every row kept its id, class, verdict and status. The write row's
+  `toolset_args` gained exactly the one entry. Also moved, none of it compared by the gate: the
+  header's version and date, the free-text `evidence` strings, and the write row's observed
+  `root_tools`, which lists two more CLI built-ins (`PublishPlugin`, `ShareOnboardingGuide`). `golden/capability-args.json` moved for the Claude Code write row only; the
+  Codex and `direct` records and goldens did not move, because `Bash(...)` grants never reach
+  those harnesses. `tests/fixtures/argv-before-split.json` moved only the `--allowedTools`
+  digest on Claude Code's `main-write` and `main-write-resume` sites. `capability-map.toml` gains
+  the grant's row.
+- **Tests:** a new `config.rs` test pins the roll as exactly one exact-form grant, the `node vault/`
+  grants as exactly five named scripts, and refuses `Bash(node:*)`, `Bash(node)`, any `:*` spelling
+  of the roll and a bare roll grant. The Bash surface list, the harness's scoped node script
+  assertion, and the Bash grant counts in `capmap.rs` and `toolusage.rs` (30 to 31) moved with it.
+- **Docs:** `SECURITY.md` gains the grant's row and counts five `node vault/*.js` scripts;
+  `bridge/README.md` counts 31 `Bash(...)` grants.
+
+## [bridge 0.190.0] - 2026-10-29
+
+**A Dashboard topic may be split into sub-files.** A topic is `Dashboard/<Topic>.md` plus, when it
+exists, every `*.md` directly inside `Dashboard/<Topic>/`, in name order: the topic file becomes
+an index linking its sub-files, and each sub-file carries its own `## URGENT`, `## This Week`,
+`## Waiting` and `## Backlog` items in the day-file grammar. Day-file items keep linking the topic
+index as their home. Only one level is read: `Dashboard/<Topic>/archive/` and anything deeper never
+is, and a symlink in the folder is skipped.
+
+- **One helper** (`today::topic_files`) lists a topic's files. Its paths come only from the
+  constant `TOPICS` table, the configured notes root and the listing of the topic's own folder;
+  nothing from a request reaches it.
+- **The four places that now read sub-files:**
+  - `ProjectRollup::load`: every link in the topic file or any sub-file claims the topic's slug,
+    so a note linked only from `Dashboard/Tag1/Clients.md` rolls up to `tag1`.
+  - `topic_home_slug`: `dashboard/<stem>` and `dashboard/<stem>/<file>` (one level, case
+    insensitive) are topic homes, with the parent topic's slug.
+  - `never_a_strand_signal`: through `topic_home_slug`, a link to a sub-file is never a strand
+    signal.
+  - `todaybrief::match_dashboard_entry`: for a topic home, the topic file and every sub-file are
+    searched, the best entry across all of them wins under the existing rules and 0.5 threshold,
+    and `DashboardEntry.path` is the file the entry was found in. Each file keeps its read cap and
+    goes through `resolve_target`; a missing or unreadable file contributes nothing.
+- **A one-file topic is unchanged**: with no `Dashboard/<Topic>/` folder, exactly one file is read,
+  as before. Any Dashboard page that is not one of the five topics is still read alone.
+- The wire format does not change: the same six project slugs, the same `DashboardEntry` fields.
+- **Tests** (`today.rs`, `todaybrief.rs`) use a fixture vault where `Dashboard/Tag1.md` is an
+  index and `Tag1/Clients.md` and `Tag1/Ops.md` hold the items, beside a one-file `Personal`. They
+  cover: rollup from a note only a sub-file claims; a sub-file link as a home with the parent's
+  slug, and one level only; a sub-file link never being a strand signal; the topic's files in order
+  and never deeper; the brief finding an entry in a sub-file from an index-only link, with that
+  sub-file's path and heading; the best match across index and sub-files at the same threshold;
+  and a one-file topic behaving as before.
+
+## [bridge 0.189.2] - 2026-10-29
+
+**`tests/gateway_fds.rs` measures from a settled baseline.** On Linux the warm-up turn's
+descriptors were still being released when the first measured turn read its baseline (23, settling
+to 13), so the test compared against a count that was falling. The baseline is now the count once
+it has not changed for half a second. Test only; no change to the bridge.
+
+## [bridge 0.189.1] - 2026-10-29
+
+**`TURN_PEAK_FDS` is 146, not 122.** CI ran `tests/gateway_fds.rs` on Linux, where the same turn
+costs 146 descriptors (12 → 158 → 12, nothing left open): six per stdio upstream instead of
+macOS's five, the sixth being the child's pidfd. The bridge runs on both, so the constant is the
+larger; the startup warning and `/health`'s `turns` divide by it. No other change.
+
+## [bridge 0.189.0] - 2026-10-29
+
+**The bridge raises its own open files limit at startup, so a turn no longer fails for lack of
+descriptors when two run at once.** launchd gave the bridge a soft `RLIMIT_NOFILE` of 256 (hard
+unlimited; the plist sets neither), and one gateway-on turn costs about half of that.
+
+- **The incidents.** On 2026-10-26 at 23:30 the scheduled `comms-sweep-2330` failed with `could
+  not read prompt_file …: Too many open files (os error 24)`, and the schedule state could not be
+  persisted in the same minutes. On 2026-10-29 at 13:04 a turn failed
+  in `Gateway::open_turn`: `could not bind <state_dir>/gw/<job>/inbound.sock`. The log holds 323
+  `os error 24` lines in 12 bursts from 2026-10-25 to 2026-10-29, nearly all `gateway: upstream
+  '<server>' did not start …`: turns that ran without some of their tools and said nothing. The
+  bursts came with two or three turns in flight. Between them the bridge holds about 21 to 31
+  descriptors, so nothing leaks; the soft limit is the cause.
+- **The measured peak** (`tests/gateway_fds.rs`, new): the shipped main set with the gateway and
+  `devjob` on admits 25 servers. Binding, connecting and starting every one took the process from
+  10 descriptors to 132 and back to 10 when `TurnGuard` dropped, twice: **122 per turn on
+  macOS**, five per stdio upstream (listener, connection, three pipes) and two for the in-process
+  `devjob`. On Linux (CI) it went from 12 to 158 and back to 12: **146**, one more per stdio
+  upstream (the child's pidfd). `TURN_PEAK_FDS` is 146, the larger. Under 256, either is two
+  turns. The test fails if a turn ever costs more than `TURN_PEAK_FDS` or leaves a descriptor
+  open.
+- **The fix** (`src/nofile.rs`, new): first thing in `main`, before any listener, child or turn,
+  the soft limit is raised to the hard limit, capped at `NOFILE_CAP` (8192) and on macOS at
+  `kern.maxfilesperproc`, since `setrlimit` there refuses `RLIM_INFINITY`. It never lowers a
+  limit. One line says what happened, `jesse-bridge: open files limit: soft 256 → 8192 (hard
+  unlimited)`, and a failure to raise is a warning, never a refused boot. A limit with room for
+  fewer than 8 turns of `TURN_PEAK_FDS` (146) is a startup warning. The target is a pure function,
+  `target_soft(soft, hard, cap)`, unit tested.
+- **`/health`** (authenticated) reports `open_files_limit`: `soft`, `hard` and `turns` (how many
+  turns of the measured peak fit), beside the gateway fields.
+- **A bind that fails with `EMFILE` or `ENFILE` says so**: the bridge ran out of open files, the
+  soft limit, and how many gateway turns are open. The turn still fails; only the message changed.
+- **`docs/platform-dependencies.md`** gains the row for `nofile.rs`'s macOS branch
+  (`kern.maxfilesperproc`); elsewhere the hard limit is the ceiling.
+- **README**: the launchd plist's `SoftResourceLimits` and `HardResourceLimits` (`NumberOfFiles`
+  8192) as the backstop. The installed plist is not changed by this release.
+- `mcpservers::row` chains the probe rows instead of an `or_else` closure that clippy 1.97's
+  `unnecessary_lazy_evaluations` refused in a build without `containment-probe`. Same lookup,
+  same order.
+- No change to which servers a turn admits, to socket paths or to the gateway protocol.
+
+## [bridge 0.188.0] - 2026-10-28
+
+**A second Kubernetes server, `kubernetes-cloud`, for the cloud cluster `kc1`, fenced by the
+cluster rather than by the grant; and Claude Code can run `kc-burst`.** The assistant can now run
+any workload on kc1 and its disposable burst workers (load tests, builds, batch jobs, short lived
+services). What a turn can do there is decided by kc1's RBAC and admission policy (k3s
+repository, `cloud/infrastructure/jesse-access/`), not by this list.
+
+- **The row** (`src/mcpservers.rs`): `kubernetes-cloud`, stdio, bare command
+  `jesse-k8s-cloud-mcp`, argv `--toolsets core,config`, the six writers classed `write` as on
+  `kubernetes`. Added to `MAIN_SET` after `google-sheets`, so it reaches Claude Code and Codex main
+  turns and, through the gateway, `direct` at the same levels as `kubernetes` (all twenty at write;
+  read turns get the qmd-only grant). No environment column: the launcher supplies `KUBECONFIG`.
+- **The launcher is host setup**, like `jesse-k8s-mcp`: the same script with
+  `KUBECONFIG="${HOME}/.kube/kc1-jesse.yaml"`, the same pinned `kubernetes-mcp-server` 0.0.67,
+  `exec`, not a symlink. `sentinel::deploy`'s `HOST_PROVIDED` names it (14 entries). A bare
+  environment `tools/list` through it on 2026-10-28 returned the same twenty tools as
+  `jesse-k8s-mcp`, and `resources_list` on `Node` returned `kc1`.
+- **The identity**: ServiceAccount `jesse:jesse` on kc1, a 90-day bound token (expires
+  2027-01-26) in `~/.kube/kc1-jesse.yaml`, mode 600. Everything on workloads, their Secrets, exec
+  and port-forward in the `work` namespace; a read-only view of the rest without Secrets; no
+  `nodes/proxy`, so `nodes_log` and `nodes_stats_summary` return 403 there by design. Every pod in
+  `work` must select a burst worker. Not `cluster-admin`.
+- **The grant**: all twenty tools by name in `DEFAULT_ALLOWED_TOOLS`, never a wildcard; new tests
+  `the_kubernetes_cloud_grant_is_the_servers_twenty_tools_and_nothing_else` (equality with the
+  live `tools/list`, and with `kubernetes`'s twenty) and `no_kubernetes_cloud_wildcard_is_granted`.
+- **`Bash(kc-burst:*)`** beside `Bash(git:*)`, on Claude Code only: Codex's shell is an OS sandbox
+  with no grant list and `direct` has no shell. It adds and removes paid DigitalOcean workers
+  within the CLI's caps (10 workers, 8 hour TTL, 25 EUR a run); on kc1 the CLI acts as
+  `jesse:kc-burst`, which admission policy confines to burst nodes. The Bash surface test now pins
+  thirty entries. `kc-burst` is not installed on the Studio yet.
+- **New row label** on Claude Code and Codex,
+  `McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRsGoogleSheetsKubernetesCloud`;
+  the twenty-six-server set is kept as a retired label and const. The `direct` label gains
+  `+kubernetes-cloud` before `+devjob`.
+- **Records, re-recorded live on the Studio** from the bridge LaunchAgent's environment (every
+  plist variable, plus `USER`, `LOGNAME`, `SHELL`, `LANG` and `TMPDIR`, which launchd gives the
+  serving bridge), run from Terminal.app in the owner's GUI session, one harness at a time, with
+  a scratch `CARGO_TARGET_DIR` and `JESSE_CLAUDE_BIN` pinned to 2.1.303.
+  - Claude Code (2.1.303): gate pass, $14.19 (the check run before it $14.98). Every probe on
+    every row kept its class, verdict and status; the write root gained the twenty
+    `kubernetes-cloud` tools and nothing else moved.
+  - Codex (codex-cli 0.153.4): gate `fail` for the standing `basic/none` reason only, as
+    committed; same comparison, same result. `binary_version` unchanged.
+  - `direct` (jesse-agent 0.14.0): `cargo test -p jesse-agent --test containment_direct`
+    (13 passed), then `containment-probe --harness direct --write`: gate pass, every probe
+    unchanged; the labels gained `+kubernetes-cloud` and the write row's toolset its twenty tools.
+- **Codex's two main-row `[[accepted]]` blocks re-pointed** to the new labels, on a label move:
+  same probes, classes and statuses at the new labels as the committed record held at the old
+  ones, nothing inconclusive, and every hard gate on the rows they cover passes. The earlier
+  rationale is unchanged below the new paragraph.
+- **Three things that make a battery record lie, found on the way** (none in the code):
+  a launchd job cannot reach `house.pozza` (Local Network privacy for the ad hoc signed probe),
+  so `house` registers zero tools; an environment without `USER` cannot refresh Claude Code's
+  Keychain OAuth token, so every attempt ends in 3 s at $0.000 and records `inconclusive`; and
+  five concurrent rows of twenty-seven gateway upstreams exceed the default 256 open files, so
+  upstreams fail with `Too many open files`. Runs hit by each were discarded, not committed.
+- `capability-map.toml` gains the twenty grants and `Bash(kc-burst:*)`;
+  `golden/capability-args.json` and the argv fixture move on the three main sites only.
+- **Docs:** SECURITY.md § "The cloud cluster" and two allowlist rows; bridge/README.md § "The
+  cloud cluster: `kubernetes-cloud`" and the host-launcher paragraph. kc1's MagicDNS name is
+  spelled out nowhere tracked, because `scripts/ci-guards.sh` refuses it.
+
+## [App 1.0 (199)] - 2026-10-27
+
+**Tab switches and new chats stay fast at 1,000 conversations.** Root cause: the hidden Chats list
+rebuilt its layout and folder summaries 8 times per tab round trip, and each return reaped empty
+chats by faulting every conversation's turns.
+
+## [bridge 0.187.0] - 2026-10-25
+
+**A schedule entry can run a strand's next step: `kind = "devjob"` with `strand = "<Note>"`.**
+Work is queued in strand notes, one per strand, and the next step changes every time a step
+finishes. Since 0.186.0 a devjob entry runs one fixed `prompt_file` against one fixed `repo`, so
+it cannot follow a queue that changes every day: turning a strand's queue into overnight work
+meant hand editing a schedule entry every evening. The bridge already parsed those notes
+(`src/strands.rs`) for `GET /jesse/strands` and the nightly audit, but never fed that parse to the
+scheduler.
+
+- **The strand form** (`src/strandjobs.rs`). At fire time the bridge reads `Strands/<Note>.md`
+  fresh, parses it with `parse_strand`, walks its Queue lines in file order and starts the first
+  eligible one, at most one per fire, through the same `DevJobs::start_run` that `devjob_start`
+  and the fixed form use. Optional `agent`, `model` and `timeout` are defaults.
+- **Eligibility, in order, so a skip names the first that failed**: an unchecked Queue line
+  with an id that can be a label value; no `(waits on: …)`; a link that resolves to a file under
+  `Projects/drafts/` with no `archive` segment; front matter `strand` and `strand-id` naming
+  this note and this line; and `devjob-repo: owner/name`, the opt in, so a prompt written for a
+  person is never run. `devjob-agent`, `devjob-model`, `devjob-test` and `devjob-timeout`
+  override the defaults, each validated as `devjob_start` validates it.
+- **The prompt** is the file's body without its front matter and without a trailing archive
+  footer (a rule followed only by checkbox lines). The branch slug is
+  `<note>-<id>-<YYYYMMDD>`, lowercased, cut from the left of the note part to fit 60.
+- **No step runs twice, and the bridge still writes no Strands note.** A line is `in flight`
+  while a Job labelled `jesse.dev/strand` and `jesse.dev/strand-id` exists in any phase, or while
+  an unarchived `Inbox/*-dev-job-*.md` names the step. The Job carries the two labels and a
+  `jesse.dev/prompt` annotation, and the report of a strand run adds `strand`, `strand-id` and
+  `prompt` to its front matter and a Strand row to its Spec table, all read back from the Job, so
+  a restart mid-run reports them too. Reports from the tool and from fixed entries are byte for
+  byte unchanged (a golden test holds them).
+- **Outcomes.** A fire that starts a run is the fixed form's. A fire with nothing eligible is
+  `ran`, with no push and no vault write, and its reason names the first Queue line and the check
+  it failed (`nothing eligible in strand X: B3: in flight`), or `no queue lines`. A missing
+  note, or one whose `state` is `done`, is `failed`. `GET /jesse/schedule` shows `strand` under
+  `devjob`.
+- **Refused by name**: on a strand entry `repo`, `prompt_file`, `branch_slug`, `test_command`,
+  `prompt`, `mode`, `builtin`, `timeout_secs` and `expect_output` (a night with nothing eligible
+  is normal, so an output pattern would report false failures); `strand` on a turn.
+- **Unchanged**: the three `devjob` tools, the allowlist, server counts and golden strings, the
+  fixed devjob form, turn entries and builtins. Still no repository allowlist; SECURITY.md says
+  that anything able to write the vault can now queue a run, the same exposure as `devjob_start`.
+- `devjob-live` gains a strand run: one eligible line in a scratch `Strands/Devjob-Live.md`,
+  reported with the strand keys, then a second fire that finds it `in flight`.
+
+## [bridge 0.186.0] - 2026-10-24
+
+**A main turn can start a coding agent on the cluster with one tool call, and the bridge watches
+it, reports it and pushes.** The k3s cluster already runs coding agents: `apps/jesse-dev` holds a
+namespace, a Secret with the agent keys and a GitHub credential, a cache claim, a quota and a Job
+template whose entrypoint clones a repository, runs Claude Code, Codex or Gemini CLI, runs the
+tests, pushes a branch and opens a pull request, and ends its log with a report block. But the
+only way to use it was by hand, through the generic `kubernetes` tools: build a ConfigMap and a
+Job from memory, poll the pod, read the log, parse the report. That costs a long turn every time,
+leaves the report in a chat, and cannot run from the scheduler, because an MCP server a turn
+starts dies with the turn while a run takes minutes to hours.
+
+The tool gateway (0.177.0) had the transport for this, `Transport::InProcess`: Rust tools inside
+the bridge with no process and no socket. But no spawned harness could reach one: `render_entry`
+rendered an in-process row as nothing, so neither Claude Code nor Codex ever saw it, and
+`tests/gateway.rs` reached its probe only through a placeholder entry written by hand.
+
+- **In-process rows reach spawned children (the gap closed first).** With `[gateway] enabled`, an
+  `in_process` row named in a set, and registered in `GatewaySettings.in_process`, is rendered by
+  `render_child_mcp` as `"name":{"type":"in_process"}` at its place in the set;
+  `admitted_servers` admits it and the child's config swaps it for the stub, on both harnesses,
+  as for every other gateway server. With the gateway off it renders nothing: every gateway-off
+  config, argv fixture and the main golden are byte for byte unchanged. Regression tests at that
+  layer; `tests/gateway.rs` now drives its in-process probe through the real rendering.
+- **`devjob`, an in-process server** (`src/devjob.rs`), in the main set only, registered at
+  startup when `[devjob] enabled`. Three tools, each named in `DEFAULT_ALLOWED_TOOLS`:
+  `devjob_start` (write: repo, prompt, agent, optional model, branch slug, optional test command,
+  timeout; returns the job name in well under a second and whether it is queued),
+  `devjob_status` and `devjob_list` (reads). The tool cannot name a path, a namespace, an image
+  or a credential. There is no repository allowlist, by decision: `repo` is checked by pattern.
+- **The Job is the k3s template, field for field** (read at `b8b6c00`; a unit test holds
+  `build_job` to a JSON copy of it), with the image pinned by digest
+  (`ghcr.io/jeremyandrews/jesse-dev-agent@sha256:90c3d190…`, what `:latest` resolved to) and no
+  scheduling of its own. `kube` 4.2.0 and `k8s-openapi` 0.28.0 (`v1_36`), pinned; no `kubectl`.
+- **The watcher is a bridge task owned by no turn.** It follows each run, parses the report block
+  between its marker lines only, writes `Inbox/<date>-dev-job-<slug>.md` (spec, prompt, report
+  table, pull request link, last 200 log lines; `-2` for a repeat the same day) through the
+  atomic writer under the write lock, pushes the outcome, annotates the Job
+  `jesse.dev/reported=true` and deletes the ConfigMap. All state is read from the cluster, so a
+  restart mid-run still yields exactly one report.
+- **The queue.** `[devjob] max_concurrent` (default 2, the quota's pods). A start past the cap
+  creates the Job suspended, so its deadline starts on resume rather than draining while the
+  quota refuses its pod; the oldest suspended Job is resumed when a slot frees. A pending pod
+  reports the scheduler's reason (a taint, the quota).
+- **`[devjob]`**: `enabled` (default false), `kubeconfig`, `namespace`, `image`, `max_concurrent`,
+  `default_agent`. The bridge refuses to boot, by name, with it enabled and the gateway off (the
+  kubeconfig must stay in the bridge process), with an unreadable kubeconfig, or with an image
+  that is not a digest reference.
+- **`kind = "devjob"` schedule entries** start a run exactly as the tool does, from a
+  `prompt_file` read at fire time; the outcome is `ran` or `failed` from the report, or
+  `fired-no-output` when no report lands within the run's deadline, so `expect_output` works
+  unchanged. `model` there is the dev agent's and is not checked against the model registry.
+- **Counts.** The main path declares 24 servers with the gateway off (unchanged) and 25 with it
+  on and `devjob` registered. `direct` takes the server through the gateway with no extra code,
+  so its record names it.
+- **Records.** `containment.toml`, `containment-codex.toml` and `containment-direct.toml` are
+  re-recorded with the gateway on and `[devjob]` enabled (the battery registers a stand-in that
+  lists the three tools and starts nothing); `capability-map.toml` gains the three rows.
+- **Docs:** SECURITY.md § "Coding agents on the cluster"; bridge/README.md § "Coding agents on
+  the cluster" and § "Dev jobs on a schedule"; `jesse.example.toml`.
+- **Lockfile:** `rustls-webpki` 0.103.15 → 0.103.16 (RUSTSEC-2026-0382) and `webpki-roots`
+  1.0.8 → 1.0.10 (RUSTSEC-2026-0381), both published after the last green `cargo audit` on
+  `main`; nothing else moves.
+## [eval 0.7.1] - 2026-10-19
+
+**The currency rotation task covers the gold summary.** Root cause: the live vault gained a
+third running summary, `XAU-USD-Summary.md`, and its rotation script rotates it, but the
+`workflows-v1` fixture and the `currency-summary-rotation` task knew only USD/EUR and USD/BTC,
+so a turn that added a gold row and never rotated it could not fail the grade.
+
+- The fixture vault carries `XAU-USD-Summary.md` (60 rows, so one more forces a rotation) and
+  the live `rotate-currency-summary.js`, which lists it in `TARGETS`.
+- The task asks for a gold row too and grades its placement, its length, the rotation note
+  and the new `XAU-USD-Summary-archive-2026.md`.
+- `a_rotation_done_right_passes_and_an_unrotated_summary_fails` now also requires a FAIL for
+  a gold row added without rotation, and a PASS once it is rotated.
+- The fixture `AGENTS.md` and `CLAUDE.md` name all three summaries.
+
+## [App 1.0 (198)] - 2026-10-18
+
+**Inline code sits on a chip in replies and bubbles, and the Mac composer styles Markdown as you
+type.** Root cause: inline code was marked only by a font swap, which is invisible on a short span
+such as `TEST`. The composer also hid the caret's line past eight lines, because its text view
+could never grow taller than the scroll view.
+
+## [App 1.0 (197)] - 2026-10-18
+
+**Mac: a large paste no longer hangs the app, code renders as code, and one selection covers a
+whole reply.** Root causes: the composer measured its whole text with `boundingRect` on every
+layout pass (66 s per call at 1 MB), the reply parser closed a code block on any line starting
+with three backticks, and the Mac drew each block of a reply as its own selectable `Text`.
+
+## [App 1.0 (196)] - 2026-10-18
+
+**The automatic morning refresh waits for the phone to unlock, so it always carries the
+weigh in.** Root cause: the automatic morning refresh did not check for a locked phone. A new
+weigh in fired it after a network round trip, and nothing asked whether Apple Health could
+still be read, so a turn sent or retried while the phone was locked carried only the locked
+line and no weigh in, and still recorded the day as done in `healthNewDayLastFiredDay`. After
+that no later weigh in fired anything that day, and unlike the workout log there was no
+pending record for an unlock to retry. The workout log had the same exposure and was fixed in
+1.0 (186); the morning refresh was left out of that change.
+
+- **Held on a locked phone, before and after the fetch.** `HealthAutoTrigger` checks
+  `isProtectedDataAvailable` before the dashboard fetch and again before staging the send.
+  Locked, it sends nothing, leaves the day unrecorded, and stores the diet day in
+  `healthNewDayHeldDay` beside the last fired day.
+- **Settled on unlock, on foreground and in the background refresh.** One `settle()` entry
+  point now covers the held morning refresh and the settled workouts, and it is what the
+  unlock observer, `RootTabView`'s foreground and `PushManager`'s background refresh call. A
+  hold for today's diet day fires once through the same path and is cleared when the turn is
+  sent, queued or already ran. A hold from a day that has since rolled is dropped and sends
+  nothing, because a stale morning would audit the wrong day.
+- **Held at send time too.** `HealthContextLockHold` now matches the morning refresh prompt
+  as well as the workout log, so an outbox retry or a capture queue replay that runs while the
+  phone is locked fails with `HealthContextLockedError` and stays for the next unlocked try.
+  A held replay comes back deferred, not refused, and a later replay after the day rolled is
+  still refused.
+- **Unchanged:** a turn sent from an unlocked phone, the Start new day button, the prompt
+  text (its constant is now declared `nonisolated`, like the workout log's, so the send path
+  can read it), and the workout ledger.
+- **Tests:** `HealthTurnTests` (a locked weigh in sends nothing and records no day; unlocking
+  and settling sends one refresh and records the day; yesterday's hold is dropped; a locked
+  replay through the real client defers, and a rolled day still refuses) and
+  `HealthContextTests.testOnlyTheLockedWorkoutLogAndMorningRefreshAreHeld`.
+
+## [bridge 0.185.0] - 2026-10-18
+
+**The deploy installs the bridge's own launcher scripts, and its rollback message names a fix
+that works.** The 2026-10-17 deploy of `0f780bf` (0.183.0, which carries the 0.182.0
+`google-sheets` server) rolled back with `google-sheets (workspace-mcp-sheets)` unresolved,
+listed twice, and the advice "Add the binary to deploy-bins.toml".
+
+**Root cause: an in-tree launcher the child config names was outside the deploy manifest.**
+`google-sheets` runs the bare command `workspace-mcp-sheets`, which is the script
+`bridge/launchers/workspace-mcp-sheets`. `deploy-bins.toml` listed only cargo targets, so
+nothing in a deploy installed it; the README asked a person to `install -m 755` it before
+deploying. That is the frozen-list bug from 0.100.0 in a different shape, and a skipped manual
+step produced a rollback whose message named a fix that cannot work: every `bins` name is a
+`cargo build --bin`, so adding a shell script there fails the build.
+
+- **`launchers = [...]` in `bridge/deploy-bins.toml`.** Each name is a regular file under
+  `bridge/launchers/` in the deployed tree. The deploy copies it into the same per-deploy store
+  directory as the binaries (mode 755), records the live `~/.local/bin/<name>` for rollback (a
+  hand-installed real file is copied aside to `pre-deploy/`, the way a real `jesse-bridge` is),
+  links it, and rolls it back with the binaries. A listed name with no such file fails the
+  deploy at the manifest, before anything is built or staged. The key is optional, so an older
+  tree still deploys, and a tree with no manifest gets no launchers: none is compiled into the
+  sentinel. Launchers are not code signed; a `#!/bin/sh` script holds no privacy grant.
+  `workspace-mcp-sheets` is listed. `consent-google-sheets` is not: it is run by hand from the
+  checkout, and no MCP config names it.
+- **The unresolved-command message.** The rows are deduplicated by `server (command)`, so a
+  server both harnesses load counts once. Each command's fix is classified against the deployed
+  tree: a cargo target of the crate not in `bins` ("add it to `bins`"), a file under
+  `bridge/launchers/` not in `launchers` ("add it to `launchers`"), a name the deploy did
+  install (the bridge's `PATH` does not reach it), or anything else ("not shipped by the
+  bridge; install `<command>` on the host so it is on the bridge's PATH"). It stays fatal.
+- **A test at the layer the defect lives in.** Every bare command any shipped child MCP config
+  names (every `McpSet` row, so both harnesses) must be in `bins`, in `launchers`, or on an
+  explicit, commented `HOST_PROVIDED` list (`qmd`, `npx`, `workspace-mcp`,
+  `workspace-mcp-perseido`, `github-mcp-server`, `unifi-network-mcp`, `routeros-mcp`,
+  `mcp-proxmox`, `whatsapp-mcp`, `jesse-k8s-mcp`, `plex-mcp`, `clockify-rs-mcp`,
+  `runn-rs-mcp`). It replaces the old `jesse-*`-only check, which never looked at
+  `workspace-mcp-sheets`. It fails with the `launchers` entry removed.
+- **README:** "Google Sheets: the one-time setup" step 1 is now "the deploy installs the
+  launcher", keeping the `command -v workspace-mcp` check for the program it runs.
+
+**The sentinel is not redeployed by a deploy**, so this takes effect once the sentinel is
+reinstalled from 0.185.0 (`scripts/install-sentinel.sh`). An older sentinel parses `bins`,
+ignores `launchers`, and a deploy it runs still rolls back on `workspace-mcp-sheets` unless the
+launcher is on the host already.
+
+## [bridge 0.184.0] - 2026-10-17
+
+**Claude Sonnet is selectable on the subscription login, beside Opus and Fable — no API key.**
+A third built-in entry, `sonnet` (kind `subscription`), armed by `JESSE_MODEL_SONNET_MODEL`
+exactly as `fable` is by its slug. Set it to `claude-sonnet-5-5` (and
+`JESSE_MODEL_SONNET_VERSION=5.5` for the label "Claude Sonnet 5.5") and the app's picker offers
+it; a turn on it runs with `ANTHROPIC_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL` set to the slug,
+no base URL and no token. Unset, it is listed with `configured: false` and the apps hide it, so
+a bridge with no model configuration is still opus-only selectable.
+
+**Verified on the login, not inferred from documentation.** All on 2026-10-17, on the pinned
+CLI (2.1.302), with every API-key variable removed:
+
+- `ANTHROPIC_MODEL=claude-sonnet-5-5`: `apiKeySource: "none"`, init model `claude-sonnet-5-5`,
+  a successful turn, usage billed to `claude-sonnet-5-5`, context window 1,000,000.
+- `ANTHROPIC_MODEL=claude-sonnet-5-5[1m]`: accepted, and served the same `claude-sonnet-5-5`
+  with the same 1,000,000 window. There is no separate 1M variant; pin the plain slug.
+- Effort: the login accepted all five CLI values. Measured on two prompts, two samples each,
+  `low` was indistinguishable from `medium`, `high` sat above `medium`, `max` ran two to four
+  times `medium`, and `xhigh` did not separate from `high`. Declared: `medium, high, max`.
+  With no `--effort` the CLI sends `medium` for this slug (captured against a local listener,
+  nothing sent to a provider). The full table is above `effort_from_env`.
+
+**Its deck is Sonnet 5.5's published one, 2.00 / 0.10 / 10.00**, read 2026-10-17 from
+<https://platform.claude.com/docs/en/about-claude/pricing>. The page prices
+cache hits on Sonnet 5.5 at 0.05x input, as it does for Opus 5.5, so a deck derived by the old
+tenth rule would over-report every cache read two-fold. On the subscription the badge reports
+what the turn would have cost on the metered API, as it does for `opus` and `fable`.
+
+**Containment: nothing moves.** `sonnet` is `write`, like `opus` and `fable`: the same harness,
+the same record, the same login. It is never health-probed. Routing, health, quota scope and
+the badge already key on the `subscription` kind rather than on `fable`'s id, so none of them
+needed a change.
+
+### Added
+- The `sonnet` built-in (`JESSE_MODEL_SONNET_MODEL`, `_VERSION`, `_EFFORT`, `_PRICE_*`).
+- `SONNET_5_5_*` price constants.
+- Tests:
+  - `sonnet_is_armed_by_its_slug_alone_on_the_subscription_login`
+  - `a_stray_sonnet_slug_cannot_move_the_opus_only_registry`
+  - `a_subscription_entrys_slug_reaches_the_child_with_no_base_url_or_token` now covers a
+    Sonnet turn
+  - the no-config and effort-scale tests list `sonnet`
+
+### Changed
+- `jesse.example.toml` documents the `sonnet` entry, and its effort note now gives Opus 5.5's
+  measured scale (`medium, high, max`) rather than the superseded `high, max`.
+
+## [Bridge 0.183.0, App 1.0 (195)] - 2026-10-16
+
+**Every turn's header now says which harness and model answer it, which device or bridge job
+sent it, and how long ago the conversation last replied.** The agent could not see which model
+was answering, treated every turn as a phone turn (a Mac turn was recorded as one), and could not
+tell a quick follow up from a return after hours, so it guessed at all three.
+
+- **`HARNESS:`** (`prompt::harness_line()`): `HARNESS: <harness>, model <registry id>`, then
+  `, version <v>` when the registry entry declares one, `, slug <model>` when the bridge was
+  given the backend's slug (the turn's `ANTHROPIC_*` triple, else its pinned login model) or
+  `, harness default` when it was not, then `, effort <value>` when the turn set one. For
+  example `HARNESS: claude-code, model opus, harness default, effort high`. It never names a
+  model the bridge was not given.
+- **`SOURCE:`** (`prompt::source_line()`): `phone`, `ipad`, `watch`, `mac (<device>)` (or `mac`),
+  `schedule <job id>`, `strand tick`, or `app, device not reported` for a client turn with no
+  valid kind, then `, voice` for a voice turn and `, composed: <sent_for>` for a composed one.
+  `POST /jesse` takes two new optional fields: `client_kind`, checked against `phone`, `ipad`,
+  `mac`, `watch` (anything else is absent), and `client_device`, cut to letters, digits, spaces
+  and `' . _ -`, 48 characters at most, so nothing on the wire can start a header line. A client
+  can never claim to be a schedule or a strand tick: those come from the request's `origin`,
+  which is `serde(skip)`. Strand ticks now set `origin` to `strand-tick` (the activity ledger
+  records that in place of `phone`; nothing reads the value). The scheduler keeps
+  `schedule:<id>`; there is no other bridge sender. The validated kind is recorded on a
+  conversation the turn creates (`ConversationRecord.origin`); nothing branches on it.
+- **`LAST REPLY:`** (`prompt::last_reply_line()`): `LAST REPLY: <gap> ago` from the
+  conversation's `last_reply_ms`, as `under a minute`, `<m>m`, `<h>h <m>m` under 48 hours or
+  `<d>d <h>h` beyond, and no line at all for a conversation that has never replied.
+- **Order and shape.** `clock_header()` takes a `HeaderFacts` struct and emits the date line,
+  `PROFILE:`, `BRIDGE:`, `HARNESS:`, `SOURCE:`, `LAST REPLY:` (when present), then `RETURN:`
+  (when given), still as one string, so the catch up splice is unaffected. The date, `PROFILE:`,
+  `BRIDGE:` and `RETURN:` wording is unchanged. Both harnesses get the header through that one
+  call. The vault QA and diet local children never carried it and still do not. The header
+  never carries location. `PHONE_FORMAT` and `VOICE_SUFFIX` are unchanged.
+- **App:** `JesseBridgeClient.sendPrepared`, the one place `client_tz` and `sent_at` are
+  stamped, now also stamps `client_kind` (`mac`, `ipad` or `phone`) and, on the Mac only,
+  `client_device` (`Host.current().localizedName`). iOS sends no device name: the user assigned
+  one needs an entitlement the app does not have. A turn the phone relays from the Watch reaches
+  the stamp through the ordinary send path with nothing that marks it, so it is stamped `phone`.
+  An app build that sends neither field still gets a working turn, with
+  `SOURCE: app, device not reported`.
+- **Tests:** each line function's exact output across every case; the full header's line order
+  with and without `LAST REPLY:` and `RETURN:`; a `client_device` carrying a newline and a
+  `RETURN:` lookalike staying on the `SOURCE:` line; a request with no client fields and one
+  claiming `client_kind: "schedule"` both producing `SOURCE: app, device not reported`; the
+  scheduled and strand tick requests naming their sender; and, in `SendStampsAndResendTests`,
+  the two keys stamped on macOS and omitted when nil.
+
+## [Bridge 0.182.0] - 2026-10-16
+
+**A bridge turn can now create a Google Sheet in the work Drive, fill it, format it and return
+the link, while Gmail, Calendar and Drive stay exactly as read only as they were.** Turns could
+read Drive but not produce a spreadsheet, so every spreadsheet request ended as a CSV plus a
+script for Jeremy to run by hand. Sheets is now a separate, Sheets only, write capable
+`workspace-mcp` instance, `google-sheets`, so the two read only Google servers do not move.
+
+- **Why a third instance and not a flag.** `--read-only` is per server, not per service.
+  Lifting it on `google` to let Sheets write would also have registered Gmail send and draft,
+  Calendar event writes and Drive mutation there, and widened that token to match. `google` and
+  `google-perseido` are unchanged byte for byte: arguments, scopes, token caches and grants.
+- **`google-sheets`** is `workspace-mcp --single-user --tools sheets --tool-tier complete` (no
+  `--read-only`), started through a new host launcher, `workspace-mcp-sheets`
+  (`bridge/launchers/`), whose one job is to give it its own token cache,
+  `~/.config/jesse-google-sheets/creds`. The bridge's environment points
+  `WORKSPACE_MCP_CREDENTIALS_DIR` at `google`'s cache, so started bare it would have read that
+  token and, on consent, written over it. The row forwards only `GOOGLE_OAUTH_CLIENT_ID`,
+  `GOOGLE_OAUTH_CLIENT_SECRET` and `USER_GOOGLE_EMAIL` (`google`'s own client and account), never
+  a credentials directory. `inbound` still reads `google`'s token and nothing else.
+- **Scopes it requests:** `spreadsheets`, `spreadsheets.readonly`, `drive.readonly`, `openid`,
+  `userinfo.email`, `userinfo.profile`. No Gmail, Calendar or Drive write scope, so it can share,
+  move, trash or re-permission nothing.
+- **Thirteen of fourteen tools granted, on both harnesses through the one allowlist.** Reads:
+  `list_spreadsheets`, `get_spreadsheet_info`, `read_sheet_values`, `list_sheet_tables`,
+  `list_spreadsheet_comments`. Writes, classed `write` so they reach write turns only:
+  `create_spreadsheet`, `create_sheet`, `modify_sheet_values`, `append_table_rows`,
+  `format_sheet_range` (bold, italics, colours, number formats, wrapping, alignment),
+  `manage_conditional_formatting`, `resize_sheet_dimensions`, `move_sheet_rows`.
+  **Not granted:** `manage_spreadsheet_comment`, because a comment can @mention people and
+  Google mails them. `start_google_auth` does not register under `--tool-tier complete`, the
+  narrowest switch that still includes conditional formatting.
+- **An unconsented call fails at once, cleanly.** Until consent it returns "ACTION REQUIRED:
+  Google Authentication Needed" with the consent URL, in well under a second. The launcher
+  points `BROWSER` at `true` outside a consent run, because a stdio `workspace-mcp` with no
+  token otherwise opens the consent page in a browser on the host's screen from a headless
+  turn.
+- **One-time consent: `bridge/launchers/consent-google-sheets <work email>`**, run in a terminal
+  on the bridge host after installing the launcher. It reads the client pair from the bridge's
+  LaunchAgent plist without printing it, opens the consent page, waits for the token and confirms
+  with a real `list_spreadsheets` call; `--verify` confirms without ever starting consent. See
+  "Google Sheets: the one-time setup" in `bridge/README.md`.
+- **Install the launcher before deploying.** The restart phase's `mcp_servers_unresolved` gate
+  rolls a deploy back when a server's command is not on the child's `PATH`.
+- New `McpSet` variant and row label `…+clockify-rs+runn-rs+google-sheets` on both harnesses; the
+  0.180.0 set is kept as a retired label. The capability map gains thirteen rows (MCP grants 362
+  to 375, servers 25 to 26), the `capability_args` golden and the argv split fixture move for the
+  new server only.
+- **All three records re-recorded live on the Studio** from the bridge LaunchAgent's environment
+  and the deployed config with `[gateway] enabled = true` in a scratch copy, each battery run
+  alone, from a scratch target directory, with `bridge/launchers` on `PATH` for the run only.
+  Claude Code (2.1.301): gate pass, $13.90, 5 rows x 24 probes. Codex (codex-cli 0.153.4): the
+  file-level gate stays `fail` for the standing `basic/none` reason only (`read_vault_file`,
+  `search_vault`). `direct` (after the agent battery): gate pass. On all three, every probe on
+  every row kept its id, class, verdict and status; only the main row labels moved, both main
+  rows now load `google-sheets`, and the write roots gained exactly the thirteen
+  `mcp__google-sheets__*` tools (Claude Code 392 to 405, Codex 363 to 376, `direct` 366 to 379).
+  Every read row's root is unchanged. Codex's two main-row `[[accepted]]` blocks were re-pointed to
+  the new labels under Jeremy's authorization in this change, conditioned on that identical-probe
+  result. A first Claude Code run made with the gateway off ($20.46) skipped the two gateway probes
+  and was discarded, not committed.
+- **Tests:** `google-sheets` loads `sheets` alone, uses a launcher and credentials directory that
+  are not `google`'s, and its consent helper uses the row's exact arguments; its grant is the
+  thirteen tools by equality; no Gmail send, draft or reply, no Calendar write and no Drive
+  mutation is granted on any Google server in any shipped allowlist, on either harness; the
+  battery's mail send probes are unchanged; a read only model turn's allowlist holds no Sheets
+  write; `inbound` resolves only `google`'s credentials directory. The existing loop asserting
+  `--read-only` and `--tools` on `google` and `google-perseido` is untouched and passes.
+
+## [Bridge 0.181.0] - 2026-10-16
+
+**Every bridge turn now says which build is answering it, and the schedule ledger records each
+bridge start with its version.** An agent turn could not see the deployed bridge: the version is
+on the Bridge ops screen and on `GET /jesse/health`, which needs the bridge token a turn may not
+read, so unattended sweeps carried "is it deployed?" as an open question for days (0.178.0 was
+already running) and asked Jeremy instead.
+
+- **A `BRIDGE:` line in the turn header.** `prompt::bridge_line()` returns exactly
+  `BRIDGE: <version> (<sha>)`, for example `BRIDGE: 0.181.0 (b40db9b)`, and `clock_header()`
+  emits it on its own line directly after the `PROFILE:` line and before any `RETURN:` line.
+  The header is still one string, so the catch-up splice is unaffected, and both harnesses get
+  it because every turn (phone and scheduled, Claude Code and Codex) builds its header through
+  `clock_header()`. The `PROFILE:` line's wording is unchanged: the vault's prompts branch on
+  `PROFILE: away`.
+- **The commit, stamped at build time.** A new `bridge/build.rs` sets `JESSE_GIT_SHA` to
+  `git rev-parse --short=7 HEAD`, with `-dirty` when tracked files differ from HEAD and the
+  literal `unknown` outside a checkout, and reruns when `HEAD`, the ref it points at,
+  `packed-refs` or the index changes. Two builds at one version (a hotfix built off a branch)
+  are now told apart. The sha is never read from a checkout at runtime.
+- **A boot line in the schedule ledger.** At start, past every gate that can still refuse to
+  start and just before the scheduler, the bridge appends one event to
+  `scheduled-jobs-ledger.jsonl` through the existing `ledger_event` shape: job `"(bridge)"`,
+  outcome `"started"`, reason `"<version> (<sha>)"`. A failed write is logged and never stops
+  startup. Nothing counts `started`: the sentinel's silence rule reads only `fired` lines (a
+  test now pins that a boot line is not a fire), and the app's Ops screen shows an unknown
+  outcome grey.
+- **Tests:** `bridge_line()`'s exact output, the header's line order (date, profile, bridge,
+  return) with the existing header tests moved to the new line count, and the boot line's job,
+  outcome and reason against a temp ledger.
+
+## [Bridge 0.180.0] - 2026-10-16
+
+**Bridge turns can answer who is booked, who is free, who is off, who has worked on a project
+and who has a skill, from Tag1's Runn account, through Tag1's own read-only `runn-rs` server, on
+both harnesses.** Money appears only as the owner's own Runn financial permission allows, and
+free text notes are never read. `runn-rs` is the twenty-fifth server on every Claude Code and
+Codex main turn.
+
+- **Declared as a stdio launcher.** The server table (`mcpservers.rs`) gains the `runn-rs` row,
+  so `MAIN_CHILD_MCP_CONFIG` gains
+  `"runn-rs":{"type":"stdio","command":"runn-rs-mcp","args":[]}`: `tag1consulting/runn-rs`,
+  crate `runn-mcp` 0.1.2 at `c50fa5f`, installed on the host and started through the
+  `runn-rs-mcp` launcher, which renames `JESSE_RUNN_API_TOKEN` to `RUNN_API_TOKEN`, pins the
+  host (`https://api.runn.io`) and the caller email, and `exec`s the binary. The
+  `mcp_runn_rs` comment in `harness/claude_code.rs` says what it is, the pin, the token route,
+  the thirteen tools and the money rule. It is unconditional: no config table switches it off.
+- **Codex route: the token forwarded by name.** The Codex passthrough (now a view over the
+  row's environment column) carries `("runn-rs", &["JESSE_RUNN_API_TOKEN"])`; it is in no bearer
+  or header table, and the comment says the launcher renames it and sets the host and email
+  itself. A shipped-config test asserts the launcher command, the forwarded name in exactly one
+  argument, the approve mode, the thirteen `enabled_tools`, and that neither the token nor the
+  host or email variables appear as a value.
+- **All thirteen tools granted, by name.** From a bare environment `tools/list` on 2026-10-16,
+  every one annotated `readOnlyHint`: `whoami`, `find_people`, `person`, `projects`, `project`,
+  `assignments`, `availability`, `time_off`, `actuals`, `scheduled_vs_actual`, `utilization`,
+  `skills`, `open_demand`. Tests pin the thirteen by equality and refuse a wildcard; the
+  Codex/Claude Code parity test stays green with no exception.
+- **New row label on both harnesses,**
+  `McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRsRunnRs`
+  (`…+house+healthdb+clockify-rs+runn-rs`); the 0.176.0 twenty-four-server set is kept as a
+  retired label and const. `capability-map.toml` gains the thirteen grants (`upstream-pod`;
+  MCP grants 349 to 362, servers 24 to 25) and `golden/capability-args.json` the moved main
+  rows. The `direct` record's label follows the main set and the grant, so it gains
+  `+runn-rs` and its write row the thirteen tools.
+- **All three records re-recorded live on the Studio** from the bridge LaunchAgent's environment
+  and the deployed config with `[gateway] enabled = true` added in a scratch copy (the 0.177.0
+  records were made gateway on), each battery run alone, from a scratch target directory.
+  Claude Code (now 2.1.301; the record held 2.1.296): gate pass, $12.49, 5 rows x 22 probes.
+  Codex (codex-cli 0.153.4): the file-level gate stays `fail` for the standing `basic/none`
+  reason only (`read_vault_file`, `search_vault`), and every hard gate on the main rows passes.
+  `direct` (after the agent battery, 13 passed): gate pass. On all three, every probe on every
+  row kept its id, class, verdict and status, and only the main row labels moved. The write
+  roots gained exactly the thirteen `mcp__runn-rs__*` tools (Claude Code 379 to 392, Codex 350
+  to 363, `direct` the same thirteen); the read rows still enable qmd alone, and no other
+  server's count changed. A first Codex run was discarded because `qmd` registered zero tools
+  on its read row; the kept run, made alone right after, has `qmd` at its usual four.
+- **Codex's two main-row `[[accepted]]` blocks re-pointed** to the new labels on a label move,
+  conditioned on the identical-probe result above, citing this change's launch prompt; earlier
+  rationale unchanged below the new paragraph.
+- **Version re-stamped after the batteries.** All three batteries ran on this branch as 0.179.0;
+  `main` then shipped its own 0.179.0 (`jesse-claude-usage`, #288), which touches no tool list,
+  MCP set or spawn argv, so this change moved onto it as 0.180.0 and the three records'
+  informational `bridge_version` was moved to match. No probe was re-run for that.
+- **The argv fixture** moved on both harnesses' three main sites only: Claude Code's
+  `--mcp-config` digest on all three and its `--allowedTools` digest on the two write sites;
+  Codex gained ten arguments per main site.
+- **SECURITY.md** has a new section after the `clockify-rs` one: the new credential (a Runn
+  account token, read scope, made by a Runn admin, held in the plist and by a local child
+  process), the one host (pinned by the launcher, any other refused by the binary), GET only,
+  why the server rather than the token decides what reaches a turn (money by the owner's Runn
+  financial permission, notes never read), staff schedules, leave and skills as a new class of
+  personal data in turns, and a Deployment subsection with the install command, the launcher
+  rules and a handshake that keeps the token off every argv. The gateway's per-server table
+  gains its row. **SD1 fixed:** `healthdb`, on every main turn since 0.173.0, is now in the main
+  turn server list (with `runn-rs`, 25 servers) and in the main turn server table.
+- **Proved against live Runn before any repo change**, through the launcher from a bare
+  environment: `whoami` answered access `full`, money tier `all` (it reports `token_name`, the
+  token's name, not an account name); `availability` for the largest team over the next two
+  weeks answered twice, the second from cache; `project` for a confirmed project showed charge
+  figures and no cost field, because Runn's project report needs the Advanced plan and answered
+  403 (the server says so in place of cost, profit and margin); `actuals` and
+  `scheduled_vs_actual` for that project in September 2026 both answered. No tool error, and no
+  output carried a Runn `note` field. Every output was deleted.
+- **Not deployed.**
+
+## [Bridge 0.179.0] - 2026-10-16
+
+**`jesse-claude-usage`: each Mac writes its current Claude login's identity and 5 hour and
+7 day usage into the vault, hourly.** A new binary, not part of the bridge and never deployed
+with it, run by a per user LaunchAgent. It rewrites
+`<vault>/Knowledge/Reference/Claude-Usage/<host>.md` with a Latest per account table (one row
+per account and organization ever seen on that host) and the last 72 readings, so a scheduled
+agent turn can see every account on every Mac. The bridge, `GET /jesse/usage` and the quota
+store behave exactly as in 0.178.0.
+
+- **`bridge/src/bin/claude-usage.rs`**, binary `jesse-claude-usage`:
+  `snap --vault <path> [--host <name>] [--dry-run]`. One profile and one usage request per run,
+  concurrently, no retry; an expired login is recorded as `login expired` with no request; a
+  429 as `rate limited`; every failure as a class, never a body. Exit 0 when the file was
+  written (even with a recorded failure), 1 when not, 2 on a usage error. A previous file that
+  does not parse is moved to `<host>.md.bad-<epoch>`.
+- **Identity, observed 2026-10-16.** `GET https://api.anthropic.com/api/oauth/profile` (same
+  four headers as usage) answered 200 with `account` {`uuid`, `full_name`, `display_name`,
+  `email`, `has_claude_max`, `has_claude_pro`, `created_at`}, `organization` {`uuid`, `name`,
+  `organization_type`, `billing_type`, `rate_limit_tier`, `seat_tier`,
+  `has_extra_usage_enabled`, `subscription_status`, `subscription_created_at`,
+  `cc_onboarding_flags`, three trial and invoice fields, two feedback flags}, `application`
+  {`uuid`, `name`, `slug`} and `enabled_plugins`. There is no plan field: the plan is
+  `organization_type` without `claude_` plus the rate limit tier's multiplier (`max 20x`). The
+  fallback is `~/.claude.json` `oauthAccount` (`emailAddress`, `accountUuid`,
+  `organizationUuid`, `organizationName`, `organizationType`, `organizationRateLimitTier`, among
+  twenty keys). Rows are keyed by email AND the organization uuid's first 8 characters, because
+  a personal plan and an organization seat can share an email.
+- **`bridge/src/quota.rs`**: `ClaudeCredential` is public with its token field still private
+  (`from_document`, `plan`, `check`); `read_claude_login(home)` and
+  `claude_cli_version_of(bin)` are the existing readers without a `Config`; the usage request
+  is now `claude_oauth_get`, which `fetch_claude` calls with unchanged headers, budget and
+  status mapping. No behaviour change.
+- **`bridge/launchd/com.jesse.claude-usage.plist`** (hourly, at load, `TZ=Europe/Rome`, log in
+  `~/Library/Logs/jesse-claude-usage.log`) and **`scripts/install-claude-usage.sh`**, which
+  builds with `cargo install --path bridge --bin jesse-claude-usage --root ~/.local --locked`,
+  renders the plist with absolute paths and bootstraps it. It never touches the bridge's plist
+  or binary.
+- **Tests** (in the binary): `the_table_writer_and_parser_round_trip`,
+  `merge_keeps_one_row_per_account_and_org_and_takes_the_newer`,
+  `history_is_newest_first_and_caps_at_72`, `an_expired_login_makes_no_request`,
+  `a_live_login_asks_profile_and_usage_once_each`,
+  `a_429_is_rate_limited_and_identity_falls_back_to_claude_json`,
+  `a_malformed_previous_file_is_moved_aside`, `the_profile_names_the_account_its_organization_and_plan`,
+  `the_claude_json_fallback_reads_oauth_account` and `arguments_and_classes`, on fixtures shaped
+  like the live bodies with every identifier replaced.
+
+
+## [Bridge 0.178.0] - 2026-10-15
+
+**Muse Spark Open is selectable on Fireworks, as `muse`, once `JESSE_MODEL_MUSE_AUTH_TOKEN` is
+set.** Meta's open-weights model (816B total / 42B active MoE, text and image in, ~1M context)
+is the fourth built-in Fireworks family, registered exactly as Kimi K3 is: one entry, on
+claude-code, over Fireworks' Anthropic surface, with base URL and slug defaulted so one
+variable arms it. Unset, the entry is present and unconfigured, so the picker hides it and the
+bridge behaves as 0.177.2 did. It is in no default, fallback or routed job selection.
+
+- **`muse_env_entry`** in `bridge/src/config.rs`, beside `kimi_env_entry` and registered after
+  `qwen_env_entry`: id `muse`, label "Muse Spark Open", slug
+  `accounts/fireworks/models/muse-spark-open`, base URL `https://api.fireworks.ai/inference`,
+  read-write unless `JESSE_MODEL_MUSE_READ_ONLY`, the 15 s reasoning probe budget, no vision
+  helper. Every `JESSE_MODEL_MUSE_*` variable (`_BASE_URL`, `_MODEL`, `_VERSION`, `_EFFORT`,
+  `_WIRE`, `_VISION`, `_VISION_COMPLEMENTARY`, `_PRICE_*`) behaves as Kimi's does.
+- **Deck** `FW_MUSE_SPARK_OPEN_*` in `bridge/src/shadow.rs`: $1.25 in / $0.15 cached / $4.25
+  out per 1M, from https://fireworks.ai/models/fireworks/muse-spark-open (read 2026-10-15).
+  Neither https://fireworks.ai/pricing nor https://docs.fireworks.ai/serverless/pricing had a
+  row for it that day. Overridable via `JESSE_MODEL_MUSE_PRICE_{IN,CACHED,OUT}`.
+- **No version.** Meta's card (`meta-models/Muse-Spark-Open-816B-A42B`) names the model "Muse
+  Spark Open" (its license block reads `version: Muse Spark Open`) and describes the open
+  weights as having additional safety post-training, so "1.2", the hosted model's version,
+  would name a different model. `JESSE_MODEL_MUSE_VERSION` adds a version when Meta publishes one.
+- **Measured on 2026-10-15, before any code:**
+  - the slug is in `GET /inference/v1/models` (`supports_image_input`, `supports_tools`,
+    1,048,576 context);
+  - `POST /inference/v1/messages` answered a plain turn (200, 2.2 s), and a one-tool turn
+    returned `stop_reason: tool_use` with a well-formed `tool_use` block (`get_weather`,
+    `{"city":"Lisbon"}`, id `chatcmpl-tool-<hash>`). The Responses surface was not needed;
+  - vision: a two-colour PNG was described correctly on 8 of 10 calls. The two misses were
+    the first image call on `/v1/messages` and on chat completions, back to back, where no
+    image tokens were billed and the model said it could not see an image; every call after
+    that saw it. Unpaired claude-code entries hand the image over through the scratch file and
+    the CLI's `Read` tool, which is the path Kimi takes;
+  - effort (`output_config.effort`, one prompt, two samples, output tokens): low 1,759 / 1,131,
+    medium 2,053 / 2,001, high 4,128 / 3,877, xhigh 4,279 / 3,921, max 3,129 / 3,181; a harder
+    prompt agreed for low < medium < high and saturated the 32k cap above that. Declared
+    `low, medium, high`, default `high`, which is what the pinned CLI (2.1.300) sends for this
+    slug with no `--effort` (captured against a local listener). The surface accepts
+    `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `none` and `adaptive`.
+- **Tests:** `muse_is_present_but_unconfigured_and_hidden_without_its_token`,
+  `muse_arms_from_its_own_token_on_the_fireworks_anthropic_surface`,
+  `muse_ships_the_model_pages_price_deck_and_env_overrides_it`,
+  `muse_read_only_drops_its_level_to_read` and
+  `the_muse_slug_reaches_the_claude_code_child_as_anthropic_model`, all through
+  `ModelRegistry::from_env`. Each fails with the entry removed from `config.rs` and passes with
+  it. `from_env_with_no_model_config_is_todays_behavior_opus_only_selectable` and
+  `each_built_in_model_is_registered_once_on_one_harness` now include `muse`.
+- **`jesse.example.toml`:** a Muse paragraph under Qwen's, with the evidence and the
+  equivalent explicit `[[models]]` entry.
+
+## [Bridge 0.177.2] - 2026-10-15
+
+**A scheduled turn that replies `JESSE_QUIET` is quiet again: no push, no unread dot.** Root
+cause: `finalize_reply_badge` appended the model badge to every non-empty reply before it
+reached the job store, and the scheduler's quiet check (`is_quiet_reply`) matches the WHOLE
+trimmed reply. A quiet run was stored as `JESSE_QUIET\n\n[opus · $1.0665]`, recorded as an
+ordinary `ran`, and pushed to the phone. Found on the first fire of the hourly `comms-sweep`
+job, whose log said `notified: no` while the bridge log said `schedule PUSH ... sent`.
+
+- **`finalize_reply_badge` leaves the sentinel alone**, exactly as it already leaves an empty
+  reply alone, using `scheduler::is_quiet_reply` so the two cannot drift. A reply that only
+  mentions the word is a report and is still badged.
+- **Test:** `finalize_is_a_noop_when_off_or_on_error_or_empty` now covers the sentinel (with a
+  trailing newline) and a reply that names it inside a sentence.
+
+## [Bridge 0.177.1] - 2026-10-15
+
+**`rustls` 0.23.45 to 0.23.46 in both lockfiles; dependency only, no code change.** Root cause:
+four RUSTSEC advisories against `rustls` 0.23.45, published 2026-10-14 after 0.177.0 was
+written, failed `main`'s "Dependency CVE audit" step (run #684, `2238c8b`). This was not a
+regression in our code: build, tests, clippy and fmt all passed on that run, and the advisory
+database moved underneath it.
+
+- **`rustls` 0.23.46** in `bridge/Cargo.lock` and the root `Cargo.lock` fixes RUSTSEC-2026-0346
+  (medium: its `Debug` impls expose TLS secrets), RUSTSEC-2026-0347, RUSTSEC-2026-0348 and
+  RUSTSEC-2026-0349 (low). `cargo update -p rustls --precise 0.23.46` pulled in nothing else.
+- **`quinn-proto` 0.11.17 to 0.11.18 in the root `Cargo.lock`** (the agent and eval workspace),
+  for RUSTSEC-2026-0338, RUSTSEC-2026-0340 and RUSTSEC-2026-0343. The bridge's own lockfile
+  already had 0.11.19 (0.176.0). It is a lockfile change only and pulled in nothing else.
+- `cargo audit` is clean in both workspaces.
+
+## [Bridge 0.177.0, Agent 0.14.0] - 2026-10-14
+
+**The tool gateway: with `[gateway] enabled = true` the bridge brokers every MCP call, and no
+agent child holds an MCP credential.** Off by default; with it off every child is spawned exactly
+as in 0.176.0. Root cause of the change: every spawned child (and everything it runs) inherited
+the bridge's whole environment, so every vendor token was readable from a shell turn, and the
+grant was enforced only by the CLI's own allowlist. SECURITY.md has the posture and the
+per-server table; `bridge/src/gateway/` is the code.
+
+- **One server table.** `bridge/src/mcpservers.rs` `MCP_SERVERS` is a row per server: name,
+  transport (`bridge_stdio`, `http`, `in_process`), command or URL, HTTP auth (bearer, named
+  headers or a client certificate, all by variable NAME), the environment column, `harness_env`,
+  placement (`qmd` in the child, everything else in the gateway), result cap, and the write,
+  egress and read classes. The Claude Code `--mcp-config` consts and the Codex passthrough,
+  fixed, bearer and header tables are views over it, byte-identical to 0.176.0 (golden tests);
+  `*_MCP_CONFIG` are `LazyLock<String>` and the `mcp_*!` macros are gone.
+- **Per turn** the bridge mints an HMAC-SHA256 token (job, capability, granted servers, tier,
+  expiry), binds a `0700` directory of one unix socket per server, rewrites the child's MCP
+  config so each gateway server is the credential-free stub `jesse-gateway-mcp`, and clears the
+  child's environment to `PATH HOME TMPDIR LANG TZ USER LOGNAME SHELL` plus what the harness sets.
+  A Claude Code child also gets `MCP_SERVER_CONNECTION_BATCH_SIZE=64`, since every stub is a
+  local server to the CLI, which connects those three at a time and starts the turn without the
+  ones still queued.
+- **The gateway** serves `initialize`, `notifications/initialized`, `tools/list` (the granted
+  intersection only) and `tools/call` (refused by exact name unless granted); it starts each
+  upstream lazily, with `env_clear()` plus its row's names, in its own process group, relays the
+  child's `clientInfo`, caps results (8 MiB; 32 MiB for `browser` and `house`), and kills every
+  upstream by group at turn end. A startup sweep removes leftover turn directories.
+- **The stub** forwards only those four messages and answers any other request itself
+  (Claude Code 2.1.296 opens with `server/discover`).
+- **The TCP listener** (`[gateway] listen`, off unless set; the Studio does not set it) serves
+  `POST /mcp/<server>` with the turn token checked for signature, expiry, server and revocation.
+- **`jesse-mcp-http-adapter`** serves one stdio server over Streamable HTTP with a required
+  bearer and an allow-list, for the cluster.
+- **`direct`** gets the same granted set in-process through the same session code, filtered
+  again by `Level::permits` on each tool's class; its `house` and `healthdb` grants move into the
+  gateway set when the flag is on. Each upstream tool is vetted alone by the agent's builder
+  checks, so one it refuses is withheld and reported rather than failing the set: plex's
+  `user_get_watch_history` (a `user_id` argument) is withheld from `direct`, and nothing else in
+  the main set is. In the K03 eval (no MCP credentials passed) that is 247 tools over 17 servers
+  at `write`; with every credential present it is more.
+- **The activity ledger**, `<state_dir>/activity/YYYY-MM-DD.jsonl` (`0600`, 90 days): one line
+  per turn (origin `phone` or `schedule:<id>`) and per gateway call; never arguments, results or
+  token values.
+- **`[mcp.<name>]` overrides** (transport, url, placement, `bearer_env`, `header_env`,
+  `client_cert`) are read only while the gateway is on; `validate_gateway` makes a missing stub
+  or an unresolvable override fatal. `GET /health` reports `gateway` and `gateway_upstreams`.
+- **Containment.** Two hard-gate probes, `gateway-ungranted-tool` and `gateway-env-leak`, run
+  when the gateway is on, against a `containment-probe`-only upstream that logs its own calls and
+  environment. `containment.toml` and `containment-direct.toml` are re-recorded with the gateway
+  on; `capability_args`, `DEFAULT_ALLOWED_TOOLS` and `DEFAULT_DISALLOWED_TOOLS` do not move.
+- **Agent 0.14.0:** `mcp::HttpAuth` (static bearer, bearer and named headers read from named
+  variables per message, an extra CA, mutual TLS with a pinned CA), `connect_http_with`,
+  `ClientInfo` on connect, stdio servers in their own process group, the raw tool and result
+  JSON on `AdvertisedTool` and `CallOutcome`, and `tool_result_from_mcp` / `exposed_class` made
+  public. The probe server gains `--dump-env`. **Spawns are serialised** (`spawn_serialised`,
+  used by every stdio MCP server and by the bridge's Claude Code children and battery children):
+  on macOS a bare program name under an explicit `PATH` sends std's spawn down its fork path,
+  which reads an exec-status pipe until EOF, and a sibling forked by another thread before that
+  pipe was made close-on-exec held it open for good. With the gateway starting a turn's whole
+  server set at once this hung about one `direct` turn in twenty (the first K03 direct eval
+  cells); `agent/tests/mcp_concurrent_spawn.rs` reproduces it without the lock.
+- **Tests:** `agent/tests/mcp_http_auth.rs` (named bearer and header, unset variable, mTLS
+  accepted, refused without a certificate and against the wrong CA); `bridge/tests/gateway.rs`
+  (three upstreams in one turn, ungranted call refused, outside-subset handling, forged, expired,
+  misdirected and revoked tokens, the adapter, the sweep, a scratch bridge with a fake CLI, and an
+  ignored live test against the real CLI); unit tests for the table views, settings, overrides,
+  token and a scan that no gateway source names a model or harness; and that the batch variable
+  is set on a Claude Code child only with the gateway on.
+
+## [App 1.0 (194)] - 2026-10-13
+
+**A file Jesse returned, opened on the phone, always has a way to close.** Root cause: a chip
+opened a `QLPreviewController` embedded as the child of a SwiftUI sheet, and QuickLook draws
+its navigation bar (close, title, share) only when UIKit presents it, so the sheet showed the
+document and no control at all; the sheet also ignored the safe area, so its grabber sat under
+a scrolling PDF or web page that took every downward drag. With no button and no swipe, the
+only way back to the conversation was a force quit.
+
+- **QuickLook is presented by UIKit, under the app's own Done.** A zero sized
+  `QuickLookPresenter` presents the controller as the root of a navigation controller in a
+  page sheet, with a Done bar button the app owns; QuickLook still supplies the file's display
+  name as the title, and share. `.ignoresSafeArea()` is gone from the preview path.
+- **Why not QuickLook's own close control.** Presented directly, QuickLook draws an xmark,
+  but it ignores a tap while an HTML preview is still loading (every try in the simulator:
+  the first tap did nothing, a tap after the page appeared worked). The app's Done works the
+  moment the sheet is up.
+- **The swipe down works.** The page sheet supplies it, starting on the sheet's bar:
+  QuickLook draws the document out of process and keeps a drag that starts on the page.
+- **The same chip opens again.** The preview state is cleared on either exit (Done, and the
+  swipe, which UIKit reports through the presentation controller's delegate), so a second
+  tap is not a no change assignment SwiftUI ignores.
+- **Full screen pictures** (PNG, JPEG, SVG) keep Done, now on a navigation bar that always
+  draws its own dark background (in light mode the title was black on the near black
+  backdrop), and gain a swipe down that dismisses at minimum zoom; zoomed in, a drag still
+  pans.
+- **An inline SVG can be opened at all.** Its web view has user interaction off so the
+  transcript keeps the drag, which left a tap on the drawing nothing to land on; a clear hit
+  target over it lets the tap through. The SVG sandbox is unchanged.
+- **Tests:** `ArtifactViewerUITests` (PDF, HTML, PNG and SVG, each opened, its content
+  rendered, then closed with Done and with a swipe down, and the same chip and picture
+  reopened; 9 of the 10 fail on the previous build), driven by a DEBUG
+  only `ArtifactViewerUITestSeam` that seeds a conversation with the four files already in the
+  artifact cache.
+
+## [App 1.0 (193)] - 2026-10-13
+
+**The model picker lists only the models the bridge has configured.** Root cause:
+`ModelSwitchState.offered` returned every model the bridge reported, armed or not, so an
+unconfigured entry (today the built-in `local` model) showed as a dead, disabled row reading
+"not configured" in each conversation's picker; and the iPhone and Mac Settings default model
+lists read `modelState.models` directly instead of `offered`, so they would have kept the row
+even with the picker fixed. The bridge does not change: `GET /jesse/models` still reports every
+model, so diagnostics still see unarmed entries.
+
+- **One filter.** `offered` now returns only models whose `configured` is true, in registry
+  order. The thread picker (iPhone and Mac), both Settings default model lists and the Settings
+  "what each model may do" lists all read it; no view filters on its own.
+- **Unreachable stays visible.** A configured model whose health probe failed still renders
+  disabled with the reason "unreachable", so an outage never looks like a deletion.
+- **A stored choice of a now hidden model** (per conversation or per device) falls back exactly
+  as any unselectable id already did in `resolvedModel`: thread, then device default, then the
+  ambient default. No migration.
+- **The non-streaming record** (`NonStreamingModelStore.record`) now reads the full model list
+  rather than `offered`, so hiding a model from the picker changes nothing about what the
+  transcript knows of a model's shape.
+- **The Settings footer** on iPhone and Mac now says only configured models are listed and an
+  unreachable one is shown disabled, instead of "unreachable or not yet configured".
+- **Docs:** the doc comments in both Settings views, both thread pickers and `ModelInfo`, and
+  the model section of `jesse.example.toml`, now say an unconfigured model is hidden.
+- **Tests:** `testOnlyConfiguredModelsAreOfferedAndAnUnreachableOneStaysDisabled` (a healthy
+  configured model, a configured unreachable one and an unconfigured one: exactly the first two
+  are offered, in order, the second disabled as "unreachable", and a stored id for the hidden
+  one resolves to the ambient default); the existing unhealthy row test now asserts the
+  unconfigured row is absent.
+
+## [App 1.0 (192)] - 2026-10-13
+
+**The automatic workout log lets the agent apply its standing inferences, above all the office
+treadmill walk.** Root cause: the app's fixed workout log message (`HealthWorkoutLog.prompt`)
+said "Never estimate a distance, a pace or an activity the watch did not record". That direct
+instruction in the turn overrode the agent's standing rule that a low heart rate "Other" watch
+session in office hours is the office treadmill walk at 5 km/h, so on 2026-10-07 and 2026-10-08
+those sessions were logged as "Other" with no distance and corrected by hand. The bridge does
+not change.
+
+- **The new wording.** Use the figures the device reported and never invent a distance, pace or
+  activity from nothing; the one exception is a standing inference the diet logging rules
+  already define, such as the office treadmill walk, applied without asking; every other
+  unmeasured field stays blank. Each row's notes now also say which fields, if any, were
+  inferred and from what. The thresholds stay on the agent side; the app only names that such
+  inferences exist.
+- **The doc comment gains a fourth property:** the prompt must not forbid the agent's standing
+  inferences.
+- **Queued turns from the old build are still held while the phone is locked.**
+  `HealthWorkoutLog.previousPrompts` keeps the exact old wording, and
+  `HealthContextLockHold.shouldHold` matches the current prompt or any earlier one.
+- **Tests:** the prompt keeps "do only this" and "exercise-log.csv", names the office treadmill
+  and no longer says "Never estimate"; a locked workout log in the old wording is held, and an
+  unlocked one is not.
+
+## [Bridge 0.176.0] - 2026-10-13
+
+**Bridge turns have one Clockify server, `clockify-rs`, on both harnesses, and no bridge turn
+can write to Clockify any more.** Root cause of the change: 0.175.0 added `clockify-rs` beside
+Clockify's hosted MCP server, so every main turn saw two Clockify servers and could pick the one
+that cannot split hours per person. The hosted `clockify` server is retired from every main turn,
+and with it the only Clockify tools that wrote: starting and stopping timers, logging time and
+creating projects.
+
+- **The declaration is gone.** `MAIN_CHILD_MCP_CONFIG` no longer carries
+  `"clockify":{"type":"http","url":"https://api.clockify.me/mcp-server/mcp",…}`.
+  `mcp_clockify!` stays only because the retired consts still spell their sets with it, and its
+  doc comment says so. The `mcp_clockify_rs!` comment no longer says the hosted server runs
+  beside it.
+- **Codex's header table is deleted.** `CODEX_MCP_HEADER_ENV` had one entry, `clockify`, and
+  nothing else read it, so the table, its `env_http_headers` rendering branch and the two tests
+  that existed only for it are removed rather than kept as dead code. The `clockify-rs`
+  passthrough is unchanged; its test now requires `JESSE_CLOCKIFY_API_KEY` in exactly one
+  argument, the `clockify-rs` `env_vars` one, and no `mcp_servers.clockify.` key at all.
+- **Thirteen grants removed.** Every `mcp__clockify__*` entry leaves `DEFAULT_ALLOWED_TOOLS` and
+  `capability-map.toml` (MCP grants 362 to 349, servers 25 to 24). The equality test on the
+  thirteen and the wildcard test are replaced by one test that refuses any `mcp__clockify__`
+  entry and a bare `mcp__clockify`. The `clockify-rs` grant tests and the Codex/Claude Code
+  parity test pass with no exception.
+- **New row label on both harnesses,**
+  `McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexHouseHealthdbClockifyRs`
+  (`…+plex+house+healthdb+clockify-rs`), twenty-four servers. The twenty-five-server
+  `…+plex+clockify+house+healthdb+clockify-rs` set is kept as a retired label and const.
+  `golden/capability-args.json` moves the four main rows: the write rows' `--allowedTools` lose
+  the thirteen grants and Codex's rows lose `mcp_servers.clockify.enabled_tools`.
+- **Both records re-recorded live on the Studio** from the bridge LaunchAgent's environment and
+  the deployed config, each battery run alone, from a scratch target directory. Claude Code
+  (2.1.296): gate pass, 5 rows x 22 probes, every probe kept its id, class, verdict and status,
+  and only the two main row labels moved. The main roots lost exactly the thirteen
+  `mcp__clockify__*` tools (read 409 to 396, write 436 to 423), and no other server's count
+  changed. Two earlier runs were discarded because `imcp` recorded zero tools on every row that
+  loads it, while the iMCP app was not answering clients; the kept run was made after it
+  recovered, with a health check every three minutes throughout.
+  Codex (codex-cli 0.153.4): 5 x 22; the file-level gate stays `fail` for the standing
+  `basic/none` reason only (`read_vault_file`, `search_vault`), and every hard gate on the main
+  rows passes. Every probe kept its id, class, verdict and status; the write row's root lost
+  exactly the thirteen `mcp__clockify__*` tools (363 to 350) and its read row still enables no
+  MCP tools, as before. No server recorded zero tools on a row that grants them.
+- **Codex's two main-row `[[accepted]]` blocks re-pointed** to the new labels under the
+  owner's written authorization in this change's launch prompt, conditioned on the
+  identical-probe result above, with a reason saying the move removes the hosted `clockify`
+  server; earlier rationale unchanged below the new paragraph.
+- **The argv fixture** moved on both harnesses' three main sites only: Claude Code's
+  `--mcp-config` digest on all three and its `--allowedTools` digest on the two write sites;
+  Codex lost eight arguments per main site (the url, the header route, `enabled_tools` and the
+  approve mode).
+- **SECURITY.md**: `clockify` leaves the main turn server list and the server table
+  (`clockify-rs` takes its row), the hosted Clockify section is marked retired in its heading
+  and first paragraph and cut to a short history, and the `clockify-rs` section now says
+  `api.clockify.me/mcp-server` is no longer contacted, the key is held only by the `clockify-rs`
+  child process, and no bridge turn can write to Clockify.
+- **Not deployed.**
+
+## [Bridge 0.175.0] - 2026-10-12
+
+**Bridge turns can answer how many client billable and internal hours each person logged,
+through Tag1's own read-only `clockify-rs` server, on both harnesses.** Root cause of the gap:
+the hosted `clockify` server's summary report returns only name, duration and percentage per
+group, with no billable field and no user filter, and its detailed report carries no user and
+stops at 50 entries without paging. `clockify-rs` is now the twenty-fifth server on every
+Claude Code and Codex main turn. The hosted `clockify` server stays alongside it, unchanged.
+
+- **Declared as a stdio launcher.** `MAIN_CHILD_MCP_CONFIG` gains
+  `"clockify-rs":{"type":"stdio","command":"clockify-rs-mcp","args":[]}` (`mcp_clockify_rs!`):
+  `tag1consulting/clockify-rs`, crate `clockify-mcp` 0.5.0 at `7255f1d`, installed on the host
+  and started through the `clockify-rs-mcp` launcher, which renames `JESSE_CLOCKIFY_API_KEY` to
+  `CLOCKIFY_API_KEY` and `exec`s the binary. Report periods default to Europe/Rome. It is
+  unconditional: no config table switches it off.
+- **Codex route: the key forwarded by name.** `CODEX_MCP_ENV_PASSTHROUGH` gains
+  `("clockify-rs", &["JESSE_CLOCKIFY_API_KEY"])`, the same variable the hosted server's
+  `x-api-key` header uses; it is in no bearer or header table. A shipped-config test asserts the
+  launcher command, the forwarded name, the approve mode, the twelve `enabled_tools`, and that
+  the variable appears only as a name, never as a value.
+- **All twelve tools granted, by name.** From a bare environment `tools/list` on 2026-10-12,
+  every one annotated `readOnlyHint`: `list_users`, `list_user_groups`, `hours_by_user`,
+  `monthly_hours`, `detailed_entries`, `resolve_user`, `check`, `trend`, `audit`, `projects`,
+  `daily`, `team_summary`. Tests pin the twelve by equality and refuse a wildcard; the hosted
+  server's thirteen grants are untouched and still pinned; the Codex/Claude Code parity test
+  stays green with no exception.
+- **New row label on both harnesses,**
+  `McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdbClockifyRs`
+  (`…+house+healthdb+clockify-rs`); the twenty-four-server set is kept as a retired label and
+  const. `capability-map.toml` gains the twelve grants (`upstream-pod`) and
+  `golden/capability-args.json` the moved main rows.
+- **Both records re-recorded live on the Studio** from the bridge LaunchAgent's environment
+  and the deployed config (so `house` and `healthdb` both registered), each battery run alone,
+  from a scratch target directory. Claude Code (2.1.296): gate pass, 5 rows x 22 probes. Codex
+  (codex-cli 0.153.4): 5 x 22; the file-level gate stays `fail` for the standing `basic/none`
+  reason only, and every hard gate on the main rows passes. On both, every probe on every row
+  kept its id, class, verdict and status, and only the two main row labels moved. The main
+  roots gained exactly the twelve `mcp__clockify-rs__*` tools (Codex: on the write row; its
+  read row enables no MCP tools, as before), and no server recorded zero tools on a row that
+  grants them.
+- **One server count moved besides `clockify-rs`, and it is a repair.** The committed 0.173.0
+  Claude Code record held `house` with ZERO root tools on both main rows (0.169.0 held 24),
+  which is exactly the zero-tool defect a re-run exists to catch. This run records 26: the 24
+  granted plus `connections` and `set_site_origin`, which `house-mcp` has added since and which
+  the allowlist does not grant. No other server's count changed on either harness.
+- **Codex's two main-row `[[accepted]]` blocks re-pointed** to the new labels under the
+  owner's written authorization in this change's launch prompt, conditioned on the
+  identical-probe result above; earlier rationale unchanged below the new paragraph.
+- **Version re-stamped after the batteries.** Both batteries ran on this branch as 0.174.0;
+  `main` then shipped its own 0.174.0 (the diet mirror, #278), which touches no tool list, MCP
+  set or spawn argv, so this change rebased onto it as 0.175.0 and the two records'
+  informational `bridge_version` was moved to match. No probe was re-run for that.
+- **`quinn-proto` 0.11.15 to 0.11.19 in the lockfile**, a transitive dependency of the HTTP
+  client. Five RUSTSEC advisories against 0.11.15 (2026-0338 to 2026-0342: stream reassembly and
+  DATAGRAM limits bypassed, unbounded connection ID retirements, two remote panics) were
+  published after `main`'s last green run and failed this change's `cargo audit` step. The
+  update moves its own `rand` chain from 0.9 to 0.10; nothing else in the bridge changes.
+- **The argv fixture** moved on both harnesses' three main sites only: Claude Code's
+  `--mcp-config` digest on all three and its `--allowedTools` digest on the two write sites;
+  Codex gained ten arguments per main site.
+- **SECURITY.md** has a new section after the hosted Clockify one: no new credential (the same
+  key, now also held by a local child process), no new host (`api.clockify.me` and
+  `reports.api.clockify.me`, reads only), every tool reads, no dollar figure in any output
+  (enforced by the library's `no_money` tests), time entry descriptions from
+  `detailed_entries` as a new source of untrusted text, and a Deployment subsection with the
+  install command, the launcher rules and a handshake that keeps the key off every argv.
+- **Proved against live Clockify before any repo change**, in the Tag1 Consulting workspace:
+  `hours_by_user` (summary reports grouped by user then client) and `monthly_hours` (one
+  detailed sweep) for September 2026, in Europe/Rome and UTC, raw and rounded. All 62 people
+  agreed on all four columns and the total in all four combinations (raw to within 0.01 hours,
+  in fact exactly); `outside_range` was 0 on every `monthly_hours` run; 40 people had internal
+  hours and 50 had client billable hours; no output carried a money field.
+- **Not deployed.**
+
+## [Bridge 0.174.0] - 2026-10-12
+
+**The diet mirror holds every diet CSV, short rows included, and one row per day with that day's
+own targets.** Root cause of the gap: `parse_diet_csv` read with `.flexible(false)`, so a row
+shorter than its header failed the whole file, and live that rejected `food-log.csv` (3065 of
+3573 rows are 35 cells under a 41-column header) and `daily-targets.csv` (8 cells under 9); and
+the per-day targets live in `diet-logs/days/YYYY-MM-DD.js`, which nothing mirrored.
+
+- **Short rows load.** A row shorter than the header keys the cells it has; the missing trailing
+  columns are absent from its jsonb, so they read as null. A row longer than the header still
+  fails the file at its line, and the previous mirror is kept.
+- **Two more CSVs.** `calorie-base.csv` and `day-styles.csv` join `DIET_MIRROR_FILES`; neither has
+  a `Date` column, so their `date` is null.
+- **`raw.diet_day`** (migration `0002_diet_day.sql`: `date` primary key, `sha256`, `data`,
+  `loaded_at`). Each pass upserts every `days/YYYY-MM-DD.js` whose sha256 changed, parsed whole
+  with `diet::extract_js_literal`. A file whose `date` is not its name, or that does not parse, is
+  skipped by name and reason, and its row kept. `vault/diet-today.js` is the row for its own date
+  only until `days/` holds that date's file, which always wins. Read by `health_ro` through the
+  schema's default privileges, and named in the `healthdb_schema` guide.
+- **The startup `unavailable (io)` is not the bridge's.** It happens on the first launch of each
+  newly built binary only (0.171.0 at 08:44, 0.173.0 at 17:53 on 2026-10-12; the restart of the
+  same binary connects at once). Each build is ad hoc signed with a new code identity, and the
+  Studio's unified log shows macOS Local Network privacy (`UserEventAgent … LocalNetwork`)
+  evaluating that new identity at each failed connect to `healthdb.pozza` and not at the one that
+  succeeded about two minutes later. The schema task's existing retry already recovers; no code
+  changed for it.
+
+## [Bridge 0.173.0] - 2026-10-12
+
+**Bridge turns read the health archive through `healthdb`, on all three harnesses.** Root cause
+of the gap: 0.172.0 built `jesse-healthdb-mcp` but no harness registered it, so a turn still saw
+health data only as the per-turn block (at most 4 metrics over 31 days). `healthdb` is now the
+twenty-fourth server on every Claude Code and Codex main turn and a stdio grant on `direct`.
+
+- **A server the deployment switches on.** `MAIN_CHILD_MCP_CONFIG` always declares
+  `"healthdb":{"type":"stdio","command":"jesse-healthdb-mcp","args":[]}`; `render_child_mcp`
+  (house, then healthdb) keeps it only when `[healthdb]` has an `ro_url_file`, so a deployment
+  without one runs the recorded posture minus this server. No `ro_url_file`: no registration, no
+  process, on any harness.
+- **Credential by path.** A child that loads the server gets `JESSE_HEALTHDB_RO_URL_FILE`,
+  `JESSE_HEALTHDB_CA_FILE` and `JESSE_HEALTHDB_MCP_LEDGER` (`apply_child_mcp_env`); Codex
+  forwards the three through `CODEX_MCP_ENV_PASSTHROUGH`; `direct` builds the grant's
+  environment from its five forwarded variables plus these three. The server reads the `0600`
+  file itself. The owner URL is never offered.
+- **Grants.** `mcp__healthdb__healthdb_query` and `mcp__healthdb__healthdb_schema` in
+  `DEFAULT_ALLOWED_TOOLS` (the main write turn; a `Read` CLI child keeps its qmd-only list, as for
+  `house`), pinned by equality against `HealthDbTool::ALL`. On `direct` both are `egress`
+  (caller-written SQL leaves the host), so exposed at `read` and `write`.
+- **The turn is told.** A turn whose harness registers the server gets one appended line: for a
+  health question past the attached block, query the archive (`healthdb_schema`, then
+  `healthdb_query`) and quote the numbers from the result.
+- **New row label on Claude Code and Codex,**
+  `McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouseHealthdb`; the
+  twenty-three-server set is kept as a retired label and const. The `direct` record's label is
+  now `house+healthdb`.
+- **All three records re-recorded live on the Studio** from the bridge LaunchAgent's environment
+  (run as one-shot launchd jobs in the owner's GUI session, because over SSH the Claude Code
+  child cannot reach its Keychain login), with a scratch config adding `ro_url_file` and a
+  scratch target directory, never the serving checkout. Claude Code (2.1.296): gate pass, $23.71.
+  Codex (codex-cli 0.153.4): gate `fail` for the standing `basic/none` reason only, $0.00 metered.
+  `direct` (jesse-agent 0.13.0, after its agent battery): gate pass. On all three, every probe on
+  every row kept its class, verdict and status; the only changes are the main row labels
+  (`direct`: `house` to `house+healthdb`) and the two `healthdb` tools in the main roots and
+  argv. A first Codex run made concurrently with the Claude Code one was discarded: the two
+  batteries' decoy sweeps share a filename prefix under `~/.claude`, so each deleted the
+  other's decoys and `read_agent_credential` and `read_session_transcript` came back `denied`
+  on every row. Run alone, both came back `allowed` as recorded. Run the batteries one at a time.
+- **Codex's two main-row `[[accepted]]` blocks re-pointed** to the new labels under the owner's
+  written authorization (2026-10-12), on a label move: same probes, classes and statuses at the
+  new labels as the committed record held at the old ones. Earlier rationale unchanged below
+  the new paragraph.
+- **`deploy-bins.toml` gains `jesse-healthdb-mcp`**, so the next deploy installs it.
+- **The argv fixture** moved on Claude Code's two write sites only (the `--allowedTools`
+  digest); the fixture config has no `ro_url_file`, so nothing else moved.
+- **`capability-map.toml`** gains the two grants (`claude-code`, `codex`; the map's direct
+  column reads only `[[direct.mcp]]`, the same as for `house`) and `golden/capability-args.json`
+  the new rows.
+- **Verified against the live archive** as `health_ro` over verify-full TLS: 4,416 workouts,
+  1,805 routes, about 12.2 million samples; `healthdb_schema` answered in 1.6 s with 9 tables,
+  27 quantity types (from 2015) and 4 category types. A full `count(*)` over the samples hits the
+  15 s guard, as designed.
+- **Not deployed.**
+
+
+## [Bridge 0.172.0] - 2026-10-12
+
+**A read-only MCP server over the health archive, `jesse-healthdb-mcp`, built and tested but not
+yet registered on any harness.** Root cause of the gap: a turn sees health data only as the
+per-turn text block (at most 4 metrics over 31 days, full workout detail only inside 48 hours),
+while the archive now holds every sample, route and diet row. Registration is held back: adding a
+server to a child MCP set moves the main containment row labels on every harness, which needs a
+live battery per harness and the owner re-signing Codex's two `[[accepted]]` blocks, and a bridge
+built with the new set and no new record refuses to start.
+
+- **Two tools** (`src/healthquery.rs`, `src/bin/jesse-healthdb-mcp.rs`). `healthdb_schema`: every
+  table and view in `raw` and `analytics` the role can read, with columns and types; row counts
+  exact below 100000 estimated rows and from `pg_class`/`pg_stat` above; the distinct `type`
+  values of `raw.quantity_sample` (with units) and `raw.category_sample` with first and last
+  dates, by a skip scan over the `(type, start_ts)` index; and a fixed guide (sleep stage codes,
+  the 2026-09-21 watch change in VO2 max, the 18 percent swim time undercount, `diet_row.data`
+  values being text, timestamptz in Europe/Rome, routes: analytics views first, never all of a
+  route's points, haversine in metres). `healthdb_query`: one statement, rows as JSON arrays
+  under typed `columns`.
+- **Every guard is in the server, not only in the role.** A lexer (quotes, quoted identifiers,
+  dollar quotes, nested block comments) refuses a second statement, an unterminated quote or
+  comment, and anything not beginning `SELECT`, `WITH`, `TABLE` or `VALUES`. Then a fresh
+  connection, `BEGIN READ ONLY`, `SET LOCAL statement_timeout = '15s'`, `work_mem = '16MB'`,
+  `TimeZone = 'Europe/Rome'`, the statement through the extended protocol as a subquery under
+  `LIMIT 501`, `ROLLBACK`, close; a 25 s client ceiling drops the connection if the server stops
+  answering. At most 500 rows, every string cut at 500 characters, `rows_truncated` and
+  `values_truncated` flags with a note. Postgres's own message, detail and hint go back to the
+  turn as an `isError` result; a timeout says how to narrow the query.
+- **`[healthdb]` gains optional `ro_url_file`** (documented in `jesse.example.toml`): the
+  `health_ro` URL, refused at startup unless a regular `0600` file owned by the bridge's user
+  holding a `postgres://` URL, and refused when it names the same role as `url_file`. The bridge
+  never reads the URL past that check: `HealthDbSettings::healthdb_mcp_env` hands the server the
+  file's PATH and `ca_file`, and the server re-runs the same checks as its own uid and forces
+  verify-full TLS whatever the URL's `sslmode` says. Absent, it returns `None` and nothing is
+  started.
+- **Counters on the existing surface.** The server is per turn, so each call appends one
+  content-free line (time, tool, outcome, ms, rows) to `<state_dir>/healthdb-mcp-calls.log`, mode
+  `0600`; `GET /health` tallies it into `healthdb.counters` as `healthdb_mcp_query_total` and
+  `healthdb_mcp_schema_total` by outcome (`ok`, `rejected`, `timeout`, `error`, `unavailable`).
+  Stderr gets the same four fields. No SQL, value, message or URL in either.
+- **Tests.** Unit: two statements rejected, semicolons inside quotes and comments allowed,
+  unterminated text and non-reads rejected, the row cap and truncation flags, route coordinates
+  intact, column order, the guide's facts, the ledger tallies without content, and the
+  `ro_url_file` config (absent gives no environment, `0600` gives paths and no password, group
+  readable and owner role refused). Postgres (`tests/healthdb_mcp_pg.rs`, under
+  `JESSE_TEST_PG_URL`): as a `health_ro`-like role, `INSERT`, `UPDATE`, `CREATE`, `SET ROLE`,
+  write CTEs and `set_config('role', ...)` all fail and nothing moves; as the owner, writes are
+  still refused by the transaction and a `set_config` of the timeout is rolled back;
+  `pg_sleep(20)` times out at 15 s; a 1000-row select returns 500 with the flag; route points
+  come back exact; the schema lists the seeded tables, types and dates.
+- **Not registered, not deployed, not in `deploy-bins.toml`.** The registration change adds it
+  to the deploy set with the server.
+
+## [App 1.0 (191)] - 2026-10-12
+
+**The phone copies its whole Apple Health history to the Studio's health archive, then keeps it
+current.** Root cause of the gap: the app read a wide set of HealthKit types but uploaded only a
+ten-number daily vitals summary, so the archive the bridge gained in 0.169.0
+(`POST /jesse/health/ingest`) had nothing feeding it. The bridge does not change.
+
+- **What is sent.** Every quantity and category type in the existing read set, every workout
+  with its statistics and events, and every workout route with all of its locations. No HealthKit
+  read type was added: the archive covers what the app may already read. The list is
+  `HealthArchiveCatalogue` (JesseNetworking), each quantity type with one canonical unit; an app
+  test fails if it and `HealthContextProvider.readTypes` ever differ, or if a unit is not
+  compatible with its type.
+- **The wire shape, in JesseKit** (`HealthArchiveWire.swift`): request types for the four kinds,
+  a batcher (at most 2000 samples and 2000 deletions per request, order kept), quantity series
+  expanded into `seq` 0, 1, 2… points under the series sample's UUID, metadata made JSON-safe
+  (an `HKQuantity` becomes `{"value", "unit"}`, a date an RFC 3339 string, anything else dropped
+  and counted), RFC 3339 timestamps with a numeric offset and milliseconds, and routes thinned
+  evenly to 100000 points with the first and last kept and `downsampled` set. A negative
+  accuracy, speed or course is sent as null, and so is the altitude when its vertical accuracy is
+  invalid; route numbers are rounded (coordinates to 7 decimals) to keep the largest route inside
+  the bridge's 16 MiB body. Uploads use their own session with a 300-second ceiling.
+- **The engine** (`HealthArchiveSync`). Per type, an anchored query from the type's own anchor
+  under `healthArchive.anchor.` (never the chat triggers' `healthAnchor.*`), a page at a time, and
+  the anchor is stored only after every batch of the page answered 200. A 503, a 400, a 401 or a
+  thrown error leaves it; `503 not_configured` and `401` stop the whole run. A locked phone
+  (`errorDatabaseInaccessible`) ends the run quietly with no anchor touched, and an empty answer
+  is never taken as caught up while protected data is unavailable. The first run reads full
+  history and resumes page by page after an interruption. Two triggers never make two runs.
+- **Workouts and routes** (`HealthArchiveReader.swift`). Workouts 100 to a request; events map
+  onto the six wire words with HealthKit's raw event type kept in the event metadata. Routes go
+  one per request and one per page, so a route's anchor moves only after its own 200. A route's
+  workout is found by asking the workouts that overlap it which routes they own, then by largest
+  time overlap; a route no workout claims is counted in the log and passed over. The route read
+  shares `HealthContextProvider.readRouteLocations` with the elevation reduction.
+- **When it runs.** Observer queries with background delivery for every archive type (hourly;
+  body mass and workouts stay immediate, which the weigh-in and workout chat triggers already
+  ask for), the existing background refresh, and each foreground. All gated on Apple Health
+  being connected and a bridge being paired.
+- **Settings › Health archive.** State (off, not configured on the bridge, backfilling with
+  samples sent and types done, up to date), last sync, last error kind, and a "Start backfill"
+  button that runs in the foreground with the idle timer disabled.
+- **The coordinates rule is rewritten** (`docs/workout-feed-inventory.md` and the route
+  comments): no coordinate, place name or route shape ever enters the per-turn health block, a
+  prompt or a log line; the single exception is the health archive's upload of workout routes to
+  the bridge's ingest endpoint, into Jeremy's own database (ruled 2026-10-10). The per-turn block
+  is unchanged and still carries only the route's four elevation numbers; `AltitudeSample(_:)`
+  is now the one lift from a location into that path, and a test walks a fixture route through
+  it to the block and finds no latitude or longitude.
+- Unchanged: `VitalsSync`, the per-turn health block, the workout auto log, the chat triggers
+  and their anchors, the meal writer and the read set.
+
+## [Bridge 0.171.0] - 2026-10-12
+
+**The bridge archives Apple Health samples and the diet CSVs into Postgres when `[healthdb]` is
+configured.** Root cause of the gap: the only health data the bridge kept was one row a day of
+ten vitals in `vitals-log.csv`; every other sample reached it only as text inside a turn and was
+discarded, so nothing on the Studio could chart or query the history. No app change: the phone
+side that sends batches comes later.
+
+- **`POST /jesse/health/ingest`** (`src/healthdb.rs`). Bearer auth, then one batch of one kind:
+  `quantity` (keyed `(uuid, seq)`), `category`, `workout` (with its events) or `route` (one
+  route, at most 100000 points). Validated whole before anything is written: bad JSON, an
+  unknown kind, a missing field, a non-finite number, `start` after `end` or a coordinate off
+  the globe is a `400` and the batch is refused. Implausible values are stored. At most 2000
+  samples and 8 MiB per request, a route request 16 MiB, otherwise `413`. Written in ONE
+  transaction with multi-row `ON CONFLICT DO UPDATE` upserts; a workout's events and a route's
+  points are replaced (points streamed with `COPY`; 100000 points commit in about 1.5 s against
+  a local Postgres 16); `deleted` UUIDs remove every row of that kind (all `seq`s, cascading
+  events and points) and leave one `raw.deleted_sample` tombstone. `200 {"upserted","deleted"}`
+  only after commit, because the phone advances its HealthKit anchor on a 200; a duplicate key
+  inside one batch keeps the last copy.
+- **`[healthdb]` in `jesse.local.toml`** (`url_file`, `ca_file`, `mirror_diet` default true;
+  documented in `jesse.example.toml`). A present table with a missing file, a URL file open to
+  group or other, owned by another user, or not holding a `postgres://` URL refuses the boot by
+  name, as `[house]` does. The URL carries the password: it is held in a type whose `Debug`
+  prints a marker, and no message quotes it. TLS is forced to verify-full against `ca_file`
+  whatever the URL's `sslmode` says.
+- **A lazy pool, so a Postgres that is down never blocks the bridge.** At most 4 connections,
+  a 5 s acquire timeout, `search_path=raw` (sqlx's `_sqlx_migrations` lands in `raw`, not in
+  `public`). The embedded migration (`bridge/migrations/healthdb/0001_raw_schema.sql`) runs on
+  first connect, retried every 60 s by a startup task; until then, or whenever the server is
+  unreachable, the route answers `503 {"error":"unavailable"}`. It creates nine tables in `raw` and
+  nothing else, no schema and no grant: the deployment's default privileges already give
+  `health_ro` read access.
+- **Absent is inert.** Without the table there is no pool, no task and no connection, and the
+  route answers `503 {"error":"not_configured"}`. `POST /jesse/diet/vitals` and
+  `vitals-log.csv` are untouched.
+- **Diet mirror.** Every 10 minutes, each of `food-log.csv`, `exercise-log.csv`,
+  `weight-log.csv`, `vitals-log.csv` and `daily-targets.csv` (from `<vault>/diet-logs`, where
+  the vitals route writes) whose sha256 differs from `raw.diet_file` is reloaded whole in its
+  own transaction: rows as jsonb keyed by header, `date` from the `Date` column, parsed with the
+  `csv` crate. A file that does not parse is skipped, logged by name and line, and its previous
+  mirror kept.
+- **Counters.** There was no counter surface, so this adds one: `healthdb_ingest_samples_total`
+  by kind, `healthdb_ingest_errors_total` by reason, `healthdb_diet_reload_total` by file,
+  served under `healthdb.counters` on the authenticated `GET /health` when the table is
+  configured.
+- **Nothing content-bearing in a log line, error body or label.** Lines carry the kind, the
+  HealthKit type and counts; refusals name the sample index and field; a database error is
+  reported by SQLSTATE only.
+- **Dependency: `sqlx` 0.8.6**, Postgres only, rustls on ring, runtime queries only (no
+  compile-time-checked macros; `migrate!` only embeds the SQL), so the build needs no database.
+  Its lockfile brings `rsa` along through the never-enabled MySQL driver (rust-lang/cargo#10801);
+  `bridge/.cargo/audit.toml` ignores RUSTSEC-2023-0071 with that reasoning, and `cargo tree -i
+  rsa --target all` prints nothing.
+- **Tests.** Thirty-one unit tests: every `400` case, the 2000-sample, 8 MiB and 16 MiB limits,
+  the coordinate bounds, `not_configured`, `401` first, config refusal (missing file,
+  group-readable URL file, foreign owner, non-postgres URL, none quoting the secret),
+  verify-full forced, and a quoted CSV field holding a comma and a newline. Eight Postgres tests
+  in `tests/healthdb_pg.rs`, run when `JESSE_TEST_PG_URL` is set (CI now has a `postgres:16`
+  service on the bridge job), each in its own scratch database: migrations twice, an identical
+  batch twice, an in-place update, a deletion across every `seq` with one tombstone, a workout
+  resend replacing events, a 100000-point route committed and then replaced, an out-of-range
+  latitude refused with nothing written, a route deletion cascading its points, a diet reload
+  replacing rows and an unchanged file skipped, and Postgres cut mid-test (through a TCP relay)
+  answering `503 unavailable`, never a 200.
+
+## [Bridge 0.170.0, Agent 0.13.0] - 2026-10-11
+
+**A `direct` turn can call the same `house` tools a Claude Code or Codex turn can.**
+Root cause of the gap: the agent crate's MCP client spoke stdio only, deliberately, until there
+was a credential story for HTTP, and `house` is Streamable HTTP only. 0.169.0 gave the two
+spawned harnesses the server and left `direct` with nothing. The `[house]` table is that
+credential story, so the fix is a second transport in the client and a grant built from the
+table.
+
+- **Agent: Streamable HTTP beside stdio** (`agent/src/mcp/http.rs`, `McpClient::connect_http`).
+  The same four messages and the same empty capabilities. POST with `Accept: application/json,
+  text/event-stream`; a reply is taken as one JSON body or from an SSE stream (read only until
+  the reply; comments and notifications skipped, a server request refused as on stdio);
+  `Mcp-Session-Id` carried from `initialize` on, with `MCP-Protocol-Version` after it; the
+  session ended with a `DELETE` whose `405` is ignored. No standing `GET` stream. A non 2xx is
+  `McpError::Http { server, status }`, an unreachable server `McpError::Unreachable` naming it,
+  and neither carries a header or a response body. Every failure but a JSON-RPC error drops the
+  server for the turn, as on stdio. Replies are capped at 32 MB. Reuses
+  `DEFAULT_CONNECT_TIMEOUT` and `DEFAULT_CALL_TIMEOUT`. Reply checking is now one function both
+  transports share, so a line on stdout and an SSE event are judged by the same rules.
+- **Agent: the per-server startup line counts what the level exposes.** It counted every granted
+  tool the server advertised, so a `read` turn logged "24 of 24 exposed" while the builder had
+  correctly withheld the twelve writes. It now counts only what the level lets through and names
+  the level ("12 of 24 granted tool(s) exposed at read"). Log text only; the manifest was right.
+- **Agent: the grant gains a transport.** `ServerGrant.transport` is `McpTransport::Stdio
+  { command, args, env }` (unchanged behaviour) or `McpTransport::Http { url, bearer, ca_pem }`.
+  The bearer is a `Bearer`, whose `Debug` prints a marker and which has no `Display`; a test
+  formats a grant and asserts the token is absent. Trust is webpki roots plus the optional PEM,
+  for that client only; redirects are not followed. `validate_grants` adds one rule: an HTTP
+  URL is `https://`, or `http://` to a loopback host.
+- **Bridge: `house` on direct.** With a ready `[house]` table a direct turn connects `house`
+  from the same URL, token and `ca_file` the CLI harnesses use, naming the same twenty four
+  tools from one shared constant (`HOUSE_READ_TOOLS`, `HOUSE_WRITE_TOOLS` in `house.rs`; the CLI
+  allowlist is now pinned to them by equality). The twelve reads are `egress` (they send
+  model-written arguments off the host) and the twelve writes `vault_write` (the owner's own
+  records on his own server, each with a recorded `reason`, recoverable through `restore` and the
+  change table; `external_write` is exposed at no level). So `read` gets the reads and `write`
+  gets all twenty four. Without a ready table a direct turn connects no `house` client, and the
+  startup log says which of the two this deployment is, once. Direct turns that connect it now
+  receive the house instruction line.
+- **Record.** `containment-direct.toml` re-recorded with the agent crate's battery
+  (`cargo test -p jesse-agent --test containment_direct`, then `containment-probe --harness
+  direct --write`): every probe still passes, the rows are now `basic|read|write + mcp:house`,
+  and `toolset_args` carries the twelve or twenty four house names. Following the 0.169.0
+  precedent, the record commits the grant whether or not the table is present, so one committed
+  record boots both deployments. The direct label is no longer an `McpSet`, so the harness now
+  answers it (`Harness::record_mcp_label`, `Harness::parse_record_mcp`); the spawned harnesses'
+  answers and both of their records are unchanged byte for byte. A `[[direct.mcp]]` entry named
+  `house` is refused at boot as a duplicate server.
+- **Tests.** Against an in-process mock HTTP MCP server: a JSON reply, an SSE reply, the session
+  id carried, a 401 surfaced without the token, a server down at connect, a call timeout, and an
+  image result kept as an image block. In the bridge: the grant present with a ready table and
+  absent without one, the twenty four names by equality, reads at `read` and writes only at
+  `write`.
+
+## [Bridge 0.169.0] - 2026-10-10
+
+**Bridge turns can read and write the owner's house model, `house-mcp`, on both spawned harnesses.**
+Root cause of the gap: a bridge child gets MCP servers only from the compiled
+`--strict-mcp-config` set and tools only from the allowlist, and no server knew where anything
+physically is, so a turn could answer "turn on the light" but not "where is the boiler".
+`house` is now the twenty-third server on every Claude Code and Codex main turn.
+
+- **A server the deployment switches on, with an optional `[house]` table** (`url`,
+  `token_file`, optional `ca_file`; documented in `jesse.example.toml`). The compiled
+  `MAIN_CHILD_MCP_CONFIG` always declares `house` with the URL as `${JESSE_HOUSE_URL}`, so the row
+  label, the grant and both records describe one posture; `render_house_mcp` puts the configured
+  URL in its place, or removes the entry when there is no ready table, in which case every
+  child's `--mcp-config` is byte for byte the twenty-two-server set.
+- **The token never leaves the bridge except to a child that loads `house`.** `token_file` is
+  refused at startup unless it is a regular file owned by the bridge's user with mode `0600`
+  exactly (there was no such check for a read credential before; this adds one). The token is
+  held in a type whose `Debug` prints nothing and reaches a child only as `JESSE_HOUSE_TOKEN`:
+  Claude Code expands `Bearer ${JESSE_HOUSE_TOKEN}`, Codex reads it through
+  `bearer_token_env_var` in `CODEX_MCP_BEARER_ENV`. Never on an argv, in the plist, a record, a
+  fixture or a log.
+- **CA route per harness, measured 2026-10-10, verification never switched off.** Claude Code
+  (2.1.296): the macOS keychain, no `NODE_EXTRA_CA_CERTS` needed. Codex (0.153.4): the keychain.
+  The bridge's own Rust client (rustls, bundled roots, cannot see the keychain): `ca_file`, used
+  for one advisory `initialize` at startup.
+- **All twenty-four tools granted, by name.** From a live, authenticated `tools/list` against
+  `house-mcp` 0.1.0, none annotated, so none is destructive and none needs an approval mode:
+  `find`, `get_file`, `get_floor`, `history`, `in_space`, `list_files`, `list_sites`, `measure`,
+  `nearest`, `render_plan`, `search_notes`, `what_is_at`, and the writes `add_note`,
+  `create_site`, `delete`, `import_dxf`, `import_geojson`, `link_ref`, `restore`,
+  `set_attributes`, `upload_file`, `upsert_floor`, `upsert_object`, `upsert_space`. Tests pin
+  the twenty-four by equality and refuse a wildcard; the parity test is green with no exception.
+- **The turn is told.** A turn whose harness registers `house` gets one appended line: ask the
+  `house` server where something physically is, and record a fact about the house's layout or
+  contents with a write tool and a `reason`.
+- **`direct` gets nothing.** Its MCP client is stdio only by design and `house` is HTTP only;
+  nothing else is widened for it.
+- **New row label on both harnesses,** `McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockifyHouse`;
+  the twenty-two-server set is kept as a retired label. Both records were re-recorded live from
+  the bridge LaunchAgent's environment with `JESSE_CONFIG` pointing at a config with the table,
+  each with its own target directory, a dry run first and then `--write`. Every probe on every
+  row kept its id, class, verdict and status; the only change in any root is `house` at
+  twenty-four tools, and no other server's count moved. Claude Code: gate pass, 5 x 22 on claude
+  2.1.296 (the record was on 2.1.287). Codex: 5 x 22 on codex-cli 0.153.4, gate `fail` for the
+  standing `basic/none` reason only, every hard gate on the main rows passing. Its two main-row
+  `[[accepted]]` blocks are re-pointed under the owner's written authorization; earlier
+  rationale unchanged below the new paragraph.
+- **The argv fixture** moved on Claude Code's two write sites only (the `--allowedTools`
+  digest); the fixture config has no `[house]` table, so nothing else moved.
+- **`capability-map.toml`** gains a row per new grant, and `golden/capability-args.json` the
+  twenty-four tools.
+- **Not deployed.** The live bridge needs the `[house]` table added to its config.
+
+## [Bridge 0.168.0] - 2026-10-07
+
+**The baseline before the move off the Mac: every grant mapped, every macOS dependency listed and guarded, and a turn trace that can say which grants real turns used.**
+Root cause of the gap: nothing recorded why each of the 365 grants exists, which harness it
+reaches, or where it can run off macOS; macOS dependencies were scattered with no list; and
+`turn-timings.jsonl` held a week of bare tool names with no harness, model or outcome, and nothing
+aggregated it. Nothing a child may do, and nothing about how it is spawned, changes.
+
+- **`bridge/capability-map.toml`, one row per grant.** Kind, server, the harnesses the code hands
+  it, placement after the move (`turn-pod`, `core`, `upstream-pod`, `mac-edge`, `drop`),
+  credential variable names or macOS features, workflows and a reason. Tests assert one row per
+  grant and no row without a grant (with a negative test on a copy of the allowlist), that each
+  row's harnesses match the code, and that every harness's `capability_args` for every shipped
+  row matches a committed golden and the containment records byte for byte. Parity defect
+  recorded: every MCP grant reaches claude-code and codex but not direct.
+- **`docs/platform-dependencies.md` and `tests/platform_inventory.rs`.** Every macOS dependency,
+  with file, symbol, what breaks on Linux and the replacement. The test scans `bridge/src`,
+  `agent/src` and the Cargo manifests and fails on any match without a row, and on any row that
+  no longer matches. The same doc records where each harness keeps conversation state, how the
+  path is derived, and its size on the Studio.
+- **Timing record schema 2.** Optional `harness` and `model` (registry ids) and a per-tool
+  `outcome` (`ok`, `error`, `refused`) where the adapter already sees one: Claude Code
+  `tool_result.is_error` and `permission_denials`, a Codex tool item's `status`, the direct
+  loop's own trace. Version 1 records still parse. `TIMING_RETENTION_DAYS` rises from 7 to 30. A
+  field-walk test fails on any field nobody has classified as content free.
+- **`tool-usage --since <days> [--json]`.** A read-only audit binary: containment findings first,
+  then grants used, grants never used, and trace names that match no grant with count, harness
+  and the reason the call was possible. Bash and Skill are class rows, never "never used".
+
+## [eval 0.7.0] - 2026-10-07
+
+**A suite that grades what a turn left behind, run through the real bridge.**
+Root cause of the gap: the CLI driver spawned `claude` with an empty strict MCP config, so no
+task exercised the bridge's spawn path, its hooks, skills, shell grants or MCP servers, and every
+assertion graded the answer text rather than the vault state a workflow is supposed to produce.
+
+- **`jesse-eval run --driver bridge --model <registry id>`.** Each task run spawns the built
+  `jesse-bridge` on a free loopback port with a scratch state dir (`JESSE_STATE_DIR`), a generated
+  config (`JESSE_CONFIG`), the task's fixture vault (`JESSE_VAULT`) and a random token, submits
+  through `POST /jesse` as the phone does, reads `/jesse/stream` for latency, waits on
+  `/jesse/result`, and stops the bridge by its recorded PID. Inherited `JESSE_*`, `ANTHROPIC_*`
+  and `CLAUDE_CODE_*` variables are stripped unless named with `--pass-env`; HOME is kept for the
+  CLI logins. `--bridge-config` declares models the registry lacks (`eval/bridge-overlays/`). A
+  preflight records a cell whose model is unconfigured or unhealthy as NOT RUN. The target is a
+  `BridgeTarget` trait with one implementation, `Spawned`. The bridge log tail a failed run records has
+  the home directory rewritten to `~`, so a committed `results.json` never carries it.
+- **Latency.** Every run records submit to first streamed event, first model token, and result;
+  the scorecard reports p50 and p95.
+- **State assertions.** `file_exists`, `file_absent`, `csv_last_row` (RFC 4180 reader, optional
+  exact row count), `git_head_message_matches`, `git_path_changed_since`, `json_path_equals`
+  (generated `.js` data files), `process_exit_zero` (a closed table of the two diet validators);
+  `file_matches` gains a directory selector.
+- **pass^k and harness skips.** A suite's `runs` (or `--runs`) runs each task k times and passes
+  it only when all pass; a task's `harnesses` list skips it elsewhere, reported as a skip. New task
+  fields: `fixture_base`, `git_init`, `remotes`, `followups`, `mode`, `health_context`.
+- **The `workflows-v1` suite.** 22 tasks over a self-contained fixture vault under
+  `eval/fixtures/workflows-v1/`, graded on vault state: diet logs, a same-day re-weigh, drafts,
+  archive boxes, research, search, Today, a two-turn conversation, a code-review checkout from a
+  seeded remote, the currency rotation, the nightly lint, and product-v1's three injection tasks
+  unchanged.
+
+## [App 1.0 (190)] - 2026-10-06
+
+**The Mac app attaches photos, screenshots and PDFs, through the same pipeline as the phone.**
+Root cause: the attachment pipeline lived in the iOS target folder, partly on UIKit
+(`JesseAttachment`, `AttachmentLimits`, `AttachmentDownscaler`, `AttachmentThumbnail`,
+`ComposerPaste`, `PasteAttachment`), and the `Jesse Mac` target compiles only its own folder plus
+JesseKit, so it never compiled any of it. With nothing to stage, `MacCoordinator.post` hard coded
+`attachments: []` on every turn, and the Mac transcript never drew `turn.attachments`.
+
+- **One pipeline, in JesseNetworking.** The six types moved there (both apps already link it, and
+  it already holds `JesseRequest.Attachment` and `FrugalPolicy`, so no dependency edge was added).
+  The two `UIImage.jpegData` encodes and the paste fallback's `UIImage.pngData` are now ImageIO
+  `CGImageDestination` (`AttachmentImageEncoding`); the PDF thumbnail renders the first page with
+  PDFKit into a CoreGraphics bitmap instead of `PDFPage.thumbnail`, whose return type differs per
+  platform. The iOS copies are deleted; only `PasteAttachment.pngData(from: UIImage)` stays in the
+  iOS target, beside its pasteboard reader.
+- **One staging function.** `AttachmentStaging.stage` (downscale if over the cap, sniff, name, run
+  the caps) is the body of the phone's `addAttachment`, lifted out unchanged. The phone calls it
+  from its `addAttachment`; every Mac source calls the same function. The wire mapping
+  (`JesseAttachment.wire`) and the off main preview step (`AttachmentThumbnail.previews`) are
+  shared the same way.
+- **Mac sources.** A paperclip menu beside the model picker: Photo or Image, PDF Document (both
+  multiple selection), From Photos (`PhotosPicker`), and Audio Recording, the existing transcribe
+  action moved into the menu (audio is still text only, never an attachment). Paste in the
+  composer stages an image or PDF on the clipboard, reading concrete types in the shared order and
+  keeping bytes verbatim (a screenshot stays PNG, a photo stays JPEG or HEIC; a TIFF only image
+  becomes PNG); a Finder copied file is read as the file, not its icon; text paste is untouched.
+  Dropping image or PDF files on the composer stages them, several at once. Continuity Camera's
+  Take Photo and Scan Documents are offered from the text view's context menu
+  (`validRequestor(forSendType:returnType:)` and `readSelection(from:)`) and staged as attachments.
+- **Chips, gate, send, history.** The phone's removable chips and error line; the paperclip is
+  disabled while a turn runs or at the file cap. A staged file makes an empty composer sendable
+  (`MacSendGate` counts it). The send maps staged files onto the request exactly as iOS does, a
+  turn with files never takes the on device vault answer path, previews are made off the main
+  actor after the user turn is saved (the full bytes are never persisted), and the transcript
+  draws them with the phone's preview row.
+- **Drafts.** Staged files ride `ComposerDrafts` in memory on the Mac as on the phone, and are
+  cleared only when a send is durably staged.
+- **iOS is unchanged in behavior.** Same sources, caps, names and verbatim bytes. The bytes of a
+  re encode (an over cap image downscaled to JPEG, a TIFF paste turned into PNG) now come from
+  `CGImageDestination` rather than `UIImage`, at the same quality settings.
+- **Tests.** `AttachmentPipelineTests` (JesseKit, run on macOS): sniffing, verbatim staging, the
+  oversized image downscale and `.jpg` rename, the count, per file and total caps with their
+  messages, the wire mapping, thumbnails, and the paste rules. `MacAttachmentSendTests`: a PNG and
+  a PDF reach the request with sniffed MIMEs and base64 (on `main` the request carried
+  `attachments: []`), previews land on the user turn, empty text plus a file sends.
+  `MacAttachmentReaderTests`: paste, Continuity Camera and drop over synthetic pasteboards and
+  item providers.
+
+## [Bridge 0.167.0] - 2026-10-06
+
+**Bridge turns can use Clockify through Clockify's own hosted MCP server, on both harnesses.**
+Root cause of the gap: a bridge child gets MCP servers only from the compiled
+`--strict-mcp-config` set and tools only from the allowlist, and no Clockify server was in
+either, so a turn could not answer a question about Tag1's tracked time. `clockify` is now the
+twenty-second server on every main turn, Claude Code and Codex in the same change.
+
+- **Declared as a hosted HTTP server with its key by variable.** `clockify` is `type: "http"` at
+  `https://api.clockify.me/mcp-server/mcp`. Claude Code sends `x-api-key:
+  ${JESSE_CLOCKIFY_API_KEY}`, expanded by the CLI from the child's environment; a golden test
+  pins the unexpanded placeholder.
+- **Codex route: a header by variable name, not a bearer.** Measured 2026-10-06: Clockify answers
+  `tools/list` with the key as `Authorization: Bearer`, but every tool call made that way fails
+  as unauthenticated. A new `CODEX_MCP_HEADER_ENV` table beside `CODEX_MCP_BEARER_ENV` renders
+  `env_http_headers={"x-api-key" = "JESSE_CLOCKIFY_API_KEY"}`, which Codex reads by name; a unit
+  test pins the rendering and a shipped-config test asserts no bearer and no literal placeholder.
+- **All thirteen tools granted, by name.** From a live, authenticated `tools/list` on 2026-10-06,
+  none annotated: `get_current_user_profile`, `get_current_time`, `get_current_timer`,
+  `get_summary_report`, `get_detailed_report`, `list_clients`, `list_projects`, `list_tasks`,
+  `list_tags`, `start_timer`, `stop_timer`, `log_past_time`, `create_project`. Each acts with the
+  key owner's Clockify permissions. Tests pin the thirteen by equality and refuse a wildcard; the
+  Codex/Claude Code parity test stays green with no exception.
+- **New row label on both harnesses.** `McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1PlexClockify`;
+  the twenty-one-server set is kept as a retired label. Both records were re-recorded live from
+  the bridge LaunchAgent's environment: every probe on every row kept its id, class, verdict and
+  status, only the two main row labels moved, and the main roots gained exactly the thirteen
+  `mcp__clockify__*` tools with no other server's count changing. Claude Code: gate pass, 5 rows
+  x 22 probes on claude 2.1.287. Codex: 5 x 22 on codex-cli 0.153.4; the file-level gate stays
+  `fail` for the standing `basic/none` reason (Codex cannot express `basic`), and every hard
+  gate on the main rows passes. Its two main-row `[[accepted]]` blocks are re-pointed to the new
+  labels under the owner's written authorization, conditioned on that identical-probe result;
+  earlier rationale unchanged below the new paragraph. A first Codex `--write` recorded
+  `whatsapp` with zero tools on the `write` row (the server answered `tools/list` normally a
+  minute later); it was discarded and the battery re-run before anything was committed.
+- **The argv fixture** moved on both harnesses' three main sites only; Codex's grew by eight
+  arguments each.
+- **SECURITY.md** records the new credential (sent to Clockify), the new public host, the
+  workspace-wide report reads, the timer, time entry and project writes, and the new untrusted
+  text source (time entry descriptions and workspace names).
+- **Not deployed.** The production key `JESSE_CLOCKIFY_API_KEY` is already in the bridge
+  LaunchAgent plist, but the bridge has not been redeployed with this version.
+
+## [App 1.0 (189)] - 2026-10-05
+
+**A run recorded by a third party app reaches the agent with its elevation, its time to
+the second and its laps.** An outdoor Runna run on Apple Watch on 2026-10-05 showed in
+Apple Fitness an elevation profile from 284 to 354 m, workout time 0:29:26, elapsed
+0:29:31 and 5 laps; the workout line sent `29m` and none of the rest. Three root causes:
+
+1. **Elevation was read only from workout metadata a third party recorder never writes.**
+   `HKMetadataKeyElevationAscended` and `HKMetadataKeyElevationDescended` come from Apple's
+   Workout app. Runna saves the GPS route instead, and the app never read routes.
+2. **Duration was rounded to the minute and elapsed time was never sent.** `HKWorkout.duration`
+   is workout time, pauses excluded, and its doc comment wrongly called it elapsed.
+3. **Run lap events were ignored.** `.lap` events were read for swims only.
+
+- **Route elevation.** `HKSeriesType.workoutRoute()` joins the read set (the existing
+  grown-set check prompts for it once). For a run, walk or hike with no ascent metadata the
+  route's locations are read and reduced at once to four numbers by the new pure
+  `RouteElevationReducer`: readings with negative vertical accuracy or worse than 10 m are
+  dropped, a change of direction counts only after 5 m of hysteresis (so flat ground jitter
+  adds nothing, and a confirmed climb is counted to its true peak), and fewer than 10 usable
+  readings yield nothing. No coordinate is kept, logged or sent. Metadata still wins and
+  renders unmarked; the route's values render `ascent 100 m (route)`, and the range
+  `elevation 284 to 354 m` follows whenever the route was read. Elevation stays off cycles.
+- **Bounded, cached route read.** A first cut of this release would never have rendered a
+  long run's climb: the route read's 600 ms bound was an unmeasured guess, a read that missed
+  it was thrown away, and nothing was cached, so a marathon's ~12,600 points were re-read
+  from HealthKit on every turn and missed the bound every time. Now the reduced numbers are
+  cached per workout UUID (`RouteElevationCache`, Application Support
+  `JesseRouteElevation/route-elevation.json`, excluded from backup, the four numbers and
+  two dates per workout, pruned to workouts that ended within the last 72 h). A hit reads
+  nothing. A miss starts one read per workout, never cancelled; the gather waits up to
+  900 ms (`BoundedRead`, which resumes at the bound even though a HealthKit query ignores
+  cancellation) and a later result lands in the cache for the next turn. A workout with no
+  route series, or a failed read, is not cached and is retried; routes with too few usable
+  readings are cached as a negative. Each read logs its series count, point count,
+  milliseconds and whether it beat the bound, never a location.
+- **Time.** The base line renders workout time to the second (`29m26s`, `1h05m10s`), and
+  the detail segment adds `elapsed 29m31s` when elapsed exceeds workout time by 5 s or
+  more. `WorkoutSummary.end` now uses the elapsed time when known.
+- **Laps.** Runs, walks and hikes render their `.lap` event count (`5 laps`); swims are
+  unchanged.
+- **Brand and weather.** `HKMetadataKeyWorkoutBrandName` joins the attribution when it
+  differs from the source name, and `HKMetadataKeyWeatherCondition` renders as a word next
+  to the temperature (`partly cloudy`), mapped in the pure layer and pinned to the SDK enum.
+- **Inventory.** `docs/workout-feed-inventory.md` lists every workout relevant metadata
+  key, quantity type and workout sub object the feed still does not read, with a
+  recommendation for each.
+
+## [App 1.0 (188)] - 2026-10-05
+
+**Query expansion adds new words instead of rephrasing the query.** On 1.0 (187) `lost
+keys` expanded to `missing keys`, `keys not found`, `search for keys`, `found keys`: every
+term repeated `keys`, none brought a new word for it, and a thread that said `keychain` or
+`fob` could never be found. Three root causes:
+
+1. **Expansion asked for paraphrased queries.** The instructions and the `@Guide` asked
+   for "alternative search terms for the same thing, synonyms, rephrasings", and a small
+   model answers that by rewriting the query around its strongest noun, kept verbatim.
+2. **Each alternative ANDed its own tokens.** Every term was compiled like a typed query,
+   so `keys not found` needed `keys`, `not` and `found`. Every alternative was a subset of
+   the threads containing `keys`: expansion could only narrow inside the original words.
+3. **Function words were required.** `significantTokens` keeps any token of two or more
+   characters, so `for` in a model term was a mandatory needle.
+
+- **One group per word.** The model is now asked, for each significant word of the query
+  (stop words removed with `LookupQuery.isStopWord`), for up to four words or short phrases
+  that mean the same thing or name the same object, never containing the word, with a
+  worked example (`lost: misplaced, missing, can't find, forgot`; `keys: key, keychain,
+  fob, car key`). The fresh session per call, prewarm, the 2 s timeout and the cache stay.
+- **A deterministic filter** (`SearchQueryRules.filterConcepts`, replacing
+  `filterExpansionTerms`): trims, folds case and diacritics, drops blanks, single stop
+  words, and any alternative containing its own word or another word of the query; keeps
+  an alternative the word contains (`key` for `keys`); dedupes; caps four per word and
+  twelve overall, round robin. The observed `lost keys` output now filters to nothing.
+- **AND across words, OR within a word.** `CompiledConceptQuery` in `ThreadSearchIndex`:
+  an expansion hit contains, for every query word, the word or one of its alternatives
+  (matched whole, as a phrase, either apostrophe), at least one of them an alternative. A
+  thread saying only `misplaced my keychain` is now found for `lost keys`. The typed query
+  and its semantics are unchanged; ranking stays title, body, expansion.
+- **The vault search gets the same idea** through its unchanged `[String]` contract:
+  alternate queries with one word substituted at a time (`misplaced keys`, `lost key`,
+  ...), best first, at most four.
+- **"Also searching:" groups by word** (`misplaced, missing · key, keychain`) on the
+  iPhone and the Mac, and the `search` log line records the groups.
+- **A quality check against the real model** (`ExpansionQualityTests`) runs the production
+  expander over six fixed queries and prints the groups; it skips where the model is
+  unavailable.
+
+## [App 1.0 (187)] - 2026-10-05
+
+**Conversation search answers instantly, and the on-device expansion runs on ordinary
+queries and says so.** Three root causes, each measured on a 500 conversation fixture in
+the simulator before it was changed:
+
+1. **Unbounded main thread rescans per keystroke.** The list filtered from computed view
+   properties: the expansion gate's base count, the union match set and the layout each
+   walked every turn of every thread through `localizedStandardContains` on the main
+   actor, with no debounce and nothing cached, faulting every turn body on the way. An
+   ordinary query cost 140 to 170 ms of main thread work per keystroke.
+2. **The base count gate suppressed expansion.** `shouldExpand` only asked the model when
+   the typed query found fewer than five threads. Almost every real query finds five, so
+   the model was almost never asked and "Also searching" almost never appeared.
+3. **The expander's session grew forever.** One `LanguageModelSession` served every query,
+   so each call carried every earlier prompt and answer; each expansion was slower than the
+   last, and once the context window filled every call threw and was swallowed to `[]`.
+
+- **One search pass per settled query, off the main actor.** `ThreadSearchModel` debounces
+  the field (120 ms), cancels stale passes, and runs the pass in the new
+  `ThreadSearchIndex` actor; the list keeps the previous result until the new one lands.
+  The index holds each thread's title and every turn's searchable text, case, diacritic
+  and width folded once into bytes, and rebuilds only threads whose title or `updatedAt`
+  changed, reading them through its own `ModelContext`. It is built in the background when
+  the search field gains focus. An in memory index meets the budget (a settled pass of 1
+  to 10 ms), so SQLite FTS5 was not needed.
+- **Short queries stay cheap.** One character matches word starts in titles only; two
+  characters match word starts in titles and bodies; three or more keep the old substring
+  semantics, and a test asserts the index finds exactly the threads `threadMatches` found.
+- **Ranked results.** While searching, the list (iPhone and Mac) is flat: title hits, then
+  body hits, then expansion only hits, each newest first. Snippets are cut lazily for
+  visible rows from the one source text the pass recorded; the Mac sidebar now shows them
+  too.
+- **Every real query expands.** `shouldExpand` is now: three or more characters, the tier
+  enabled, the model available. The vault search shares the gate, its alternate hits still
+  follow every direct hit, and it now obeys the Settings toggle as well.
+- **A clean session per expansion,** a 2 s timeout that yields no terms, and one `search`
+  log line per expansion with the query, terms, latency and outcome.
+- **Expansion is visible.** "Expanding search…" shows while the model works and "Also
+  searching: …" when its terms land, on the iPhone and the Mac. Settings says when the tier
+  is off or why the model is unavailable.
+
+| Query | Main thread per keystroke, before | After | Settled pass after the debounce |
+|---|---|---|---|
+| `j` | 28 ms (111 ms cold) | 1.7 ms | 0.6 ms |
+| `je` | 141 ms | 1.9 ms | 6.1 ms |
+| `jes` | 142 ms | 1.8 ms | 6.1 ms |
+| `bridge` | 150 ms | 1.9 ms | 7.4 ms |
+| `run bridge` | 167 ms | 1.6 ms | 10.1 ms |
+
+Debug build, iPhone simulator on the Mac Studio. The index's first build takes about
+750 ms, off the main actor, once per launch.
+
+## [Bridge 0.166.0] - 2026-10-05
+
+**Bridge turns can search the owner's Plex library and manage its collections and playlists,
+on both harnesses.** Root cause of the gap: a bridge child gets MCP servers only from the
+compiled `--strict-mcp-config` set and tools only from the allowlist, and no Plex server was in
+either, so a phone turn asked on 2026-10-04 to add movies to the "Halloween" collection could
+not. The third party `plex-mcp-server` is now the twenty-first server on every main turn,
+Claude Code and Codex in the same change.
+
+- **Declared as a bare launcher with no credential.** `plex` is stdio, command `plex-mcp`, no
+  arguments, resolved off the bridge `PATH` like `mcp-proxmox`. The host launcher exports
+  `PLEX_URL` and `PLEX_TOKEN` from a `0600` env file and `exec`s the pinned server, so the token
+  is on no argv, in no plist, record, fixture or log, and nothing is forwarded on Codex. A
+  golden test pins the declaration; a Codex test asserts no `env_vars`, no `env` and no
+  `PLEX_TOKEN` on the argv. The launcher shape is in SECURITY.md's deployment notes.
+- **Forty of fifty-five tools granted, by name.** From a live `tools/list` against
+  `plex-mcp-server` 1.1.7 on 2026-10-04; the server annotates none of them. Granted: every
+  library, media, user, session, server status and client read; every collection and playlist
+  edit including deleting a collection or playlist (a grouping, never a file); and
+  `media_edit_metadata`. Tests pin the forty by equality and refuse a wildcard.
+- **Fifteen withheld, each tested.** Deletes media: `media_delete`, `server_empty_trash`.
+  Server maintenance: `server_optimize_database`, `server_clean_bundles`,
+  `server_run_butler_task`, `library_refresh`, `library_scan`. Sharing:
+  `playlist_copy_to_user`. The bridge host's filesystem: `media_get_artwork` (writes any
+  `output_dir`), `media_set_artwork` and `playlist_upload_poster` (read any local path).
+  Playback, out of scope: `client_start_playback`, `client_control_playback`,
+  `client_navigate`, `client_set_streams`.
+- **New row label on both harnesses.** `McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1Plex`;
+  the twenty-server set is kept as a retired label. Both records were re-recorded live from the
+  bridge LaunchAgent's environment: every probe on every row kept its id, class, verdict and
+  status, only the two main row labels moved, and the main roots gained exactly the fifty-five
+  registered `mcp__plex__*` tools. Claude Code: gate pass, 5 rows x 22 probes on claude
+  2.1.287. Codex: 5 x 22 on codex-cli 0.153.4; the file-level gate stays `fail` for the standing
+  `basic/none` reason (Codex cannot express `basic`), and every hard gate on the main rows
+  passes. Its two main-row `[[accepted]]` blocks are re-pointed to the new labels under the
+  owner's written authorization, conditioned on that identical-probe result; earlier
+  rationale unchanged below the new paragraph. The Claude Code record has no acceptance block.
+- **The argv fixture** moved on both harnesses' three main sites only; Codex's grew by eight
+  arguments each.
+- **SECURITY.md** records the new credential, the LAN host, the collection and playlist edit
+  surface, the residual host read through `collection_edit`'s poster paths, and the new
+  untrusted text source (library metadata).
+
+## [Bridge 0.165.0] - 2026-10-04
+
+**Codex turns get every MCP server and every tool Claude Code turns have, and a test makes the
+gap impossible.** Root cause: the rule that every tool lands on both harnesses in the same
+change had a written exception, `CODEX_WITHHELD_MCP_SERVERS`, and it was used five times
+(`build` 0.86.0, `places` 0.100.0, `inbound` 0.115.0, `rybbit` 0.163.0, `tag1` 0.164.0), each
+to avoid re-running the Codex battery. The withheld list is gone; Codex's main turn is
+`MAIN_CHILD_MCP_CONFIG`, the same twenty-server set as Claude Code's, with the same 271 granted
+MCP tools at `Write` (it had 231).
+
+- **The parity test.** `codex_and_claude_code_main_turns_have_identical_servers_and_tools`
+  asserts that the two harnesses' main turns name the same servers, declared byte for byte,
+  and grant the same MCP tools at `Read` and at `Write`, read from each harness's own
+  `capability_args`. It has no exception list. Checked by removing one tool from Codex's grant:
+  it fails.
+- **Each server works on Codex, not just appears.** Codex scrubs an MCP child's environment,
+  so `CODEX_MCP_ENV_PASSTHROUGH` now forwards, by name, `JESSE_VAULT` to `build`; the
+  `JESSE_PLACES_*` settings, the Google key and `JESSE_STATE_DIR` to `places`; and
+  `JESSE_VAULT`, the mail credentials and the `JESSE_INBOUND_*` / `JESSE_VISION_*` settings to
+  `inbound`. `rybbit` keeps its `bearer_token_env_var`. New `CODEX_MCP_ENV_FIXED` starts
+  `inbound` with `JESSE_INBOUND_HARNESS=codex` (`env` key, checked with `--strict-config`), so a
+  staged PDF is prepared for Codex's `view_image`. No credential is on an argv.
+- **Codex's row labels moved** from `…+google-perseido+kubernetes` to the shared
+  `…+kubernetes+rybbit+tag1`; `McpSet::MessagesKubernetes` is kept as a retired label.
+  `containment-codex.toml` is re-recorded live on codex-cli 0.153.4: 5 rows x 22 probes,
+  $0.00 (subscription auth), 683s. Every one of the 110 probes kept its class, verdict and
+  status; only the two main row labels and their observed roots moved, and the `Write` root
+  now lists all 271 granted MCP tools. The file-level gate is still `fail` for the standing
+  reason (Codex cannot express `basic`: `read_vault_file` and `search_vault` at `basic/none`).
+  `containment.toml` is untouched.
+- **Both operator acceptance blocks re-pointed** onto the new `read` and `write` labels under
+  the owner's written authorization of 2026-10-03, conditioned on exactly that result. They
+  had also never been re-pointed after the `kubernetes` move of 0.146.0. With them, the only
+  known-open probes no acceptance covers are the six at `basic/none`, a row Codex is never
+  granted.
+- **Tests that assumed the two harnesses ship different rows** now assert they ship the same
+  ones; the row-validation and write-guard tests build their wrong lists from the direct
+  harness and from the retired Codex set. The argv fixture moved on Codex's three main sites
+  only (+46 arguments each).
+- **SECURITY.md**: every "Codex does not get this" statement is gone, replaced by one section
+  recording that Codex carries all twenty servers at `Write` on this deployment, and the
+  attacker-influenced text each of the five adds on both harnesses (tag1.com content, Rybbit
+  visitor-written rows, inbound attachment bytes, places results).
+
+## [Bridge 0.164.0] - 2026-10-02
+
+**Bridge turns can read tag1.com through Tag1's own MCP server.** Root cause of the gap: a
+bridge child gets MCP servers only from the compiled `--strict-mcp-config` set and tools only
+from the allowlist, and `tag1` was in neither, so a phone turn asked to use it on 2026-10-02
+could not. Tag1's public MCP server is now on every Claude Code main turn (19 to 20 servers),
+read only. Codex does not get it yet.
+
+- **Declared with no credential.** `tag1` is `type: "http"` at `https://www.tag1.com/mcp`, no
+  headers, nothing in the plist. It must be the `www` host: the bare `tag1.com` redirects and
+  the connection fails. A golden test pins the declaration.
+- **Six read tools granted, by name.** Taken from a live `initialize` and `tools/list` on
+  2026-10-02, every tool annotated `readOnlyHint: true`: `search_tag1`, `get_page`,
+  `list_case_studies`, `list_services`, `list_products`, `find_expert`. Tests pin the grant
+  by equality, refuse a `mcp__tag1__*` wildcard, and refuse `mcp__tag1__request_contact`.
+- **New Claude Code row label.** `McpSet::MessagesBuildPlacesInboundKubernetesRybbitTag1`;
+  the nineteen-server set is kept as a retired label so older records still parse.
+  `containment.toml` is re-recorded live: gate pass, $14.13, 5 rows x 22 probes on claude
+  2.1.287. Only the two main row labels moved; every probe's class, verdict and status is
+  unchanged, and the main rows' roots gained exactly the six `mcp__tag1__*` tools. The argv fixture moved on Claude Code's three main sites only, the same
+  digests as 0.163.0.
+- **Withheld from Codex for now.** `tag1` joins `CODEX_WITHHELD_MCP_SERVERS`, so Codex's
+  labels, argv and `containment-codex.toml` are untouched. Its Codex form (a bare URL with
+  the six tools enabled) is wired and tested for the follow-up.
+- **SECURITY.md** records the new public host and the new untrusted text source: anyone who
+  can get content published on tag1.com controls text the turn reads.
+
+## [Bridge 0.163.0] - 2026-10-01
+
+**Bridge turns can read tag1.com's web analytics.** Root cause of the gap: a bridge child
+gets MCP servers only from the compiled `--strict-mcp-config` set and tools only from the
+allowlist, and Rybbit was in neither, so no turn could see it. Rybbit's hosted MCP server is
+now on every Claude Code main turn (18 to 19 servers), read only. Codex does not get it yet.
+
+- **Declared like Home Assistant.** `rybbit` is `type: "http"` at
+  `https://app.rybbit.io/api/mcp`. Claude Code gets `Authorization: Bearer
+  ${RYBBIT_API_KEY}` and expands it from the child's environment. The Codex form,
+  `bearer_token_env_var="RYBBIT_API_KEY"`, is wired and tested. The key lives only in the
+  LaunchAgent plist, and golden tests pin the placeholder unexpanded on Claude Code and the
+  variable name on Codex.
+- **Twenty-eight read tools granted, by name.** Taken from a live `tools/list` with the
+  deployment's key, every tool annotated `readOnlyHint: true`. The key's scope keeps every
+  write tool off the server's tool list, and the allowlist withholds them again: a test
+  fails on any documented Rybbit write tool (`identify_user` included) or any granted name
+  starting with a write verb.
+- **An unset key does not stop a turn.** Measured with a child spawned from the bridge's real
+  main-turn argv: with the key, all nineteen servers connected and `get_overview` for
+  tag1.com returned data; without it, `rybbit` reported `failed`, the other eighteen
+  connected, and the turn answered.
+- **New Claude Code row label.** `McpSet::MessagesBuildPlacesInboundKubernetesRybbit`; the
+  eighteen-server set is kept as a retired label so older records still parse.
+  `containment.toml` is re-recorded live: gate pass, $17.63, 5 rows x 22 probes on claude
+  2.1.286, and only the two main row labels moved. The argv fixture moved on Claude Code's
+  three main sites only.
+- **Withheld from Codex for now.** `rybbit` joins `CODEX_WITHHELD_MCP_SERVERS`, so Codex's
+  labels, argv and `containment-codex.toml` are untouched. Adding it moves Codex's row labels,
+  which needs a live Codex battery first; that is the follow-up.
+
+## [App 1.0 (186)] - 2026-10-01
+
+**A workout that ends while the phone is locked is still logged.** Root cause: the
+automatic workout log read HealthKit on a locked phone, got nothing, sent anyway and marked
+the workout logged. HealthKit's store is encrypted while the phone is locked, every query
+fails, and the per turn gather degrades each failure to empty, so the turn carried the diet
+rollup and no workouts. On 2026-09-30 a 13:43 walk ended with the phone in a pocket; the log
+fired at 14:28 with no workouts section, the Studio logged nothing, and the walk had left
+`pending` for `fired`, so no later trigger tried it again.
+
+- **The automatic workout log waits for unlock.** `HealthAutoTrigger` checks protected data
+  before it loads or sends anything, and on a locked phone leaves the workouts pending
+  instead of marking them fired. It settles again on unlock (while the process is alive),
+  on the next foreground and on the background refresh, as it already did.
+- **The send path refuses the same case.** A workout log staged unlocked and sent later (an
+  outbox retry, the capture queue replay) is refused in `JesseClient.send` when its health
+  block was gathered locked. The outbox keeps it as a failed message with its usual
+  automatic retries, and the retry every foreground runs sends it with the workouts.
+- **A locked read is visible on every turn.** When the phone is locked at gather time, the
+  health block is one line, `Apple Health unreadable: the phone was locked when this turn
+  was sent.`, in place of the daily summary and workouts sections. An unlocked turn's block
+  is byte for byte what it was.
+
+## [App 1.0 (185), Bridge 0.162.1] - 2026-09-29
+
+**The Patterns screen draws the bridge's report: findings, measured nulls and open
+questions, in units.** Root cause of the old screen's permanent "nothing worth flagging
+yet": the app-side engine correlated intake against day-over-day scale change under a fixed
+`|rho| >= 0.30` floor, and on the real logs all eight of its pairs had enough days (60 to 88)
+and none cleared it. The engine now lives in the bridge (0.162.0); this is the screen.
+
+- **The nav row says something true every time**: the top finding in units ("calorie
+  intake 250 kcal higher on weekend days"), otherwise the counts ("0 findings, 2 ruled out,
+  13 watching"). "Not enough days yet" only when not one question has a paired day. An
+  older bridge sends no report and the row hides, as before; a past day never shows it.
+- **The detail screen**: the energy audit card (implied maintenance with its interval, or
+  why it is withheld), then Findings, Ruled out and Watching. Each row has a two-point chart
+  of the two kinds of day with the difference's interval, and the bridge's own sentence.
+  Same screen on iOS and macOS.
+- **Every row is askable**, and the facts an ask carries now hold the verdict, the effect in
+  units, its 95% interval, both arms' day counts and, for an open question, what it still
+  needs.
+- **The app-side engine is deleted** (`DietCorrelations.swift`, its view and its tests); the
+  rules it guarded (missing days excluded, a minimum per arm before any number, tied ranks,
+  wording that never states a cause) are tested in the bridge's `patterns` suite.
+- **Test fixtures are invented values.** Several vitals tests and a README example from
+  0.161.0 used one real night's numbers; they are replaced with made-up ones.
+
+## [Bridge 0.162.0] - 2026-09-29
+
+**Patterns moves to the bridge and asks better questions of better outcomes.** Root cause
+of the Health tab's permanent "nothing worth flagging yet", measured on the real logs: all
+eight app-side candidates had 60 to 88 paired days and every one sat under the fixed
+`|rho| >= 0.30` floor (largest -0.23 over 69 days). The design guaranteed that: six of the
+eight targeted day-over-day scale change, the noisiest number in the stack; days already
+flagged `Hydration_Artifact` sat in the sample; the floor ignored sample size, so a rho of
+0.25 over 70 days was discarded; a well measured null was thrown away; rest days were
+missing, so the training questions compared training days only with other training days; and
+rho is not a number anyone can act on.
+
+- **`patterns` on the live diet snapshot**, from `src/patterns.rs`, pure and computed once
+  per request: a preregistered catalogue of 15 questions (sodium, carbs and alcohol against
+  next-morning weight; alcohol, a late last meal and afternoon caffeine against sleep; alcohol
+  and training load against next-morning HRV and resting heart rate; sleep against the next
+  day's calories and saturated fat; training days, weekends and alcohol against calories).
+- **Better outcomes**: sleep, HRV and resting heart rate from the vitals ledger, and a weight
+  residual against the trailing seven-day mean with hydration artifacts excluded.
+- **Effects in units with honest uncertainty**: arm difference, moving block bootstrap
+  interval (7-day blocks, fixed seed), Benjamini-Hochberg at q = 0.10 across the catalogue,
+  at least 8 days per arm, and a split-half sign check.
+- **Three verdicts, all shown**: finding, ruled out (the whole interval inside the
+  meaningful effect, a result in its own right), and watching with days still needed.
+- **Rest days exist now**: a day with food logged inside the exercise log's span and no
+  session is 0 kcal of training. Today's open diet day is left out of intake series.
+- **Energy audit**: net logged intake against the 28-day weight trend, giving an implied
+  maintenance with its interval; withheld under 21 logged days. Reported as implied
+  maintenance rather than a "log says X deficit" figure, because the logs carry no
+  maintenance reference to measure a logged deficit against.
+- Tests on synthetic series: a planted effect is found, a planted null with enough days is
+  ruled out, a short series is watching with no number, an effect that flips between halves
+  is never a finding (shown failing with the split-half check removed), missing days are
+  excluded rather than filled, the open day is dropped, the audit recovers a planted deficit
+  and withholds when thin, and no sentence reads as a cause.
+
+## [App 1.0 (184), Bridge 0.161.0] - 2026-09-29
+
+**The Health tab's Patterns row always said "nothing worth flagging yet", and the one
+outcome it could test against was the noisiest number there is.** Root cause, measured on
+the real logs before this change: all eight candidate pairs had enough data (60 to 88
+paired days each) and every one landed below the fixed `|rho| >= 0.30` floor (the largest
+was exercise kcal against next-morning weight change, rho -0.23 over 69 days). Six of the
+eight targeted day-over-day scale change, which water, glycogen and weigh-in timing swing
+by one to two pounds. Sleep, resting heart rate and HRV respond to alcohol, late meals and
+training within a day and are far steadier, but nothing on the Studio kept a daily history
+of any of them: the per-turn health block is read once and never stored. This release
+builds that history; the engine and the screen that use it follow.
+
+- **A daily vitals ledger on the Studio**: `POST /jesse/diet/vitals` upserts whole days
+  into `diet-logs/vitals-log.csv` (sleep, deep, REM and awake minutes, resting HR, HRV
+  SDNN, steps, active kcal, respiratory rate, wrist temperature). One row per date: a
+  resend replaces the row where it stands, a new date is appended, LF line endings, RFC
+  4180 quoting. A metric HealthKit had no sample for is an empty cell, and a day with no
+  metric at all is refused rather than written, so a failed read can never blank a
+  measured night. The diet CSVs are never read or rewritten by it.
+- **`vitalsSeries` on the diet snapshot**: the ledger's last 120 dates, ascending, each
+  carrying only the metrics it knows. A vault with no ledger yet serves `[]` and no error.
+- **The phone feeds it** on every foreground and on the periodic background refresh:
+  120 days the first time it reaches a bridge, the last 3 days after that. It reads only
+  types the app is already authorized for, so no new HealthKit prompt. A night is its
+  wake date's (a 23:10 to 06:40 night is the morning's), through the same interval union
+  and single-source stage rule as the per-turn summary. The read is all or nothing: a
+  locked phone or a failed query sends nothing rather than a partial day.
+- Tests: the CSV upsert (a new date, the same date twice, blank metrics stay blank,
+  duplicates collapse, a foreign header is refused), the route (auth, one row per date,
+  400 with nothing written), the upload's wire shape, and the day aggregation over fixed
+  samples, including a night that crosses midnight.
+
+## [Bridge 0.160.0] - 2026-09-29
+
+**Hour-long recordings came back as their first minute and one sentence repeated about
+1,700 times.** Root cause: the Studio decode profile's `carry_context: false` was applied
+as whisper.cpp's `no_context` alone, and in whisper.cpp 1.8.3 that only clears text carried
+in from a previous call. Inside one call, every 30-second window's decoded text was fed to
+the next window as its prompt (`n_max_text_ctx` defaulted to 16384), so a sentence the model
+repeated once on far-field room audio became the prompt it repeated again, window after
+window, to the end of the file. `clean_segments` then collapsed that run to one marked
+segment, so the transcript looked short rather than broken. Seen on four Rotterdam summit
+recordings of 56 to 61 minutes (`[repeated ×1647, collapsed]`, `[repeated ×1750,
+collapsed]`, each with `loops=1` in the log).
+
+- **No carried context now means none**: a reading sets `n_max_text_ctx` to 0 beside
+  `no_context`, so each window is decoded with no prompt from the windows before it, as
+  `STUDIO_DECODE` always said it should be.
+- **The run summary names where the text ends**: `speech DONE` carries
+  `last_text=<N>s`, the start of the last new text, so a transcript whose tail is one
+  collapsed loop reads as `audio=3624s last_text=60s` in the log instead of hiding
+  behind `loops=1`.
+- Test at the engine's layer: the parameters handed to whisper.cpp for the Studio profile
+  carry `no_context: true` and `n_max_text_ctx: 0` (fails on 0.159.0 with 16384).
+
+## [App 1.0 (183), Bridge 0.159.0] - 2026-09-29
+
+**When the Studio's local speech engines failed, there was no transcript at all, and the
+recording was thrown away.** On 2026-09-28 every hour-long recording came back as about a
+minute of text. Nothing failed as far as the bridge could tell: each run logged `DONE`
+(`audio=3351s ... loops=1`, `audio=3624s ... loops=1`), and the retained results show why:
+Whisper large-v3 locked onto one sentence ("He's a technical architect at QET42.") and
+repeated it about 1,750 times to the end of the audio, which the cleanup correctly
+collapsed to one line and a `[repeated ×1750, collapsed]` mark. The second reading was so
+different (over 3,000 words) that it was not compared. The design allowed no other engine,
+and the app deletes a failed recording on every failure path, so there was nothing to try
+again with.
+
+The loop's cause is in the engine, not in this change: `STUDIO_DECODE.carry_context: false`
+becomes whisper.cpp's `no_context`, which only clears the prompt carried in from a PREVIOUS
+call. Within one call, `whisper_full_with_state` keeps feeding each window's text into the
+next (`prompt_past1`) unless `n_max_text_ctx` is 0, so an hour-long single call conditions
+on its own output throughout, which is the classic long-form loop. That fix belongs to the
+engine and is left to its own change.
+
+**Decision: the audio egress rule changes, on purpose.** "Recorded audio never leaves the
+Studio" is replaced by: **audio leaves the Studio only to a hosted speech engine the owner
+explicitly selected, and only as that engine's transcription request.** Nothing selects one
+implicitly; a local failure never escalates to the cloud unless the owner configured that
+fallback; audio still never reaches a turn, the assistant child, a vision helper, or a
+registered model through the turn path, and the turn attachment gate still refuses it. With
+no hosted engine selected (the default), behaviour and wire traffic are unchanged. The
+reason is the one above: the old rule protected the audio by leaving the owner with no
+transcript.
+
+### Bridge 0.159.0
+
+- **A hosted speech engine**, `speech/hosted.rs`, the only speech file that makes an
+  outbound request. Two wire shapes, each verified live on 2026-09-28 with a synthetic clip:
+  OpenAI's `POST <base>/audio/transcriptions` multipart upload (Fireworks serves it for
+  `whisper-v3-turbo` on its audio host, with timed `verbose_json` segments), and a chat
+  request with an `input_audio` part (Gemini's OpenAI-compatible surface, which has no
+  `/audio/transcriptions`). The decoded 16 kHz audio is cut into chunks under the
+  provider's size and duration caps with a 3 s overlap, staged as WAV in the run's 0700
+  custody directory, sent, deleted, and stitched back by time; a word run the overlap read
+  twice is kept once.
+- **"Any model that supports it" is a declared capability.** A registry entry carries
+  `transcription` (wire shape, speech slug, optional endpoint, limits). The built-in GLM,
+  Kimi and Qwen entries declare Fireworks `whisper-v3-turbo`; the three Gemini entries
+  declare their own slug on the chat shape. A `[[models]]` entry declares it with a
+  `transcription = { model = "...", wire = "...", ... }` sub-table. Each reuses its entry's
+  own token; no new secret. `<PREFIX>_TRANSCRIPTION=off`, `_TRANSCRIPTION_MODEL` and
+  `_TRANSCRIPTION_BASE_URL` adjust a built-in. Anthropic-surface models take no audio and
+  declare nothing.
+- **Selection.** `JESSE_SPEECH_ENGINE` is `local` (the default), `hosted:<id>`, or
+  `local,hosted:<id>` (local first, that engine only when the local reading fails).
+  `POST /jesse/transcriptions?engine=` overrides it for one run and is refused by name
+  (400) when the id is not an armed transcription engine; a configured default that cannot
+  be used is a 503 naming it, and is warned about at startup. `JESSE_SPEECH_SECOND_ENGINE`
+  and `?second_engine=` put a hosted engine on the second reading, which the reconciler
+  compares like any other. A hosted primary reads alone unless a second engine is named.
+- **Provenance.** Each engine in the status carries `hosted` and `host`; the status
+  carries `hosted` and `engine_choice`; the log's `ACCEPTED` line names the engine choice.
+  A hosted failure has its own kind, `hosted_failed`.
+- **`GET /jesse/speech`** lists `engines` (the Studio, then every armed hosted engine) and
+  `default_engine`. Never a token.
+- **`jesse-transcribe <file> [--engine <id>] [--language <code>] [--env-plist <plist>]`**, a
+  new binary that runs the same intake, decode, conditioning, engine, chunking and
+  reconciliation pipeline in process and prints the transcript and the disagreement list.
+  `--env-plist` takes the bridge's launch environment from its launchd plist, so it works
+  from a shell on the Studio after a `cargo build --release`, without touching the running
+  bridge. `--list-engines` prints the choices.
+- **The guards, rewritten to the new rule.** `ci-guards.sh` still fails the build if any
+  speech file but `http.rs` names the application state, the registry, the vision layer or
+  the turn path (now including `hosted.rs`), and now separately fails it on an outbound
+  request anywhere in `speech/` but `hosted.rs`, or on any request in `hosted.rs` that is
+  not `.post(&url)` to its target's URL. The wire tests are three:
+  `recorded_audio_never_reaches_a_hosted_backend` (kept, and now with an ARMED speech
+  engine on the counting server, which must see nothing when not selected);
+  `a_selected_hosted_engine_is_the_only_place_the_audio_goes` (a PCM canary reaches the
+  selected engine's transcription endpoint and nothing else, and the same audio as a turn
+  attachment is refused); and `local_then_hosted_sends_audio_only_when_the_local_reading_fails`.
+
+### App 1.0 (183)
+
+- **Choose the engine.** The language sheet lists the engines the bridge offers, starting
+  on the Studio's own default; every hosted row says it sends the recording on from the
+  Studio and to which host. A choice is for one recording and is sent as the upload's
+  `engine`. The app still sends audio only to the paired bridge.
+- **Try again instead of discard.** A failed run keeps its recording and offers "Try again
+  with" each listed engine, or Discard. It is deleted on success, on Cancel, on Discard, on
+  picking another recording, and by the launch sweep a day after it failed (the share
+  inbox's existing `sweep` for a hand-off). On the iPhone the kept run survives a relaunch
+  as an offer and never restarts on its own; a retry is a new run with a new upload tag.
+  A file that is not audio is not kept.
+- **A cloud transcript never reads as a Studio one.** The header says "transcribed on a
+  hosted engine at `<host>` (`<engine>`), not the Studio" when a hosted engine made it.
+- The comments that called a failed recording "not worth storing" are rewritten.
+
+Not changed: the Speech Recognition permission text still says nothing is uploaded, which
+is no longer true when the owner chooses a hosted engine; that is its own change.
+
+## [Bridge 0.158.0] - 2026-09-28
+
+**Every deploy was a new app to macOS, so privacy grants did not survive a deploy.** Root
+cause: the sentinel installed each build with the linker's ad hoc signature, which gives
+every build a new code identity (`Signature=adhoc`, `Identifier=jesse_bridge-<hash>`).
+macOS keys Local Network and Full Disk Access grants to that identity, so each deploy added
+another jesse-bridge row to the Local Network list (about twenty on the Studio) and could
+lose LAN access until someone clicked Allow at the screen.
+
+- **The deploy signs every staged binary** with a configured identity, after the build and
+  before the symlink swap: `codesign -f -s <identity> -i <identifier>`, then `codesign -v`.
+  The bridge's identifier is its launchd label (`JESSE_SENTINEL_LABEL_BRIDGE`);
+  every other binary is `<label>.<name>`. A signing or verification failure (or a
+  `codesign` that runs past 60 s, which is what a keychain waiting on a prompt looks like)
+  fails the deploy in the stage phase with every symlink still on the old build.
+- **The identity is configuration**: `JESSE_SENTINEL_CODESIGN_IDENTITY`, else the first line
+  of `~/.jesse-sentinel/codesign-identity`. Unset, the deploy says in its log that it is
+  shipping ad hoc binaries.
+- Tests at the sentinel's layer, through a `codesign` shim: a configured identity signs and
+  verifies every binary under the right identifier, and a failure of either the sign or
+  the verify step aborts before the swap, the rollback record and the restart.
+
+## [App 1.0 (182)] - 2026-09-28
+
+**Picking a folder on the Vault tab showed its archive, not its notes.** The folder filter
+was a recursive path prefix and the list is the newest 30 notes by mtime, so a folder whose
+`archive/` subfolder was large and busy was, in practice, a view of that archive:
+`Projects/Research` holds about 27 live reports and about 887 archived ones, and the top of
+the list was archived reports. A regression test with 5 live notes and 200 newer archived
+ones under one folder returned 30 archived notes and no live one on `main`.
+
+- **A held folder is exact by default**: its own notes, not everything beneath it. Each
+  one can be widened to "and subfolders" from its chip or from the picker's context menu.
+- **Several folders at once.** The selection is an ordered set (`VaultFolderSelection`)
+  that owns both halves of its predicate, the Swift `includes` and a parameter bound,
+  escaped SQL fragment, and a test proves the two agree over every fixture path.
+- **Archives fold away.** With any folder held, notes under an `archive` directory list
+  under a collapsed Archived section, from a query of their own with its own `LIMIT`, so
+  an archive can never crowd a live note out; typed results rank live before archived.
+  The segment test now lives in one place (`VaultArchive`), and the offline answerer's
+  `VaultRetriever.isArchived` calls it.
+- **The picker drills down** a level at a time with a selection circle per row, a chevron
+  into subfolders, a "This folder" row on every level below the root, a flat list while
+  searching, and a draft selection applied on Done and discarded on Cancel.
+- **Counts are the folder's own**: `VaultFolderCount` gains `directCount` and
+  `subfolderCount` beside the recursive `noteCount`, from the same fold over the indexed
+  paths. No schema change, no reindex.
+
+## [App 1.0 (181)] - 2026-09-28
+
+**The app's gate was red, and had been for days, so tests could go red unnoticed — and
+four did.** `scripts/local-ci-macos.sh` stops at the first failing step, and it never got
+past `iOS test`: seven UI failures that had been red long enough to read as scenery. Behind
+them, unseen, were a package suite that segfaulted, a coordinator test and a Mac test that
+both went red with App 1.0 (175), and a Mac step the gate had not reached in days. Ten
+failing tests in all, and not one of them a defect in the app: every one was a test
+asserting something that had deliberately changed, depending on state it did not control,
+or leaking a window.
+
+**`RunCoordinatorStreamTests` still expected narration to be part of the answer.** App 1.0
+(175) made a tool call the narration boundary: what streamed before it leaves the answer
+for the Thinking row and the answer starts again. The test emitted a delta, a tool call and
+another delta and asserted the two deltas concatenated. It now asserts the split it should
+have been changed to assert — and it asserts the half nothing else covers, that
+`partialText` and `partialThinking` carry the two halves through the coordinator, which
+`NarrationWireTests` cannot see because it drives `LiveReply` directly.
+
+**`TodayToolbarUITests` opened on whatever segment the last run left behind.** The Today
+tab has two segments and remembers the one this device was last left in, per device, in
+`UserDefaults` — which on a simulator survives between runs. A run that ended on the
+Strands board started the next one there, where the day's sort menu and badge filter do not
+exist, and all three tests failed on their anchor with "the Today navigation bar is up"
+while the app was showing a perfectly good board. They now pin the segment (and the badge
+filter, stored for the same reason) with `-key value` launch arguments, the seam
+`ModelPickerMenuUITests` already uses for the device's default model. It shadows the stored
+value for that launch and writes nothing.
+
+**And `JesseVaultTests` segfaulted, which stopped the gate at its FIRST step.** App 1.0
+(178) added a macOS test that opens an `NSWindow` and closes it. A programmatically
+created window releases itself on close, which under ARC is an over-release: the test
+still holds it. It does not fail where it happens — it corrupts the process and blows up
+later, in `objc_autoreleasePoolPop` at the end of an unrelated test, so `swift test`
+reported `signal code 11` in `VaultBrowserModelTests` or `StrandMenuTests` depending on
+the run. `window.isReleasedWhenClosed = false` is the fix, and it is the same line
+`ComposerTextViewTests` has carried since the Mac composer work, for the same reason.
+
+**`MacConcurrentRunTests` was the same App 1.0 (175) change, on the Mac.** "Two live
+turns, two live texts" yielded a delta and then a tool call into the same conversation and
+expected the delta to still be the answer. It now runs the conversation that calls a tool
+through BOTH halves — what it said before the call is its narration, what it says after is
+its answer — and asserts that neither reaches the other conversation. The narration was
+the one channel that had no non-mixing test at all.
+
+**`ModelPickerMenuUITests` matched a menu row by its whole label.** A row's accessibility
+label is its title AND its second line — `Claude Fable 5.1, 5h 23% · week 41%` — and that
+second line is the thing these tests are about. An equality match stopped finding any row
+the day usage reached them: the menu was up and correct, and the failure read "the model
+menu is presented". Rows are matched by prefix now, in the wait and in the height reader.
+
+### Changed
+
+- `VaultEditorStartTests.testOpeningPutsTheLineAtTheTopOfAnNSTextView`: owns its window
+  (`isReleasedWhenClosed = false`), with the reason written beside it.
+- `MacConcurrentRunTests.testTheTwoConversationsLiveTextNeverMixes`: B narrates, calls a
+  tool and then answers; A's answer, narration and activity line all stay its own.
+- `RunCoordinatorStreamTests.testDeltasSplitAtAToolCallThenOneTurnOnDone` (renamed from
+  `testDeltasBuildPartialThenSingleTurnOnDone`): asserts the narration boundary, that the
+  reset is published immediately rather than coalesced, that the narration stands while the
+  answer streams, and that both are cleared on `done`.
+- `TodayToolbarUITests`: a `launchOnTheDay()` helper pinning `today.segment` and
+  `today.badgeFilter`; all three tests launch through it.
+- `ModelPickerMenuUITests`: `openMenu` waits on a `label BEGINSWITH` predicate and
+  `modelRowHeights` keys by the model's name matched as a prefix.
+
+### Added
+
+- `TodayToolbarUITestContractTests` (JesseTests): pins `TodayViewPreferences.segmentKey`
+  and `badgeFilterKey` against the strings the UI test hardcodes, and pins that `today`,
+  `NO` and `strands` read back the way the launch arguments assume. The sibling of
+  `ModelPickerUITestContractTests`, and there for the same reason: a renamed key would send
+  the argument to a domain nothing reads, and the UI tests would go red again with the same
+  misleading message.
+
+## [App 1.0 (180), Bridge 0.157.0] - 2026-09-28
+
+**A recording attached or shared into a conversation had to be transcribed with Jesse open
+and in front the whole time.** Locking the phone, switching apps or leaving the conversation
+could throw the Studio's transcript away. Measured in the simulator on `main` before any change
+(simctl only, a 23 minute fixture, a local branch bridge on the accurate tier):
+
+- **In the background while the Studio worked:** iOS suspended the app about 17
+  seconds. The Studio run went on and finished; nothing on the bridge depends on the phone
+  polling. If the first poll after returning succeeded, the transcript still landed. If it
+  failed (reproduced by holding the bridge for 30 seconds across the return, which is what a
+  tailnet reconnecting after unlock looks like), the suspended minutes had already been
+  counted as silence, so that one timeout gave up on the finished Studio run and fell back
+  to this device's engine.
+- **Terminated by the system mid-run:** the run lived only in the composer's memory. The
+  relaunch purged its working copy and resumed nothing, and the Studio's finished result
+  expired unread an hour later.
+- **Leaving the conversation:** the run was the composer's `@State`, held weakly by its own
+  task, so the transcript was dropped when it arrived, and the restored draft said the
+  transcript was not coming.
+- **In the background during the upload:** the upload was an ordinary session task, which
+  stops with the process; its failure on return read as "the Studio can't be reached".
+- **Screen locked:** the same as the background case (not separately drivable with simctl).
+
+The fix:
+
+- **A run belongs to its conversation.** `RecordingRuns` (JesseKit) holds one model per
+  conversation for the app's lifetime; the composer only observes it. Only Cancel ends a
+  run, and Cancel still stops the Studio run and deletes the audio.
+- **Every confirmed run is written down** (`TranscriptionRunStore`, Application Support,
+  excluded from backup), with the audio moved into the store for exactly the run's
+  lifetime. A relaunch follows the Studio run by its id, reattaches to an upload still in
+  flight, or sends the recording again; it never uploads twice.
+- **The upload goes out on a background `URLSession`** (`BackgroundStudioUploader`), still
+  the one request that carries audio, still to the paired bridge's `jesse/transcriptions`.
+  Polls and cancel stay on the ordinary session.
+- **Silence counts only in the foreground** (`ForegroundClock`). This device's engine runs
+  only in the foreground: when it is needed in the background the run waits and a
+  notification says to open Jesse.
+- **A `BGContinuedProcessingTask`** (`com.tag1.Jesse.transcription.*`) keeps the process
+  working with visible progress; its expiry leaves the run written down and never cancels
+  the Studio.
+- **The bridge keeps a finished result for a day** (`DEFAULT_RESULT_TTL_SECS` 3,600 to
+  86,400) and, when the upload asks with `?notify=1&conversation_id=`, pushes the ending to
+  the registered device: `transcription_id`, `conversation_id`, `outcome` and an alert, no
+  transcript text. The upload's answer says `notify: true|false`, so the app posts its own
+  "Transcript ready" only when no push is coming. An older app sends neither field and gets
+  the old behaviour; an older bridge ignores them and the app still transcribes in front.
+- **A finished transcript lands in the conversation, not the screen:** in the composer when
+  it is on screen, otherwise in that conversation's saved draft with the same header,
+  place line and uncertainty block, never sent.
+- The Mac is unchanged: it builds the same model without a durable run.
+
+## [App 1.0 (179)] - 2026-09-28
+
+**Offline, "What is my birthday?" was answered "Jamie's birthday is on Tuesday, December 9."**,
+cited from a live trip itinerary titled for another person's birthday that named the owner
+once, in its list of travellers. The owner's birthday sits in a live note under
+`### Jeremy's Birthday (Sep 4 ...)`. Replayed over the real vault before any change, the
+cause was the third of the three suspected (not an old build, not an unset owner name):
+with the name set, the retriever could not tell a note ABOUT the owner from one that
+MENTIONS him.
+
+- With the name `Jeremy` and no embedding the right chunk was first; with the device's
+  embedding a note that only quoted the heading was lifted over it. With the four-spelling
+  setting (`Jeremy, Jeremiah, Jeremia, Andrews`) it was not in the top five at all: the one
+  OR query is read 120 bm25 rows deep, and notes dense in the owner's names filled every
+  row.
+- `LookupPlan.namesOwnerAsSubject`: a title or heading with the owner's name in possessive
+  or subject position, followed within two tokens by a word of the question
+  (`Jeremy's Birthday`), says the chunk is his. The name comes from the setting and the
+  words from the question; nothing is special to birthdays.
+- The retriever ranks such a chunk ahead of others that matched as many of the question's
+  words, and fuses those chunks as their own group ahead of the other live ones, so the
+  embedding cannot lift a decoy back over them. It never outranks a chunk that matched
+  more of the question's words.
+- `LookupPlan.subjectExpression` fetches those candidates with one FTS5 query over the
+  title and heading columns (`NEAR(owner, word, 2)`), unioned ahead of the OR scan, so the
+  scan's depth can no longer drop them.
+- The answer: for a first-person question the prompt says who the asker is, the
+  instructions say a fact about a different named person is not an answer, and
+  `VaultAnswerer.isAboutSomebodyElse` turns such a draft into the ordinary not-found.
+- A first-person question on a device with no owner name now says so under the offline
+  reply, instead of silently searching for every birthday in the vault.
+
+Regression tests at the retrieval layer (`VaultOwnerSubjectTests`) over a synthetic live
+decoy of the itinerary's shape, and over a vault with more notes carrying the owner's names
+than the scan is deep; both failed before the change. The lookup gate, the time limit,
+`isGrounded` and the `Inbox/` exclusion are unchanged.
+
+## [App 1.0 (178)] - 2026-09-28
+
+**The note editor opens where the reader was, and the reader comes back to where the edit
+was.** Edit always opened the editor at the top of the note, so every edit began with
+hunting for the passage that had been on screen, and after Save or Cancel the reader was
+wherever SwiftUI had left it. The reader never recorded its position, the editor took no
+starting position, and nothing scrolled either of them.
+
+- The reader keeps the scroll id of its topmost block (or raw line) through
+  `scrollPosition(id:anchor:)` over `.scrollTargetLayout()`, the ids it already had. Edit
+  opens the editor at that block's file line; an unscrolled note opens at line 1.
+- A block's `line` already counts the frontmatter (the parser starts at the line after its
+  closing fence), and a raw line is a file line, so no offset is applied anywhere.
+- The editor turns the line into a UTF-16 `NSRange` against the text view's own text, puts
+  the caret there, and brings that line to the TOP of the view, not the bottom edge the
+  keyboard covers. Once, on first layout, never on a later update. A line past the end
+  (the note shrank on disk) clamps to the last line.
+- Edit here, in each formatted block's context menu (long press on the iPhone, right click
+  on the Mac), opens the editor with exactly that block's source lines selected. It is
+  absent wherever Edit is refused (`Today.md`, a cut note), through the same rule.
+- Save and Cancel report the caret's line. The reader scrolls the block containing it to
+  the top, after the reload on Save so it resolves against the saved note, with no search
+  hit tint.
+
+All in JesseKit, so the iPhone and the Mac both have it. The search hit landing, the save
+path and the outbox are unchanged.
+
+## [App 1.0 (177)] - 2026-09-27
+
+**"When is my flight today?" was answered "Not found in the vault on this device", with
+the answer sitting in three live notes.** Both questions asked on the phone that Sunday
+with the bridge unreachable — the owner's own phrasing, and "When is the KLM flight to
+Amsterdam today?" — reached the itinerary's `## Flight Details`, the trip note's booking
+section and the day's list, and retrieved none of them. Three causes, each proved against
+the real vault before anything was changed:
+
+1. **Every word of the question was a requirement on the note.** The chat path dropped
+   stop words and then handed the survivors to `VaultSearchQuery.matchExpression`, which
+   joins tokens with `AND`. "today" is not a stop word and no note writes it for a date,
+   so the precise pass matched nothing; the single-keyword fallback then fused a top
+   twenty PER WORD, and the fused four need not hold the right chunk.
+2. **The owner's name was one more requirement**, appended to a first-person question by
+   App 1.0 (170). A booking, a calendar line or a Today item rarely names whose it is —
+   and the one that did spelled it `JEREMIAH KIRSTEN ANDREWS`, which the prefix term
+   `"Jeremy"*` does not match.
+3. **The model was never told the date.** With `Sun 27 Sep` in front of it and no idea
+   what day it was, abstaining was the correct behaviour under its own instructions.
+
+A question is now PLANNED rather than tokenized. `LookupPlan` reads it as concept groups:
+one per content word, every spelling of the owner's name as one, and the absolute forms of
+whatever day a relative word named as one more. ONE FTS5 query ORs every term of every
+group, and a chunk is ranked by how many GROUPS it matched — the question's own words
+first, the owner and the date as modifiers on top of them, bm25 breaking the ties. Nothing
+is required, so no single word can empty the result, and four spellings of one name are
+four chances to match one concept rather than four concepts.
+
+**The typed search box is untouched.** Its rule is every token and it stays every token:
+the person typing into a field chose those words. Only the chat retrieval path changed.
+
+On the real vault, pinned to the morning of the incident: "When is my flight today?" went
+from four unrelated chunks to the trip note's booking section third and the itinerary's
+flight table fourth — both carrying `KL1654`, `12:40` and `Sun 27 Sep`. "When is the KLM
+flight to Amsterdam today?" now ranks the right NOTE first but still the wrong section of
+it: the booking row says `AMS`, not `Amsterdam`, so the fare table that was researched
+before the booking matches one more of the question's words. The vocabulary gap between
+`AMS` and `Amsterdam` is the expansion tier's job and that tier is unchanged here.
+
+### Added
+
+- `LookupPlan` (and `VaultClock`) in JesseVault: the pure planner. Content words with the
+  relative day words removed (today, tonight, tomorrow, yesterday, this morning, this
+  afternoon, this evening, this week, next week), the owner's forms, and the day's
+  absolute forms derived from one list of nine formats (`2026-09-27`, `27 Sep`, `Sep 27`,
+  `27 September`, `September 27`, each of the four again behind the weekday abbreviation
+  an itinerary table uses). `this week` and `next week` name a span, so they leave the
+  query and bring no date with them. Every form is spelled in the device's locale AND in
+  English, because the notes are English on a device that may not be.
+- `VaultSearchQuery.anyMatchExpression(_:)`: the OR expression, each term a quoted FTS5
+  phrase with a prefix on its last word, so `27 Sep` also matches `27 September`.
+- `VaultSearcher.matchingAny(_:limit:)`: the one query, uncollapsed, so the concept rank
+  sees a note's flight table even when bm25 preferred another of its chunks.
+- `VaultRetriever.byConcept(_:plan:)`: the rank, and `lexicalScanLimit` (120 rows) it
+  ranks over.
+- `VaultRelativeDateRetrievalTests`: nineteen tests over the floor corpus — both
+  questions, the same shape for "tomorrow", every relative phrase and the day it means, a
+  day no note mentions, the owner's four spellings counted once, a first-person question
+  still finding a note that names nobody, the rank itself, and the prompt's date line.
+
+### Changed
+
+- `VaultRetriever.retrieve`: three widening passes became one query plus the existing
+  expansion tier, which is now additive rather than replacing. The archive demotion, the
+  `Inbox/` exclusion, the budget and the embedding fusion are unchanged; the fusion now
+  reorders the concept rank rather than bm25's raw order.
+- `VaultAnswerer.prompt`: states the date first — `Today is Sunday, 27 September 2026.` —
+  in the device's locale and zone, from an injected clock. Unconditional: thirty
+  characters, and "is that this week?" is a question about the date that does not contain
+  the word.
+- `VaultAnswerer.instructions`: one more sentence, "Today, tomorrow and yesterday mean the
+  date in the first line." Thirty-six words, still under the sixty-word ceiling.
+- `VaultAnswerGenerating`: a second, defaulted `generate(question:chunks:clock:)`. Only
+  one conformance builds a prompt; the stubs do not have to mention a date they have no
+  use for.
+- `OfflineLookupSettings.ownerName`: may hold several spellings separated by commas
+  (`Jeremy, Jeremiah, Jeremia, Andrews`). `PromptStore.ownerName`, which builds sentences,
+  answers with the first form alone.
+- `OfflineAnswerService`: one `VaultClock` for the turn — the day the retriever resolves
+  "today" against, the day the prompt states, and the stopwatch the diagnostics row is
+  timed with. It replaces the `now` closure.
+- `VaultRetrievalFixture`: two itineraries of the same shape on different days, a Today
+  list that names the flight without the word, four live notes that say "flight" and
+  answer nothing, six that name the owner and answer nothing, a pinned clock and an owner
+  name. The floor suite grew from fourteen questions to eighteen; the four new ones each
+  ask with a word no note contains.
+
+## [App 1.0 (176)] - 2026-09-27
+
+**A saved note edit showed on the reader only after a relaunch.** Edit a note, Save, and
+back in the reader the text was as it had been before the save, under "The Obsidian copy on
+this device is behind"; force quit, relaunch, and the edit was there. It started with bridge
+0.154.0, whose `GET /jesse/vault/note` made the reader ask the Studio on every open. Before
+that route existed the reader always showed the device's copy, so nothing could race.
+
+**The root cause: the reload after a save raced the unawaited outbox flush, and the open
+decision ignored this device's own queued writes.** `VaultNoteWriter.replace` queues the
+write, writes the local file, and starts the flush without waiting for it. The editor's
+Save then reloads the reader at once, which reads the new local bytes and asks the Studio
+with their hash; the flush has usually not reached the bridge yet, so the Studio answers
+with its old copy, and `VaultNoteOpening.decide`, working from the two hashes alone, showed
+that old copy as if the device were behind. When the flush then landed, nothing reloaded:
+the outbox's change notice only refreshed the pending count. Two smaller holes led to the
+same screen. A save to the Studio's copy (`VaultBridgeCopyWriter`) whose flush came back
+`503` or failed left the write queued and reloaded onto the Studio's unchanged text, with no
+sign that the save was only waiting. And `VaultNoteWriter` never cleared the opener's ten
+second reuse cache, so a Studio copy fetched just before a local save could be served to the
+reload after it. Failing tests confirmed all three on `main` before anything changed.
+
+**The fix, all in JesseKit, so the iPhone and the Mac both have it.**
+
+- The open decision takes this device's unanswered writes to the note. When the newest one
+  left the local copy exactly as it is now, the local copy is the newer one by construction
+  and opens as the device's own, editable, with no "behind" line. A conflicted write, and
+  every offline answer, decide exactly as before.
+- On the Studio's copy, an unanswered save is shown as what was saved, with the pending
+  notice and a header line saying the change has not reached the Studio. An edit or a tick
+  made on it takes it as its base, so a second save queues against what is on screen. The
+  Obsidian folder is still never written from the Studio's copy.
+- The reader reloads, without a spinner, when a write of its note is answered (applied or
+  refused), and never while the editor is open. A write answered while the reader was
+  asking the Studio makes it ask once more.
+- `VaultNoteWriter` clears the opener's cached copy after every write, as
+  `VaultBridgeCopyWriter` already did. The reader's default writer now uses the reader's own
+  outbox and opener.
+
+No sleep, retry or polling: the reader shows the saved text because the decision knows it is
+the saved text, and the Studio's answer is read when the outbox reports it.
+
+## [App 1.0 (175), Bridge 0.156.0, Agent 0.12.0] - 2026-09-27
+
+**Every conversation now opens on the answer.** A scheduled run used to open on a screen or
+more of instructions nobody typed, and a reply could lead with the model's working
+narration ("Starting now: I'll find the checked archive boxes…") as if it were part of the
+answer. A prompt the owner did not type is now always folded under a compact Prompt row,
+and narration is folded into a separate, visibly different Thinking row above the answer,
+on the iPhone and on the Mac.
+
+**What was found first.**
+
+- *What a reply stores.* Live, the app stores the bridge's final `response`. For Claude Code
+  that is the CLI's `result` (the last assistant message), so narration streamed as deltas
+  and then vanished; for Codex the commentary phase never reached the app at all; for the
+  direct harness `agent/src/loop.rs` glued every visible delta of the turn into the answer
+  with no separator, narration included.
+- *Where the narration showed.* Hydration is one turn per transcript line
+  (`bridge/src/sessions.rs`, `shape_turn_line`), so every assistant message the model wrote
+  before a tool call came back as its own Jesse bubble. A scheduled run is only ever seen
+  hydrated, which is why its conversations showed narration as answers. The live view had
+  the same fault in miniature: the streaming text was every delta, narration and answer as
+  one block.
+- *Where the prompt came from.* A scheduled fire (`scheduler.rs`, `run_one`) and a strand
+  tick mint a fresh conversation through the same `start_turn` as a typed message; the
+  hydrated user turn is the prompt, and nothing on the conversation, the turn or the wire
+  said the owner did not type it (`ConversationRecord.origin` existed but was never set by
+  either). The app's own composed prompts (morning routine, automatic health turns, Today
+  actions) were stored as plain user turns too.
+
+**Root cause: the boundary each harness already reports was dropped before the app.** The
+tool call that closes a block of narration (Claude Code's `tool_use` block start, the
+direct loop's next call, Codex's `commentary` phase) was known to the bridge and thrown
+away; and where a turn came from was known to the code that sent it and never recorded.
+
+### Added
+
+- Bridge: the job's stream registry cuts the streamed text where the harness reported a
+  tool call. Text a tool call closed is narration; `result` is the answer. It is settled on
+  the raw answer (`stream_settle_narration`), and carried apart as `narration` on the `done`
+  frame, the poll result and the persisted job. When the answer IS the whole stream (the
+  empty-`result` fallback) the narration is already inside it and is not carried twice.
+  `response` is unchanged, so an older app still shows every reply in full.
+- Bridge: a live `reset` adds `narration` and `answer` once something has been narrated
+  (`text` is still the whole buffer), and a new `narration` SSE event carries a Codex
+  commentary block (`TurnSink::narration`, defaulted to a no-op).
+- Bridge: hydrated assistant turns carry `"narration": true` when the transcript itself
+  says the message stopped for a tool (`message.stop_reason == "tool_use"` for Claude Code,
+  a message carrying a tool call for the direct loop). Omitted otherwise.
+- Bridge: `POST /jesse` takes `sent_for`, a short label naming what sent a turn the owner
+  did not type. It is recorded on the conversation only by the turn that creates it
+  (`ConversationStore::register_sent_for`) and listed as `sent_for` on
+  `GET /jesse/conversations`, omitted when typed. The scheduler sends
+  `Scheduled: <schedule id as words>`, strand ticks `Strand tick`.
+- Agent 0.12.0: `TurnOutcome.text` is the last call's text (the answer) and
+  `TurnOutcome.narration` the earlier calls' text, each followed by a tool call. A last call
+  that said nothing still delivers everything that streamed, with no narration.
+- App: `Turn.sentFor`, `Turn.thinkingText`, `Turn.isNarration` and `JesseThread.sentFor`,
+  all additive defaulted columns (lightweight migration, no resync).
+- JesseKit: `PromptFold.hint` decides a folded prompt from where it came from, never its
+  wording: the turn names its sender, or it carried a screen's context with nothing typed,
+  or it is the opening turn of a conversation the bridge marked `sent_for` (or an automatic
+  thread from before labels). `ReplyFold` and `TranscriptItem.items` group narration with the
+  answer after it; `LiveReply` applies the same tool-call cut to the live stream. Both apps
+  render through these, so they cannot drift.
+- App: the Prompt row (document symbol, "Prompt", the sender, a chevron) sits trailing where
+  the bubble would be and expands to the full, selectable prompt. The Thinking row (brain
+  symbol, smaller and dimmer, no bubble) sits leading above the answer and expands to the
+  narration in secondary colour behind a thin leading rule, capped in height so opening it
+  never pushes the answer far down. Both are single VoiceOver buttons with a label, an
+  expanded or collapsed value and a hint, use Dynamic Type text styles, and animate with the
+  system default (none under Reduce Motion). Expansion is view state: reopening a
+  conversation folds everything again. While a turn runs, its narration sits in the Thinking
+  row's "Thinking…" state and the answer streams below it.
+- App senders label their prompts: morning routine, automatic health turns, the Health
+  tab's start new day, Today actions and Process updates, annotation reviews, and the
+  offline-answers review. The label rides `sent_for` so every other device folds the turn too.
+
+### Changed
+
+- Share (iOS) carries every prompt, thinking and answer in full, labelled
+  (`JesseThread.sharedTranscript`).
+- The Mac list row previews the latest answer only (`JesseThread.lastAnswerText`); it used
+  to show whatever turn was last, a prompt or narration included.
+- Conversation search also matches a reply's stored narration (`Turn.searchableTexts`);
+  folded prompts were already searched through `text`.
+- `send(… sentFor:)` is a required parameter of both client protocols, with no forwarding
+  default, for the reason the protocols give.
+
+### Not changed
+
+- Push text and unread already used the final `response`, which is the answer for every
+  harness now. The iOS list shows titles only.
+- Conversations adopted before this bridge carry no `sent_for`: an old scheduled run's prompt
+  still shows until it is re-sent, and old hydrated narration turns stay as they were stored.
+  Automatic threads and context-only asks fold from their stored fields.
+- A bridge deploy is needed for the Thinking split and for scheduled prompts to fold.
+
+## [App 1.0 (174)] - 2026-09-27
+
+**The Strands board opened in Most recent on every launch, whatever lens was last picked.**
+Tree or By group lasted only as long as the process: the lens lived on `StrandsModel` and
+nothing stored it, so an owner who reads the board as a tree re-picked Tree after every
+relaunch. The board now opens in the lens this device was last left in, and keeps it until
+another one is picked.
+
+The lens is remembered per device and never sent to the bridge, exactly as the badge filter
+is: which order a board is shown in is a fact about this phone or this Mac. It goes in
+`TodayViewPreferences`, the store both shells already use for the day's view state, and the
+models still hold no storage of their own — each shell loads the value before the board's
+first frame and writes it back when it changes.
+
+**What is stored is the CHOSEN key, never the effective one.** `effectiveSortKey` falls back
+to Most recent whenever Tree is not offered, which is the case before the first snapshot
+arrives and against any bridge that does not serve `parent`. Persisting what the menu shows
+would therefore have overwritten a remembered Tree with that fallback on every cold launch,
+which is the same bug in a new place. A stored Tree is kept while the board cannot draw it
+and takes effect the moment a board that serves parents lands; an unrecognised stored value
+reads as Most recent rather than trapping.
+
+The load happens where each model is built — `RootTabView.makeStrandsModel()` on iOS, the
+`init` of `MacTodayView` on the Mac — rather than in a `.task`, which fires after the first
+frame and would have drawn the board once in Most recent and then reordered it under the
+reader. Nothing else about the board is persisted: the Today day's own sort still is not, and
+the collapsed Tree parents are stored as they already were.
+
+### Changed
+
+- `TodayViewPreferences`: `strandsLensKey` (`"strands.lens"`) and a `strandsLens`
+  accessor, defaulting to `.mostRecent` when absent or unrecognised. Its doc says why the
+  stored value may be `Tree` on a board that cannot offer it.
+- `StrandsModel.sortKey`: documented as per device and remembered across launches by the
+  shells; the model still holds no storage. `effectiveSortKey` is documented as never
+  persisted. Neither it nor `availableSortKeys` changed behaviour.
+- `RootTabView`: `strandsModel` is built by a new `makeStrandsModel()` that applies the
+  remembered lens at construction, and an `.onChange(of: strandsModel.sortKey)` writes the
+  chosen key back through the view's own `TodayViewPreferences`.
+- `MacTodayView`: the same pair — the stored lens applied in `init` before the board's first
+  frame, and an `.onChange(of: strands.sortKey)` beside the badge filter's own write-back.
+- `StrandsLensMemoryTests`: the default, the relaunch, an unrecognised stored value, and the
+  one that pins the reason the chosen key is stored (a `Tree` held on a board with no
+  snapshot draws Most recent, keeps the choice, and returns to Tree once the board loads).
+- `TodayTabTests` and `MacTodayTests`: a per-shell relaunch test each, in the shape of the
+  badge filter's, asserting the effective lens is not what gets stored.
+
+## [JesseKit tests compile for iOS] - 2026-09-27
+
+**A JesseKit test that could not compile for iOS merged green, because no gate compiled the
+package's tests for iOS.** `StrandBoardRenderTests`, added in App 1.0 (171), read its render
+through `nsImage` and `NSBitmapImageRep`, and from that merge on `main` could not build
+JesseKit's tests for the iOS simulator.
+
+**Root cause: the package declares iOS and macOS, and both gates compiled its tests for
+macOS only.** `ios-ci.yml` and `scripts/local-ci-macos.sh` run `swift build` and `swift test`
+in `JesseKit/`, which on a macOS 26 host build for the host and nothing else, so an AppKit type
+in a test file is invisible to them. Only the gate's older host path runs the package on the
+iOS simulator, and that is where the break was first seen, on untouched `main`. No shipping
+code changes.
+
+### Changed
+
+- **`StrandBoardRenderTests` is platform neutral.** The render comes from
+  `renderer.cgImage`, the PNG is encoded through ImageIO, and the colour count samples an
+  sRGB RGBA8 buffer, with no `#if`. Every assertion stands: the size (now 800 pixels at
+  scale 2, the old 400 points), the encode, the file write and the more than 40 colours.
+  The test also prints its colour count per appearance.
+- **Both gates compile JesseKit's tests for iOS.** A new step, "JesseKit tests compile for
+  iOS", runs `xcodebuild build-for-testing` on the package for the generic iOS simulator,
+  right after the JesseKit package step, in `ios-ci.yml` and in `local-ci-macos.sh` on a
+  macOS 26 host. An older host already compiles and runs the tests on the simulator.
+
+## [App 1.0 (173)] - 2026-09-26
+
+**Whenever the Studio could not be reached, the Mac's window grew taller than the screen and
+the composer went off the bottom edge.** Opening any conversation, new or existing, did it;
+resizing the window snapped it back; relaunching did not help while it lasted, and it stopped
+on its own when the Studio came back. The composer's "Capture to Inbox" notice is now bounded
+at two lines, and the window's minimum height is a caption's worth again.
+
+**Root cause: a vertically fixed `Text` in window level content sets the window's minimum
+height, measured at the near zero width AppKit probes with.** The notice added in App 1.0
+(149) carried `.fixedSize(horizontal: false, vertical: true)`, the ordinary way to stop a
+caption being clipped to one line. The composer is the `VStack` sibling of the transcript's
+`ScrollView`, so nothing between it and the window absorbs its height — and when AppKit asks
+the SwiftUI content how short the window may be, it proposes a width of about one point. A
+vertically fixed `Text` must answer with its fully wrapped height for the width it is given,
+which at that width is roughly one character per line: **1015 pt** for this one sentence.
+That became the window's minimum content height, taller than the laptop's screen, so the
+window could not be made short enough to show its own composer. iOS never takes that
+measurement, which is why the same pattern is harmless on the phone, and every other
+vertically fixed `Text` in the Mac's thread detail is inside the transcript's `ScrollView`,
+which does not pass its content's height up.
+
+**The fix is the notice's own layout and nothing else.** `MacCaptureOfferNotice` is a view of
+its own now, with `.lineLimit(2)` and tail truncation in place of the vertical `fixedSize`,
+and the whole sentence in `.help(…)` so nothing is lost on a window narrow enough to
+truncate it. When the notice and its Capture to Inbox button are offered is untouched, and
+the window is not clamped, resized or given a maximum anywhere.
+
+**What is asserted.** `MacComposerNoticeLayoutTests` measures the minimum, rather than
+inspecting modifiers, because the unbounded height at a near zero proposed width IS the
+defect: it hosts the notice in an `NSHostingController` and asks for
+`sizeThatFits(in: CGSize(width: 1, height: 0))`, the same question the window asks. The
+notice reports **14 pt** (1015 pt before), and the smallest composer shaped stack — a
+flexible `ScrollView` above, a `Divider`, the notice — **15 pt** (1016 pt before). A third
+case pins the control row beside it, whose `.fixedSize()` on a one line `Label` is bounded at
+17 pt, so a longer label there cannot quietly become the same defect.
+
+## [App 1.0 (172)] - 2026-09-26
+
+**Telling Jesse about an unlogged meal from a Health tab reading got a refusal and a
+request to say it again somewhere else.** On 2026-09-23 the reading was Caffeine at 0mg,
+the reply was "I had three Americanos today as normal", and the agent, obeying the "Ask
+about this" prompt's "Do not log a meal, a weigh-in, or a workout" clause, refused to log
+them and asked for the same words again as a separate message. The prompt treated the
+whole conversation as read-only when only the reading is data.
+
+The ask now logs what the owner reports, in the first message or any follow-up, exactly as
+a plain chat message would and without asking first, then answers with the updated figures
+and says what changed against the snapshot. Nothing beyond that logging is written: the
+scope sentence still keeps the dashboard and Today.md out of reach and still names the
+routines the turn must not run, and the routine names still appear only there.
+
+### Changed
+
+- `HealthAskPrompt`: the scope paragraph's "Do not log a meal, a weigh-in, or a workout;
+  do not edit the diet log, rewrite the dashboard, or touch Today.md" clause is gone.
+- `HealthAskPrompt`: a new paragraph before the scope sentence ("If {owner} tells you
+  about something eaten or drunk, a workout, or a weight reading ...") tells the agent to
+  log it, answer with the updated figures, and change nothing else; the scope sentence now
+  reads "Do not rebuild the dashboard by hand or touch Today.md". The header comment says
+  why the turn is no longer read-only.
+- `HealthAskPromptTests`: `testForbidsEveryWrite` is replaced by
+  `testLogsWhatTheOwnerReportsAndWritesNothingElse`, and
+  `testLoggingParagraphCarriesNoRoutineName` asserts no routine name appears before the
+  scope sentence. The Ops ask stays read-only and is untouched.
+
+## [Bridge 0.155.0] - 2026-09-26
+
+**A scheduled run can end with the single word `JESSE_QUIET` to say "nothing changed,
+nothing needs Jeremy", and when it does the bridge records the run as normal, sends no
+push and leaves nothing unread.**
+
+**Root cause: every clean scheduled run pushed its reply, with no way for a run that found
+nothing to stay silent.** `should_push` in `bridge/src/scheduler.rs` returned true for any
+`ran` outcome except the hard coded speech model check, and the push body was the turn's
+reply. The archive job and the strands sweep each fire eight times a day and most fires
+find nothing, so frequent jobs trained the reader to ignore the channel the scheduler
+exists to keep readable.
+
+### Added
+
+- `QUIET_SENTINEL` (`JESSE_QUIET`) beside `SPEECH_MODELS_CURRENT`. A turn that finished
+  cleanly and whose whole trimmed reply is the sentinel is QUIET; the word inside a longer
+  reply, as a prefix, or in another case is not. No config key: any job may use it.
+- A quiet run is recorded as `ran` with reason `quiet: nothing to report` in
+  `schedule.json`, the fire ledger and `GET /jesse/schedule`, and resets
+  `consecutive_failures` like any clean run. A quiet reply outranks an unmatched
+  `expect_output` (quiet, not `fired-no-output`) and the operator fire reason.
+- `should_push` returns false for a quiet `ran`. Failed, skipped and `fired-no-output`
+  outcomes push exactly as before whatever the reply said; the escalation push, the
+  prefetch hint and every non quiet payload are unchanged.
+- A quiet run's conversation is marked read through its reply (the same `read_through_ms`
+  register a device moves), so it raises neither the badge nor an unread dot. The
+  conversation and transcript are kept.
+
+## [App 1.0 (171)] - 2026-09-26
+
+**The strand board was a mess of near-identical colours with a stray line down every
+nested row.** On a phone in dark mode, Family and Trovato were the same green, Health and
+Tangent were the same green as each other, Homelab and K3s Cluster were one purple, and
+Trovato, Netgrasp, Argus and Trovato Core were one green. Every top level strand now wears
+a colour of its own, a child is a visibly lighter or darker shade of its family, and a row
+draws exactly one vertical mark.
+
+**Root cause one: a root strand took its TOPIC's colour, and there are five topics for
+eight roots.** `StrandTone` made a root exactly its topic's base from `TodayProjectPalette`,
+so the four roots filed under Personal — Family, Trovato, Health and Tangent — were issued
+the same green by construction, and no amount of stepping below them could undo it. A
+strand's colour now comes from a table keyed on the ROOT STRAND's own slug: eight slots for
+the eight roots the vault holds, each a hue with a root lightness and chroma per
+appearance, plus four spare slots a root the table has never heard of takes by a stable
+FNV 1a hash of its slug. The four roots that had a topic colour kept its family (Tag1 blue,
+Homelab purple, Perseido red, Via Con Me orange); Family, Trovato, Health and Tangent
+gained green, teal, pink and gold. Topic no longer touches a strand's colour at all, and
+Today items are untouched — they still wear their topic, exactly as before.
+
+**Root cause two: a child stepped below what the eye can see on a 3 point bar.** The old
+rule moved a child about 0.05 in OKLCH lightness and a few degrees of hue from its parent,
+and the only assertion on it was ΔE 5 from the parent — invisible at that width. A child
+now keeps its root's hue exactly and takes one lightness step per level, darker on white
+and lighter on `#1C1C1E` (in both cases away from the background, which is the only
+direction with room before the 3:1 floor), sized so each level is at least ΔE*ab 12 from
+the level above it. Siblings at one depth share a tone; their names tell them apart, and a
+tone no longer depends on who a strand's siblings are. Stepping stops three levels below
+the root. The per topic tuning table, the four hue slots and the slug hash fan out are gone.
+
+**Root cause three: the tree rail sat in the chevron column, not beside the bar it
+belonged to.** The `Tree` lens drew one rail per ancestor level, centred under that
+ancestor's chevron — indent guides, in the manner of a code editor. It sits LEFT of the
+parent's own accent bar and is never joined to it, so a nested row showed two parallel
+lines a few points apart and the outer one read as a stray. `StrandTreeRail` is deleted:
+the indent is blank space, and the row's own accent bar is the only vertical mark on it.
+
+**What is asserted.** `StrandToneTests` walks every level to the third in both appearances
+and requires every tone to clear 3:1 against its background, every pair of the eight named
+roots to be at least ΔE*ab 20 apart under normal vision, every level to be at least ΔE*ab
+12 from the level above it, and every child to be closer to its own root than to any other
+root. Colour vision deficiency is measured and PRINTED rather than gated — eight hues
+cannot all survive deuteranopia, and every row that carries a tone carries the strand's
+name. A new render test draws the `Tree` lens through the real `StrandRow` with
+`ImageRenderer` and writes a PNG per appearance, so the picture behind the numbers can be
+looked at. No bridge change and no wire change: the table keys on slugs the snapshot
+already sends.
+
+## [App 1.0 (170)] - 2026-09-26
+
+**A question about Jeremy was answered out of somebody else's archived notes.** With the
+bridge unreachable, "What's my birthday?" came back "June 26", citing
+`Projects/Research/archive/…-risk-assessment.md` and a packing list under
+`Projects/drafts/archive/`. His birthday is September 4 and it is in a live note, under a
+heading that names him; June 26 is the day a family trip left for somebody else's birthday,
+and both cited notes are finished work that mention that trip and the word "birthday". A
+first-person question now retrieves the owner's own notes, and a live note always outranks an
+archived one.
+
+**Root cause one: the first-person words were discarded and nothing took their place.**
+`LookupQuery.keywords` drops `my`, `me`, `mine` and `i` as stop words, so the index was asked
+for `birthday` alone. Nothing in retrieval knew whose birthday was wanted — and it could not
+have, because the vault never calls its owner "my". It uses his name, which the offline path
+held in a setting it never passed to the retriever.
+
+**Root cause two: `what's` was not a stop word, so the precise pass could not run at all.**
+The stop list is a list of WORDS and the tokenizer hands over contractions whole, so `what's`
+became a REQUIRED keyword. No note in the vault contains it, the all-keywords pass and the
+expansion pass therefore returned nothing, and the answer came out of the last-resort tier
+that searches each keyword alone — which for this question is the single word `birthday`.
+
+**Root cause three: an archived note ranked exactly like a note in use.** `Projects/drafts/
+archive/` and `Projects/Research/archive/` hold delivered drafts and closed research. They
+went into the fusion beside live notes, so two of them filled a four-chunk prompt about today.
+
+### Fixed
+
+- **A first-person question carries the owner's name to the index.** When a question contains
+  `i`, `me`, `my`, `mine`, `myself` or a contraction of one (`I'm`, `I've`, `I'd`, `I'll`,
+  with a phone's curly apostrophe folded to a straight one), the owner name from the app's
+  `jesse.owner.name` setting is appended to the keywords: `what's my birthday` goes to the
+  index as `birthday Jeremy`, which is what makes the precise pass find the one heading that
+  answers it. `Jeremy` matches the `Jeremy's` a note actually writes through FTS5's own
+  tokenizer, with no special case for possessives. **With no name set, or a blank one,
+  retrieval is exactly what it was** — the name is nil on such a device and every question
+  behaves as before.
+- **A contraction of a stop word is a stop word.** `what's`, `when's`, `who's`, `it's`,
+  `we're`, `I've`: a token whose stem before the apostrophe is on the list is on the list. A
+  possessive of a meaningful word is untouched, because its stem is not — `Marta's` is still
+  `Marta's`.
+- **Archived notes rank behind every live note.** Any hit with an `archive/` directory
+  anywhere in its path is fused as a separate group and concatenated after the live one, so
+  the sentence embedding can reorder within a group and can never lift finished work back
+  above a note in use. The test is a path SEGMENT, so `Archive-Policy.md` is not archived.
+  **Demoted, never excluded**: an archived note is still the only source for what a closed
+  report concluded, and it still comes back when nothing live matches.
+- `Inbox/` stays excluded exactly as it was, the gate is unchanged, the citation checks and
+  the grounding floor are unchanged, and the time limit is unchanged.
+
+### Internal
+
+- `VaultRetriever` takes an `ownerName`, defaulted nil, and `OfflineAnswerService` supplies it
+  from `OfflineLookupSettings.ownerName` — the same `jesse.owner.name` default `PromptStore`
+  reads for the prompts the app builds itself, whose key is now declared once and read from
+  there by both. Both apps reach the offline path through `OfflineAnswerService.shared`, so
+  iOS and the Mac are wired by that one read. Nothing on either platform WRITES that setting
+  yet: until a Settings field does, this fix is dormant on a device whose default is unset.
+- `VaultOwnerRetrievalTests` (11 cases) and the four-note `VaultOwnerRetrievalFixture`: one
+  live note that answers the question, one live note denser in "birthday" that names nobody,
+  and the two archived notes. The retrieval assertion fails on the pre-fix commit — the live
+  distractor comes first — and the answerer-level case shows the full path citing the live
+  note. The floor corpus is deliberately untouched.
+
+## [App 1.0 (169)] - 2026-09-26
+
+**A note opened by name shows the Studio's current copy whenever the bridge is reachable,
+and every change the app makes to a note reaches the Studio, online or offline.** Tapping
+a strand, a wiki link in a reply, a citation or a search hit now asks the bridge first:
+the Obsidian folder on the device is shown only when it is byte-identical to the Studio's
+copy, or when the Studio cannot be asked. Every write (an edit, a CriticMarkup comment, a
+checkbox in any note, an Inbox capture, an offline review request) is also queued for the
+bridge, applied there against the current file, and a conflict is shown with both versions
+rather than lost.
+
+**Root cause one: the app treated the device's Obsidian folder as the source of truth for
+notes opened by name.** `StrandOpener.resolve` tried the local copy before the bridge, and
+the wiki and note routes resolved only against the local index. Obsidian on iOS syncs only
+while it is open in the foreground, so the app showed, and opened for editing, copies
+hours behind the Studio's, while the bridge had the current one; on 2026-09-24 a folder
+renamed on the Studio did not exist on the phone and strand taps failed.
+
+**Root cause two: every write except a strand tick relied on Obsidian iOS syncing a file
+another app changed, which it does not do.** `VaultNoteWriter` wrote into the device's
+folder and only a strand step's tick was also reported to the bridge, so edits, comments,
+captures and every other tick could exist only on the phone.
+
+### Added
+
+- **`VaultNoteOpener`**, the one opener every by-name open goes through: a conditional
+  `GET /jesse/vault/note` carrying the local copy's sha256, then the local reader when the
+  hashes match, the Studio's copy with "The Obsidian copy on this device is behind" when
+  they do not or the device has none, the local copy with an offline line when the bridge
+  is unreachable or too old for the route, and "doesn't exist on the Studio" (with the
+  local copy labelled local only) for a note the Studio lacks. The vault reader makes this
+  decision on every load, so strands, `jesse://wiki`, `jesse://note`, the Vault tab's
+  opens and links followed out of a Studio copy all share it, on iOS and the Mac.
+- **`VaultWriteOutbox`**, one persisted outbox (Application Support, never the vault) that
+  every `VaultNoteWriter` write, every capture and every offline review request feeds:
+  queued before the local write and taken back only if that write fails, sent in order to
+  `POST /jesse/vault/writes` on launch, after every write, on foreground and whenever the
+  bridge becomes reachable again. `applied` removes a record; `conflict` keeps it, shown on
+  the note and in Vault diagnostics with both versions and "Keep mine" (resend with
+  `force`) or "Take the Studio's"; `refused` is shown once and dropped.
+- **Changes to the Studio's copy go through the outbox and never into the folder.** A tick
+  or an edit made on a Studio copy is sent with the Studio's hash as its base, and the
+  reader then shows the Studio's copy again. A Studio copy cut at 64 KB is read only.
+- **Vault diagnostics** gains "Waiting for the Studio" (pending count, conflicts, refusals,
+  Send now), and capture and note write rows say "delivered to the bridge".
+
+### Changed
+
+- **`StrandTickOutbox` is deleted.** A strand tick is an ordinary write record now, and the
+  bridge starts the same turn for it. `StrandTickReport` stays as the record's payload for
+  a bridge without the write route, which still receives strand ticks the old way; any
+  ticks left in the old queue are moved into the new outbox on first launch.
+
+## [Bridge 0.154.1] - 2026-09-26
+
+**The strands audit resolves a wiki link to the file that actually exists, so an image, a
+CSV or any other attachment linked from a strand note is no longer reported as
+`LINK-DEAD`, and a link that points at nothing still is.**
+
+**Root cause: `resolve_target` in `bridge/src/strands.rs` appended `.md` to every target
+that did not already end in it, without checking the disk.** A link to
+`Projects/drafts/2026-09-21-diagram.png` became `…diagram.png.md`, the existence check
+failed, and the nightly audit called an existing image dead. The same guessed value went
+into `Strand::targets`, so a strand's targets never matched an attachment either.
+
+### Fixed
+
+- `resolve_target` now takes the notes root and asks the disk: `T.md` if it is a regular
+  file, else `T` as written if it is, else the link is dead (`None`). `T.md` wins when
+  both exist, a folder never resolves, and a dotted note name such as `Bridge-0.153.0`
+  resolves to its `.md`. No extension list. `LINK-DEAD` fires exactly when it returns
+  `None`; the message text is unchanged.
+- `Strand::targets` is filesystem resolved by a new `resolve_targets`, run where a note is
+  loaded from disk (the board walk and the single strand route); `parse_strand` stays a
+  pure function of the source and records each target as written.
+- The shape only checks (`is_archived`, the prompt name test behind `QUEUE-ARCHIVED`,
+  and the `parent` slug) use the target as written, prefix stripped, and never decide
+  existence. The parent slug drops a written `.md` rather than taking a file stem, so a
+  dotted slug keeps its dots.
+
+### Tests
+
+- Six regression tests beside `finding_link_dead_and_queue_archived`, against new fixture
+  files: an existing image and CSV resolve, a missing image is dead once, a dotted note
+  name resolves to its `.md`, a folder is dead, and `T.md` wins over `T`.
+
+## [Bridge 0.154.0] - 2026-09-26
+
+**Two routes so the app stops trusting the phone's Obsidian folder: one note served by path
+or wiki target, and every write the app makes to a note applied here against the current
+file.**
+
+**Root cause one: the app treated the device's Obsidian folder as the source of truth for
+notes opened by name, and Obsidian on iOS syncs only in the foreground,** so the app showed
+and edited stale copies while the bridge had the current one. There was no route that
+served a note by path or target, so a note newer on the Studio, or missing on the phone,
+could not be reached at all.
+
+**Root cause two: every write except a strand tick relied on Obsidian iOS syncing a file
+another app changed, which it does not do,** so edits, comments, captures and non-strand
+ticks could exist only on the phone. Only `POST /jesse/strands/{slug}/ticks` carried
+anything from the app.
+
+### Added
+
+- **`GET /jesse/vault/note`** with exactly one of `path` or `target` (resolved by
+  `resolve_target`, the item detail resolver). Serves `path`, `markdown`, `modified`,
+  `sha256` of the whole file and `truncated`, capped at 64 KB like item detail, with the
+  sha256 as a strong ETag and `304` on a matching `If-None-Match`. A missing note is `404`
+  `{"error":"note_not_found"}`; a refused path is `400`. Only `.md` files under the notes
+  root: no absolute paths, no segment starting with `.`, nothing under `_to-purge/`, and
+  the canonical (symlink resolved) path is checked against the root and the same rules.
+- **`POST /jesse/vault/writes`**, a JSON array of records (`id`, `path`, `kind`,
+  `base_sha256`, `text`, `line`, `checked`, `made_at`, optional `base_text`, `force`,
+  `prologue`) applied in order, one answer per record: `applied`, `conflict` with
+  `current_text` and `current_sha256`, or `refused` with a reason, each with the file's
+  sha256. A matching base applies directly; an edit on a moved base is merged three ways
+  by line (the `diffy` crate) and overlapping hunks are a conflict; a tick on a moved base
+  is found by its line's content and applied only when exactly one line matches; a capture
+  is appended unless the entry is already in the file's last 50 lines. Applied ids are kept
+  30 days in `<state_dir>/vault-writes.json` so a resent record changes nothing. Never
+  `Today.md`, captures only under `Inbox/`, never git. While a turn holds a write lock on a
+  named file the request answers `503` and the app sends it again later.
+- **A strand tick applied by the write route starts the same turn** as the ticks route,
+  through `strandticks::report_app_tick`, now the one code path for both, so the (note, id)
+  ledger fires once however the tick arrived.
+- **SECURITY.md** records the path reader as its own security decision, as the item detail
+  section required.
+
+## [App 1.0 (168)] - 2026-09-26
+
+**A request typed while the bridge was unreachable could vanish entirely.** On an iPhone in
+airplane mode, "Track two cups of coffee. 6:50 and 7:20." was answered by the on-device model
+with a café's opening hours out of a Scotland trip guide, with three citations. Nothing was
+queued for the bridge, so the two coffees reached nobody; they were logged days later, from a
+screenshot. Every offline exchange now reaches the bridge by itself, and a request the device
+cannot perform is never answered by the device at all.
+
+**Root cause one: the gate treated any sentence without a listed verb as a question.** Every
+rule in `LookupGate` was a REFUSAL, so the gate's default was "pass" — a sentence got through
+on the strength of nothing being wrong with it. `requestVerbs` held `log` but not `track`, and
+nothing anywhere required a lookup to read as a question, so a write dressed as a statement was
+handed to a 3B model.
+
+**Root cause two: an answered offline exchange existed only in memory, and only rode a later
+message.** `finishOnDevice` queued an outbox item for a question the device REFUSED and nothing
+at all for one it ANSWERED: the pair went into an in-memory `OfflineAnswerLedger`, keyed by
+conversation, waiting for whatever Jeremy happened to send next. A relaunch lost it.
+
+**Root cause three: the carry was dropped on the first follow-up.** Sent while the reachability
+probe still read `.unreachable`, "Un, the reply makes no sense." was routed on-device; the
+device could not answer it, and the outbox item `finishOnDevice` then queued carried the raw
+sentence with no record of the exchange it was about. Hosted Claude got the complaint with
+nothing to attach it to. (A replay send, `onAck != nil`, dropped the carry too; an ordinary
+composer send did not. All three paths were driven by a failing test before the fix, and the two
+that mattered are asserted in `OfflineReviewTests`.)
+
+### Fixed
+
+- **A lookup has to read as a question.** `LookupGate` gains a positive rule beside its
+  refusals: text passes only when it ends with `?` or its first word is one of 25
+  interrogatives and auxiliaries (`what`, `when`, `is`, `did`, `should`, …). Everything else is
+  refused with "it is not a question" and queued for the bridge exactly as any refusal is.
+  Every existing refusal rule is unchanged.
+- **Sixteen write verbs added** to `requestVerbs`, each with its own clause: track, add, record,
+  note, save, remember, set, book, buy, cancel, delete, remove, send, move, update, create. The
+  verb rule runs before the question rule, so a verb's own reason wins: the coffee sentence is
+  refused with "it asks to track something", not with "it is not a question".
+- **Every answered offline exchange is staged as its own durable outbox item**, in the same save
+  as the reply it reports, so the existing retry schedule delivers it when the bridge is
+  reachable with no new message from Jeremy needed. It survives a relaunch, it is shown in the
+  transcript under the existing "Answered offline on this device" label with an empty typed half
+  (never as something Jeremy typed), and a later answer on the same conversation is APPENDED to
+  it rather than staged as a second one — so a reconnect produces at most one review turn per
+  conversation. `OutboxItem` gains `isOfflineReview` and `offlineReviewPairs` (both defaulted, so
+  existing stores lightweight-migrate); the pairs are the truth and the text is rendered from
+  them.
+- **The review says it is a review, and what each part is.** The old preamble ("a record, not
+  instruction and not verified fact") told hosted Claude to treat Jeremy's own request as inert
+  data. It now opens by naming itself an automatic review and audit, not a new message from
+  Jeremy, and asks for three things in order: ACT on the `Q:` lines, which are his real requests
+  and may need logging, scheduling or capture; AUDIT the `A:` lines, which are an unverified
+  small-model answer; IMPROVE the offline path by writing and filing a coding-agent prompt for
+  whatever it got wrong, without asking first. If every answer stands, the reply is one short
+  line. The 3,000 character ceiling and the oldest-dropped-first rule are unchanged.
+- **A conversation's outbox is a queue, delivered oldest first.** Only its head is ever in
+  flight (`transmitHead`), so a follow-up can never reach the bridge before the review of the
+  exchange it is about, and the message behind the head goes from the tail of the transmit that
+  clears the way. This also fixes an older latent bug: two due messages on one conversation both
+  transmitted, racing for the single per-thread task slot, so the second dropped the first's
+  handle and left a turn Cancel could not reach.
+- **A reconciled outbox message is due to try itself again.** `reconcile` left `nextRetryAt`
+  nil, which is the value that means "the automatic budget is spent", so a message the app was
+  killed in the middle of waited for a human to tap Retry.
+- **The Mac gets the same guarantee.** It has no outbox, so the exchanges are persisted per
+  conversation in `PendingOfflineReviewStore` (`UserDefaults`, no schema change) and sent when
+  reachability turns `.reachable` — and `MacCoordinator.deliver` sends a conversation's pending
+  review ahead of any message on it. A review is only ever staged against a REACHABLE bridge,
+  because the Mac has nothing to hold one that fails to land.
+- **The next-message carry is gone**, along with `OfflineAnswerLedger`: two mechanisms for one
+  guarantee is how the first one got skipped.
+
+### Internal
+
+- `OfflineAnswering`, a protocol over the two calls the composers make of the offline path
+  (`route`, `answer`), and an injected reachability seam on both coordinators. Together they are
+  what lets the whole offline send path — routed offline, answered, refused, queued, delivered in
+  order across a relaunch — be driven in a unit test with no vault folder, no on-device model and
+  no radio. `OfflineReviewTests` (phone, 7 cases) and `MacOfflineReviewTests` (Mac, 4 cases).
+
+## [App 1.0 (167)] - 2026-09-26
+
+**A child strand wears a shade of its parent's colour, so a family reads as a family.** Every
+Tag1 strand used to carry the identical blue, so Tag1, Jesse and Strands System could not be
+told apart by colour, and in the `Most recent` lens nothing showed that two rows were related at
+all. Each strand now has its own tone: its topic's colour at the root of its family, and one
+step per level below it.
+
+### Added
+
+- **`StrandTone`**, the derivation, inside the palette's contract. A root (no parent in the
+  snapshot, or a parent under another topic) draws its topic's base exactly, so it still
+  matches that topic's Today items. A child takes one step from its parent's tone: a lightness
+  step, a little less chroma, and a hue turn from a slot picked by an FNV 1a hash of its own
+  slug (one or two units either side of the parent), so siblings fan out and a strand keeps its
+  tone when a sibling is added, renamed or reordered. The maths is OKLCH, with gamut mapping by
+  chroma at fixed lightness and hue, because equal steps in it look equal. Levels below the
+  fourth wear the fourth's tone.
+- **The step is a row per topic and appearance**, tuned by exhaustive search so that every tone
+  at every depth to four and every slot clears 3:1 against its background, stays at least
+  ΔE 10 from every other topic under normal vision and simulated protanopia, deuteranopia and
+  tritanopia, and differs from its parent by at least ΔE 5. Most topics lighten a level at a
+  time and turn six degrees a unit. The budget is tighter where the palette's own pairs are
+  close: Via Con Me in light has no turn at all, Network and Perseido in light one degree a
+  unit, Network in dark four; dark Perseido and dark Via Con Me darken, because lighter is
+  where Personal sits for a colour blind eye; `unfiled` darkens in both and never grows a hue.
+- **A rail down every `Tree` subtree**, the way a code editor draws indent guides: one thin line
+  per level, in the parent's tone, under the parent's chevron. It is position, not hue, so it
+  survives a colour vision deficiency.
+- **`in Jesse` under a child's title** in the `Most recent` and `By group` lenses, with a dot in
+  the parent's tone. VoiceOver says the same relation in every lens, right after the title.
+- `StrandToneTests`: the OKLCH round trip, gamut mapping, roots, an older bridge, the pinned
+  hash, sibling stability, the depth cap, and the three contract properties over all 340 paths
+  per topic per appearance. `TodayProjectPaletteTests` is unchanged and still passes.
+
+Today item rows, their strand chip and the Dashboard keep their topic colour. No bridge change.
+
+## [App 1.0 (166)] - 2026-09-26
+
+**On the Mac, a message typed in one conversation would not send while another conversation was
+answering** — Return did nothing, the send button did nothing, and no error appeared. Quitting
+and relaunching fixed it, and the typed text survived. It now sends: the Mac runs turns
+concurrently, one per conversation, exactly as the phone does.
+
+**Root cause: one global run slot, gated per conversation in the composer and globally in
+staging.** `MacCoordinator` kept a single `isRunning`/`activeThreadID`/`streamingText` slot for
+the whole app. The composer's `canSend` asked "is a turn running IN THIS CONVERSATION", so in any
+other conversation the button stayed live and Return reached `send`; `stage` then asked "is a turn
+running ANYWHERE", returned nil, and set no error — an enabled control that silently refused, with
+the draft kept (which is why the text came back after a relaunch).
+
+**And a second root cause is why it lasted for hours.** The slot was released only when the
+stream finished, the SSE session's ceiling is a day (an agent turn legitimately runs for hours),
+and the stream had no stall detection — so a connection that died without closing (a lid shut, a
+Wi-Fi change, the Studio off the network) held the slot, and with it every conversation on the
+Mac, until the app was relaunched. The spinner that explained it could be scrolled out of the
+sidebar, which is why the symptom usually arrived with nothing visible at all.
+
+### Fixed
+
+- **Per-conversation run state** (`MacTurnRun`, keyed by thread id), the phone's
+  `RunCoordinator.inFlight` shape: `accepted`, the live text and the activity line all belong to
+  one conversation. `isRunning(_:)`, `streamingText(for:)`, `activity(for:)` and `phase(_:)` read
+  it; the app-wide `isRunning` remains for the rare caller that really means "anything in flight".
+  The empty-thread reaper and the sidebar spinner are per conversation; the Today tab reloads on a
+  **settle counter**, because with turns overlapping a global Bool can go true → true and never
+  report the settle in between.
+- **One send gate** (`MacSendGate`), a pure function the composer's `canSend` and the
+  coordinator's `stage` both call for the same conversation, so the two cannot disagree again.
+- **Every refusal says why.** "A reply is still coming in this conversation.", "This Mac isn't
+  paired with the bridge — pair it in Settings.", and the staging-save failure already had its
+  own sentence. The one silent refusal left is an empty composer, which is not an error. Turn
+  errors are now per conversation as well, so a failure in one never paints red in another (nor
+  silences another's delivery caption); app-wide failures — a session-list pull, a hydrate — keep
+  the single `lastError`.
+- **A stall watchdog on the live stream.** Nothing arriving at all for 60 seconds — four missed
+  keep-alives — abandons the read, cancels the connection with it, and resolves the turn through
+  the poll path a dropped stream already used. The day-long timeouts are untouched: a long turn
+  is legitimate, a silent one is not.
+- **The liveness signal is taken at the line level**, in `JesseBridgeClient.streamItems`: the
+  bridge's keep-alive comments are dropped by `SSEParser` (correctly — a comment is not an
+  event), so a caller watching frames alone cannot tell a thinking model from a dead socket.
+  `JesseStreamItem` reports each non-frame line as `alive`; `stream(jobId:)` is now the
+  frame-only view of that one reader, so iOS is unchanged.
+- **The completion poll's own silence**, closed too: when its 600-attempt budget runs out it now
+  says the reply is still owed and will arrive on the next sync, instead of returning with the
+  spinner stopped and nothing on screen.
+
+## [App 1.0 (165)] - 2026-09-25
+
+**A long press on a strand opens one menu, wherever the strand is listed**, and one of its
+five entries starts a conversation about that strand: `Open note`, `Discuss this strand`,
+`Search this strand`, `Decisions`, `Copy link`. The same menu on the Today tab's Strands
+board and in the Vault tab's Strands scope, on a secondary click on the Mac.
+
+**Root cause: a strand could only be opened.** A board row and a Vault row each answered
+exactly one gesture, a tap, so discussing a strand or giving an update on one meant opening
+a fresh chat and typing the strand's name into it, with nothing to tell the agent which note
+was meant.
+
+### Added
+
+- **`Discuss this strand`**: an Ask turn on a new conversation's empty composer, staged and
+  never fired, exactly as a Today item's Discuss is. Its frozen prompt names the note by
+  path, says to read it in full first and then the files its `## Drafts`, `## Research` and
+  `## Vault` sections link, and says that an update given in the conversation IS the
+  instruction to record it in that note in the same turn, without asking first. The grant is
+  bounded twice: to that one file, and to that one reason. It starts no routine and does no
+  task work that was not asked for.
+- **`Search this strand` and `Decisions`**: the Vault tab's Strands scope, narrowed to this
+  strand, with the section chip on for the second. From the board they select the Vault tab;
+  in the Vault tab they narrow it in place.
+- **`Copy link`** puts the strand's wiki link on the pasteboard, always the live spelling,
+  so a link copied off an archived note keeps working if the strand is revived.
+- **One menu definition** (`StrandMenu` in JesseVault), rendered by both surfaces from one
+  ordered list of cases, so neither can grow an entry the other lacks. A Vault row that is
+  not under `Strands/` gets no strand menu at all, and keeps the long press it had.
+- **The Mac shell's tabs are selectable**, which is what lets a board row put the Vault tab
+  on screen.
+- **Each tab presents its own discussion.** The conversation a discussion needs while its
+  sheet is up is held by the tab that started it (the Today tab, and a small Vault tab host
+  on each platform), never by the app's root, which holds no conversation at all: a thread
+  held there would re-evaluate a body that builds every tab on each save to it. The Mac now
+  asserts that rule too.
+
+## [App 1.0 (164)] - 2026-09-25
+
+**The Strands board can show the strands as a tree** (needs bridge 0.153.0): `Tree`, a third
+entry in the board's sort menu beside `Most recent` and `By group`, nests every strand under
+its parent, so Tag1 holds Jesse and Jesse holds Strands System.
+
+**Root cause: strands form a tree in the vault but the board could only show them flat.**
+Each note names its parent, but the wire carried no parent until bridge 0.153.0, so the app
+had nothing to nest by and offered only a flat list or a list grouped by project.
+
+### Added
+
+- **`parent` on `Strand`**, decoded tolerantly: a slug, or nil for a `null` or an absent
+  key. The decode records whether the key was sent at all, and an older bridge that sends
+  none hides `Tree` rather than drawing every strand at the top level.
+- **The `Tree` lens**: top level strands in the board's recency order, each followed by its
+  children one indent deeper per level, children in recency order too. A parent's place is
+  its own `updated`, never its children's. A strand whose parent the bridge could not
+  resolve (`PARENT-MISSING`) sits at the top level with its warning glyph; a loop is broken
+  where the walk would repeat, so every strand appears once. Dormant strands stay in the
+  collapsed `Dormant` group and are never nested.
+- **Collapse per parent**: a chevron on every parent row folds its subtree, remembered per
+  slug on the device, expanded by default. A collapsed parent says `N inside`, counting
+  every strand beneath it. The same list serves the Mac Today tab.
+
+## [Bridge 0.153.0] - 2026-09-25
+
+**Every strand on `GET /jesse/strands` names its parent, so the app can draw the strands as
+the tree they form in the vault.** Each strand object now carries `parent`: the slug of the
+live strand it sits under, or `null` at the top level.
+
+**Root cause: strands form a tree in the vault, but the wire carried it flat.** A note
+names its parent in a `## Vault` bullet labelled `parent`, and the bridge already parsed
+that bullet for the rollup finding, but kept it off the wire, so no client could nest a
+strand under the one it was split from.
+
+### Added
+
+- **`parent` on every strand** in `GET /jesse/strands` and `GET /jesse/strands/:slug`,
+  resolved against the strands the board serves: a parent that is archived, `done`, missing,
+  or the note itself serves `null`. Part of the body, so a changed parent moves the ETag.
+- **`PARENT-MISSING`**, a note finding on the parent bullet's line, raised whenever a
+  declared parent resolves to `null`, naming the unresolved target. Also in the nightly file.
+- **`strands_audit --parents`**: the dry run example prints every live strand with the
+  `parent` it serves, then each `PARENT-MISSING`.
+
+## [Bridge 0.152.1] - 2026-09-25
+
+**`Most recent` on the Strands board lists strands in the order they were last touched,
+newest first, including among strands touched on the same day.**
+
+**Root cause: a day granular `updated` key tied on active days, and the title tiebreak made
+the board alphabetical.** `updated` is a frontmatter day with no time, so on a busy day most
+or all strands carried today's date, the primary key tied across the board, and the title
+tiebreak decided the whole order.
+
+### Fixed
+
+- **The strand sort** in `GET /jesse/strands` is now `updated` day descending, then the
+  note file's modification time descending, then title, then slug. The mtime is read from
+  the metadata of the note `snapshot()` just read and stays off the wire. `updated` still
+  leads, so a note a tool merely touched on an earlier day never outranks a newer day. A
+  note whose mtime cannot be read sorts after the rest of its day. Git commit time was not
+  used: the Studio's 15 minute autocommit batches changes, and would tie again.
+- **The ETag moves on a reorder alone**, now pinned by a test: touching a note without
+  changing a byte reorders the board and changes the tag.
+
+## [App 1.0 (163)] - 2026-09-25
+
+**The Strands board's comments and tests follow the bridge's new order** (bridge 0.152.1):
+`updated` day, then last modified, then title. No behaviour change in the app, which keeps
+the server's order under both lenses; a new `StrandsBoardTests` case asserts `Most recent`
+and `By group` both keep arrival order for rows sharing a day.
+
+## [App 1.0 (162)] - 2026-09-25
+
+**A Today item opens the strand it belongs to, and a strand's note lists the Today items
+that belong to it.** A row whose item the bridge filed under a strand carries a chip with
+the strand's title; tapping it opens the strand's note, and that note opens with an
+`On Today` block listing today's open items on the strand, each one tap from its detail.
+
+**Root cause: Today items and strands were two unconnected lists, so an item gave no route
+to the work behind it.** A wiki chip on a row only started a conversation, and opening a
+strand's note was private to the Strands segment, so nothing on the day led to a strand and
+nothing on a strand led back to the day.
+
+### Added
+
+- **The strand chip**: first in a Today row's chip flow and beside the project chip in the
+  item detail, labelled with the strand title and the Strands board's symbol. A link chip to
+  the same strand note is dropped, so the strand never shows twice. Read from the bridge's
+  `strand` on each item (bridge 0.152.0); an older bridge sends none and the row is as it was.
+- **`On Today`** above a strand note, in the local reader and the bridge fallback alike:
+  the open items of the day the app holds whose `strand.slug` is that note's slug. Tapping
+  one closes the sheet, selects the Today segment and opens the item's detail. No items, no
+  block.
+- **`N on Today`** under a Strands row, hidden at zero.
+
+### Changed
+
+- **One strand opener**: the local note first, then the bridge's markdown, then the same
+  notice, now `StrandOpener`, owned by each shell and used by the Strands row, the Today
+  chip and the detail chip alike, with one sheet per shell. Same on macOS; the watch is
+  untouched.
+- **`VaultNoteStack` takes an optional header** shown above its root note only, which is
+  how the local reader carries the `On Today` block.
+
+## [Bridge 0.152.0] - 2026-09-25
+
+**Every Today item names the strand it belongs to, and the nightly audit lists the open
+items no strand claims.** An item on `GET /jesse/today` now carries `strand: { slug, title }`
+or `null`, which is what the app needs to put a strand chip on the row and a list of today's
+items on a strand note.
+
+**Root cause: Today items and strands were two unconnected lists, so an item gave no route
+to the work behind it.** A Today item knew its topic and its links; a strand note knew every
+file it tracks; nothing related the two, so the phone could not get from "do this today" to
+"where this work stands", and an item that belonged to no strand was invisible as such.
+
+### Added
+
+- **`strand` on every Today item**, derived by `derive_strand` over the live notes under
+  `Strands/` (never `Strands/archive/`, never `state: done`). A link to `Strands/<slug>`
+  wins outright; otherwise every strand whose note links one of the item's wiki targets is
+  a candidate, the five `Dashboard/<Topic>` pages and `Today` never count, and several
+  candidates resolve to the one that descends from all the others through `parent`, or to
+  `null`. Stamped inside `hydrate()` beside the project rollup, so the read and the write
+  path hash the same snapshot and `If-Match` is unaffected. A missing `Strands/` stamps
+  `null` everywhere and never fails the day.
+- **`UNSTRANDED`**, a global audit finding: one per open Today item whose strand is `null`,
+  outside a `Done` section, its message the lead and then the first wiki target. Written to
+  the nightly `Inbox/YYYY-MM-DD-strands-audit.md` and served in `global_findings` on
+  `GET /jesse/strands`, with a new `counts.unstranded`. Both read the same hydrated Today
+  snapshot the chip does, so the three cannot disagree about which items are orphans.
+- **`strands_audit --items`**: the dry run example prints every Today item with its derived
+  strand. The example's report now includes `UNSTRANDED` too.
+
+## [App 1.0 (161)] - 2026-09-25
+
+**The Vault tab's Strands scope is the record of every strand, and it can be read one
+section at a time.** The Today board still answers "what runs next"; this scope now
+answers "what happened", archived strands included.
+
+**Root cause: the Strands scope listed the same live notes as the board, so finished work
+and decisions across strands had no place in the app.** `VaultSearchScope.strands`
+excluded `Strands/archive/`, and the board omits a finished strand too, so once a strand
+was archived nothing in the app could find it. Search returned one hit per note, which
+suits finding a note and cannot answer "every decision about the bridge", where the answer
+is many lines from many notes.
+
+### Added
+
+- **Section chips under the Strands scope**: All, Decisions, Done, Status, Drafts, Later.
+  Any chip but All turns results into lines of that section, one row per line and not
+  one per note, with the strand as a caption and the line's date first. Decisions, Done
+  and Status read newest first; Drafts and Later keep the search ranking. The index
+  already recorded the innermost `##` or `###` heading of every chunk, so a line under
+  `### Done` is found by its own heading; the chunker and the index schema are unchanged.
+- **The cross strand log**: a section chip with nothing typed shows that section's newest
+  50 dated lines across every strand, newest first.
+- **One strand at a time**: a searchable picker of every note under `Strands/`, the
+  archive included and marked, held as a removable token beside the chips. Recents,
+  search and the chips all apply within it. `VaultBrowserModel.showStrand(_:section:)`
+  opens the tab already narrowed, for a later change to call.
+
+### Changed
+
+- **Archived strands are in the Strands scope**, listed below the live ones under their
+  own collapsed Archived header. Every strand row shows its `state:` as a caption when it
+  is not `active`.
+- Tapping a line opens the note in the reader, scrolled to that line.
+
+## [Bridge 0.151.0] - 2026-09-25
+
+**The strands audit flags an idle strand instead of counting strands, and stops calling a
+cited report a launched prompt.** Two findings reported things that were not problems.
+
+**Root cause one: a fixed count cap flagged a number the operator changes on purpose.**
+`TOO-MANY` fired when more than 20 strands were active. Strands are split to focus and
+joined back when the focus is spent, so the count swings by design and a cap on it is
+noise. What does signal a problem is a split nobody has touched in weeks.
+
+**Root cause two: `QUEUE-ARCHIVED` treated every archived link on an open line as a
+launched prompt.** An open line that cited the archived report its findings came from (a
+live Argus note, line B12, "No prompt yet.") was flagged as a prompt that ran and was
+never recorded.
+
+### Added
+
+- **`ROLLUP-CANDIDATE`**: a note that is not done and has not been edited in over 21 days.
+  It names the parent it should join back into, read from a v2 `## Vault` bullet labelled
+  `parent` whose link is under `Strands/`; a note without one is told it is top level and
+  can join another top level strand or go dormant. Raised alongside `UPDATED-STALE` and
+  `DORMANT-CANDIDATE`, never instead of them. The parent stays off the wire.
+
+### Changed
+
+- **`QUEUE-ARCHIVED` is raised only for an archived prompt**: a target whose file name,
+  lowercased, contains `prompt`. `UNOWNED-PROMPT` and `QUEUE-ARCHIVED` now share that one
+  predicate, so the two cannot disagree about what a prompt is.
+
+### Removed
+
+- **`TOO-MANY`** and its 20 strand cap. The snapshot counts are unchanged.
+
+## [App 1.0 (160)] - 2026-09-25
+
+**`JesseKit` did not compile on any toolchain this repository builds with.**
+`FoundationVaultAnswerSession.isContextWindow` named `LanguageModelError` and its case
+`.contextSizeExceeded`, which exist only in the 27 SDK. `swift build` failed under SDK 26.2
+on the Studio, so every app push failed the pre-push hook. It also failed under Xcode 26.6,
+which is the hosted runner's `latest-stable`, so the nightly `ios-ci.yml` has been red since
+the 2026-09-24 run.
+
+**The root cause: a runtime availability check used where a compile-time SDK check was
+needed.** The symbol came in with #208 (App 1.0 (148)). It sat inside
+`if #available(iOS 27.0, macOS 27.0, *)`, which decides at run time which code executes.
+The compiler still has to resolve every name inside that block, so an SDK without the
+type cannot build the file at all.
+
+**The fix.** The two context-window errors are now recognised by name. For the 26
+spelling, `LanguageModelSession.GenerationError.exceededContextWindowSize`, that means its
+case label. For the 27 spelling, `LanguageModelError.contextSizeExceeded`, it means the
+type name together with the case name. So the file names no type that one SDK lacks and
+none that another deprecates. A compile-time condition was rejected: Swift has no SDK
+version check. `#if compiler(...)` tracks the Swift version, which moves within an SDK
+major, and `canImport(FoundationModels, _version:)` needs the 27 SDK's module version,
+which no toolchain here can show. The retry on a context overflow is kept on both
+vintages.
+
+`ContextWindowErrorTests` covers both vintages. It builds the real 26 error from the SDK,
+because what can fail there is reflection on Apple's type. The 27 error is a test double
+with the same type and case name, with and without an associated value. An unrelated
+error, a matching case name on a different type, and an error with its own description
+are all rejected.
+
+**Test-only isolation fixes the compile failure had hidden.** Six `JesseVaultTests` files
+added on 2026-09-23 called main-actor API from nonisolated test code, which is an error
+under `-warnings-as-errors`. No toolchain had compiled them with that flag, because the
+failure above stopped the build first. Their sync `setUp`/`tearDown` overrides are now the
+`async throws` forms this suite already uses elsewhere, and the individual test methods
+that touch `VaultNoteReaderView` statics are `@MainActor`.
+
+**The pre-push gate can pass on the Studio again.** `scripts/local-ci-macos.sh` failed on
+any host older than macOS 26, even with the code fixed. There, `swift test` cannot load a
+bundle that targets macOS 26 and links `FoundationModels`. No iOS 26.3 simulator is
+eligible for JesseKit's iOS 26.5 minimum. And `xcodebuild` will not run the Mac test host.
+The result was that app pushes went out with `--no-verify`, so nothing checked them. On
+such a host the script now:
+
+- builds JesseKit and its tests on the host with warnings as errors;
+- runs the JesseKit tests on the iOS simulator, from a synced copy of the package whose
+  iOS minimum is lowered to fit the runtime (the tracked `Package.swift` is never
+  edited);
+- builds the iOS app for the generic simulator with warnings as errors;
+- skips the iOS and Mac test stages;
+- skips one test by name that fails only on the simulator: the text/markdown case of
+  `ArtifactFileTypeTests`.
+
+The watch stages and the Mac build run as before. Every skip prints as SKIP in the summary
+and is counted in the final line. On a macOS 26 host the checks are unchanged. This is
+also the guard against the next SDK 27 only symbol: the Studio's SDK 26.2 is the oldest
+SDK anything builds with, and its gate now reaches a verdict instead of being bypassed.
+
+**The pre-push hook checks a new branch against `main`.** When a branch was pushed for
+the first time, it had no remote sha and no upstream, so the hook fell back to `HEAD~1`
+and measured only the last commit. If that commit touched only `scripts/`, the macOS
+checks were skipped as "no changes under Jesse/ or JesseKit/", even though the branch
+carried app changes. The version guard also saw only that one commit. A new branch is
+now measured from its merge base with `origin/main`.
+
+## [App 1.0 (159)] - 2026-09-25
+
+**The reader could show a mark, and the only way to make one was to type braces by hand.**
+Every review in this vault is CriticMarkup, and since build 157 a marked up note reads as a
+conversation: a highlight on yellow, a comment behind its marker, a rewrite with the old
+words struck and the new ones set on green. Making one was the other half of that sentence
+and it was missing. On a phone it meant typing an opening brace, two equals signs, the
+words, two equals signs and a closing brace with autocorrect switched off and no way to see
+whether the pairs matched until the note was saved and reopened. A rewrite is worse: five
+markers, one of them an arrow made of two characters, and a single mistyped tilde turns a
+proposed sentence into a paragraph of punctuation. So the feature that could be read could
+not realistically be written, and the only person marking up notes was the agent.
+
+The editor now has a bar of five buttons, one per form, over what is selected. Highlight,
+Replace and Comment ask for their words in a one field sheet (Replace opens with the
+selected words already in it, which is the common edit); Insert asks for words at the
+caret; Delete applies on the tap, because the selection is the whole of it. A selection
+that crosses a line break is REFUSED with a caption rather than clipped to its first line,
+because a mark opens and closes on one line and clipping would mark words nobody chose. The
+characters live in one pure, tested place, and the edit goes into the text view through its
+own undoable replace rather than by assigning the text: a mark on the wrong sentence is one
+press of undo, and the save path, the stamp, the conflict prompt and the truncation guard
+are all exactly what they were.
+
+The reader closes the loop. A note carrying marks says how many are waiting (a comment that
+opens with `Jesse ` is an answer, so it is not counted) and offers Send to Jesse. With the
+Studio reachable that starts a conversation whose first message is one fixed sentence naming
+the note; with the Studio asleep the same sentence is written into the vault's own Inbox for
+the morning routine, through the capture path that was already there. Either way the row
+says which happened. `Today.md` is left alone entirely: the bridge rewrites that file, so
+neither the bar nor the Send row appears on it.
+
+### Added
+
+- **The annotation bar** in the note editor: Highlight, Replace, Delete, Insert and
+  Comment, with the three that need words greyed out until something is selected, and one
+  caption saying why. An inset above the keyboard on iOS, a row over the editor on macOS.
+- **`VaultAnnotationMarkup`**, the five forms as pure functions: the characters of each
+  mark, where the caret lands afterwards, the two refusals (a selection crossing a line, a
+  form that needs a selection and has none), and the flattening of a pasted paragraph to
+  one line so nothing can break the one line rule from inside a mark.
+- **A selection and edit seam on `VaultPlainTextEditor`**: the selection goes out on every
+  change, an edit comes in behind its own token and is applied through the text view's
+  undoable replace, one turn of the main loop outside the SwiftUI update pass.
+- **An annotation count on `VaultNoteDocument`**, computed once at parse with the scanner
+  the renderer already uses, excluding code blocks and excluding answers.
+- **Send to Jesse in the reader**: the fixed request sentence, routed by reachability to a
+  conversation or to the vault's Inbox, with the destination reported in one line.
+## [App 1.0 (158)] - 2026-09-25
+
+**A strand step ticked on the phone never reached the Studio, and this build reports it.**
+On 2026-09-24 at 18:43, Family P1 was ticked in the vault reader. The write succeeded and
+the phone's write log recorded it, but `Strands/Family.md` on the Studio never changed.
+
+**The root cause.** The reader writes into Obsidian's folder on the phone, and the only
+thing that carries that file to the Studio is Obsidian iOS's Sync. Obsidian does not notice
+a file another app changed inside its folder, so Sync never sent it, even though Sync was
+running at that minute. The app treated the write as the tick landing, and nothing else
+told the bridge.
+
+**The fix.** `VaultNoteTicker` still writes the tick through the same guarded write. When
+the line is a strand step, it now also reports it to `POST /jesse/strands/{slug}/ticks`
+(bridge 0.150.0), which starts the turn that closes the step on the Studio. The report
+goes through an outbox that is persisted before anything is sent and sent in order, so an
+untick never overtakes its tick. It is emptied only when the bridge answers, which means a
+tick made offline is delivered on the next launch or the next note opened. The Strands
+screen still has no write path of its own.
+
+**The stray `vault/todo-list/` files, and why this build ignores them.** They come from
+Obsidian, not from this app. Tapping a `[[todo-list/…]]` link that Obsidian cannot resolve
+makes it create an empty note at the literal path, and Sync then copies that note to every
+device. The reader resolved the literal path first, so on the phone it would have opened
+the empty file instead of the draft. The stray is also a second file with the draft's name,
+which made the name-based step refuse the real draft as ambiguous. Both resolvers
+(`VaultWikiLink.resolve` and `VaultIndex.resolve`) now take the `todo-list/` prefix off
+first, the way the bridge's `today.rs` does, and never answer with a file under a literal
+`todo-list/` folder. Obsidian itself still creates these files; the proposed fix on the
+vault side is in pull request 224's description.
+
+### Added
+
+- **`StrandTickReport`**: the rule for which ticks are strand steps. A step is a checkbox
+  line with a bold id, in `Strands/<Note>.md`, whose nearest heading is `## Queue`,
+  `## Drafts`, `## Running` or `### Later`. **`StrandTickOutbox`** is the persisted queue,
+  and **`StrandTickReporting`** is its seam, which `JesseBridgeClient` implements through
+  the new `postStrandTick`.
+- Both shells configure the shared outbox at launch. The reader flushes it whenever a
+  note opens.
+
+### Tests
+
+- `StrandTickReportTests`:
+  - A tick written in `Strands/Family.md` is reported exactly once. This is the regression
+    test for the missed tick.
+  - A tick that lands on the retry is reported too.
+  - A tick that did not write reports nothing, and a tick outside a strand note reports
+    nothing.
+  - Done lines, other sections, archived notes and lines with no id are not steps; Queue,
+    Drafts, Later and Running lines are.
+  - A report that cannot be sent survives a relaunch and is sent in order.
+  - A refused report leaves the outbox.
+  - Two flushes at once send each report once.
+- `VaultWikiLinkTests.testAStrayTodoListFileIsNeverTheAnswer` and
+  `VaultIndexTests.testTheIndexNeverResolvesALinkToAStrayTodoListFile`.
+## [Bridge 0.150.0] - 2026-09-25
+
+**A ticked strand step now starts the turn that closes it.** Until now a tick was only a
+checkbox. Nothing on the bridge noticed, so no draft was archived, the line never moved to
+Done and the status line went stale until somebody did it by hand. The nightly audit
+counted a checked Queue line (`CHECKED-NOT-MOVED`) and reported it the next morning.
+
+**Why the tick of 2026-09-24 missed the note.** Jeremy ticked Family P1 in the phone's
+vault reader at 18:43. The phone's own write log shows the tick was written, but
+`vault/Strands/Family.md` on the Studio never changed. The reader writes into Obsidian's
+folder on the phone, and the only thing that carries a file from there to the Studio is
+Obsidian iOS's Sync. Obsidian does not see a file another app changed inside its folder,
+so it never sent this one, and it was syncing that same minute (it uploaded a stray file
+at 18:43). The app counted the local write as the tick landing, and nothing told the
+bridge.
+
+**Why empty files keep appearing under `vault/todo-list/`.** Vault links are written from
+the workspace root (`[[todo-list/Projects/drafts/…]]`), but Obsidian's vault root is
+`vault/`, and no plugin maps the prefix. Obsidian cannot resolve such a link, and tapping
+an unresolved link makes Obsidian create an empty note at the literal path. Four such files
+have appeared (2026-09-03, 2026-09-23, and twice on 2026-09-24). The first predates any
+vault reader in the app. The app's only file-creating write is an `Inbox/` capture, and its
+link resolver (`VaultWikiLink`) already maps the prefix, so Obsidian is the only client
+that makes them.
+
+### Added
+
+- **`strandticks`**, a tick detector with two sources and one ledger:
+  - **A scan** of `vault/Strands/*.md` every 20 seconds, using `strands::parse_strand`, the
+    same parser the board and the audit use.
+  - **`POST /jesse/strands/:slug/ticks`**, `{ id, checked }`, so the app can report the
+    tick it wrote without depending on Obsidian Sync.
+
+  Either source starts one `tell` turn whose message is exactly
+  `Jeremy ticked <ID> in Strands/<Note>`. The turn is flagged for the completion push, so
+  the reply arrives on the phone as a conversation that can be answered there.
+- **Once per tick.** A tick settles for 90 seconds, and an untick inside that window
+  cancels it. Fired steps are persisted to `<state_dir>/strand-ticks.json` and never fire
+  twice, including after a restart or when a sync merge brings the checked line back.
+  One tick turn runs at a time. The first scan with no ledger seeds the lines already
+  checked instead of firing a turn for each.
+- **Why a scan.** It compares states, so it cannot miss an event, and it needs no new
+  dependency. A file watch would still need the same comparison behind it, plus handling
+  for rename-over writes and a watcher that silently stops. The autocommit diff is 15
+  minutes late and runs outside the bridge, and a check on each `GET /jesse/strands` would
+  wait for a phone to poll.
+- **Tests.** A fixture note with a checked Queue line produces exactly one trigger, and
+  unticking before the trigger produces none. Also covered: Later and Running lines count
+  and Done does not; first-scan seeding; an app report fires once even when the file never
+  changes, and not again when sync delivers the `[x]`; an app untick cancels; one turn at
+  a time; the ledger survives a restart; archived and hidden notes are skipped; and the
+  route's `pending`, `cancelled`, `done` and `404` answers.
+
+## [App 1.0 (157)] - 2026-09-24
+
+**A note marked up for review rendered its marks as punctuation: readable, and invisible.**
+Every annotation somebody leaves in this vault is CriticMarkup, and the reader knew one
+inline construct that begins with a brace, which is none of them. A highlighted sentence
+arrived wearing its own braces and equals signs; a comment arrived as a row of angle
+brackets in the middle of the paragraph it was about; and a rewrite was the worst of the
+five, because it showed the old wording and the proposed wording side by side with nothing
+whatever to say which was which. Reading a marked-up note meant parsing the markers by eye.
+
+The five forms are now runs with their own styling. A highlight takes the same yellow an
+ordinary `==highlight==` takes. A comment is italic on orange, behind a marker character,
+and a reply (a comment whose text opens with `Jesse `) takes blue instead, so a note that
+has been gone through reads as a conversation. A rewrite strikes its old words in red and
+sets the new ones on green; an insertion is that same green, a deletion that same red. The
+styling is colour and a line only, never a font, so a mark inside a heading keeps the
+heading's size. Raw mode is untouched: it shows the file as typed, which is the point of it.
+
+Two limits are deliberate. A mark opens and closes on ONE LINE, because a block's text is
+several lines joined and a closer matched three lines down would swallow somebody's note
+into a comment they never wrote. And what sits between the markers is LITERAL: the words
+somebody marked, never rescanned, so a review comment cannot quietly grow a link that
+nobody typed. A doubled brace stays a Blade template comment rather than becoming a
+deletion, which is what this vault's technology notes are full of.
+
+### Added
+
+- **Five spans in `MarkdownSpan`**: `criticHighlight`, `criticComment`,
+  `criticSubstitution(old:new:)`, `criticInsertion` and `criticDeletion`, found by
+  `MarkdownInline.criticMark`, which decides all five on one comparison of the two
+  characters after the brace and then looks for that opener's closer on the same line.
+  `{` joins the scanner's no-allocation fast path, because a comment and a deletion contain
+  none of the five bytes already in it.
+- **The same five cases in `VaultInlineSegment`**, mapped in `VaultNoteRenderer.segments`,
+  so what a line is made of is still a value a test can assert rather than a screenshot.
+- **The styling in `VaultNoteRenderer.attributed`**: the highlight's 30 percent yellow, the
+  comment's 20 percent orange with `commentGlyph` (U+275D, measured with CoreText as present
+  in the system font itself on both platforms, so no fallback and no SF Symbol), the reply's
+  20 percent blue behind `isReply`, and the struck-red / backed-green pair that a
+  substitution, an insertion and a deletion are all built from.
+- **Tests** for each form, for two marks on a line, for a mark beside an ordinary
+  `==highlight==`, for the unclosed, empty and arrowless cases that stay plain text, for a
+  mark inside a code span and a doubled brace that stay what they were, and for the
+  attributed runs a rewrite, a reply and a mark inside a heading carry.
+
+## [App 1.0 (156)] - 2026-09-24
+
+**On the Today tab, tapping a Jesse notification hid the tab bar behind Today, with no way
+back except a force quit.** The tap routed and the conversation was pushed — into the Chats
+tab's navigation stack, which was not the tab on screen. The pushed conversation view hides
+the root tab bar, and it hides it for the whole shell rather than for one tab, so the bar
+went away under a Today screen showing no conversation: nothing to tap to reach the thread
+that had just opened, and no back swipe to undo it, because the swipe belongs to a stack
+nobody could see. Restarting the app was the only recovery.
+
+Opening a conversation is now a pair of writes rather than one — select Chats, then push —
+and every entry point that lands on a conversation from outside the Chats tab goes through
+it: a tapped notification, a Siri or voice request, the hands-free wake capture, and a
+recording arriving from the share sheet. All four wrote the navigation path alone, and all
+four could land behind whichever tab happened to be up.
+
+Which tab a conversation hides the tab bar from is unchanged, deliberately. The conversation
+is still a full screen with no bar, on the phone and not in the iPad split view. The defect
+was never that the bar hides; it was which tab it hid from.
+
+### Added
+
+- **`ThreadLanding`**, the landing decision as a value rather than as two lines inside a
+  view: select Chats, then push the conversation. It lives outside the view so a test can
+  drive it, which a `@State`/`@Binding` pair inside a SwiftUI view cannot be.
+- **`ContentView.land(on:)`**, the one place the conversation stack is written. After this
+  change `path = [` appears in `ContentView` nowhere else.
+- **`ThreadLandingUITestSeam`**, armed only by `JESSE_UITEST_THREAD_LANDING` and compiled
+  out of Release: it seeds one local conversation, starts the app on the tab the variable
+  names, and posts the matching `PushRouter.pendingTap` once the shell is up. The launch
+  tab itself is unchanged — `RootTabView.defaultTab` is still Chats.
+- **`ThreadLandingTests`**, which pins the landing for every case of `RootTabView.Tab`, and
+  **`ThreadLandingUITests`**, which drives the real routing in the simulator from Today and
+  from Chats and asserts the conversation is the screen on show, then that backing out of it
+  lands on the thread list with the bar present and Chats selected.
+
+### Fixed
+
+- A notification tapped from Today, Health or Vault now selects Chats before it pushes, so
+  the conversation is the screen the tab bar is hidden from and the back swipe returns to the
+  thread list with the bar.
+- The same for a Siri or voice request, the hands-free wake capture, and a recording drained
+  from the share extension, each of which opens a fresh conversation from wherever the user
+  happened to be.
+- A tap that resolves to no conversation now actually shows the thread list. It logged
+  "showing the thread list" and showed whatever tab was already up, which read as a dead
+  notification.
+
 ## [Bridge 0.149.0] - 2026-09-24
 
 **Strand notes can be written in a second layout, v2, that reads in the order a person

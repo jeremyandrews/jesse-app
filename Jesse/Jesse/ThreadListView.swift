@@ -4,6 +4,7 @@ import SwiftData
 import JesseCore
 import JesseConversations
 import JesseSearch
+import JesseSpeech
 
 // Root screen: the list of conversations, newest first. Tapping one opens it;
 // `+` starts a fresh one. Starting several and letting them run at once is just
@@ -22,11 +23,21 @@ struct ThreadListView: View {
     // Set alongside `showSettings` by the first-run pairing CTA so Settings opens
     // straight to the Scan-to-pair sheet; the gear button leaves it false.
     @Binding var pairViaScanner: Bool
-    // The selected conversation, bridged to the root navigation. On iPad/regular
-    // width it drives the detail column of the `NavigationSplitView`; on
-    // iPhone/compact the row's `NavigationLink` still owns the push, so this just
-    // tracks the current thread and changes nothing about that behavior.
-    @Binding var selection: JesseThread?
+    // The selected conversation, bridged to the root navigation: the visible
+    // conversation is always `path.last`. On iPad/regular width it drives the detail
+    // column of the `NavigationSplitView`; on iPhone/compact the row's `NavigationLink`
+    // still owns the push, so this just tracks the current thread and changes nothing
+    // about that behavior.
+    //
+    // DERIVED HERE, from `path`, and not handed in. It used to be a closure `Binding`
+    // built in `ContentView`'s body, which is a NEW value on every render that SwiftUI
+    // cannot compare, so every rebuild of the Chats tab re-ran this whole list (its
+    // layout, every folder summary, every row) even when nothing in it had changed.
+    // `$path` is a binding to `ContentView`'s own state, the same location every time.
+    private var selection: Binding<JesseThread?> {
+        Binding(get: { path.last },
+                set: { path = $0.map { [$0] } ?? [] })
+    }
     // When true, a "can't reach the bridge" banner sits atop the list so the phone
     // signals offline before the user composes — mirroring the watch's `.queued`
     // state. The reachability probe lives in `ContentView`; the decision is the
@@ -80,7 +91,9 @@ struct ThreadListView: View {
     /// Thread ids with at least one undelivered (`.failed`) outbox message — drives
     /// the small orange badge on those rows.
     private var threadsWithFailedOutbox: Set<UUID> {
-        Set(outbox.filter { $0.state == .failed }.map(\.threadID))
+        Log.nav.interval("failedOutboxSet") {
+            Set(outbox.filter { $0.state == .failed }.map(\.threadID))
+        }
     }
 
     // Whether the on-device query-expansion tier is enabled (Settings toggle,
@@ -97,19 +110,26 @@ struct ThreadListView: View {
     // which this app cannot see, so a second run for a delta stays one tap away.
     @AppStorage(MorningRoutine.lastFiredDayKey) private var morningRoutineLastFiredDay = ""
 
-    // Orchestrates the on-device expansion tier (debounce / gate / cache / cancel).
-    // Injects the FoundationModels-backed expander in production; degrades silently
-    // to Tier-1 when the model is unavailable or disabled.
+    // Orchestrates search: the debounced pass over the index, off the main actor, and
+    // the on-device expansion tier on top (gate / cache / cancel). Injects the
+    // FoundationModels-backed expander in production; degrades to the typed query
+    // alone when the model is unavailable or disabled. Its index is attached on appear,
+    // once the store is known.
     @State private var searchModel = ThreadSearchModel(expander: FoundationModelExpander())
-    // Prewarm the model once per search session (on the first keystroke), reset
-    // when the query clears — SwiftUI's `.searchable` focus isn't directly
-    // observable here, and prewarm is idempotent.
+    // Prewarm the model once per search session, reset when the query clears.
     @State private var didPrewarm = false
 
     // Which month folders the user has opened, keyed by section identity. Month
     // folders default collapsed (absent here); day sections never fold. Reset on
     // launch, so old history opens closed every time.
     @State private var expandedFolders: Set<ThreadSection> = []
+
+    /// The list's layout and folder headers, computed once per change to what they are
+    /// built from rather than once per body evaluation. See `ThreadListLayoutCache`.
+    @State private var layoutCache = ThreadListLayoutCache()
+
+    /// Whether the launch sweep of abandoned conversations has run (see `pruneEmpty`).
+    @State private var sweptAtLaunch = false
 
     /// Threads the active scope shows, before search. The All view keeps date order
     /// untouched; Favorites narrows to starred threads; Watch narrows to
@@ -123,31 +143,20 @@ struct ThreadListView: View {
             .filter { threadMatchesOrigin($0, scope: originScope) }
     }
 
-    /// Base (Tier-1) matches for the TYPED query alone — used only to gate and feed
-    /// the expansion tier's base count. A blank query matches everything.
-    private var searched: [JesseThread] {
-        visible.filter { threadMatches($0, query: searchText) }
-    }
-
-    /// The active alternate terms, or none when the tier is disabled.
-    private var activeTerms: [String] {
-        searchExpansionEnabled ? searchModel.activeTerms : []
-    }
-
-    /// The UNION query list the layout and row snippets filter on: the typed query
-    /// plus any active expansion terms. With no terms this is just `[searchText]`,
-    /// which reduces to Tier-1-only.
-    private var activeQueries: [String] { [searchText] + activeTerms }
-
     /// Whether search is active (the typed query is non-blank).
     private var searchActive: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// The union match set (query + terms) — what actually shows; drives the
-    /// no-results empty state so an expansion-only match still counts as a result.
-    private var unionMatched: [JesseThread] {
-        visible.filter { threadMatchesAny($0, queries: activeQueries) }
+    /// The settled search answer, once the first pass for this search has landed.
+    /// Until then (and while idle) the list shows its ordinary layout. Matching never
+    /// happens here: the pass ran off the main actor in `ThreadSearchIndex`, and this
+    /// only narrows its ranked hits to the scope.
+    private var searchRows: [(thread: JesseThread, hit: ThreadSearchHit)]? {
+        let result = searchModel.result
+        guard searchActive, result.isActive else { return nil }
+        return threadSearchLayout(threads, result: result, favoritesOnly: favoritesOnly,
+                                  originScope: originScope, archivedOnly: archivedOnly)
     }
 
     var body: some View {
@@ -174,25 +183,13 @@ struct ThreadListView: View {
             }
             // When the on-device tier widens the search, explain the extra rows:
             // a related conversation containing none of the typed words is here
-            // because of these alternate terms. Clears with the query / no terms.
-            if searchActive && !activeTerms.isEmpty {
-                Text("Also searching: \(activeTerms.joined(separator: ", "))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal)
-                    .padding(.bottom, 6)
-            }
+            // because of these alternate terms; while the model works, say so.
+            SearchExpansionCaption(model: searchModel, searchActive: searchActive)
+                .padding(.horizontal)
+                .padding(.bottom, searchActive ? 6 : 0)
             content
         }
-        .searchable(text: $searchText, prompt: "Search conversations")
-        .onChange(of: searchText) { _, newValue in
-            driveSearchExpansion(for: newValue)
-        }
-        .onChange(of: searchExpansionEnabled) { _, _ in
-            // Toggling the tier re-drives the model (which clears itself when off).
-            driveSearchExpansion(for: searchText)
-        }
+        .modifier(searchDriving)
         .navigationTitle("Jesse")
         // DECLARATION ORDER IS LEFT-TO-RIGHT, and the trailing items are ordered by how
         // often they are tapped: the most-used sits farthest right, nearest the thumb.
@@ -255,14 +252,37 @@ struct ThreadListView: View {
                                                         ? nil : morningRoutineLastFiredDay,
                                                     now: .now))
         }
-        .onAppear(perform: pruneEmpty)
-        // …and again when a composer is LEFT. On a pop this list can appear before the popped
-        // composer's departure lands, and then the appear above skips that conversation as
-        // still open; this is where it is judged, after the draft is known. See `mayReap`.
+        // ONCE PER LAUNCH on appear, to sweep anything an earlier launch left behind, and
+        // not on every return to this tab: a tab switch or a pop leaves no new empty
+        // conversation that a departure below does not already judge.
+        .onAppear {
+            guard !sweptAtLaunch else { return }
+            sweptAtLaunch = true
+            pruneEmpty()
+        }
+        // …and when a composer is LEFT, which is the one moment an abandoned `+`-then-back
+        // becomes reapable. On a pop this list can appear before the popped composer's
+        // departure lands; this is where it is judged, after the draft is known. See
+        // `mayReap`.
         .onReceive(NotificationCenter.default.publisher(for: ComposerDrafts.composerLeft)) { _ in
             pruneEmpty()
         }
     }
+
+    /// The search field and everything that drives the search model from it. A
+    /// modifier of its own so `body` stays within what the type checker can solve.
+    private var searchDriving: SearchFieldDriving {
+        SearchFieldDriving(text: $searchText,
+                           threadCount: threads.count, newestStamp: threads.first?.updatedAt,
+                           expansionEnabled: searchExpansionEnabled,
+                           onFocus: prepareSearch,
+                           onQuery: driveSearchExpansion(for:),
+                           onThreadsChanged: { searchModel.threadsChanged(threads) })
+    }
+
+    /// The bar's sentence. It promises nothing about delivery: a lookup this iPhone can
+    /// answer from the vault is answered at once, and only the rest wait for Jesse.
+    static let offlineBannerText = "Can't reach Jesse. Check that your Mac is on and connected."
 
     /// "Can't reach the bridge" bar atop the list — the phone's echo of the watch's
     /// `.queued` state, warning offline before the user composes. Warning-orange to
@@ -270,7 +290,7 @@ struct ThreadListView: View {
     private var offlineBanner: some View {
         HStack(spacing: 6) {
             Image(systemName: "wifi.slash")
-            Text("Can’t reach your Jesse bridge — check that your Mac is on and connected.")
+            Text(Self.offlineBannerText)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
@@ -291,9 +311,9 @@ struct ThreadListView: View {
             switch threadListEmptyState(for: config) {
             case .pairBridge:
                 ContentUnavailableView {
-                    Label("Pair with your Jesse bridge", systemImage: "qrcode.viewfinder")
+                    Label("Pair with Jesse", systemImage: "qrcode.viewfinder")
                 } description: {
-                    Text("Jesse runs on your Mac. Scan the pairing code it prints on startup to connect — your first message needs a paired bridge.")
+                    Text("Scan the pairing code Jesse shows on your Mac when it starts.")
                 } actions: {
                     Button {
                         pairViaScanner = true
@@ -318,19 +338,19 @@ struct ThreadListView: View {
                 ContentUnavailableView {
                     Label("No watch conversations yet", systemImage: "applewatch")
                 } description: {
-                    Text("Turns relayed from your Apple Watch will appear here.")
+                    Text("Messages you send from your Apple Watch appear here.")
                 }
             case .auto:
                 ContentUnavailableView {
                     Label("No automatic conversations yet", systemImage: "bolt.heart")
                 } description: {
-                    Text("When a new weigh-in or workout lands in Apple Health, the turn that logs it will appear here.")
+                    Text("When a new weigh-in or workout reaches Apple Health, the conversation that logs it appears here.")
                 }
             case .archived:
                 ContentUnavailableView {
                     Label("No archived conversations", systemImage: "archivebox")
                 } description: {
-                    Text("Swipe a conversation and tap Archive to hide it from your list. Archived conversations stay here until you restore them, and never leave this device.")
+                    Text("Swipe a conversation and tap Archive to hide it from your list. It stays here until you restore it.")
                 }
             default:
                 ContentUnavailableView {
@@ -339,13 +359,23 @@ struct ThreadListView: View {
                     Text("Swipe a conversation and tap Favorite to star it.")
                 }
             }
-        } else if unionMatched.isEmpty {
-            // Search is active (a blank query would keep `visible`) but nothing
-            // in this tab matches — not the typed query nor any expansion term.
-            // Clearing the query restores the full list.
-            ContentUnavailableView.search(text: searchText)
+        } else if let found = searchRows {
+            if found.isEmpty {
+                // The settled search found nothing in this tab, neither the typed
+                // query nor any expansion term. Clearing the query restores the list.
+                ContentUnavailableView.search(text: searchText)
+            } else {
+                // A search: one flat list in rank order (title hits, body hits, then
+                // expansion only hits, each newest first), snippets on visible rows.
+                List(selection: selection) {
+                    rows(found.map(\.thread),
+                         hits: Dictionary(found.map { ($0.thread.id, $0.hit) },
+                                          uniquingKeysWith: { a, _ in a }),
+                         result: searchModel.result)
+                }
+            }
         } else {
-            List(selection: $selection) {
+            List(selection: selection) {
                 switch layout {
                 case .flat(let threads):
                     // Favorites tab: one flat, newest-first list, no folder chrome.
@@ -375,7 +405,11 @@ struct ThreadListView: View {
     /// deterministic count/date-range summary), not a flat dark section bar.
     @ViewBuilder
     private func folderSection(_ rendered: RenderedThreadSection) -> some View {
-        let header = folderHeader(for: rendered, calendar: .current, locale: .current)
+        let header = layoutCache.header(for: rendered) {
+            Log.nav.interval("folderSummary") {
+                folderHeader(for: rendered, calendar: .current, locale: .current)
+            }
+        }
         Section {
             DisclosureGroup(isExpanded: folderBinding(for: rendered)) {
                 rows(rendered.threads)
@@ -399,19 +433,26 @@ struct ThreadListView: View {
         }
     }
 
-    /// The shared row list for a set of threads — used by both the flat Favorites
-    /// list and each date section, so swipe-to-favorite and delete behave the same.
+    /// The shared row list for a set of threads — used by the flat Favorites list, each
+    /// date section and the search results, so swipe-to-favorite and delete behave the
+    /// same everywhere.
     @ViewBuilder
-    private func rows(_ threads: [JesseThread]) -> some View {
+    private func rows(_ threads: [JesseThread],
+                      hits: [UUID: ThreadSearchHit] = [:],
+                      result: ThreadSearchResult = .inactive) -> some View {
+        // Once per list of rows, not once per row: the rows' closures below run lazily, one
+        // per visible row, and each used to rebuild this set from the whole outbox.
+        let failed = threadsWithFailedOutbox
         ForEach(threads) { thread in
             NavigationLink(value: thread) {
-                // Pass the active query list ONLY while searching, so the row shows
-                // its matched-snippet second line during search and reverts to
-                // title+time when idle (the search-only exception to #22).
+                // A search hit ONLY while searching, so the row shows its matched
+                // snippet second line during search and reverts to title+time when
+                // idle (the search-only exception to #22).
                 ThreadRow(thread: thread,
                           running: coordinator.isRunning(thread.id),
-                          hasFailedOutbox: threadsWithFailedOutbox.contains(thread.id),
-                          searchQueries: searchActive ? activeQueries : [])
+                          hasFailedOutbox: failed.contains(thread.id),
+                          searchHit: hits[thread.id],
+                          searchQueries: hits[thread.id].map(result.queries(for:)) ?? [])
             }
             // Lazily mint/refresh this visible row's AI title. Idempotent and
             // non-blocking: it no-ops when the cached title is current or a
@@ -541,7 +582,7 @@ struct ThreadListView: View {
         context.insert(thread)
         coordinator.send(thread: thread,
                          text: MorningRoutine.prompt(now: .now, includeHealthNewDay: includeHealth),
-                         voice: false, context: context)
+                         voice: false, context: context, sentFor: PromptSender.morningRoutine)
         path.append(thread)
         morningRoutineLastFiredDay = MorningRoutine.dayStamp(.now)
         // Folding the health refresh in IS the Health tab's new-day refresh, so record it
@@ -551,6 +592,10 @@ struct ThreadListView: View {
     }
 
     private func newThread() {
+        Log.nav.interval("newThread") { insertNewThread() }
+    }
+
+    private func insertNewThread() {
         // Insert before pushing so the thread's identity is stable across the
         // first send (a not-yet-inserted model's id changes on insert, which
         // would confuse the navigation path). Abandoned empties — opened via +
@@ -560,40 +605,50 @@ struct ThreadListView: View {
         path.append(thread)
     }
 
-    /// The list's presentation: flat for the Favorites tab, date-sectioned with
-    /// collapsible month folders for All. Pure `threadListLayout` does the
-    /// grouping/folding; `now` is read once here so every thread is classified
-    /// against the same instant. Favorite-filtering and search happen inside the
-    /// pure function, so `visible`/`searched` above just feed the empty-state
-    /// checks.
+    /// The list's presentation when not searching: flat for the Favorites tab,
+    /// date-sectioned with collapsible month folders for All. Pure `threadListLayout`
+    /// does the grouping/folding; `now` is read once here so every thread is classified
+    /// against the same instant. A search never comes through here: its ranked list is
+    /// `searchRows`.
     private var layout: ThreadListLayout {
-        threadListLayout(threads,
-                         favoritesOnly: favoritesOnly,
-                         originScope: originScope,
-                         archivedOnly: archivedOnly,
-                         searchQueries: activeQueries,
-                         expanded: expandedFolders,
-                         now: Date.now,
-                         calendar: .current)
+        layoutCache.layout(for: threads, scope: scopeRaw, expanded: expandedFolders) {
+            Log.nav.interval("threadListLayout") {
+                threadListLayout(threads,
+                                 favoritesOnly: favoritesOnly,
+                                 originScope: originScope,
+                                 archivedOnly: archivedOnly,
+                                 searchQueries: [],
+                                 expanded: expandedFolders,
+                                 now: Date.now,
+                                 calendar: .current)
+            }
+        }
     }
 
-    /// Feed the live query into the expansion model: prewarm once per session on
-    /// the first keystroke, then debounce/gate/cache/cancel inside the model. The
-    /// base-match count is the Tier-1 hit count for the typed query, so the model
-    /// only spends the on-device model when direct results are thin. When the tier
-    /// is disabled this is a no-op (pure Tier-1 search, zero `expand` calls).
-    private func driveSearchExpansion(for query: String) {
-        // Keep the model's master switch in sync with Settings; when off it clears
-        // itself and `update` becomes a no-op (zero expander calls).
-        searchModel.isEnabled = searchExpansionEnabled
-        guard searchExpansionEnabled else { didPrewarm = false; return }
-        if query.isEmpty {
-            didPrewarm = false
-        } else if !didPrewarm {
+    /// Give the search model its index and build it in the background, once the field
+    /// gains focus (or the first keystroke lands), and warm the on-device model.
+    private func prepareSearch() {
+        searchModel.attach(context.container)
+        searchModel.prepare(threads)
+        if searchExpansionEnabled && !didPrewarm {
             searchModel.prewarm()
             didPrewarm = true
         }
-        searchModel.update(query: query, baseMatchCount: searched.count)
+    }
+
+    /// Feed the live query into the search model. Cheap on every keystroke: the model
+    /// debounces, runs the pass off the main actor, and gates, caches and cancels the
+    /// expansion tier. With the tier off in Settings the pass still runs, on the typed
+    /// query alone, and the expander is never called.
+    private func driveSearchExpansion(for query: String) {
+        // Keep the model's master switch in sync with Settings; off drops any terms.
+        searchModel.isEnabled = searchExpansionEnabled
+        if query.isEmpty {
+            didPrewarm = false
+        } else {
+            prepareSearch()
+        }
+        searchModel.update(query: query, threads: threads)
     }
 
     private func delete(_ offsets: IndexSet, in sectionThreads: [JesseThread]) {
@@ -649,30 +704,166 @@ struct ThreadListView: View {
     /// A real pop has already emptied `path` by the time the departure lands, so the
     /// conversation the user just left is judged, and the one they are still in is not.
     private func pruneEmpty() {
-        var changed = false
-        let onScreen = selection?.id
-        for thread in threads
-        where thread.turns.isEmpty && thread.sessionId == nil
-                && thread.id != onScreen
-                && ComposerDraftStore.shared.mayReap(thread.id)
-                && !coordinator.isRunning(thread.id) {
+        Log.nav.interval("pruneEmpty") { pruneEmptyNow() }
+    }
+
+    private func pruneEmptyNow() {
+        let onScreen = path.last?.id
+        EmptyConversations.reap(in: context) { id in
+            id == onScreen
+                || !ComposerDraftStore.shared.mayReap(id)
+                || coordinator.isRunning(id)
+                || RecordingRunService.shared.runs.isInFlight(id)
+        }
+    }
+}
+
+/// The Chats list's layout (`threadListLayout`) and its folder headers, kept from one body
+/// evaluation to the next until something they are built from changes.
+///
+/// WHY. At 1,000 conversations the layout is about 9 ms and the folder headers about 10 ms
+/// (each walks its month's conversations for a count and a date range), and the list's body
+/// runs on far more than data changes: a push or a pop moves `path`, which the list's
+/// selection reads. Each of those paid the whole layout again for the same answer.
+///
+/// WHAT INVALIDATES IT, which is everything the layout reads:
+///  * a save that inserts, updates or deletes a conversation, in ANY context (the watch
+///    relay and Siri write through their own), counted by `generation`;
+///  * the number of conversations the query returned, and its first one, so an insert
+///    seen by the query before its save still counts;
+///  * the scope picker and the set of open folders;
+///  * the calendar day, because "Today", "Yesterday" and the month folders are relative
+///    to it.
+/// Anything else, a push, a pop, a badge, the selection, is answered from the cache.
+///
+/// A reference type held in `@State` and deliberately NOT observable: reading or filling
+/// it must never itself invalidate a body.
+@MainActor
+final class ThreadListLayoutCache {
+
+    private struct Key: Equatable {
+        let generation: Int
+        let count: Int
+        let first: PersistentIdentifier?
+        let scope: String
+        let expanded: Set<ThreadSection>
+        let day: Date
+    }
+
+    private var key: Key?
+    private var cached: ThreadListLayout?
+    private var headers: [ThreadSection: (key: HeaderKey, header: FolderHeaderModel)] = [:]
+
+    /// Everything a folder's header is made of: whether it is open, how many conversations
+    /// it holds, and its newest and oldest dates (members are sorted newest first). Kept
+    /// across layout rebuilds, so a new conversation landing in Today recomputes Today's
+    /// layout but not every month folder's summary.
+    private struct HeaderKey: Equatable {
+        let expanded: Bool
+        let count: Int
+        let newest: Date?
+        let oldest: Date?
+    }
+
+    func layout(for threads: [JesseThread], scope: String, expanded: Set<ThreadSection>,
+                build: () -> ThreadListLayout) -> ThreadListLayout {
+        Self.watchSaves()
+        let now = Key(generation: Self.generation, count: threads.count,
+                      first: threads.first?.persistentModelID, scope: scope,
+                      expanded: expanded, day: Calendar.current.startOfDay(for: .now))
+        if now == key, let cached { return cached }
+        let built = build()
+        key = now
+        cached = built
+        return built
+    }
+
+    /// A folder's header, recomputed only when what it is made of changed (`HeaderKey`).
+    func header(for rendered: RenderedThreadSection,
+                build: () -> FolderHeaderModel) -> FolderHeaderModel {
+        let key = HeaderKey(expanded: rendered.isExpanded, count: rendered.threads.count,
+                            newest: rendered.threads.first?.updatedAt,
+                            oldest: rendered.threads.last?.updatedAt)
+        if let held = headers[rendered.section], held.key == key { return held.header }
+        let built = build()
+        headers[rendered.section] = (key, built)
+        return built
+    }
+
+    /// Bumped by every save that touches a conversation, in any context.
+    private(set) static var generation = 0
+    private static var observer: (any NSObjectProtocol)?
+
+    private static func watchSaves() {
+        guard observer == nil else { return }
+        // `queue: nil`, so a save on the main actor bumps the generation before `save()`
+        // returns, ahead of the body its query refetch schedules. A save in a background
+        // context hops over.
+        observer = NotificationCenter.default.addObserver(
+            forName: ModelContext.didSave, object: nil, queue: nil) { note in
+            let keys: [ModelContext.NotificationKey] = [.insertedIdentifiers, .updatedIdentifiers,
+                                                        .deletedIdentifiers]
+            let touched = keys.contains { key in
+                (note.userInfo?[key.rawValue] as? [PersistentIdentifier] ?? [])
+                    .contains { $0.entityName == "JesseThread" }
+            }
+            guard touched else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { generation += 1 }
+            } else {
+                Task { @MainActor in generation += 1 }
+            }
+        }
+    }
+}
+
+/// The abandoned conversations `pruneEmpty` removes: purely local (no `sessionId`) and
+/// with no turns, unless the caller says to keep one.
+///
+/// EMPTINESS IS ANSWERED BY THE STORE, never by touching a conversation's turns. This
+/// used to loop over every conversation in the list and read `turns.isEmpty` first, which
+/// faulted every conversation's turns into the main context on every return to Chats and
+/// every composer departure: 48 ms per tab cycle at 1,000 conversations, and the turns'
+/// full text left resident. The predicate below is evaluated in SQL (and against pending
+/// in-memory inserts, so a `+` not yet saved is still found), so only the handful of
+/// candidates are ever materialized, and a turn object never is.
+enum EmptyConversations {
+
+    static func candidates() -> FetchDescriptor<JesseThread> {
+        FetchDescriptor<JesseThread>(
+            predicate: #Predicate { $0.sessionId == nil && $0.turns.isEmpty })
+    }
+
+    /// Test hook: how many conversations the last reap loaded. Only candidates may be, so a
+    /// conversation with turns is never even materialized, let alone its turns faulted.
+    private(set) static var lastLoaded = 0
+
+    /// Delete every candidate `keep` does not claim, with its stored draft, and save.
+    /// Returns how many went.
+    @discardableResult
+    static func reap(in context: ModelContext, keeping keep: (UUID) -> Bool) -> Int {
+        let found = (try? context.fetch(candidates())) ?? []
+        lastLoaded = found.count
+        var reaped = 0
+        for thread in found where !keep(thread.id) {
             ComposerDraftStore.shared.delete(thread.id)
             context.delete(thread)
-            changed = true
+            reaped += 1
         }
-        if changed {
+        if reaped > 0 {
             do {
                 try context.save()
             } catch {
                 Log.run.error("pruneEmpty save failed: \(error.localizedDescription)")
             }
         }
+        return reaped
     }
 }
 
 /// A list row. Idle, it's one primary line (the resolved title) and the relative
 /// last-activity time — nothing else (PR #22). While a search is active
-/// (`searchQueries` non-empty) the second line becomes a matched-text SNIPPET with
+/// (`searchHit` set) the second line becomes a matched-text SNIPPET with
 /// the matched range(s) highlighted, so a hit — including one surfaced only by an
 /// expansion term — explains itself; this is a deliberate search-only exception,
 /// not a permanent preview line. The title is `displayTitle`: the cached AI title
@@ -684,12 +875,16 @@ struct ThreadRow: View {
     /// Whether this thread has any undelivered (`.failed`) outbox message — shows a
     /// small orange badge so the list surfaces "something didn't send" at a glance.
     var hasFailedOutbox: Bool = false
-    /// The active query list (typed query + expansion terms) while searching; empty
-    /// when search is idle. Non-empty switches the second line to the snippet.
+    /// This row's search hit while searching, nil when idle. Set switches the second
+    /// line to the snippet.
+    var searchHit: ThreadSearchHit?
+    /// The query entries this row's snippet highlights (`ThreadSearchResult.queries(for:)`).
     var searchQueries: [String] = []
 
+    /// Cut lazily, only for rows on screen, from the one source text the search pass
+    /// recorded: never a rescan or a re-sort of the thread's turns.
     private var snippet: SearchSnippet? {
-        searchSnippet(for: thread, queries: searchQueries)
+        searchHit.flatMap { searchSnippet(for: $0, queries: searchQueries) }
     }
 
     /// The width the unread dot's slot always occupies, whether or not a dot is in it.

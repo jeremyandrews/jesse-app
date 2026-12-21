@@ -2,6 +2,9 @@ import Combine
 import SwiftUI
 import UIKit
 import UserNotifications
+import JesseNetworking
+import JesseTodayDisplay
+import JesseSpeech
 
 // Push notifications: capture the APNs device token, register it with the bridge,
 // ask for authorization at a sensible moment (after a turn succeeds, not on cold
@@ -153,6 +156,25 @@ nonisolated enum PushRegistrationBackoff {
     }
 }
 
+/// Who this phone is to the bridge: the id it is stored under, its platform and its topic.
+///
+/// The bridge used to keep ONE token and replace it on every registration, so the iPhone and
+/// the Mac took turns receiving every push. It now keeps one entry per device, keyed by the
+/// id sent here. `identifierForVendor` is stable for as long as any app of this vendor stays
+/// installed, which is what an entry needs; a reinstall gets a new id, and the old entry is
+/// dropped by the bridge 60 days after its last registration.
+enum PushDeviceIdentity {
+    static let platform = "ios"
+
+    @MainActor
+    static func registration(token: String) -> JesseDeviceRegistration {
+        JesseDeviceRegistration(token: token,
+                                deviceID: UIDevice.current.identifierForVendor?.uuidString,
+                                platform: platform,
+                                topic: Bundle.main.bundleIdentifier)
+    }
+}
+
 /// Owns the device-token lifecycle and authorization request. A single shared
 /// instance; the AppDelegate forwards system callbacks here.
 @MainActor
@@ -170,7 +192,8 @@ final class PushManager {
     private let configProvider: @MainActor () -> JesseConfig
 
     init(register: @escaping @MainActor (JesseConfig, String) async throws -> Void = {
-             try await JesseClient(config: $0).registerDevice(token: $1)
+             try await JesseClient(config: $0)
+                 .registerDevice(PushDeviceIdentity.registration(token: $1))
          },
          sleep: @escaping @MainActor (TimeInterval) async -> Void = {
              try? await Task.sleep(for: .seconds($0))
@@ -317,18 +340,29 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     /// and re-armed after every run.
     @MainActor private lazy var refresh = BackgroundRefreshCoordinator(
         work: {
-            // A workout burst that was still settling when its HealthKit wake ended fires
-            // here if nothing sooner has fired it.
-            await HealthAutoTrigger.shared.settleWorkouts()
+            // A morning refresh held by a locked phone, or a workout burst that was still
+            // settling when its HealthKit wake ended, fires here if nothing sooner has fired it.
+            await HealthAutoTrigger.shared.settle()
             return await AppDelegate.delivery.periodicRefresh()
         })
 
+    /// What launch does first, before any notification response can be handed over: become
+    /// the notification-center delegate, so foreground presentation, taps and a reminder's
+    /// buttons reach this app (a button pressed while the app was not running cold launches
+    /// it and is delivered right after this), and register the reminder's Done / Snooze
+    /// category, without which the center draws a reminder with no buttons at all.
+    /// Authorization is requested later (after a turn succeeds), not here.
+    func installNotificationHandling() {
+        UNUserNotificationCenter.current().delegate = self
+        ReminderNotification.register()
+    }
+
     func application(_ application: UIApplication,
                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        // Become the notification-center delegate so foreground presentation and
-        // taps reach us. Authorization is requested later (after a turn succeeds),
-        // not here on cold launch.
-        UNUserNotificationCenter.current().delegate = self
+        installNotificationHandling()
+        // A UI test that screenshots a delivered reminder needs the permission up front.
+        // A no-op on every ordinary launch (see the seam).
+        MainActor.assumeIsolated { ReminderNotificationUITestSeam.arm() }
         // Start listening for spoken turns relayed from the Apple Watch. No-ops on a
         // device without WatchConnectivity support (e.g. iPad).
         PhoneWatchConnectivity.shared.activate()
@@ -345,8 +379,38 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                 self?.refresh.schedule(at: date)
             }
             HealthAutoTrigger.shared.startIfEnabled()
+            // The health archive's observers, for the same reason and in the same place.
+            HealthArchiveObserver.shared.startIfEnabled()
+            // A recording's run measures lost contact in FOREGROUND time and runs this
+            // device's own engine only in the foreground, so the clock must know where the
+            // app is from the first instant, including a launch straight into the
+            // background to hand over an upload or a completion push.
+            ForegroundClock.shared.setActive(application.applicationState != .background)
+            let center = NotificationCenter.default
+            center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil,
+                               queue: .main) { _ in ForegroundClock.shared.setActive(false) }
+            center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil,
+                               queue: .main) { _ in ForegroundClock.shared.setActive(true) }
+            RecordingRunService.shared.start()
         }
         return true
+    }
+
+    /// The recording upload's background session has events for an app that was suspended
+    /// or not running. Creating the session (in `start`, above, which has already run)
+    /// delivers them; the system's handler is called once they are all in.
+    func application(_ application: UIApplication,
+                     handleEventsForBackgroundURLSession identifier: String,
+                     completionHandler: @escaping () -> Void) {
+        guard identifier == BackgroundStudioUploader.sessionIdentifier else {
+            completionHandler()
+            return
+        }
+        let done = UncheckedCompletion(completionHandler)
+        MainActor.assumeIsolated {
+            RecordingRunService.shared.start()
+            RecordingRunService.shared.uploader.handleBackgroundEvents { done.call() }
+        }
     }
 
     /// A push arrived, and the app may be nowhere on screen.
@@ -366,11 +430,19 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // work is a checked `Sendable` value — a push's `userInfo` is `[AnyHashable: Any]`
         // and has no business travelling any further than this line.
         let payload = BackgroundDelivery.Payload(userInfo: userInfo)
+        let transcription = RecordingPush(userInfo: userInfo)
         Task { @MainActor in
-            let outcome = await AppDelegate.withDeadline(AppDelegate.backgroundWindow) {
+            async let turn = AppDelegate.withDeadline(AppDelegate.backgroundWindow) {
                 await AppDelegate.delivery.handle(payload)
             }
-            completionHandler(outcome.fetchResult)
+            // A recording's run finished on the Studio: wait, within the same window, for
+            // its transcript to land in the conversation's draft.
+            async let recording = AppDelegate.withDeadline(AppDelegate.backgroundWindow) {
+                guard let transcription else { return .noData }
+                await RecordingRunService.shared.runs.refresh(studioRunID: transcription.runID)
+                return .newData
+            }
+            completionHandler(BackgroundDelivery.combine(await turn, await recording).fetchResult)
         }
     }
 
@@ -414,18 +486,87 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .sound])
+        // A transcript that is landing in the composer the owner is looking at needs no
+        // banner on top of it.
+        let content = notification.request.content
+        // A reminder landing while the app is open: refresh the Reminders list, so Needs
+        // attention has it before the banner is even gone (RM4).
+        if ReminderNotificationRefresh.isReminder(categoryIdentifier: content.categoryIdentifier,
+                                                  userInfo: content.userInfo) {
+            Task { @MainActor in await RootTabView.remindersModel.load() }
+        }
+        let push = RecordingPush(userInfo: notification.request.content.userInfo)
+        let onScreen = push?.conversationID.map { id in
+            MainActor.assumeIsolated { RecordingRunService.shared.runs.isOnScreen(id) }
+        } ?? false
+        completionHandler(onScreen ? [] : [.banner, .sound])
     }
 
-    // A tap: hand BOTH routing keys to the router so ContentView opens the thread and
-    // re-attaches to fetch the finished reply. Parsed through `PushTap`, which reads the
-    // keys `BackgroundDelivery.PayloadKey` names rather than spelling them again here.
+    // A response: a reminder button, a reminder's body, or a "Jesse finished" tap.
+    //
+    // A reminder button is pressed on the bridge in the background, and the completion
+    // handler is called only once that press has landed or been QUEUED — never before, or
+    // iOS may suspend the app with the request in flight and the press would be lost.
+    //
+    // A reminder's body opens the app and nothing else (`NotificationResponseRoute`). A
+    // "Jesse finished" tap hands BOTH routing keys to the router so ContentView opens the
+    // thread and re-attaches; parsed through `PushTap`, which reads the keys
+    // `BackgroundDelivery.PayloadKey` names rather than spelling them again here.
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
-        if let tap = PushTap(userInfo: response.notification.request.content.userInfo) {
+        let route = NotificationResponseRoute(
+            actionIdentifier: response.actionIdentifier,
+            categoryIdentifier: response.notification.request.content.categoryIdentifier,
+            userInfo: response.notification.request.content.userInfo)
+        switch route {
+        case .reminder(let action):
+            let done = UncheckedCompletion(completionHandler)
+            Task { @MainActor in
+                // The shared handler: the paired bridge, and the offline queue on failure.
+                _ = await ReminderActionHandler.shared.handle(action)
+                done.call()
+                // The list, if anyone is looking at it, shows what the press did.
+                await RootTabView.remindersModel.load()
+            }
+        case .openOnly:
+            // A reminder's body: open the app ON that reminder, in All reminders (RM4).
+            if let id = ReminderNotification.reminderId(in: response.notification.request.content.userInfo) {
+                Task { @MainActor in
+                    ReminderNotificationRefresh.open(id, in: RootTabView.remindersModel)
+                }
+            }
+            completionHandler()
+        case .thread(let tap):
             PushRouter.shared.pendingTap = tap
+            completionHandler()
         }
-        completionHandler()
     }
+}
+
+/// A push saying a recording's transcription ended on the Studio: the run's id and the
+/// conversation it belongs to, and nothing else (`bridge/src/apns.rs`
+/// `build_transcription_payload`). Parsed at the delegate's synchronous entry like every
+/// other payload.
+nonisolated struct RecordingPush: Equatable, Sendable {
+    static let runKey = "transcription_id"
+
+    let runID: String
+    let conversationID: UUID?
+
+    init?(userInfo: [AnyHashable: Any]) {
+        guard let raw = (userInfo[Self.runKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        runID = raw
+        conversationID = (userInfo[BackgroundDelivery.PayloadKey.conversationId] as? String)
+            .flatMap(UUID.init(uuidString:))
+    }
+}
+
+/// The system's completion handler for background session events, carried to the main
+/// actor. It is called exactly once, by the uploader.
+nonisolated struct UncheckedCompletion: @unchecked Sendable {
+    private let body: () -> Void
+    init(_ body: @escaping () -> Void) { self.body = body }
+    func call() { body() }
 }

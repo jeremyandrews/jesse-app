@@ -16,96 +16,9 @@ import JesseDietDisplay
 // file adds only the iOS-specific concerns: the per-turn `health_context` body assembled
 // from HealthKit, and the iOS-only send/fulfill machinery on top of that shared client.
 
-/// A file the user picked to send with a turn. `data` is the raw bytes; the
-/// client base64-encodes it for the wire. Held in the composer as a removable
-/// chip and cleared after a successful send.
-struct JesseAttachment: Identifiable, Equatable {
-    let id = UUID()
-    var filename: String
-    var mime: String
-    var data: Data
-
-    var byteCount: Int { data.count }
-    var isImage: Bool { mime.hasPrefix("image/") }
-
-    /// Detect a whitelisted MIME from the file's magic bytes — the same sniff
-    /// the bridge runs — so the declared type always matches the actual bytes
-    /// (a PhotosPicker item may be HEIC even when it looks like a JPEG). Returns
-    /// nil for anything not on the whitelist.
-    ///
-    /// Explicitly `nonisolated`: a pure function over its `Data` argument, called
-    /// from the `nonisolated` `AttachmentDownscaler.fitToCap`. Under this module's
-    /// MainActor default isolation the compiler's `nonisolated` inference for it is
-    /// fragile (it can flip to main-actor-isolated as unrelated code in this file
-    /// changes), so pin it here rather than rely on inference.
-    nonisolated static func sniffMime(_ data: Data) -> String? {
-        let b = [UInt8](data.prefix(16))
-        func match(_ ascii: String, at off: Int = 0) -> Bool {
-            let sig = Array(ascii.utf8)
-            guard b.count >= off + sig.count else { return false }
-            return Array(b[off..<off + sig.count]) == sig
-        }
-        if b.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) { return "image/png" }
-        if b.starts(with: [0xFF, 0xD8, 0xFF]) { return "image/jpeg" }
-        if match("GIF87a") || match("GIF89a") { return "image/gif" }
-        if match("%PDF-") { return "application/pdf" }
-        if match("RIFF") && match("WEBP", at: 8) { return "image/webp" }
-        if match("ftyp", at: 4) {
-            let brand = b.count >= 12 ? Array(b[8..<12]) : []
-            let brands = ["heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1"]
-            if brands.contains(where: { Array($0.utf8) == brand }) { return "image/heic" }
-        }
-        return nil
-    }
-
-    /// The on-disk extension matching a whitelisted MIME (for display names).
-    static func fileExtension(forMime mime: String) -> String {
-        switch mime {
-        case "image/png": return "png"
-        case "image/jpeg": return "jpg"
-        case "image/gif": return "gif"
-        case "image/webp": return "webp"
-        case "image/heic": return "heic"
-        case "application/pdf": return "pdf"
-        default: return "bin"
-        }
-    }
-}
-
-/// Client-side attachment limits. Mirror the bridge's server-side caps
-/// (`JESSE_MAX_ATTACHMENT*`) so a file that would be rejected is caught before
-/// it's uploaded; the server still enforces them as the authority.
-enum AttachmentLimits {
-    static let maxCount = 4
-    static let maxBytesPerFile = 10 * 1024 * 1024
-    static let maxBytesTotal = 20 * 1024 * 1024
-
-    /// MIME types the bridge will accept (magic-byte-verified server-side).
-    static let allowedMimes: Set<String> = [
-        "image/png", "image/jpeg", "image/gif", "image/webp", "image/heic",
-        "application/pdf",
-    ]
-
-    /// Validate adding `candidate` to the `existing` set. Returns a
-    /// user-facing error message if it should be rejected, else nil.
-    static func rejectionReason(adding candidate: JesseAttachment,
-                                to existing: [JesseAttachment]) -> String? {
-        if existing.count >= maxCount {
-            return "You can attach at most \(maxCount) files."
-        }
-        if !allowedMimes.contains(candidate.mime) {
-            return "“\(candidate.filename)” isn’t a supported type (images or PDF only)."
-        }
-        if candidate.byteCount > maxBytesPerFile {
-            return "“\(candidate.filename)” is too large (max \(maxBytesPerFile / 1_048_576) MB per file)."
-        }
-        let total = existing.reduce(0) { $0 + $1.byteCount } + candidate.byteCount
-        if total > maxBytesTotal {
-            return "Attachments exceed the \(maxBytesTotal / 1_048_576) MB total limit."
-        }
-        return nil
-    }
-}
+// `JesseAttachment`, `AttachmentLimits` and the one staging function every source calls
+// (`AttachmentStaging`) live in JesseNetworking, re-exported above, so the Mac composer
+// stages and sends through exactly the same code as this one.
 
 /// Which device-context channel something belongs to. An ENUM rather than an
 /// `isLocation` boolean, because the retry budget, the request payload and the wire
@@ -152,7 +65,7 @@ protocol JesseClientProtocol: FlagSyncing, Sendable {
     func send(mode: JesseMode, text: String, sessionId: String?, conversationId: String,
               voice: Bool, instructions: String?, floorOverride: String?,
               attachments: [JesseAttachment], requestId: UUID,
-              model: String?, effort: String?) async throws -> JesseSendResult
+              model: String?, effort: String?, sentFor: String?) async throws -> JesseSendResult
     /// List conversations (`GET /jesse/conversations`, ETag-conditioned) so the app can
     /// adopt, update and delete-local against the bridge's own thread records. Defaulted to
     /// `.notModified` so a fake need not model the list.
@@ -193,6 +106,9 @@ protocol JesseClientProtocol: FlagSyncing, Sendable {
     func stream(jobId: String) -> AsyncThrowingStream<JesseStreamEvent, Error>
     /// Register (idempotent upsert) this phone's APNs device token with the bridge.
     func registerDevice(token: String) async throws
+    /// The same, naming this device, its platform and its topic, so the bridge keeps it
+    /// beside the Mac rather than in its place.
+    func registerDevice(_ registration: JesseDeviceRegistration) async throws
     /// Ask the bridge to push when `jobId` completes. Best-effort and idempotent.
     func notifyOnComplete(jobId: String) async throws
     /// Ask the bridge to mint a short conversation title from `digest`, persisting it under
@@ -216,7 +132,10 @@ extension JesseClientProtocol {
         try await send(mode: mode, text: text, sessionId: sessionId,
                        conversationId: conversationId, voice: voice,
                        instructions: instructions, floorOverride: floorOverride,
-                       attachments: [], requestId: UUID(), model: model, effort: effort)
+                       attachments: [], requestId: UUID(), model: model, effort: effort,
+                       // A re-send of a turn whose conversation already exists: the bridge records
+                       // `sent_for` only on the turn that opens one, so there is nothing to carry.
+                       sentFor: nil)
     }
     // Default "no version" so existing conformers (the test fakes) need not implement
     // the health probe.
@@ -229,6 +148,7 @@ extension JesseClientProtocol {
     // Default no-ops so existing conformers (the test fakes) need not implement the push
     // methods; only the production `JesseClient` does the real calls.
     func registerDevice(token: String) async throws {}
+    func registerDevice(_ registration: JesseDeviceRegistration) async throws {}
     func notifyOnComplete(jobId: String) async throws {}
     // Default no-op so fakes that don't exercise remote deletion behave like a bridge that
     // always succeeds.
@@ -349,7 +269,7 @@ struct JesseClient: JesseClientProtocol {
               floorOverride: String?,
               attachments: [JesseAttachment],
               requestId: UUID,
-              model: String?, effort: String?) async throws -> JesseSendResult {
+              model: String?, effort: String?, sentFor: String?) async throws -> JesseSendResult {
         // Classify-then-attach, in the request-building path so EVERY turn — typed, Siri,
         // and the watch relay — inherits it. The block is attached ONLY when the master
         // toggle is on AND the message classifies as health-related. Best-effort
@@ -361,8 +281,9 @@ struct JesseClient: JesseClientProtocol {
         // Resolve the HealthKit block and the diet nutrient rollup concurrently so the
         // extra diet GET doesn't add serial latency, then compose them into the one
         // health_context.
-        async let healthBlock = HealthContextResolver.resolve(
-            enabled: attach, provider: healthProvider, now: Date())
+        let renderedAt = Date()
+        async let health = HealthContextResolver.resolution(
+            enabled: attach, provider: healthProvider, now: renderedAt)
         async let dietRollup = dietRollupBlock(enabled: attach)
         // The location channel, resolved concurrently with the health one — the two are
         // independent, and a turn that wants both should not pay for them in series.
@@ -370,8 +291,15 @@ struct JesseClient: JesseClientProtocol {
         // CoreLocation authorization, all checked before the provider is touched, so a
         // revoked permission can never surface a system prompt mid-turn.
         async let locationBlock = resolveLocationContext(text)
+        let resolved = await health
+        // The automatic workout log or morning refresh gathered on a locked phone would log
+        // nothing. Refuse it before it leaves, so the outbox keeps it and retries it once the
+        // phone is unlocked.
+        if HealthContextLockHold.shouldHold(text: text, locked: resolved.locked) {
+            throw HealthContextLockedError()
+        }
         let healthContext = DietContextComposer.combine(
-            healthBlock: await healthBlock, dietRollup: await dietRollup)
+            healthBlock: resolved.block, dietRollup: await dietRollup)
         let request = Self.makeRequest(mode: mode, text: text, sessionId: sessionId,
                                        conversationId: conversationId,
                                        voice: voice, instructions: instructions,
@@ -381,8 +309,19 @@ struct JesseClient: JesseClientProtocol {
                                        locationContext: await locationBlock,
                                        mealCorrectionsAck: mealCorrectionsAck(),
                                        requestId: requestId,
-                                       model: model, effort: effort)
-        return try await bridge.sendPrepared(request)
+                                       model: model, effort: effort,
+                                       sentFor: sentFor,
+                                       // Data beside the block, never prompt text: the
+                                       // bridge writes them to its workout ledger.
+                                       workoutRecords: resolved.block != nil
+                                           ? resolved.workoutRecords : nil)
+        let result = try await bridge.sendPrepared(request)
+        // Which sleep line went out, for the late sleep turn's decision. Only once the bridge
+        // has the turn, and only when a block was attached.
+        if resolved.block != nil {
+            HealthSleepStamps.record(resolved.sleep, now: renderedAt)
+        }
+        return result
     }
 
     /// The proactive `location_context` for this turn, or nil. Classifies only when the
@@ -486,7 +425,8 @@ struct JesseClient: JesseClientProtocol {
             locationContextUnavailableReason: channel == .location
                 ? outgoing.unavailableReason : nil,
             mealCorrectionsAck: mealCorrectionsAck(),
-            model: model, effort: effort)
+            model: model, effort: effort,
+            workoutRecords: channel == .health ? outgoing.workoutRecords : nil)
         return try await bridge.sendPrepared(request)
     }
 
@@ -532,6 +472,10 @@ struct JesseClient: JesseClientProtocol {
 
     func registerDevice(token: String) async throws {
         try await bridge.registerDevice(token: token)
+    }
+
+    func registerDevice(_ registration: JesseDeviceRegistration) async throws {
+        try await bridge.registerDevice(registration)
     }
 
     func notifyOnComplete(jobId: String) async throws {
@@ -595,16 +539,15 @@ struct JesseClient: JesseClientProtocol {
                             mealCorrectionsAck: Int? = nil,
                             requestId: UUID? = nil,
                             model: String? = nil,
-                            effort: String? = nil) -> JesseRequest {
+                            effort: String? = nil,
+                            sentFor: String? = nil,
+                            workoutRecords: [WorkoutRecord]? = nil) -> JesseRequest {
         JesseBridgeClient.makeRequest(
             mode: mode, text: text, sessionId: sessionId,
             conversationId: conversationId, voice: voice,
             instructions: instructions, floorOverride: floorOverride,
             // Base64-in-JSON, re-validated by the bridge for type and size.
-            attachments: attachments.map {
-                JesseRequest.Attachment(filename: $0.filename, mime: $0.mime,
-                                        dataBase64: $0.data.base64EncodedString())
-            },
+            attachments: attachments.map(\.wire),
             healthContext: healthContext,
             healthContextRequested: healthContextRequested,
             healthContextUnavailable: healthContextUnavailable,
@@ -616,7 +559,9 @@ struct JesseClient: JesseClientProtocol {
             // Encode the outbox idempotency key as its string form; nil drops the field.
             requestId: requestId?.uuidString,
             // The per-turn model selection; nil/blank drops the field (bridge uses default).
-            model: model, effort: effort)
+            model: model, effort: effort,
+            sentFor: sentFor,
+            workoutRecords: workoutRecords)
     }
 
     // MARK: - Pure encode/decode forwards (the wire-contract test surface)
@@ -715,11 +660,33 @@ enum ConfigStore {
     nonisolated(unsafe) static var addItem: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemAdd
     nonisolated(unsafe) static var copyItem: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemCopyMatching
     nonisolated(unsafe) static var deleteItem: (CFDictionary) -> OSStatus = SecItemDelete
+    nonisolated(unsafe) static var updateItem: (CFDictionary, CFDictionary) -> OSStatus = SecItemUpdate
 
     /// A fresh store bound to the CURRENT seam values, so a test that reassigns a seam
     /// after import still routes through its stub.
     private static var store: KeychainConfigStore {
-        KeychainConfigStore(service: service, add: addItem, copy: copyItem, delete: deleteItem)
+        KeychainConfigStore(service: service, add: addItem, copy: copyItem, delete: deleteItem,
+                            update: updateItem)
+    }
+
+    /// Where the app remembers that the Keychain upgrade below has been done. A seam so a test
+    /// can use a scratch suite.
+    nonisolated(unsafe) static var upgradeDefaults: UserDefaults = .standard
+    static let accessibilityUpgradedKey = "keychain.accessibilityUpgraded.afterFirstUnlock"
+
+    /// Move a pairing saved by an older build to the accessibility a LOCKED phone can read
+    /// (`KeychainConfigStore.upgradeAccessibility`), so a reminder's Done or Snooze pressed
+    /// on the lock screen reaches the bridge. Called each time the app comes to the
+    /// foreground, which is when the device is certainly unlocked, but done ONCE: after the
+    /// Keychain has taken it, every item is in the new class for good (every later save
+    /// writes it there), so later activations return at once without touching the Keychain.
+    /// A failure is not remembered, and the next activation tries again.
+    @discardableResult
+    static func upgradeKeychainAccessibility() -> Bool {
+        if upgradeDefaults.bool(forKey: accessibilityUpgradedKey) { return true }
+        let ok = store.upgradeAccessibility()
+        if ok { upgradeDefaults.set(true, forKey: accessibilityUpgradedKey) }
+        return ok
     }
 
     static func load() -> JesseConfig { uiTestOverride ?? store.load() }
@@ -876,5 +843,57 @@ enum BridgeVersionStore {
             return v
         }
         return current
+    }
+}
+
+// MARK: - Which sleep line went out
+
+/// Records, after a turn carrying a health block has been sent, which sleep line it carried:
+/// the not synced line stamps today's diet day in `healthSleepNotSyncedDay`, last night in
+/// `healthSleepLastNightSentDay`. `HealthAutoTrigger` reads both to decide whether last
+/// night's late arrival needs its one automatic turn (`HealthLateSleep.shouldFire`).
+nonisolated enum HealthSleepStamps {
+    static func record(_ state: HealthContextResolver.SleepState, now: Date,
+                       defaults: UserDefaults = .standard) {
+        let key: String
+        switch state {
+        case .notSynced: key = HealthAutoTrigger.sleepNotSyncedDayKey
+        case .lastNight: key = HealthAutoTrigger.sleepLastNightSentDayKey
+        case .unknown: return
+        }
+        defaults.set(DietDay.stamp(for: now), forKey: key)
+    }
+}
+
+// MARK: - Holding a locked Health turn
+
+/// Whether a turn must not be sent because the phone was locked when its health block
+/// was gathered. Only the Health turns whose whole job is to log what that block
+/// carries: the automatic workout log (its workouts), the morning refresh (this
+/// morning's weigh-in) and the late sleep turn (last night's sleep). Sent without it, either one logs nothing while the day or the
+/// workouts are recorded as done. Every other turn goes out with the locked line and the
+/// agent answers without Health.
+///
+/// Either can be staged unlocked and sent later (an outbox retry, the capture queue
+/// replay), which is why this is asked at send time. It is recognized by its prompt text,
+/// because the replayed one is labeled `Automatic` rather than the turn's own label.
+/// A workout log staged by an older build carries that build's wording, so the earlier
+/// wordings in `HealthWorkoutLog.previousPrompts` are recognized too.
+nonisolated enum HealthContextLockHold {
+    static func shouldHold(text: String, locked: Bool) -> Bool {
+        guard locked else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ([HealthWorkoutLog.prompt, HealthNewDay.prompt, HealthLateSleep.prompt]
+                + HealthWorkoutLog.previousPrompts)
+            .contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed }
+    }
+}
+
+/// The pre-send failure a held Health turn takes. It goes through the outbox like any
+/// other one, so the message is kept and retried, and the next retry on an unlocked phone
+/// (every foreground runs one) sends it with its health block.
+nonisolated struct HealthContextLockedError: LocalizedError, Equatable {
+    var errorDescription: String? {
+        "Held until the phone is unlocked: Apple Health can't be read while it is locked."
     }
 }

@@ -290,7 +290,13 @@ async fn run_stateless_oneshot(
     timeout_secs: u64,
     label: &str,
 ) -> Result<(String, ShadowUsage), ApiError> {
-    let mut child = cmd.spawn().map_err(|e| {
+    // THE GATEWAY TURN this child's stubs connect to, held until the child is reaped. `None`
+    // with the gateway off, or for a child that loads no gateway server.
+    let _gateway =
+        crate::gateway::open_for_child(cfg, req, harness.id(), Duration::from_secs(timeout_secs))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("gateway: {e}")))?;
+    let mut child = jesse_agent::mcp::spawn_serialised(&mut cmd).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed to spawn {}: {e}", cfg.claude_bin),
@@ -639,6 +645,53 @@ pub async fn run_brief_child(
     run_routed_oneshot(cfg, harness, &req, pick, timeout_secs, "today-brief").await
 }
 
+/// Run a Studio run's REVIEWER: one stateless answer from registry model `model`, through the
+/// harness its entry names, at `capability` ([`crate::hostrun::review::review_capability`]), in
+/// `cwd` (the reviewer's own detached worktree) with no MCP servers ([`review_child_request`]).
+/// The model is the one asked for, never another: a harness this bridge does not run is refused
+/// by name. Returns the raw answer for [`crate::hostrun::review::parse_review`].
+pub async fn run_review_child(
+    cfg: &Config,
+    model: &RegistryModel,
+    capability: Capability,
+    prompt: &str,
+    cwd: &Path,
+    timeout_secs: u64,
+) -> Result<String, ApiError> {
+    let Some(harness) = cfg.harnesses.get(&model.harness) else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "reviewer {:?} names harness {:?}, which this bridge does not run",
+                model.id, model.harness
+            ),
+        ));
+    };
+    if !harness.expresses(capability) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "harness {} cannot express the {} posture a reviewer runs at",
+                model.harness,
+                capability_label(capability)
+            ),
+        ));
+    }
+    let pick = RoutedPick {
+        id: model.id.clone(),
+        harness: model.harness.clone(),
+        level: model.level,
+        backend: model.backend.clone(),
+        login_model: model.login_model.clone(),
+    };
+    let active = ActiveModel::from_registry(model);
+    let turn_id = oneshot_turn_id("review");
+    let req = review_child_request(prompt, &active, capability, cwd, &turn_id);
+    run_routed_oneshot(cfg, harness, &req, &pick, timeout_secs, "code review")
+        .await
+        .map(|(text, _usage)| text)
+}
+
 /// Invoke the agent in the vault, streaming its output. Returns (reply_text,
 /// session_id, usage). Pass session_id to continue a thread; the returned id is always
 /// captured so the client can follow up later. Resuming keeps CLAUDE.md loaded and retains
@@ -821,12 +874,24 @@ async fn run_spawned_turn(
         // no attachments and on every turn the vision helper serves, which is then
         // byte-for-byte the child 0.60.1 built.
         req.attachment_dir = attachment_dir;
-        // Set for the same reason, and ignored by both spawned harnesses: they learn about the
-        // staging directory from the prompt, so no child's argv changes because this exists.
+        // Set for the same reason. The spawned harnesses learn about the staging directory
+        // from the prompt, so no child's argv changes because this exists; it reaches the
+        // child's environment only, for `inbound`'s `attach_file`.
         req.artifact_dir = artifact_dir;
         let mut cmd = harness.build_turn(cfg, &req)?;
+        // THE GATEWAY TURN for this attempt, held until the attempt's child is done: its
+        // sockets exist before the child starts its stubs, and dropping it kills every
+        // upstream the attempt started and revokes its token.
+        let _gateway = crate::gateway::open_for_child(
+            cfg,
+            &req,
+            harness.id(),
+            Duration::from_secs(cfg.timeout_secs),
+        )
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("gateway: {e}")))?;
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = jesse_agent::mcp::spawn_serialised(&mut cmd).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("failed to spawn {}: {e}", cfg.claude_bin),
@@ -961,11 +1026,21 @@ async fn run_spawned_turn(
                                     );
                                 }
                             }
-                            StreamEvent::Done(outcome) => {
-                                terminal = Some(outcome);
-                                break;
-                            }
+                            // The loop ends below, AFTER the line's trace signals are taken:
+                            // the terminal line is where Claude Code lists the calls its
+                            // permission layer refused.
+                            StreamEvent::Done(outcome) => terminal = Some(outcome),
                             StreamEvent::Ignore => {}
+                        }
+                        // What this line said about tool calls beyond their names (a call's
+                        // id, how a call ended), for the timing record's per-call `outcome`.
+                        // Taken after the match so a call's id lands on the call this same
+                        // line just started.
+                        for signal in parser.take_trace_signals() {
+                            trace.note_signal(signal);
+                        }
+                        if terminal.is_some() {
+                            break;
                         }
                     }
                     Ok::<Option<ClaudeOutcome>, ApiError>(terminal)
@@ -1127,6 +1202,12 @@ async fn run_spawned_turn(
                 // Cap the stored reply at MAX_OUTPUT_BYTES *bytes* on a char
                 // boundary (M1) — not chars, which for multibyte text could keep
                 // up to ~4× the budget. This matches the byte-based stream cap.
+                //
+                // THE NARRATION. `result` is the harness's answer; the text a tool call closed
+                // on the way to it is narration, carried beside it (see `settled_narration`).
+                // Settled here, on the raw answer, because this is the last point that can tell
+                // the empty-`result` fallback (answer IS the stream) from a real `result`.
+                jobs.stream_settle_narration(job_id, &result);
                 break Ok((
                     truncate_bytes_on_char_boundary(&result, MAX_OUTPUT_BYTES).to_string(),
                     session_id,
@@ -1190,6 +1271,10 @@ impl TurnSink for JobStoreSink<'_> {
         self.jobs.stream_push_activity(self.job_id, activity);
     }
 
+    fn narration(&self, block: &str) {
+        self.jobs.stream_push_narration(self.job_id, block);
+    }
+
     /// Onto the trace, and nowhere else. The verdict is provenance rather than a live event:
     /// nothing is pushed onto the stream, because the client has already seen the text and a
     /// frame saying "and it broke two rules" is not something a reader can act on mid-turn.
@@ -1202,6 +1287,15 @@ impl TurnSink for JobStoreSink<'_> {
     /// scope for the reply's provenance. Like the verdict, nothing is pushed onto the stream.
     fn quota(&self, scope: QuotaScopeId, patch: QuotaPatch) {
         self.trace.note_quota(scope, patch);
+    }
+
+    /// Onto the trace only, for the timing record's per-call `outcome`.
+    fn tool_signal(&self, signal: ToolTraceSignal) {
+        self.trace.note_signal(signal);
+    }
+
+    fn tool_outcomes_in_order(&self, outcomes: &[ToolCallOutcome]) {
+        self.trace.note_ordered_outcomes(outcomes);
     }
 }
 
@@ -1404,6 +1498,8 @@ async fn run_in_process_turn(
             // The deck is the ACTIVE model's, which is the same multiplication the badge
             // performs — one usage vector, one deck, two readers that cannot disagree.
             trace.note_usage(usage.clone(), usage.cost_on(&active.price));
+            // What narration this reply carries apart from its answer. See the spawned arm.
+            jobs.stream_settle_narration(job_id, &result);
             Ok((
                 truncate_bytes_on_char_boundary(&result, MAX_OUTPUT_BYTES).to_string(),
                 session_id,

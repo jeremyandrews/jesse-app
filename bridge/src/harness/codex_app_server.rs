@@ -85,6 +85,33 @@ impl TurnDriver for CodexAppServerDriver {
     }
 }
 
+// ---- A resume refused while the thread is still held --------------------------------
+
+/// What codex-cli 0.177.x's App Server says when another process still holds the thread's
+/// writer lock: "thread <id> already has an active writer".
+const ACTIVE_WRITER_REFUSAL: &str = "already has an active writer";
+
+/// How long a resume keeps retrying through [`ACTIVE_WRITER_REFUSAL`]: no new attempt is sent
+/// once this much time has passed since the first. The child that holds the lock is the
+/// previous turn's, which the bridge reaps within 5 s and then kills, so the lock is gone
+/// well inside this, and a lock still held after it is not that child's and is reported.
+/// This bounds the retrying, not how long one answer may take: the last attempt's answer,
+/// like every request's, is bounded by the turn's own timeout.
+pub const RESUME_WRITER_WAIT: Duration = Duration::from_secs(15);
+
+/// The pause between two resume attempts.
+pub const RESUME_WRITER_POLL: Duration = Duration::from_millis(250);
+
+/// Whether a refused `thread/resume` is retried, and after how long. Only the writer-lock
+/// refusal is retried, and only until [`RESUME_WRITER_WAIT`] has passed since the first
+/// attempt. Any other refusal (a missing rollout, a bad id) is final at once.
+pub fn resume_retry_after(message: &str, waited: Duration) -> Option<Duration> {
+    if !message.contains(ACTIVE_WRITER_REFUSAL) || waited >= RESUME_WRITER_WAIT {
+        return None;
+    }
+    Some(RESUME_WRITER_POLL.min(RESUME_WRITER_WAIT - waited))
+}
+
 // ---- Failure vocabulary ----------------------------------------------------------
 
 /// Why the exchange stopped early. Separated from [`ClaudeOutcome`] only so the happy path
@@ -375,20 +402,38 @@ async fn run_turn(conn: &mut Connection, ctx: &TurnDriveCtx<'_>) -> Step<ClaudeO
         .filter(|sid| !is_synthetic_session_id(sid));
     let thread = match resume {
         Some(sid) => {
-            let id = conn
-                .request(
-                    "thread/resume",
-                    json!({
-                        "threadId": sid,
-                        "cwd": ctx.req.cwd.display().to_string(),
-                        // Hydrating the whole history back into this process is pure waste:
-                        // the thread's items are already in the child, and the App Server
-                        // deprecates full hydration for paginated threads.
-                        "excludeTurns": true,
-                    }),
-                )
-                .await?;
-            await_response(conn, ctx, &mut state, id).await?
+            // THE PREVIOUS TURN'S CHILD MAY STILL HOLD THE THREAD. From codex-cli 0.177.x an
+            // App Server takes a per-thread writer lock under `$CODEX_HOME` and keeps it
+            // until the process exits. The bridge answers as soon as `turn/completed`
+            // arrives and reaps that child in the background (bounded, then killed), and a
+            // child with a full MCP set takes longer than that to exit. A follow-up sent
+            // straight away is refused with "thread <id> already has an active writer".
+            // Measured 2026-12-12: the eval's `two-turn-memory` follow-up, 40 ms after
+            // turn one, failed on 0.177.3 and passed on 0.169.0. So that one refusal is
+            // waited out, see [`resume_retry_after`]. Every other error is returned as before.
+            let started = tokio::time::Instant::now();
+            loop {
+                let id = conn
+                    .request(
+                        "thread/resume",
+                        json!({
+                            "threadId": sid,
+                            "cwd": ctx.req.cwd.display().to_string(),
+                            // Hydrating the whole history back into this process is pure
+                            // waste: the thread's items are already in the child, and the
+                            // App Server deprecates full hydration for paginated threads.
+                            "excludeTurns": true,
+                        }),
+                    )
+                    .await?;
+                match await_response(conn, ctx, &mut state, id).await {
+                    Err(Stop::Turn(m)) => match resume_retry_after(&m, started.elapsed()) {
+                        Some(pause) => tokio::time::sleep(pause).await,
+                        None => return Err(Stop::Turn(m)),
+                    },
+                    other => break other?,
+                }
+            }
         }
         None => {
             let id = conn
@@ -556,6 +601,29 @@ fn answer_server_request(method: &str, _params: &Value) -> Value {
     }
 }
 
+/// The id of a TOOL item (`commandExecution`, `fileChange`, `mcpToolCall`), the three item
+/// types the activity feed narrates; `None` for any other item.
+fn tool_item_id(item: &Value) -> Option<&str> {
+    match item.get("type").and_then(Value::as_str)? {
+        "commandExecution" | "fileChange" | "mcpToolCall" => item.get("id")?.as_str(),
+        _ => None,
+    }
+}
+
+/// How a completed tool item ended, from its `status`, the protocol's own closed set
+/// (`CommandExecutionStatus`, `PatchApplyStatus`, `McpToolCallStatus` in the app server's
+/// generated schema, codex-cli 0.153.4): `completed` is `ok`, `failed` is `error`, and
+/// `declined` (an approval this headless bridge always answers no) is `refused`. Anything
+/// else, `inProgress` included, says nothing about how the call ended.
+fn tool_item_outcome(item: &Value) -> Option<ToolCallOutcome> {
+    match item.get("status").and_then(Value::as_str)? {
+        "completed" => Some(ToolCallOutcome::Ok),
+        "failed" => Some(ToolCallOutcome::Error),
+        "declined" => Some(ToolCallOutcome::Refused),
+        _ => None,
+    }
+}
+
 /// One notification. `Some(outcome)` is terminal.
 fn notification(
     ctx: &TurnDriveCtx<'_>,
@@ -608,7 +676,13 @@ fn notification(
                     ctx.sink
                         .tool_activity(ToolActivity::used(format!("mcp__{server}__{tool}")));
                 }
-                _ => {}
+                _ => return None,
+            }
+            // The tool item's id, so its `item/completed` status can be paired with this call
+            // on the timing record. Trace only; the id is never recorded.
+            if let Some(id) = tool_item_id(item) {
+                ctx.sink
+                    .tool_signal(ToolTraceSignal::CallId(id.to_string()));
             }
             None
         }
@@ -622,10 +696,25 @@ fn notification(
         // with two answer items delivers the last, exactly as before.
         "item/completed" => {
             let item = params.get("item")?;
+            // A completed TOOL item says how the call ended, as a status word. Onto the trace
+            // for the timing record's per-call `outcome`, and nowhere else.
+            if let (Some(id), Some(outcome)) = (tool_item_id(item), tool_item_outcome(item)) {
+                ctx.sink.tool_signal(ToolTraceSignal::Outcome {
+                    call_id: id.to_string(),
+                    outcome,
+                });
+                return None;
+            }
             if item.get("type").and_then(Value::as_str) != Some("agentMessage") {
                 return None;
             }
+            // A completed COMMENTARY item is the model's working narration. Its deltas were
+            // held back above so they never read as the answer; its final text goes to the
+            // client on the narration channel, to be folded away beside the answer.
             if Phase::of(item) == Phase::Commentary {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    ctx.sink.narration(text);
+                }
                 return None;
             }
             if let Some(text) = item.get("text").and_then(Value::as_str) {
@@ -1080,6 +1169,31 @@ mod tests {
     use super::*;
     use crate::testutil::*;
 
+    /// Only codex-cli 0.177.x's writer-lock refusal is waited out, and only for
+    /// [`RESUME_WRITER_WAIT`]; a refusal that means the thread is not there is final at once.
+    #[test]
+    fn only_a_held_thread_is_waited_out_and_only_for_the_bound() {
+        let held = "thread 01a267a3-bd86-7bf2-a982-0559054d9acf already has an active writer";
+        assert_eq!(
+            resume_retry_after(held, Duration::ZERO),
+            Some(RESUME_WRITER_POLL)
+        );
+        assert_eq!(
+            resume_retry_after(held, RESUME_WRITER_WAIT - Duration::from_millis(100)),
+            Some(Duration::from_millis(100)),
+            "the last pause ends at the bound, not past it"
+        );
+        assert_eq!(resume_retry_after(held, RESUME_WRITER_WAIT), None);
+        assert_eq!(
+            resume_retry_after(
+                "thread/resume failed: no rollout found for thread id sess-x",
+                Duration::ZERO
+            ),
+            None,
+            "a missing thread is not retried"
+        );
+    }
+
     /// A sink that keeps everything it was handed, in order — the client's side of the
     /// mid-turn contract, made inspectable.
     #[derive(Default)]
@@ -1087,6 +1201,7 @@ mod tests {
         text: std::sync::Mutex<String>,
         activity: std::sync::Mutex<Vec<String>>,
         quota: std::sync::Mutex<Vec<(QuotaScopeId, QuotaPatch)>>,
+        narration: std::sync::Mutex<Vec<String>>,
     }
 
     impl TurnSink for Recorder {
@@ -1098,6 +1213,9 @@ mod tests {
         }
         fn quota(&self, scope: QuotaScopeId, patch: QuotaPatch) {
             self.quota.lock_ok().push((scope, patch));
+        }
+        fn narration(&self, block: &str) {
+            self.narration.lock_ok().push(block.to_string());
         }
     }
 
@@ -1222,10 +1340,11 @@ mod tests {
         assert_eq!(result, "the password is [redacted]");
     }
 
-    /// **COMMENTARY IS NOT THE ANSWER, AND ITS DELTAS ARE NOT SHOWN.** Codex emits a short
-    /// preamble as its own agent message before it starts calling tools; the bridge has never
-    /// shown it and does not start now. Streaming it would put text on screen that the
-    /// terminal answer then replaces.
+    /// **COMMENTARY IS NOT THE ANSWER, AND ITS DELTAS ARE NOT SHOWN AS IT.** Codex emits a
+    /// short preamble as its own agent message before it starts calling tools. Streaming its
+    /// deltas would put text on screen that the terminal answer then replaces, so they are held
+    /// back; the completed item goes out once, on the narration channel, to be folded away
+    /// beside the answer.
     #[test]
     fn commentary_never_reaches_the_client_or_the_answer() {
         let mut f = Fixture::new();
@@ -1242,6 +1361,11 @@ mod tests {
             json!({"item": {"type": "agentMessage", "id": "c1", "text": "I'll look that up.", "phase": "commentary"}}),
         );
         assert_eq!(f.streamed(), "", "a preamble is not the visible answer");
+        assert_eq!(
+            f.sink.narration.lock_ok().clone(),
+            vec!["I'll look that up.".to_string()],
+            "the preamble is narration, reported once, whole"
+        );
 
         // …and then the real answer, interleaved with a tool call, arrives and IS shown.
         f.on(
@@ -1561,5 +1685,33 @@ mod tests {
         provider.model.kind = ModelKind::OpenAi;
         provider.on("account/rateLimits/updated", params);
         assert!(provider.sink.quota.lock_ok().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tool_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn a_completed_tool_items_status_maps_to_an_outcome() {
+        let item = |ty: &str, status: &str| json!({"type": ty, "id": "i1", "status": status});
+        for ty in ["commandExecution", "fileChange", "mcpToolCall"] {
+            assert_eq!(tool_item_id(&item(ty, "completed")), Some("i1"));
+            assert_eq!(
+                tool_item_outcome(&item(ty, "completed")),
+                Some(ToolCallOutcome::Ok)
+            );
+            assert_eq!(
+                tool_item_outcome(&item(ty, "failed")),
+                Some(ToolCallOutcome::Error)
+            );
+            assert_eq!(tool_item_outcome(&item(ty, "inProgress")), None);
+        }
+        assert_eq!(
+            tool_item_outcome(&item("commandExecution", "declined")),
+            Some(ToolCallOutcome::Refused)
+        );
+        // An answer item is not a tool item, whatever its status.
+        assert_eq!(tool_item_id(&item("agentMessage", "completed")), None);
     }
 }

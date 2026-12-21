@@ -158,7 +158,7 @@ public enum VaultWriteExemption {
     /// a banner that appears on all of them is a banner nobody reads.
     public static func caption(path: String) -> String? {
         guard isReadOnly(path: path) else { return nil }
-        return "Tick items on the Today tab; this file is rewritten by the bridge."
+        return "Tick items on the Today tab; Jesse rewrites this file."
     }
 
     /// A path as the comparison wants it: no leading `./` or `/`, back slashes forward.

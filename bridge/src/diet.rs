@@ -1174,6 +1174,23 @@ pub async fn jesse_diet(
         ),
     };
 
+    // vitalsSeries: the daily vitals ledger the phone writes (`vitals`). NEW, so a missing
+    // file is the normal state of a vault the phone has not synced to yet: it is `[]` and
+    // NOT an error. A file that exists but cannot be read is one error, like the others.
+    let vitals_path = logs.join(VITALS_LOG);
+    let (vitals_series_val, vitals_errors): (Value, Vec<String>) =
+        match std::fs::read_to_string(&vitals_path) {
+            Ok(content) => (Value::Array(vitals_series(&content)), Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Value::Array(vec![]), vec![]),
+            Err(e) => (
+                Value::Array(vec![]),
+                vec![format!(
+                    "vitalsSeries: cannot read {}: {e}",
+                    vitals_path.display()
+                )],
+            ),
+        };
+
     // availableDays: union of every date the app can page to, sorted + deduped.
     let mut days: BTreeSet<String> = BTreeSet::new();
     if !today_date.is_empty() {
@@ -1230,6 +1247,22 @@ pub async fn jesse_diet(
         errors.extend(nutrient_errors);
         errors.extend(source_errors);
         errors.extend(exercise_errors);
+        errors.extend(vitals_errors);
+
+        // patterns: the associations report over all four logs, computed once per LIVE
+        // request. A past day never shows it (the app hides the row when paging back, as it
+        // does every range that would end after the day being read), so a history request
+        // does not pay for it. Today's diet day is still being logged, so its intake is left
+        // out. A missing log is empty to the engine: every question it feeds reads "not
+        // enough days yet".
+        let vitals_csv = std::fs::read_to_string(&vitals_path).unwrap_or_default();
+        let patterns_val = patterns_report(
+            food_csv.unwrap_or(""),
+            exercise_csv.unwrap_or(""),
+            weight_read.as_deref().unwrap_or(""),
+            &vitals_csv,
+            Some(&today_date),
+        );
 
         return Ok(Json(json!({
             "asOf": rfc3339_utc(SystemTime::now()),
@@ -1248,6 +1281,8 @@ pub async fn jesse_diet(
             "nutrientSeries": nutrient_series_val,
             "sourceSeries": source_series_val,
             "exerciseSeries": exercise_series_val,
+            "vitalsSeries": vitals_series_val,
+            "patterns": patterns_val,
             "errors": errors,
             "availableDays": available,
             "historical": false,
@@ -1309,6 +1344,7 @@ pub async fn jesse_diet(
     errors.extend(nutrient_errors);
     errors.extend(source_errors);
     errors.extend(exercise_errors);
+    errors.extend(vitals_errors);
 
     // Historical requests never carry proposed/progress/coach — those files
     // describe the CURRENT state, so attaching them to a past date would be wrong.
@@ -1325,6 +1361,7 @@ pub async fn jesse_diet(
         "nutrientSeries": nutrient_series_val,
         "sourceSeries": source_series_val,
         "exerciseSeries": exercise_series_val,
+        "vitalsSeries": vitals_series_val,
         "errors": errors,
         "availableDays": available,
         "historical": true,

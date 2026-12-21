@@ -4,6 +4,7 @@ import SwiftData
 import JesseCore
 import JesseNetworking
 import JesseTodayDisplay
+import JesseVault
 
 /// The iOS Today tab: the tab itself, the number on it, what its two conversation
 /// actions actually send, and what a tap does with no bridge in reach.
@@ -240,6 +241,63 @@ final class TodayTabTests: XCTestCase {
         XCTAssertEqual(fake.sent.last?.text, "Second")
     }
 
+    // MARK: - A strand discussion opens; it does not fire
+
+    /// **Discuss this strand** is staged exactly as an item discussion is: an Ask thread, an
+    /// empty composer, the strand's own frozen prompt held for the first send, and nothing
+    /// sent on the long press.
+    ///
+    /// It matters more here than for an item, because this prompt GRANTS A WRITE to the
+    /// strand's note. A turn fired on the gesture would be a write Jeremy never asked for,
+    /// before he had said a word.
+    func testAStrandDiscussionOpensAThreadAndFiresNoTurn() async throws {
+        let context = try Self.makeContext()
+        let fake = CapturingClient()
+        let coordinator = RunCoordinator(
+            config: { JesseConfig(host: "studio", port: 8765, token: "tok") },
+            makeClient: { _ in fake })
+        let existing = try context.fetch(FetchDescriptor<JesseThread>()).count
+        let target = StrandMenuTarget(slug: "Jesse", title: "Jesse App", path: "Strands/Jesse.md")
+
+        let thread = TodayThreadOpener.stage(.discuss(strand: target), coordinator: coordinator)
+
+        XCTAssertEqual(thread.mode, JesseMode.ask.rawValue)
+        XCTAssertTrue(thread.turns.isEmpty, "an empty composer, not a sent prompt")
+        XCTAssertFalse(coordinator.isRunning(thread.id), "no turn was started on the press")
+        XCTAssertEqual(coordinator.attachedContext(for: thread.id),
+                       StrandDiscuss.prompt(slug: "Jesse", title: "Jesse App",
+                                            path: "Strands/Jesse.md"),
+                       "the strand's note, and the frozen framing, wait for the first send")
+        XCTAssertEqual(try context.fetch(FetchDescriptor<JesseThread>()).count, existing,
+                       "an abandoned discussion leaves no empty thread behind")
+        await Self.settle()
+        XCTAssertTrue(fake.sent.isEmpty, "nothing reached the bridge")
+    }
+
+    /// The first send carries the strand context ahead of what was typed, composed by the
+    /// SAME rule an item discussion uses: one definition of "context first, question after".
+    func testTheFirstSendOfAStrandDiscussionCarriesTheStrandContext() async throws {
+        let context = try Self.makeContext()
+        let fake = CapturingClient()
+        let coordinator = RunCoordinator(
+            config: { JesseConfig(host: "studio", port: 8765, token: "tok") },
+            makeClient: { _ in fake })
+        let target = StrandMenuTarget(slug: "Jesse", title: "Jesse App", path: "Strands/Jesse.md")
+        let thread = TodayThreadOpener.stage(.discuss(strand: target), coordinator: coordinator)
+
+        coordinator.send(thread: thread, text: "K7 is merged.", voice: false, context: context)
+        await Self.settle()
+
+        XCTAssertEqual(fake.sent.count, 1)
+        XCTAssertEqual(fake.sent.first?.text,
+                       TodayThreadContext.firstMessage(
+                           context: StrandDiscuss.prompt(slug: "Jesse", title: "Jesse App",
+                                                         path: "Strands/Jesse.md"),
+                           typed: "K7 is merged."))
+        XCTAssertEqual(fake.sent.first?.mode, .ask)
+        XCTAssertNil(coordinator.attachedContext(for: thread.id), "consumed by the first send")
+    }
+
     // MARK: - Propagate still fires on tap
 
     /// Propagate is an EXECUTE action — Jeremy has already done the thing and is
@@ -386,6 +444,32 @@ final class TodayTabTests: XCTestCase {
         XCTAssertEqual(stub.checkCount, 0, "and none of this touched the day")
     }
 
+    /// AND THE STRAND BOARD'S LENS, on this phone, the same way and through the same
+    /// store. The shell loads it into the model at construction (`RootTabView`
+    /// `makeStrandsModel`) and writes the CHOSEN key back on change; what it never
+    /// stores is `effectiveSortKey`, which reads `Most recent` until a board that serves
+    /// parents has loaded and would therefore erase a remembered `Tree`.
+    func testTheStrandsLensSurvivesARelaunchOnThisDevice() throws {
+        let name = "jesse-ios-strands-lens-tests"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defaults.removePersistentDomain(forName: name)
+        defer { defaults.removePersistentDomain(forName: name) }
+
+        let strands = StrandsModel(makeClient: { StubStrandsClient() })
+        strands.sortKey = TodayViewPreferences(defaults: defaults).strandsLens
+        XCTAssertEqual(strands.sortKey, .mostRecent, "the board opens in the server's order")
+
+        strands.sortKey = .tree
+        TodayViewPreferences(defaults: defaults).strandsLens = strands.sortKey
+
+        let relaunched = StrandsModel(makeClient: { StubStrandsClient() })
+        relaunched.sortKey = TodayViewPreferences(defaults: defaults).strandsLens
+        XCTAssertEqual(relaunched.sortKey, .tree)
+        XCTAssertEqual(relaunched.effectiveSortKey, .mostRecent,
+                       "drawn as Most recent until a board arrives, and the choice survives it")
+        XCTAssertEqual(TodayViewPreferences(defaults: defaults).strandsLens, .tree)
+    }
+
     // MARK: - Offline
 
     /// The tab hands its own reachability probe to the model, so the day goes
@@ -486,6 +570,12 @@ final class TodayTabTests: XCTestCase {
 
     /// A `TodayProviding` that serves one fixed day and counts what it was asked to
     /// change, so "nothing was sent" is assertable.
+    /// A board that answers nothing. The lens is a preference, not a fetch.
+    private struct StubStrandsClient: StrandsProviding {
+        func getStrands(ifNoneMatch: String?) async throws -> StrandsFetchResult { .notModified }
+        func getStrand(slug: String) async throws -> StrandDetail { StrandDetail(markdown: "") }
+    }
+
     private final class StubTodayClient: TodayProviding, @unchecked Sendable {
         let day: TodaySnapshot
         private(set) var fetchCount = 0
@@ -536,7 +626,7 @@ final class TodayTabTests: XCTestCase {
                   conversationId: String, voice: Bool,
                   instructions: String?, floorOverride: String?,
                   attachments: [JesseAttachment], requestId: UUID,
-                  model: String?, effort: String?) async throws -> JesseSendResult {
+                  model: String?, effort: String?, sentFor: String?) async throws -> JesseSendResult {
             sent.append(Sent(mode: mode, text: text, sessionId: sessionId))
             return .reply(JesseReply(text: "ok", sessionId: "s-1"),
                           jobId: nil, conversationId: nil)

@@ -3,6 +3,7 @@ import SwiftData
 import JesseCore
 import JesseNetworking
 import JesseTodayDisplay
+import JesseAsk
 import JesseOps
 import JesseVault
 
@@ -31,10 +32,52 @@ struct TodayTabView: View {
     /// day screen exactly as it was before the segment existed.
     var strands: StrandsModel?
 
+    /// The Studio runs, owned by `RootTabView` beside the board. `nil` offers no Runs list and
+    /// no `Run on Studio`.
+    var runs: StudioRunsModel?
+
+    /// The Reminders list (RM4): Needs attention at the top of the day, and All reminders.
+    var reminders: RemindersModel?
+
+    /// How many times the tab bar has asked this tab to return to the day: a tap on the
+    /// Today tab bar item with this tab already up and the Strands segment showing (the
+    /// decision is `TodayTabRetap`'s, made by `RootTabView`). Only its CHANGES mean
+    /// anything; part of `==` below, which is how a new count gets past `.equatable()`.
+    var retaps: Int = 0
+
+    /// Put the Vault tab on screen with one note open. The root's, because only the root
+    /// selects a tab; this tab closes its own sheets first.
+    var onOpenVaultNote: (String) -> Void = { _ in }
+
     /// Drain the offline capture queue NOW. Owned by `RootTabView` (which holds the
     /// replayer) and reached from here for the one trigger this screen knows about: a
     /// per-row Retry, which has to look like it did something.
     var onReplay: () -> Void = {}
+
+    /// **The one strand opener** for this tab: a Today row's strand chip, the item
+    /// detail's and a board row all open a strand through it, and the one sheet it
+    /// presents is attached below, outside the stack, so it can rise over a pushed item
+    /// as well as over the list. The note on THIS iPhone when it holds one, the bridge's
+    /// bytes only when it does not.
+    @State private var strandOpener: StrandOpener
+
+    init(isActive: Bool, model: TodayDashboardModel, strands: StrandsModel? = nil,
+         runs: StudioRunsModel? = nil,
+         reminders: RemindersModel? = nil,
+         retaps: Int = 0,
+         onReplay: @escaping () -> Void = {},
+         onOpenVaultNote: @escaping (String) -> Void = { _ in }) {
+        self.isActive = isActive
+        _model = Bindable(model)
+        self.strands = strands
+        self.runs = runs
+        self.reminders = reminders
+        self.retaps = retaps
+        self.onReplay = onReplay
+        self.onOpenVaultNote = onOpenVaultNote
+        _strandOpener = State(initialValue: StrandOpener(localNotes: VaultLocalNoteProvider(),
+                                                         remote: strands))
+    }
 
     @Environment(RunCoordinator.self) private var coordinator
     @Environment(\.scenePhase) private var scenePhase
@@ -51,6 +94,10 @@ struct TodayTabView: View {
     /// which view of the day a device is showing is nobody else's business, and a
     /// filter that followed the user to the Mac would be a view choice made for them.
     @State private var viewPreferences = TodayViewPreferences()
+
+    /// Which segment is showing: the same key, and so the same fact, the segmented picker in
+    /// `TodayListView` writes. Written here only by a re-tap of the tab bar item.
+    @AppStorage(TodayViewPreferences.segmentKey) private var storedSegment = TodaySegment.today.rawValue
 
     /// The note behind whichever item is open, if any.
     ///
@@ -101,7 +148,9 @@ struct TodayTabView: View {
     /// Read once per body rather than held in state: `VaultFolder` caches nothing (every
     /// call reads the bookmark back out of `UserDefaults`), and the answer can change while
     /// this screen is up — somebody picks the folder in Settings and comes back.
-    static var hasVaultFolder: Bool { VaultFolder().resolve().isReady }
+    static var hasVaultFolder: Bool {
+        Log.nav.interval("todayBookmarkResolve") { VaultFolder().resolve().isReady }
+    }
 
     var body: some View {
         let _ = RenderProbe.body("TodayTabView")
@@ -117,10 +166,14 @@ struct TodayTabView: View {
                           onTellFallback: tellFallback,
                           onOpenLocalDayFile: Self.hasVaultFolder ? { openedDayFile = true } : nil,
                           strands: strands,
-                          // The strand board opens a note the same way the day's rows
-                          // do: the copy on THIS iPhone when it holds one, and the
-                          // bridge's bytes only when it does not.
-                          localNotes: VaultLocalNoteProvider())
+                          strandOpener: strandOpener,
+                          runs: runs,
+                          reminders: reminders)
+                // Discuss on a reminder (RM5): the same Ask path the Health tab and Ops
+                // screens use, staged and never fired, resumed on the reminder's id.
+                .environment(\.reminderDiscuss, ReminderDiscussAction { context, _ in
+                    openReminderDiscussion(context)
+                })
                 // The day file's own title is a sentence ("Today: Monday, August 10,
                 // 2026"), which a large title truncates to "Today: Monday, Augus…" on
                 // a phone. Inline fits it and buys back the vertical space the list
@@ -141,7 +194,8 @@ struct TodayTabView: View {
                     TodayDetailView(model: detailModel, item: item,
                                     isReadOnly: model.isReadOnly,
                                     onOpenLink: openLink,
-                                    onCloseAsStale: closeAsStale)
+                                    onCloseAsStale: closeAsStale,
+                                    strandOpener: strandOpener)
                         .navigationTitle("Item")
                         .navigationBarTitleDisplayMode(.inline)
                 }
@@ -153,6 +207,27 @@ struct TodayTabView: View {
                                       alwaysShowName: true)
                 }
         }
+        // A strand's note, with the open items that name it above it. A line there
+        // lands on that item's detail, pushed once the sheet has gone.
+        .strandNoteSheet(strandOpener, day: model.snapshot, strands: strands, runs: runs,
+                         onOpenLink: openLink) { item in
+            openedItem = item
+        }
+        // A Studio run's report, from a run detail in either sheet: close both, then the root
+        // puts the Vault tab up with the note open.
+        .environment(\.studioRunReport, StudioRunReportAction { path in
+            runs?.presentsList = false
+            strandOpener.openedNote = nil
+            onOpenVaultNote(path)
+        })
+        // `Discuss this strand`, for the board's rows. Injected HERE rather than at the
+        // app's root because it opens a conversation, and the thread that conversation
+        // needs while its sheet is up is held by this screen (the root holds no model
+        // objects: see `UnreadBadgeShellTests`). It reaches the same staging and the same
+        // sheet an item's Discuss does, so the two are one behaviour with two prompts.
+        .environment(\.strandDiscuss, StrandDiscussAction { target in
+            discuss(.discuss(strand: target))
+        })
         .sheet(isPresented: $openedDayFile) {
             // A SHEET rather than a push, and the stack is INSIDE `VaultNoteStack`: the day
             // file is not part of the day's navigation (it is the document the day was parsed
@@ -199,6 +274,15 @@ struct TodayTabView: View {
         // for the view sort, so the shell is where the preference becomes durable.
         .task { model.isBadgeFilterOn = viewPreferences.isBadgeFilterOn }
         .onChange(of: model.isBadgeFilterOn) { _, on in viewPreferences.isBadgeFilterOn = on }
+        // A re-tap of the Today tab bar item with Strands showing: back to the day, at the
+        // top of this tab's stack. The pushed item is cleared too, so the tap cannot end on
+        // a detail left over the board. Sheets are left alone. With the day already
+        // showing the shell sends nothing, and whatever the system does on a re-tap is all
+        // that happens.
+        .onChange(of: retaps) { _, _ in
+            storedSegment = TodaySegment.today.rawValue
+            openedItem = nil
+        }
         .onChange(of: isActive) { _, active in
             guard active else { return }
             probe()
@@ -206,6 +290,7 @@ struct TodayTabView: View {
             // list lets go of the rows it was holding from the last one.
             model.repinBadgeFilter()
             Task { await model.load() }
+            if let reminders { Task { await reminders.load() } }
         }
         // Foregrounding covers the overnight case: parked on this tab with the app
         // suspended, `.task` has already fired and `isActive` never changed, so
@@ -258,6 +343,19 @@ struct TodayTabView: View {
     /// Discuss: open a conversation about the item and start NOTHING. The item, its
     /// links and the frozen framing ride along as attached context and reach the
     /// bridge with the user's own first message — see `TodayThreadOpener.stage`.
+    /// Discuss on a reminder: stage (or resume) its conversation through `AskOpener`, and
+    /// hand back the conversation for the reminder screens to present. Dismissing a staged
+    /// conversation that was never sent drops its context with it.
+    private func openReminderDiscussion(_ context: AskContext) -> ReminderDiscussion {
+        let thread = AskOpener.open(context, coordinator: coordinator, modelContext: self.context)
+        let staged = thread.modelContext == nil
+        let coordinator = self.coordinator
+        return ReminderDiscussion(
+            id: thread.id,
+            content: AnyView(NavigationStack { ThreadDetailView(thread: thread, hidesTabBar: false) }),
+            onDismiss: { if staged { coordinator.clearAttachedContext(for: thread.id) } })
+    }
+
     private func discuss(_ turn: TodayTurn) {
         let thread = TodayThreadOpener.stage(turn, coordinator: coordinator)
         stagedThreadID = thread.id
@@ -322,7 +420,8 @@ struct TodayTabView: View {
         guard let text = intent.tellFallback else { return }
         let thread = JesseThread(mode: .tell)
         context.insert(thread)
-        coordinator.send(thread: thread, text: text, voice: false, context: context)
+        coordinator.send(thread: thread, text: text, voice: false, context: context,
+                         sentFor: PromptSender.todayAction)
         model.discardPending(id: intent.id)
         openedThread = thread
     }
@@ -339,12 +438,14 @@ struct TodayTabView: View {
 
 /// The Today tab's half of the same rule `HealthTabView`'s conformance states: two values
 /// are the same screen when they show the same day model and agree on whether this is the
-/// selected tab, and the `onReplay` closure — fresh on every build of the shell, and never
+/// selected tab (and on the re-tap count, the one value from the tab bar this screen acts
+/// on), and the `onReplay` closure — fresh on every build of the shell, and never
 /// something this screen renders — is excluded so that a shell rebuild does not rebuild the
 /// day.
 extension TodayTabView: Equatable {
     static func == (lhs: TodayTabView, rhs: TodayTabView) -> Bool {
-        lhs.isActive == rhs.isActive && lhs.model === rhs.model
-            && lhs.strands === rhs.strands
+        lhs.isActive == rhs.isActive && lhs.retaps == rhs.retaps && lhs.model === rhs.model
+            && lhs.strands === rhs.strands && lhs.runs === rhs.runs
+            && lhs.reminders === rhs.reminders
     }
 }

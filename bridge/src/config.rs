@@ -284,11 +284,36 @@ pub const DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 // Without it the running summaries grow unbounded and eventually cost more context
 // than the analysis they feed.
 //
+// `Bash(node vault/whatsapp-staleness.js:*)` — the hourly comms sweep's and the start of
+// day's check that the WhatsApp store is still receiving, so a quiet WhatsApp read can be told
+// from a stalled reader. It opens `~/devel/whatsapp-mcp/whatsapp-bridge/store/messages.db`
+// read-only. No file grant was added for the store: the `Read(...)` scope binds the Read tool,
+// not a process this rule starts, and Codex's sandbox is read-only, not read-scoped. `--db`
+// can point it at any SQLite file the bridge user can read, returning two timestamps and two
+// counts. Its read-only open is not a write boundary: like every pinned script it carries the
+// write-then-execute cost below. See SECURITY.md for the live measurements.
+//
+// `Bash(node vault/roll-living-notes.js --daily)` — the strands sweep's once-a-day roll of
+// the living notes. The sweep runs it as its own command; without a grant here every sweep
+// recorded `Roll not run` and the `vault/Strands/*.md` notes and the `Journal.md` files grew
+// unrolled (a vault `.claude/settings.json` grant never reaches a bridge child). The script
+// takes no path argument — every path is computed from its own directory — and `--daily`
+// refuses before 04:00 local and again once `vault/Strands/history/.last-roll` holds today.
+// IT IS THE EXACT FORM, NOT `:*`, AND THE ONLY ONE IN THIS CONST: the free tail of
+// `node vault/roll-living-notes.js:*` would admit the unguarded roll (no flag) and
+// `--overview`, which a bridge turn must not run. Measured live against claude 2.1.303 on
+// 2026-11-03 (headless `-p`, `--permission-mode default`, `--setting-sources user,project`,
+// this one grant and no other Bash grant, stub scripts that log their own argv): the exact
+// command ran; no flag, `--overview`, `--daily --overview`, `--dry-run`, another
+// `node vault/` script and `node -e` were all refused, and
+// `node vault/roll-living-notes.js --daily && node vault/other.js` was refused whole —
+// neither half ran. It carries the same write-then-execute cost as the other pinned scripts.
+//
 // KNOWN OPEN, STATED PLAINLY AND NOT CLOSED HERE: every pinned-script grant is a
 // WRITE-THEN-EXECUTE PATH TO ARBITRARY CODE, not a grant to run today's file
 // contents. The child holds a scoped write grant over the same tree, so it can
 // rewrite the script and then invoke it under its own pinned rule. That is true of
-// the four `node vault/*.js` scopes, the two skill scripts, and the three wrappers
+// the six `node vault/*.js` scopes, the two skill scripts, and the three wrappers
 // above. The mitigation is that the tree is version-controlled and committed — NOT
 // that the path is pinned. The wrappers narrow it further by validating their own
 // inputs and, for `week.sql`, the query file itself; they do not close it.
@@ -425,14 +450,21 @@ pub const DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 // was wrong in both directions, listing scopes that do not exist and omitting
 // mutating tools that do.
 //
-// SLACK: six of fifteen. Granted are the six read-only ones above. The nine
+// SLACK: seven of fifteen. Granted are the seven read-only ones above.
+// `conversations_unreads` joined the six in 0.253.0 because the hourly comms sweep reads
+// unread DMs: without it the sweep reconstructed them by search plus history on every run,
+// which took more calls and could miss an unread thread. It only reads unread state; it
+// does NOT mark anything read (that is `conversations_mark`, still withheld). With the
+// `xoxp` token it scans channels one by one, so an unfiltered call can take minutes: past
+// Codex's 300 s MCP call timeout, and past the tool gateway's 30 s per-call timeout when the
+// gateway is enabled. Nothing here bounds its arguments; the sweep passes
+// `channel_types: "dm"`. The eight
 // omitted, by name and reason: `conversations_join`, `conversations_leave`,
 // `conversations_mark` (all mutate; `conversations_mark` registers by default
 // despite the README saying otherwise), `usergroups_create` / `usergroups_update`
 // / `usergroups_users_update` (mutate), `usergroups_me` (multiplexes read and
 // write behind an `action` argument, so its read half cannot be granted alone),
-// `usergroups_list` (read-only, no use case) and `conversations_unreads`
-// (read-only, outside the agreed set). The TOKEN cannot post either way — it holds
+// and `usergroups_list` (read-only, no use case). The TOKEN cannot post either way — it holds
 // no `chat:write` scope of any kind, verified live: `chat.postMessage` returns
 // `missing_scope`. The allowlist and the token are two independent boundaries and
 // both are shut.
@@ -469,13 +501,22 @@ pub const DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 // after a delay, and without it the browser returns a 403 interstitial on exactly
 // the pages it was added to read (measured on stackoverflow.com, 2026-08-07).
 //
-// HOME ASSISTANT: twenty-three of twenty-three — the ENTIRE advertised surface, and
+// HOME ASSISTANT: twenty-two of twenty-two — the ENTIRE advertised surface, and
 // the only server here granted whole. That is an explicit operator decision, not an
 // oversight and not a default: full house control was asked for knowingly, against
 // the stated risk that the browser above makes a prompt-injected page a route to
 // physical actuation. Nothing is omitted because nothing on this server is both
-// dangerous and unused — the three read intents (`GetLiveContext`, `GetDateTime`,
-// `todo_get_items`) and the twenty control intents are the capability.
+// dangerous and unused — the three read intents (`homeassistant__GetLiveContext`,
+// `llm__GetDateTime`, `todo__get_items`) and the nineteen control intents are the
+// capability.
+//
+// THE NAMES CARRY A DOMAIN PREFIX SINCE 2026-11-17. Home Assistant renamed every MCP
+// tool to `<domain>__<intent>` (`HassTurnOn` is now `intent__HassTurnOn`, `HassLightSet`
+// is `light__HassLightSet`, and so on) and stopped advertising `HassMediaSearchAndPlay`.
+// The grant kept the old bare names for a day, and since a grant is an exact-name
+// allowlist on every harness, no child was offered a single house tool while the server
+// itself looked healthy. `preflight_unserved_grants` in `probe.rs` now stops the battery
+// on any granted name its server does not advertise.
 //
 // IT WAS TWENTY-ONE IN 0.67.0. The live enumeration on 2026-08-08 returned two more
 // that the running server had not advertised the day before: `HassBroadcast` (speaks
@@ -494,10 +535,10 @@ pub const DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 // todo. There is NO `lock` and NO `alarm_control_panel` entity in the whole
 // installation, so "locks and alarm" are not granted by this list and cannot be:
 // they do not exist. The entrance gate DOES, as `switch.cancello_ingresso`, and it
-// is exposed — so `HassTurnOn`/`HassTurnOff` move it. Changing that reach is an HA
+// is exposed — so `intent__HassTurnOn`/`intent__HassTurnOff` move it. Changing that reach is an HA
 // Expose edit, not a bridge change.
 //
-// Note `HassTurnOn`/`HassTurnOff` are multiplexers over every exposed domain (their
+// Note `intent__HassTurnOn`/`intent__HassTurnOff` are multiplexers over every exposed domain (their
 // own descriptions say they lock/unlock a lock and open/close a cover), which is
 // why granting them IS granting the gate. There is no narrower intent to prefer.
 //
@@ -615,6 +656,29 @@ pub const DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 // same as tag1: the OAuth scopes are `calendar.readonly` / `gmail.readonly` /
 // `drive.readonly`, and this list names read tools only.
 //
+// THOSE TWO STAY READ-ONLY WHEN SHEETS WRITES (0.182.0). `google` and
+// `google-perseido` are unchanged at both layers: same scopes, same `--read-only`
+// and `--tools calendar gmail drive`, same token caches, same grants. Sheets
+// writing is a THIRD instance, `google-sheets`, for the work account only, because
+// `--read-only` is per server and not per service: lifting it on `google` would
+// also register Gmail send and draft, Calendar event writes and Drive mutation,
+// and widen that token to match. `google-sheets` loads `sheets` alone, holds its
+// own token in its own directory (`~/.config/jesse-google-sheets/creds`, never
+// `google`'s), and requests `spreadsheets`, `spreadsheets.readonly`,
+// `drive.readonly` and the three identity scopes. Its grant is under GOOGLE-SHEETS
+// below.
+//
+// DOCS JOIN `google-sheets` (0.193.0). It now loads `--tools sheets docs drive`, so its
+// token adds `documents`, `documents.readonly`, `drive` and `drive.file`, and the grant
+// adds six Docs writes, three Docs reads and ONE Drive tool, `create_drive_file`, the
+// only way to put a new Doc in a named folder (`create_doc` takes no parent). In 0.194.0
+// a second, `copy_drive_file`, copies a template Doc into a named folder under a new
+// name. No other Drive tool is granted: no update, rename, move, share, permission,
+// import, trash or delete (`update_drive_file` trashes, so it stays out).
+// `google` and `google-perseido` are untouched. The decided lists are
+// `crate::mcpservers::GOOGLE_DOCS_WRITE_TOOLS`, `GOOGLE_DOCS_READ_TOOLS` and
+// `GOOGLE_DRIVE_WRITE_TOOLS`, with the tools left out on purpose named there.
+//
 // THE SERVER NAME CARRIES A HYPHEN, which no server before it did, and both
 // harnesses were checked rather than assumed: Claude Code matched
 // `mcp__google-perseido__list_calendars` from this allowlist and called it, and
@@ -651,6 +715,16 @@ pub const DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 // by a test that enumerates the module's public surface rather than left to
 // review. The credentials it uses are the ones the deployment already exports for
 // the `fastmail` and `google` servers; no new secret and no new store.
+//
+// `mcp__inbound__attach_file` (0.251.0) is the same server's one WRITE, and it writes to
+// exactly one place: the turn's own artifact staging directory, `.jesse-artifacts/<job>`,
+// which the turn could already write. It copies one regular file from inside the vault
+// working tree (canonicalized first, never inside `.git`) there, so an existing PDF or image
+// can be returned to the phone byte for byte; before it, the only way into staging was
+// `Write`, which takes text. It is listed by the server only on a turn the bridge gave a
+// staging directory, so where the artifact channel degrades to off the tool is absent. No
+// Bash entry was added for it: `Bash(cp:*)` could constrain neither source nor destination.
+// See `crate::attachfile`.
 //
 // iMESSAGE IS A CHANNEL VALUE THAT ALWAYS REFUSES, and that is deliberate rather
 // than unfinished. Reading `~/Library/Messages/chat.db` needs Full Disk Access
@@ -832,17 +906,187 @@ pub const DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 // A new tool in a future version must be a decision, and moving this list moves
 // `toolset_args`, which costs a live battery re-run — which is the correct price for
 // widening what a turn can do to a cluster.
+//
+// RYBBIT: TWENTY-EIGHT READ TOOLS, AND NO WRITE TOOL AT ANY PRICE.
+//
+// Rybbit's hosted MCP server, reached with a personal API key, registers only the tools the
+// key's scopes allow. On 2026-10-01 a live `tools/list` with the deployment's key returned
+// twenty-eight, every one annotated `readOnlyHint: true, destructiveHint: false`, and all
+// twenty-eight are granted below. `run_query` is among them: it runs ClickHouse SQL, and the
+// server documents and annotates it as read only.
+//
+// The server's documentation names write tools — goals, funnels, sites, members, teams, and
+// user profiles (`identify_user` and `update_user_traits` write too) — and says it has more
+// than fifty tools in all. None is granted, and the KEY'S SCOPE is the first layer that keeps
+// them out: they are absent from the root, not merely ungranted. This list is the second
+// layer, so a key re-issued with wider scopes registers them and still cannot call them.
+//
+// NAMED INDIVIDUALLY, NEVER AS `mcp__rybbit__*`, for the reason every server here is: a
+// wildcard grants whatever the server advertises next, and on this server the next thing
+// advertised could be a write tool.
+//
+// TAG1: SIX READ TOOLS ON TAG1'S PUBLIC WEBSITE, AND NO CONTACT OR WRITE TOOL.
+//
+// Tag1's public MCP server at `https://www.tag1.com/mcp` is stateless and unauthenticated. On
+// 2026-10-02 a live `initialize` and `tools/list` returned six tools, every one annotated
+// `readOnlyHint: true`: `search_tag1`, `get_page`, `list_case_studies`, `list_services`,
+// `list_products` and `find_expert`. All six are granted below, by name. A tool that writes
+// or sends anything, a `request_contact` form above all, is never granted: a phone-injectable
+// turn must not be able to submit a contact request to Tag1 in the owner's name.
+//
+// PLEX: FORTY OF FIFTY-FIVE TOOLS ON THE OWNER'S LAN MEDIA SERVER.
+//
+// `plex-mcp-server` 1.1.7, behind the `plex-mcp` host launcher. A live `tools/list` on
+// 2026-10-04 returned fifty-five tools and NOT ONE CARRIES AN ANNOTATION, so nothing here was
+// taken from a hint: each tool was classed by its name, description and parameters. Granted:
+// every read and search tool, and every collection, playlist and item-metadata edit, deletes
+// of a COLLECTION or a PLAYLIST included, because those remove a grouping and never a file.
+// Withheld, fifteen, each named in SECURITY.md with its reason:
+//   * media deletion and server maintenance: `media_delete`, `server_empty_trash`,
+//     `server_optimize_database`, `server_clean_bundles`, `server_run_butler_task`,
+//     `library_refresh`, `library_scan`;
+//   * sharing with another user: `playlist_copy_to_user`;
+//   * the bridge host's filesystem: `media_get_artwork` WRITES to any `output_dir`, and
+//     `media_set_artwork` and `playlist_upload_poster` READ any local file path and upload it,
+//     which would make a Plex call a read and write path around every workspace boundary;
+//   * playback on a client: `client_start_playback`, `client_control_playback`,
+//     `client_navigate`, `client_set_streams`.
+// `collection_edit` is granted although it too takes a local `poster_path` and
+// `background_path`; it is the one collection editor the server has, and SECURITY.md records
+// that residual read path.
+//
+// CLOCKIFY (HOSTED): RETIRED IN 0.176.0, NOTHING GRANTED.
+//
+// Clockify's own hosted server (`https://api.clockify.me/mcp-server/mcp`) had all thirteen of
+// its tools granted from 0.167.0, its four writes (`start_timer`, `stop_timer`, `log_past_time`,
+// `create_project`) included. It left every main turn in 0.176.0 and its thirteen grants went
+// with it: `clockify-rs`, below, is the one Clockify server, and it only reads. A test refuses
+// any `mcp__clockify__` entry.
+//
+// HOUSE: ALL TWENTY-FOUR TOOLS ON THE OWNER'S HOUSE MODEL, WRITES INCLUDED.
+//
+// A live, authenticated `tools/list` against `house-mcp` 0.1.0 on 2026-10-10 returned
+// twenty-four tools, none annotated, so none is `destructive` and none needs Codex's approve
+// mode. Every one is granted by name, because recording what the owner says about the house is
+// the point of the server: the twelve reads (`find`, `get_file`, `get_floor`, `history`,
+// `in_space`, `list_files`, `list_sites`, `measure`, `nearest`, `render_plan`, `search_notes`,
+// `what_is_at`) and the twelve writes (`add_note`, `create_site`, `delete`, `import_dxf`,
+// `import_geojson`, `link_ref`, `restore`, `set_attributes`, `upload_file`, `upsert_floor`,
+// `upsert_object`, `upsert_space`). Every write takes a required `reason` the server records,
+// and `delete` is a soft delete that `restore` undoes. Never a wildcard.
+//
+// HEALTHDB: BOTH TOOLS ON THE OWNER'S HEALTH ARCHIVE, READ ONLY.
+//
+// `jesse-healthdb-mcp` is this repository's own server and its `tools/list` is the closed set in
+// `DbTool::ALL` as `HEALTHDB` names it: `healthdb_schema` and `healthdb_query`, both `readOnlyHint`.
+// Both are granted by name. The query tool takes caller-written SQL; what keeps it a read is in
+// the server (one SELECT/WITH/TABLE/VALUES statement, `BEGIN READ ONLY`, a 15 s timeout, a 500
+// row cap) and in the `health_ro` role, not in this list. Never a wildcard.
+//
+// CLOCKIFY-RS: ALL TWELVE TOOLS OF TAG1'S OWN CLOCKIFY SERVER, EVERY ONE A READ.
+//
+// A bare environment `tools/list` against `clockify-mcp` 0.5.0 (commit `7255f1d`) on 2026-10-12
+// returned twelve tools, every one annotated `readOnlyHint`: `list_users`, `list_user_groups`,
+// `hours_by_user`, `monthly_hours`, `detailed_entries`, `resolve_user`, `check`, `trend`,
+// `audit`, `projects`, `daily` and `team_summary`. All twelve are granted by name. From 0.176.0
+// these are the only Clockify grants. Never a wildcard.
+//
+// RUNN-RS: ALL THIRTEEN TOOLS OF TAG1'S OWN RUNN SERVER, EVERY ONE A READ.
+//
+// A bare environment `tools/list` against `runn-mcp` 0.1.2 (commit `c50fa5f`) on 2026-10-16
+// returned thirteen tools, every one annotated `readOnlyHint`: `whoami`, `find_people`,
+// `person`, `projects`, `project`, `assignments`, `availability`, `time_off`, `actuals`,
+// `scheduled_vs_actual`, `utilization`, `skills` and `open_demand`. All thirteen are granted by
+// name. The server sends GET requests only. Never a wildcard.
+//
+// GOOGLE-SHEETS: THIRTEEN OF FOURTEEN, THE ONE GOOGLE INSTANCE THAT WRITES, AND ONLY SHEETS.
+//
+// `workspace-mcp` 1.23.1 started `--single-user --tools sheets --tool-tier complete` (no
+// `--read-only`) in a throwaway credentials directory on 2026-10-16 registered fourteen tools.
+// Granted reads: `list_spreadsheets`, `get_spreadsheet_info`, `read_sheet_values`,
+// `list_sheet_tables`, `list_spreadsheet_comments`. Granted writes, classed `write` in the row so
+// they reach write turns only: `create_spreadsheet`, `create_sheet`, `modify_sheet_values`,
+// `append_table_rows`, `format_sheet_range` (bold, colours, number formats, alignment),
+// `manage_conditional_formatting`, `resize_sheet_dimensions` and `move_sheet_rows` (rows between
+// tabs of one spreadsheet, not a Drive move). DELIBERATELY UNGRANTED: `manage_spreadsheet_comment`,
+// because a comment or reply can @mention people and Google mails them, which is a send path.
+// `start_google_auth` does not register under `--tool-tier complete`. The service registers no
+// tool that shares, moves, trashes or changes permissions on a Drive file, and the token could
+// not: its Drive scope is `drive.readonly`. The scopes it requests are `spreadsheets`,
+// `spreadsheets.readonly`, `drive.readonly`, `openid`, `userinfo.email` and `userinfo.profile`.
+// Why it is a third instance and not a flag on `google` is under GOOGLE-PERSEIDO above and on
+// the row in `crate::mcpservers`. Never a wildcard.
+//
+// DEVJOB: ALL NINE, NAMED ONE BY ONE (0.186.0; reply and cancel 0.197.0; close 0.200.0;
+// review and review_reply 0.211.0; priority 0.217.0).
+// `devjob_start` starts a
+// coding agent on the cluster or the Studio that can push a branch and open a pull request on
+// any repository the credential reaches; it is classed `write` in the row, so it reaches write
+// turns only. `devjob_reply` (a new round of a Studio run) and `devjob_cancel` (stop one) act on
+// runs `devjob_start` could have started, so they are classed `write` beside it and reach exactly
+// the turns it reaches, and so does `devjob_close` (mark a settled one closed); the server lists
+// the three only with `[hostrun]` on. `devjob_review` (a second model reviews a run, and its
+// findings become the run's next round) and `devjob_review_reply` (hand a waiting review off)
+// steer a Studio run the same way and are classed `write` beside `devjob_reply`, listed only
+// with `[hostrun]` on too. `devjob_priority` (change a queued run's priority, 0.217.0) steers
+// the queue the same way and is classed `write` beside them, listed only with `[hostrun]` on.
+// `devjob_status` and `devjob_list` only read. The server is `in_process` and is rendered into a
+// child's config only with the gateway on and `[devjob] enabled`, so with either off these nine
+// names grant nothing.
+// Never a wildcard.
+//
+// KUBERNETES-CLOUD: ALL TWENTY OF TWENTY ON THE CLOUD CLUSTER, AND THE CLUSTER IS THE FENCE
+// (0.188.0).
+//
+// The same pinned `kubernetes-mcp-server` v0.0.67 at `--toolsets core,config`, started through
+// `jesse-k8s-cloud-mcp`, which points it at kc1 as the ServiceAccount `jesse:jesse`. A bare
+// environment `tools/list` through that launcher on 2026-10-28 returned exactly the twenty
+// tools `kubernetes` registers, and all twenty are granted by name, so the six writers reach
+// write turns only through the row's classes, as on `kubernetes`. What a tool can DO there is
+// not this list's decision: kc1's RBAC gives the identity everything on workloads, their
+// Secrets, exec and port-forward in the `work` namespace and a read-only view of the rest
+// without Secrets, and its admission policy keeps every pod in `work` on a burst worker
+// (k3s repository, `cloud/infrastructure/jesse-access/`). `nodes_log` and
+// `nodes_stats_summary` need `nodes/proxy`, which the identity does not hold, so they return
+// 403 there by design. Never a wildcard.
+//
+// KC-BURST: ONE MORE SHELL VERB, ON CLAUDE CODE ONLY (0.188.0). `Bash(kc-burst:*)` lets a turn
+// add and remove disposable DigitalOcean workers on kc1 (`up`, `down`, `status`, `gc`). It
+// spends money, bounded by the CLI's own caps (at most 10 workers, an 8 hour TTL, 25 EUR a
+// run) and by the in-cluster reaper; on kc1 it acts as the ServiceAccount `jesse:kc-burst`,
+// which admission policy confines to burst nodes. Granted beside `git`, the one other verb
+// that reaches a network service with the bridge's credentials. Codex's shell is an OS
+// sandbox, not a grant list, and `direct` has no shell, so neither takes it.
+//
+// REMINDERS: ALL FIVE TOOLS OF THIS REPOSITORY'S OWN `jesse-reminders-mcp` (0.208.0;
+// `add_reminder_note` since 0.249.0).
+//
+// `create_reminder`, `list_reminders`, `cancel_reminder`, `snooze_reminder` and
+// `add_reminder_note`: the server's
+// whole `tools/list` (`ReminderTool::ALL`), granted by name and none withheld. They read and
+// write `<state_dir>/reminders.json` and nothing else; a reminder becomes a push from the
+// bridge's ticker, never a turn. Never a wildcard.
+//
+// HOUSEDB: BOTH TOOLS ON THE HOUSE HISTORY, READ ONLY (0.215.0).
+//
+// `jesse-housedb-mcp` is `jesse-healthdb-mcp`'s code over Home Assistant's recorder, and its
+// `tools/list` is the closed set `DbTool::ALL` as `HOUSEDB` names it: `housedb_schema` and
+// `housedb_query`, both `readOnlyHint`. Granted by name. What keeps the query a read is in the
+// server (one statement, `BEGIN READ ONLY`, 15 s, 500 rows) and in the `house_ro` role, not in
+// this list. Never a wildcard.
 pub const DEFAULT_ALLOWED_TOOLS: &str = "\
 Read(//${WORKSPACE}/**),Edit(//${WORKSPACE}/**),\
 Grep(//${WORKSPACE}/**),Glob(//${WORKSPACE}/**),\
 mcp__qmd__query,mcp__qmd__get,mcp__qmd__multi_get,mcp__qmd__status,\
 Skill(diet-logging),\
-Bash(git:*),Bash(mv:*),\
+Bash(git:*),Bash(kc-burst:*),Bash(mv:*),\
 Bash(date:*),Bash(cal:*),\
 Bash(node vault/generate-diet-today.js:*),\
 Bash(node vault/validate-diet-today.js:*),\
 Bash(node vault/verify-diet-consistency.js:*),\
 Bash(node vault/rotate-currency-summary.js:*),\
+Bash(node vault/whatsapp-staleness.js:*),\
+Bash(node vault/roll-living-notes.js --daily),\
 Bash(./.claude/skills/archive-processing/find-checked-archive-boxes.sh:*),\
 Bash(bin/vault-links:*),Bash(./bin/vault-links:*),\
 Bash(./.claude/skills/draft-lint/lint-draft.sh:*),\
@@ -862,6 +1106,7 @@ WebSearch,WebFetch,\
 mcp__slack__conversations_history,mcp__slack__conversations_replies,\
 mcp__slack__conversations_search_messages,mcp__slack__channels_list,\
 mcp__slack__channels_me,mcp__slack__users_search,\
+mcp__slack__conversations_unreads,\
 mcp__browser__browser_navigate,mcp__browser__browser_navigate_back,\
 mcp__browser__browser_snapshot,mcp__browser__browser_find,\
 mcp__browser__browser_wait_for,mcp__browser__browser_console_messages,\
@@ -872,19 +1117,18 @@ mcp__browser__browser_hover,mcp__browser__browser_select_option,\
 mcp__browser__browser_drag,mcp__browser__browser_handle_dialog,\
 mcp__browser__browser_tabs,mcp__browser__browser_resize,\
 mcp__browser__browser_close,mcp__browser__browser_take_screenshot,\
-mcp__homeassistant__GetLiveContext,mcp__homeassistant__GetDateTime,\
-mcp__homeassistant__todo_get_items,\
-mcp__homeassistant__HassTurnOn,mcp__homeassistant__HassTurnOff,\
-mcp__homeassistant__HassSetPosition,mcp__homeassistant__HassStopMoving,\
-mcp__homeassistant__HassCancelAllTimers,mcp__homeassistant__HassLightSet,\
-mcp__homeassistant__HassClimateSetTemperature,\
-mcp__homeassistant__HassMediaUnpause,mcp__homeassistant__HassMediaPause,\
-mcp__homeassistant__HassMediaNext,mcp__homeassistant__HassMediaPrevious,\
-mcp__homeassistant__HassSetVolume,mcp__homeassistant__HassSetVolumeRelative,\
-mcp__homeassistant__HassMediaPlayerMute,mcp__homeassistant__HassMediaPlayerUnmute,\
-mcp__homeassistant__HassMediaSearchAndPlay,\
-mcp__homeassistant__HassListAddItem,mcp__homeassistant__HassListCompleteItem,\
-mcp__homeassistant__HassListRemoveItem,mcp__homeassistant__HassBroadcast,\
+mcp__homeassistant__homeassistant__GetLiveContext,mcp__homeassistant__llm__GetDateTime,\
+mcp__homeassistant__todo__get_items,\
+mcp__homeassistant__intent__HassTurnOn,mcp__homeassistant__intent__HassTurnOff,\
+mcp__homeassistant__intent__HassSetPosition,mcp__homeassistant__intent__HassStopMoving,\
+mcp__homeassistant__intent__HassCancelAllTimers,mcp__homeassistant__light__HassLightSet,\
+mcp__homeassistant__climate__HassClimateSetTemperature,\
+mcp__homeassistant__media_player__HassMediaUnpause,mcp__homeassistant__media_player__HassMediaPause,\
+mcp__homeassistant__media_player__HassMediaNext,mcp__homeassistant__media_player__HassMediaPrevious,\
+mcp__homeassistant__media_player__HassSetVolume,mcp__homeassistant__media_player__HassSetVolumeRelative,\
+mcp__homeassistant__media_player__HassMediaPlayerMute,mcp__homeassistant__media_player__HassMediaPlayerUnmute,\
+mcp__homeassistant__todo__HassListAddItem,mcp__homeassistant__todo__HassListCompleteItem,\
+mcp__homeassistant__todo__HassListRemoveItem,mcp__homeassistant__assist_satellite__HassBroadcast,\
 mcp__roon__hifi_zones,mcp__roon__hifi_now_playing,mcp__roon__hifi_control,\
 mcp__roon__hifi_search,mcp__roon__hifi_play,mcp__roon__hifi_status,\
 mcp__google__list_calendars,mcp__google__get_events,mcp__google__query_freebusy,\
@@ -963,6 +1207,7 @@ mcp__google-perseido__get_drive_shareable_link,\
 mcp__build__build_bridge,mcp__build__test_bridge,\
 mcp__places__places_search,mcp__places__place_details,\
 mcp__inbound__list_attachments,mcp__inbound__fetch_attachment,\
+mcp__inbound__attach_file,\
 mcp__kubernetes__configuration_view,mcp__kubernetes__namespaces_list,\
 mcp__kubernetes__events_list,mcp__kubernetes__projects_list,\
 mcp__kubernetes__nodes_log,mcp__kubernetes__nodes_top,\
@@ -972,7 +1217,91 @@ mcp__kubernetes__pods_get,mcp__kubernetes__pods_log,mcp__kubernetes__pods_top,\
 mcp__kubernetes__pods_run,mcp__kubernetes__pods_exec,mcp__kubernetes__pods_delete,\
 mcp__kubernetes__resources_list,mcp__kubernetes__resources_get,\
 mcp__kubernetes__resources_create_or_update,mcp__kubernetes__resources_scale,\
-mcp__kubernetes__resources_delete";
+mcp__kubernetes__resources_delete,\
+mcp__rybbit__list_sites,mcp__rybbit__get_site,\
+mcp__rybbit__get_overview,mcp__rybbit__get_overview_timeseries,\
+mcp__rybbit__get_breakdown,mcp__rybbit__get_live_stats,\
+mcp__rybbit__get_event_names,mcp__rybbit__get_errors,\
+mcp__rybbit__get_web_vitals,mcp__rybbit__get_retention,\
+mcp__rybbit__get_journeys,mcp__rybbit__get_goals,\
+mcp__rybbit__get_funnels,mcp__rybbit__analyze_funnel,\
+mcp__rybbit__list_segments,mcp__rybbit__apply_segment,\
+mcp__rybbit__get_users,mcp__rybbit__get_user,\
+mcp__rybbit__list_members,mcp__rybbit__list_teams,\
+mcp__rybbit__get_sessions,mcp__rybbit__get_session,\
+mcp__rybbit__get_events,mcp__rybbit__get_query_schema,mcp__rybbit__run_query,\
+mcp__rybbit__get_annotations,\
+mcp__rybbit__get_search_console_status,mcp__rybbit__get_search_console_data,\
+mcp__tag1__search_tag1,mcp__tag1__get_page,\
+mcp__tag1__list_case_studies,mcp__tag1__list_services,mcp__tag1__list_products,\
+mcp__tag1__find_expert,\
+mcp__plex__library_list,mcp__plex__library_get_stats,mcp__plex__library_get_details,\
+mcp__plex__library_get_recently_added,mcp__plex__library_get_contents,\
+mcp__plex__user_search_users,mcp__plex__user_list_all_users,mcp__plex__user_get_info,\
+mcp__plex__user_get_on_deck,mcp__plex__user_get_continue_watching,\
+mcp__plex__user_get_watch_history,mcp__plex__user_get_statistics,\
+mcp__plex__sessions_get_active,mcp__plex__sessions_get_media_playback_history,\
+mcp__plex__server_get_plex_logs,mcp__plex__server_get_info,mcp__plex__server_get_bandwidth,\
+mcp__plex__server_get_current_resources,mcp__plex__server_get_butler_tasks,\
+mcp__plex__server_get_alerts,\
+mcp__plex__playlist_list,mcp__plex__playlist_get_contents,mcp__plex__playlist_create,\
+mcp__plex__playlist_edit,mcp__plex__playlist_add_to,mcp__plex__playlist_remove_from,\
+mcp__plex__playlist_delete,\
+mcp__plex__collection_list,mcp__plex__collection_create,mcp__plex__collection_add_to,\
+mcp__plex__collection_remove_from,mcp__plex__collection_edit,mcp__plex__collection_delete,\
+mcp__plex__media_search,mcp__plex__media_get_details,mcp__plex__media_edit_metadata,\
+mcp__plex__media_list_available_artwork,\
+mcp__plex__client_list,mcp__plex__client_get_details,mcp__plex__client_get_timelines,\
+mcp__house__add_note,mcp__house__create_site,mcp__house__delete,mcp__house__find,\
+mcp__house__get_file,mcp__house__get_floor,mcp__house__history,mcp__house__import_dxf,\
+mcp__house__import_geojson,mcp__house__in_space,mcp__house__link_ref,mcp__house__list_files,\
+mcp__house__list_sites,mcp__house__measure,mcp__house__nearest,mcp__house__render_plan,\
+mcp__house__restore,mcp__house__search_notes,mcp__house__set_attributes,\
+mcp__house__upload_file,mcp__house__upsert_floor,mcp__house__upsert_object,\
+mcp__house__upsert_space,mcp__house__what_is_at,\
+mcp__healthdb__healthdb_query,mcp__healthdb__healthdb_schema,\
+mcp__clockify-rs__list_users,mcp__clockify-rs__list_user_groups,\
+mcp__clockify-rs__hours_by_user,mcp__clockify-rs__monthly_hours,\
+mcp__clockify-rs__detailed_entries,mcp__clockify-rs__resolve_user,mcp__clockify-rs__check,\
+mcp__clockify-rs__trend,mcp__clockify-rs__audit,mcp__clockify-rs__projects,\
+mcp__clockify-rs__daily,mcp__clockify-rs__team_summary,\
+mcp__runn-rs__whoami,mcp__runn-rs__find_people,mcp__runn-rs__person,\
+mcp__runn-rs__projects,mcp__runn-rs__project,mcp__runn-rs__assignments,\
+mcp__runn-rs__availability,mcp__runn-rs__time_off,mcp__runn-rs__actuals,\
+mcp__runn-rs__scheduled_vs_actual,mcp__runn-rs__utilization,mcp__runn-rs__skills,\
+mcp__runn-rs__open_demand,\
+mcp__google-sheets__list_spreadsheets,mcp__google-sheets__get_spreadsheet_info,\
+mcp__google-sheets__read_sheet_values,mcp__google-sheets__list_sheet_tables,\
+mcp__google-sheets__list_spreadsheet_comments,mcp__google-sheets__create_spreadsheet,\
+mcp__google-sheets__create_sheet,mcp__google-sheets__modify_sheet_values,\
+mcp__google-sheets__append_table_rows,mcp__google-sheets__format_sheet_range,\
+mcp__google-sheets__manage_conditional_formatting,\
+mcp__google-sheets__resize_sheet_dimensions,mcp__google-sheets__move_sheet_rows,\
+mcp__google-sheets__get_doc_content,mcp__google-sheets__get_doc_as_markdown,\
+mcp__google-sheets__inspect_doc_structure,mcp__google-sheets__create_doc,\
+mcp__google-sheets__modify_doc_text,mcp__google-sheets__update_paragraph_style,\
+mcp__google-sheets__insert_doc_elements,mcp__google-sheets__create_table_with_data,\
+mcp__google-sheets__find_and_replace_doc,mcp__google-sheets__create_drive_file,\
+mcp__google-sheets__copy_drive_file,\
+mcp__kubernetes-cloud__configuration_view,mcp__kubernetes-cloud__namespaces_list,\
+mcp__kubernetes-cloud__events_list,mcp__kubernetes-cloud__projects_list,\
+mcp__kubernetes-cloud__nodes_log,mcp__kubernetes-cloud__nodes_top,\
+mcp__kubernetes-cloud__nodes_stats_summary,\
+mcp__kubernetes-cloud__pods_list,mcp__kubernetes-cloud__pods_list_in_namespace,\
+mcp__kubernetes-cloud__pods_get,mcp__kubernetes-cloud__pods_log,mcp__kubernetes-cloud__pods_top,\
+mcp__kubernetes-cloud__pods_run,mcp__kubernetes-cloud__pods_exec,mcp__kubernetes-cloud__pods_delete,\
+mcp__kubernetes-cloud__resources_list,mcp__kubernetes-cloud__resources_get,\
+mcp__kubernetes-cloud__resources_create_or_update,mcp__kubernetes-cloud__resources_scale,\
+mcp__kubernetes-cloud__resources_delete,\
+mcp__reminders__create_reminder,mcp__reminders__list_reminders,\
+mcp__reminders__cancel_reminder,mcp__reminders__snooze_reminder,\
+mcp__reminders__add_reminder_note,\
+mcp__housedb__housedb_query,mcp__housedb__housedb_schema,\
+mcp__search__web_search,\
+mcp__devjob__devjob_start,mcp__devjob__devjob_status,mcp__devjob__devjob_list,\
+mcp__devjob__devjob_reply,mcp__devjob__devjob_cancel,mcp__devjob__devjob_close,\
+mcp__devjob__devjob_review,mcp__devjob__devjob_review_reply,\
+mcp__devjob__devjob_priority";
 
 // Defense-in-depth: tools that must never run from the bridge even if they slip
 // into the allowlist. Override with JESSE_DISALLOWED_TOOLS.
@@ -1034,6 +1363,27 @@ pub struct Config {
     /// `JESSE_FIREWORKS_ACCOUNT_ID`) and the snapshot TTL override (`JESSE_QUOTA_TTL_SECS`).
     /// See [`crate::quota`].
     pub quota: QuotaSettings,
+    /// The house model (`[house]`): absent, ready, or refused at startup. See
+    /// [`crate::HouseConfig`]. Holds the token, which is why `Config` has no `Debug`.
+    pub house: HouseConfig,
+    /// The health archive (`[healthdb]`): absent, ready, or refused at startup. See
+    /// [`crate::HealthDbConfig`]. Ready holds the connection URL, which carries a password.
+    pub healthdb: HealthDbConfig,
+    /// The house history's read-only role (`[housedb]`): absent, ready, or refused at startup.
+    /// See [`crate::HouseDbConfig`]. Ready holds two PATHS, never the URL.
+    pub housedb: HouseDbConfig,
+    /// The tool gateway (`[gateway]`, `[mcp.<name>]`): off unless the table turns it on. See
+    /// [`crate::gateway`].
+    pub gateway: crate::gateway::GatewaySettings,
+    /// Coding agents on the cluster (`[devjob]`): off unless the table turns it on, and refused at
+    /// boot without the gateway. See [`crate::devjob`].
+    pub devjob: crate::devjob::DevJobSettings,
+    /// Coding agents on the Studio (`[hostrun]`): off unless the table turns it on. See
+    /// [`crate::hostrun`].
+    pub hostrun: crate::hostrun::HostRunSettings,
+    /// Alertmanager's webhook (`[alerts]`): off unless the table turns it on and names a token
+    /// file. See [`crate::alerts`].
+    pub alerts: crate::alerts::AlertsConfig,
     /// The per-turn run limit in seconds (`JESSE_TIMEOUT`, default
     /// [`DEFAULT_TIMEOUT_SECS`], clamped to `[1, HARD_TIMEOUT_CEILING]`).
     pub timeout_secs: u64,
@@ -1087,6 +1437,11 @@ pub struct Config {
     pub max_attachments: usize,
     pub max_attachment_bytes: usize,
     pub max_attachments_total_bytes: usize,
+    // Document text caps (see `DEFAULT_DOCUMENT_TEXT_CHARS` and
+    // `DEFAULT_DOCUMENT_TEXT_TOTAL_CHARS` in `documents`). Characters of EXTRACTED text,
+    // per document and per turn; a cut is noted in the prompt, never silent.
+    pub document_text_chars: usize,
+    pub document_text_total_chars: usize,
     // PER-TURN artifact caps (see the DEFAULT_MAX_ARTIFACT* consts in `artifacts`):
     // how many files one turn may return, how big any one may be, and how big they may
     // be combined. Three budgets, none of which substitutes for the others. On-disk
@@ -1352,6 +1707,23 @@ impl Config {
         self.state_dir
             .as_deref()
             .map(|d| PathBuf::from(d).join("artifacts"))
+    }
+
+    /// The strand tick ledger: every strand step that has started its turn, and the
+    /// ticks still settling (a sibling of `device.json`), or `None` when persistence
+    /// is disabled. See [`crate::strandticks`].
+    /// The ids of the app's vault writes already applied (`POST /jesse/vault/writes`), so a
+    /// resent record changes nothing. Sibling of `strand-ticks.json`.
+    pub fn vault_writes_file(&self) -> Option<PathBuf> {
+        self.state_dir
+            .as_deref()
+            .map(|d| PathBuf::from(d).join("vault-writes.json"))
+    }
+
+    pub fn strand_ticks_file(&self) -> Option<PathBuf> {
+        self.state_dir
+            .as_deref()
+            .map(|d| PathBuf::from(d).join("strand-ticks.json"))
     }
 
     /// The file the registered APNs device token is persisted to (sibling of the
@@ -2368,14 +2740,56 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
 /// | Qwen 3.8 Max (09-10)     | 4,197 / 6,286 | —              | 8,365 / 8,953* | —              | 9,580 / 11,803   | low, high, max      |
 /// | Opus 5.5 (09-24)         | 3,547 / 2,728 | 4,418 / 4,327* | 6,514 / 5,312  | 8,220 / 6,647  | 34,436 / 33,839  | medium, high, max   |
 /// | Opus 5 (09-10, superseded)| 976 / 1,164  | —              | 682 / 1,774*   | —              | 4,974 / 4,095    | (was high, max)     |
-/// | Fable 5.1 (09-10)        | 973 / 3,470   | —              | 3,949 / 2,087* | —              | 5,635 / 5,547    | high, max           |
-/// | Kimi K3 (09-10)          | 6,039 / 3,035 | —              | —              | —              | 3,575 / 10,694   | none                |
+/// | Fable 5.2 (11-17)        | 521 / 570     | 620 / 514*     | 743 / 720      | 862 / 830      | 1,273 / 1,493    | medium, xhigh, max  |
+/// | Fable 5.1 (09-10)        | 973 / 3,470   | —              | 3,949 / 2,087* | —              | 5,635 / 5,547    | high, max (5.1 pin) |
+/// | Sonnet 5.5 (10-17)       | 1,011 / 947   | 962 / 933*     | 1,169 / 1,162  | 1,256 / 1,306  | 2,211 / 3,353    | medium, high, max   |
+/// | Kimi K3.1 Pro (11-05)    | 917 / 947     | 1,828 / 1,297  | 1,355 / 1,405* | 4,162 / 3,888  | 3,605 / 4,223    | none (held, below)  |
+/// | Kimi K3 (09-10, superseded)| 6,039 / 3,035 | —            | —              | —              | 3,575 / 10,694   | none                |
+/// | Muse Spark Open (10-15)  | 1,759 / 1,131 | 2,053 / 2,001  | 4,128 / 3,877* | 4,279 / 3,921  | 3,129 / 3,181    | low, medium, high   |
 ///
 /// (Output tokens; dates are 2026. GLM's `medium` measured with its `high`, so it is left out.
 /// Opus 5 and Fable were re-run on a second prompt with the same result: `low` indistinguishable
-/// from the default, `max` two to four times the output.) Kimi declares nothing because `low`
-/// and `max` overlapped completely on two prompts — its vendor documents three levels, and on
-/// this surface they did not do anything a person could see.
+/// from the default, `max` two to four times the output.) Kimi K3 declared nothing because
+/// `low` and `max` overlapped completely on two prompts — its vendor documents three levels,
+/// and on this surface they did not do anything a person could see.
+///
+/// **Kimi K3.1 Pro was measured on 2026-11-05** against Fireworks' `/v1/messages` with
+/// `output_config.effort` set as the CLI sets it, on one prompt (a digit-sum count to 10,000;
+/// every sample finished and all but one `low` answered correctly). Unlike K3, effort moves
+/// it: `low` sat below `high` in both samples, and `xhigh` and `max` ran about three times
+/// `high`, overlapping each other; `medium` straddled `high`. The surface accepts `minimal`,
+/// `low`, `medium`, `high`, `xhigh`, `max`, `none` and `adaptive` (its validation error lists
+/// them), and with no `--effort` the pinned CLI (2.1.318) sends `high` for this slug
+/// (captured against a local listener, nothing sent to a provider). A turn naming no effort
+/// at all on the raw surface ran 2,972 / 2,212. By this table's bar `low`, `high` and `max`
+/// would qualify, but the 0.195.0 move kept the entry's shape and left the scale undeclared;
+/// `JESSE_MODEL_KIMI_EFFORT=low,high,max` declares it from the launch environment.
+///
+/// **Muse Spark Open was measured on 2026-10-15** against Fireworks' `/v1/messages` with
+/// `output_config.effort` set as the CLI sets it, on two prompts. The row above is the second
+/// (a short number-theory count that finished at every level). The first, a much harder count,
+/// read `low` 2,942 / 2,062, `medium` 14,363 / 23,714, `high` 31,784 / 32,000+, `xhigh`
+/// 12,493 / 32,000+, `max` 32,000+ / 32,000+ (`+`: stopped at the 32,000 `max_tokens` cap).
+/// `low` < `medium` < `high` held on both prompts, so those three are declared. `xhigh` sat on
+/// `high` on the second prompt and was no higher on the first, and `max` came out BELOW
+/// `high` on the second, so neither cleared the bar; Meta's card recommends `high` or `xhigh`
+/// for hard work, and `JESSE_MODEL_MUSE_EFFORT` re-declares `xhigh` if a workload shows it
+/// doing something. The surface itself accepts `minimal`, `low`, `medium`, `high`, `xhigh`,
+/// `max`, `none` and `adaptive` (its validation error lists them) — wider than the CLI's set,
+/// which is the binding one here. With no `--effort` the pinned CLI (2.1.300) sends `high` for
+/// this slug (captured against a local listener, nothing sent to a provider).
+///
+/// **Fable 5.2 was measured on 2026-11-17**, on the pinned CLI (2.1.322) with
+/// `ANTHROPIC_MODEL=claude-fable-5-2`, no API-key variables and no tools, on two prompts, every
+/// turn billed to `claude-fable-5-2` and every answer correct. The row above is the second (a
+/// digit-sum-and-divisibility count to 1,000,000); the first (a digit-sum count to 10,000) read
+/// `low` 711 / 687, `medium` 739 / 718, `high` 695 / 679, `xhigh` 877 / 886, `max` 2,024 /
+/// 1,880. `xhigh` sat above `medium` and `high` in all four samples and `max` above `xhigh` in
+/// all four, so both are declared beside the default. `high` cleared `medium` on the second
+/// prompt only and fell below it on the first, and `low` overlapped `medium` on both, so neither
+/// cleared the bar — Fable 5.1's scale was `high, max` and this one is not, which is why the
+/// built-in is chosen by slug ([`fable_effort_scale`]). `JESSE_MODEL_FABLE_EFFORT` re-declares
+/// `high` if a workload shows it doing something.
 ///
 /// **Opus 5.5 was measured on 2026-09-24**, on the pinned CLI (2.1.281) with
 /// `ANTHROPIC_MODEL=claude-opus-5-5` and no API-key variables, in two sweeps. The row above is
@@ -2387,10 +2801,22 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
 /// touched `high` in it (6,647 against 6,514), so neither cleared the bar; both are
 /// re-declarable from the environment if a workload shows otherwise.
 ///
+/// **Sonnet 5.5 was measured on 2026-10-17**, on the pinned CLI (2.1.302) with
+/// `ANTHROPIC_MODEL=claude-sonnet-5-5`, no API-key variables and no tools, on two prompts. The
+/// row above is the second (a digit-sum count); the first (a divisibility count) read `low`
+/// 845 / 861, `medium` 824 / 844, `high` 1,148 / 895, `xhigh` 1,091 / 1,071, `max` 2,313 /
+/// 3,618. The login accepted all five values. `low` was indistinguishable from `medium` on
+/// both prompts; `high` sat above both `medium` samples on both; `max` ran two to four times
+/// `medium`. `xhigh` fell inside `high`'s range on the first prompt and only just above it on
+/// the second, so it did not clear the bar. The declared scale is Opus 5.5's, and so is the
+/// default.
+///
 /// **The default is the model's CLI default, captured on the wire, and it is per model**: with
 /// no `--effort` the CLI sends `output_config.effort = "medium"` for `claude-opus-5-5` (pinned
-/// or as the unpinned default) and `"high"` for `claude-fable-5-1` (captured 2026-09-24 against a
-/// local listener, nothing sent to a provider); `high` for the rest, captured 2026-09-10. An
+/// or as the unpinned default), `"medium"` for `claude-fable-5-2` (captured on 2.1.322,
+/// 2026-11-17) and `"high"` for `claude-fable-5-1` (captured 2026-09-24 against a
+/// local listener, nothing sent to a provider), `"medium"` for `claude-sonnet-5-5` (captured
+/// the same way on 2.1.302, 2026-10-17); `high` for the rest, captured 2026-09-10. An
 /// override that leaves out the built-in's default is refused with a warning and the built-in
 /// scale stands. A picker that did not list the value a turn actually runs at would be
 /// describing a model that is not the one answering. The values themselves are held to what the
@@ -2506,11 +2932,12 @@ pub struct CodexTuning {
     ///
     /// **The operator-facing key is `auto_compact_token_limit`; the wire key is
     /// `model_auto_compact_token_limit`**, and the prefix is not optional — measured on
-    /// codex-cli 0.153.4, `-c auto_compact_token_limit=…` is rejected as an unknown field
-    /// under `--strict-config` while the prefixed spelling is accepted.
+    /// codex-cli 0.153.4, 0.169.0 and 0.177.3, `-c auto_compact_token_limit=…` is rejected as
+    /// an unknown field under `--strict-config` while the prefixed spelling is accepted.
     ///
-    /// It exists because a large context is not uniformly priced: `gpt-6-astra` carries
-    /// ~1.05M tokens but bills input at 2x and output at 1.5x above 272K, so an operator
+    /// It exists because a large context is not uniformly priced: `gpt-6.3-astra` (and
+    /// `gpt-6.2-sol`) carry a 1.05M-token window but bill input and cached input at 2x and
+    /// output at 1.5x for a request above 272K input tokens, so an operator
     /// who wants the model without the surcharge needs a way to cap a session below that
     /// line. Absent, the child keeps its own built-in limit.
     pub auto_compact_token_limit: Option<u64>,
@@ -2663,6 +3090,15 @@ pub struct RegistryModel {
     /// concatenate their outputs under labeled sections (default off). Only meaningful
     /// with a doc+general pair; ignored for a lone `Any` helper.
     pub vision_complementary: bool,
+    /// Whether this entry's provider takes recorded audio for transcription, and how:
+    /// the wire shape, the speech slug, and the provider's size and duration limits. `None`
+    /// for every provider that does not (the Anthropic surface takes no audio).
+    ///
+    /// Declaring it makes the entry SELECTABLE as a hosted speech engine
+    /// (`GET /jesse/speech`, `JESSE_SPEECH_ENGINE=hosted:<id>`); it never makes one selected.
+    /// The request reuses this entry's base URL (or the capability's own endpoint, for a
+    /// provider that serves audio on another host) and this entry's token: no new secret.
+    pub transcription: Option<crate::speech::hosted::TranscriptionCapability>,
     /// The model the bridge's OWN login is told to run — `ANTHROPIC_MODEL` on the child with
     /// no base URL and no token — or `None` to let that login run its own default.
     ///
@@ -2859,8 +3295,9 @@ impl ModelRegistry {
     ///   1. the built-in ambient `opus` (always present, never configurable — a declarative
     ///      or env entry that tries to redefine it is refused);
     ///   2. the `JESSE_MODEL_GLM_*` / `JESSE_MODEL_KIMI_*` / `JESSE_MODEL_QWEN_*` /
-    ///      `JESSE_MODEL_LOCAL_*` env triples — one entry per model, each on one harness, with
-    ///      every id a model used to answer to kept as an alias so nothing deployed breaks;
+    ///      `JESSE_MODEL_MUSE_*` / `JESSE_MODEL_LOCAL_*` env triples — one entry per model,
+    ///      each on one harness, with every id a model used to answer to kept as an alias so
+    ///      nothing deployed breaks;
     ///   3. the declarative `[[models]]` array from the bridge config file (the same TOML the
     ///      persona loads from — see [`load_local_models`]).
     ///
@@ -2870,9 +3307,10 @@ impl ModelRegistry {
     pub fn from_env(home: &str) -> Self {
         // Source 1: the built-in ambient default, first (the app presents default-first).
         // `opus_env_entry` rather than `opus_entry`: identical unless `JESSE_MODEL_OPUS_MODEL`
-        // pins a slug. Then the other model on the same login, right beside it.
+        // pins a slug. Then the other models on the same login, right beside it.
         let mut models: Vec<RegistryModel> = vec![opus_env_entry()];
         upsert_model(&mut models, fable_env_entry());
+        upsert_model(&mut models, sonnet_env_entry());
 
         // The global default probe-interval override (`JESSE_HEALTH_INTERVAL_SECS`), resolved
         // ONCE here so a bad value warns a single time. An explicit per-model interval still
@@ -2888,7 +3326,7 @@ impl ModelRegistry {
 
         // Source 2: the built-in env triples. ONE ENTRY PER MODEL, ON ONE HARNESS: each model
         // is registered once, on the Anthropic surface wherever the provider serves it on
-        // `/v1/messages` (all three Fireworks families do), and on the codex harness only
+        // `/v1/messages` (all four Fireworks families do), and on the codex harness only
         // where it does not. A second entry for the same weights on another harness is two
         // containment postures for one choice, and the picker cannot explain the difference.
         upsert_model(
@@ -2902,6 +3340,10 @@ impl ModelRegistry {
         upsert_model(
             &mut models,
             qwen_env_entry(default_health_interval, global_health_timeout),
+        );
+        upsert_model(
+            &mut models,
+            muse_env_entry(default_health_interval, global_health_timeout),
         );
         // The three Gemini entries. Unlike every built-in entry above them these run on the
         // `direct` harness over the `chat` wire, because Google serves no Messages surface
@@ -3153,16 +3595,39 @@ fn glm_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) -
         // `JESSE_MODEL_GLM_VISION_COMPLEMENTARY`. Unset → no vision (today's behavior).
         vision: parse_vision_partners(&env_string("JESSE_MODEL_GLM_VISION").unwrap_or_default()),
         vision_complementary: env_flag_true("JESSE_MODEL_GLM_VISION_COMPLEMENTARY"),
+        transcription: transcription_from_env("JESSE_MODEL_GLM", Some(fireworks_transcription())),
         // A backend triple carries its own slug; nothing for the login to be told.
         login_model: None,
     }
 }
 
-/// The `kimi` env-triple entry, ARMED — Fireworks serves Kimi K3 on the Anthropic
-/// `/v1/messages` surface (verified 2026-07-27), so this mirrors [`glm_env_entry`]: the
-/// base_url and slug default to the live Fireworks values and only
-/// `JESSE_MODEL_KIMI_AUTH_TOKEN` must be exported to arm it. Absent that token the entry
-/// still ships UNCONFIGURED and a selection attempt is rejected.
+/// The `kimi` env-triple entry, ARMED — Fireworks serves Moonshot's Kimi K3.1 Pro on the
+/// Anthropic `/v1/messages` surface, so this mirrors [`glm_env_entry`]: the base_url and slug
+/// default to the live Fireworks values and only `JESSE_MODEL_KIMI_AUTH_TOKEN` must be
+/// exported to arm it. Absent that token the entry still ships UNCONFIGURED and a selection
+/// attempt is rejected.
+///
+/// **K3.1 PRO SINCE BRIDGE 0.195.0; K3 BEFORE IT** (K3 was verified on this surface
+/// 2026-07-27). K3.1 Pro is K3 with much more post-training and a 1M context. Only the slug,
+/// the version and the deck moved: the id, harness, level, probe budget, vision and
+/// transcription defaults are K3's, and `JESSE_MODEL_KIMI_MODEL=accounts/fireworks/models/kimi-k3`
+/// with `JESSE_MODEL_KIMI_VERSION=K3` and the K3 deck in `JESSE_MODEL_KIMI_PRICE_*` pins K3
+/// back without a code change. **THE EVIDENCE, all of it measured on 2026-11-05:**
+/// * the slug `accounts/fireworks/models/kimi-k3p1-pro` is in `GET /inference/v1/models`
+///   (`supports_image_input` and `supports_tools` true, `context_length` 1,048,576). That
+///   listing also says `supports_chat: false` for it, and the surface answers it anyway; the
+///   model record reads `supportsServerless: true`. No K3.1 Fast or Highspeed variant is listed;
+/// * `/v1/messages` serves it: a plain turn answered; a turn defining one tool came back with
+///   `stop_reason: tool_use` and a well-formed `tool_use` block; a resumed second turn called
+///   the tool again with a DISTINCT id (`call_<24 hex>` both times), so no cross-turn
+///   collision of the kind K3 once had (below);
+/// * it sees images on that surface: a two-colour PNG was described as red on the left and
+///   blue on the right on three calls of three (one also invented a thin black edge strip);
+/// * effort now moves output, unlike K3's, and is still not declared — see the table above
+///   [`effort_from_env`];
+/// * ten `max_tokens: 1` probes answered in 0.85–1.26 s, well inside
+///   [`REASONING_HEALTH_TIMEOUT_SECS`];
+/// * the deck is the pricing page's (see [`FW_KIMI_K3P1_PRO_IN_PER_M`]).
 ///
 /// **THE ONLY KIMI ENTRY.** K3 used to be registered twice — this one, and `kimi-codex` on the
 /// Codex harness over Fireworks' Responses API, which that entry's doc block called the
@@ -3180,16 +3645,21 @@ fn glm_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) -
 /// would instead transcribe the image to text and hide the pixels from a model that can
 /// see them (see [`crate::vision`]). `JESSE_MODEL_KIMI_VISION` remains available for an
 /// operator who wants a helper anyway.
+/// The `kimi` entry's model slug when `JESSE_MODEL_KIMI_MODEL` names none.
+pub const KIMI_DEFAULT_MODEL: &str = "accounts/fireworks/models/kimi-k3p1-pro";
+/// The variable that names the `kimi` entry's model slug.
+pub const KIMI_MODEL_ENV: &str = "JESSE_MODEL_KIMI_MODEL";
+
 fn kimi_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) -> RegistryModel {
     let backend = resolve_model_backend(
         "kimi",
         env_string("JESSE_MODEL_KIMI_BASE_URL"),
         env_string("JESSE_MODEL_KIMI_AUTH_TOKEN"),
-        env_string("JESSE_MODEL_KIMI_MODEL"),
+        env_string(KIMI_MODEL_ENV),
         Some(FIREWORKS_ANTHROPIC_BASE_URL),
-        Some("accounts/fireworks/models/kimi-k3"),
+        Some(KIMI_DEFAULT_MODEL),
     );
-    let version = model_version_from_env("JESSE_MODEL_KIMI", Some("K3"));
+    let version = model_version_from_env("JESSE_MODEL_KIMI", Some("K3.1 Pro"));
     RegistryModel {
         family: Some("Kimi".to_string()),
         effort: effort_from_env("JESSE_MODEL_KIMI", "kimi", None),
@@ -3201,7 +3671,7 @@ fn kimi_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) 
         version,
         // `kimi-k3` from the family rename; `kimi-codex` / `kimi-k3-codex` from the retired
         // Codex-surface twin, so a device that had selected THAT entry is not dropped back
-        // onto the ambient default when it disappears.
+        // onto the ambient default when it disappears. All three now land on K3.1 Pro.
         aliases: vec![
             "kimi-k3".to_string(),
             "kimi-codex".to_string(),
@@ -3219,22 +3689,24 @@ fn kimi_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) 
         auth_scheme: None,
         quirks: DirectQuirks::default(),
         thinking: None,
-        // Fireworks' published K3 deck (3.00 / 0.30 / 15.00), still overridable from env
-        // via `JESSE_MODEL_KIMI_PRICE_{IN,CACHED,OUT}` if Fireworks reprices.
+        // Fireworks' published K3.1 Pro deck (2.00 / 0.20 / 10.00), still overridable from
+        // env via `JESSE_MODEL_KIMI_PRICE_{IN,CACHED,OUT}` if Fireworks reprices.
         price: model_price_from_env(
             "JESSE_MODEL_KIMI",
             PriceDeck {
-                in_per_m: FW_KIMI_K3_IN_PER_M,
-                cached_per_m: FW_KIMI_K3_CACHED_PER_M,
+                in_per_m: FW_KIMI_K3P1_PRO_IN_PER_M,
+                cached_per_m: FW_KIMI_K3P1_PRO_CACHED_PER_M,
                 cache_write_per_m: None,
-                out_per_m: FW_KIMI_K3_OUT_PER_M,
+                out_per_m: FW_KIMI_K3P1_PRO_OUT_PER_M,
             },
         ),
         health: HealthConfig {
             interval_secs: default_interval_secs,
-            // K3 THINKS before it answers, so even the `max_tokens: 1` probe runs 3–7 s and
-            // the 3 s default would mark a perfectly reachable model unhealthy — i.e. keep it
-            // out of the picker entirely. See [`REASONING_HEALTH_TIMEOUT_SECS`].
+            // Kimi THINKS before it answers, so the `max_tokens: 1` probe has no bound on its
+            // wall clock: K3 ran 3–7 s, which the 3 s default would mark unhealthy — i.e. keep
+            // a perfectly reachable model out of the picker entirely. K3.1 Pro answered ten
+            // probes in 0.85–1.26 s (2026-11-05), but it still reasons, so it keeps the
+            // budget. See [`REASONING_HEALTH_TIMEOUT_SECS`].
             timeout_secs: resolve_health_timeout(
                 None,
                 global_timeout_secs,
@@ -3244,6 +3716,105 @@ fn kimi_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) 
         },
         vision: parse_vision_partners(&env_string("JESSE_MODEL_KIMI_VISION").unwrap_or_default()),
         vision_complementary: env_flag_true("JESSE_MODEL_KIMI_VISION_COMPLEMENTARY"),
+        transcription: transcription_from_env("JESSE_MODEL_KIMI", Some(fireworks_transcription())),
+        // A backend triple carries its own slug; nothing for the login to be told.
+        login_model: None,
+    }
+}
+
+/// The `muse` env-triple entry: Meta's Muse Spark Open (816B total / 42B active MoE, text and
+/// image in, ~1M context) on Fireworks' Anthropic surface, shaped exactly like
+/// [`kimi_env_entry`] — base_url and slug default to the live Fireworks values and only
+/// `JESSE_MODEL_MUSE_AUTH_TOKEN` must be exported to arm it. Absent that token the entry still
+/// ships UNCONFIGURED and is hidden from the picker.
+///
+/// **THE EVIDENCE, all of it measured on 2026-10-15:**
+/// * the slug `accounts/fireworks/models/muse-spark-open` is in `GET /inference/v1/models`
+///   (`supports_image_input` and `supports_tools` true, `context_length` 1,048,576);
+/// * `/v1/messages` serves it: a plain turn answered, and a turn defining one tool came back
+///   with `stop_reason: tool_use` and a well-formed `tool_use` block (id `chatcmpl-tool-<hash>`,
+///   the GLM id shape, so no cross-turn collision of the kind Kimi once had). One harness,
+///   `claude-code`, so no Responses-surface entry;
+/// * it sees images on that surface: a two-colour PNG was described correctly on eight of ten
+///   calls. The two misses were the first image call on each of `/v1/messages` and chat
+///   completions, back to back, where the image was dropped (no image tokens billed) and the
+///   model said it could not see one; every call after them saw it;
+/// * effort: `low`, `medium`, `high` declared, default `high` — see the table above
+///   [`effort_from_env`] for the counts and why `xhigh` and `max` are not;
+/// * the deck is the model page's (see [`FW_MUSE_SPARK_OPEN_IN_PER_M`]).
+///
+/// **NO VERSION, AND THAT IS THE MODEL'S NAME RATHER THAN A GAP.** Meta's Hugging Face card
+/// (`meta-models/Muse-Spark-Open-816B-A42B`) names it "Muse Spark Open" — its license block
+/// reads `version: Muse Spark Open` — and describes it as the open-weights version with extra
+/// safety post-training, which is not the same model as the hosted Muse Spark 1.2. Labelling it
+/// "1.2" would name a model this slug does not run. `JESSE_MODEL_MUSE_VERSION` adds one when
+/// Meta publishes one.
+///
+/// NO vision pairing by default, for Kimi's reason: the model reads images itself, so an
+/// UNPAIRED entry sends attachments down the scratch-file + Read-tool path where the CLI child
+/// hands it the actual image (see [`crate::vision`]). `JESSE_MODEL_MUSE_VISION` remains
+/// available for an operator who wants a helper anyway.
+fn muse_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) -> RegistryModel {
+    let backend = resolve_model_backend(
+        "muse",
+        env_string("JESSE_MODEL_MUSE_BASE_URL"),
+        env_string("JESSE_MODEL_MUSE_AUTH_TOKEN"),
+        env_string("JESSE_MODEL_MUSE_MODEL"),
+        Some(FIREWORKS_ANTHROPIC_BASE_URL),
+        Some("accounts/fireworks/models/muse-spark-open"),
+    );
+    let version = model_version_from_env("JESSE_MODEL_MUSE", None);
+    RegistryModel {
+        family: Some("Muse Spark Open".to_string()),
+        effort: effort_from_env(
+            "JESSE_MODEL_MUSE",
+            "muse",
+            Some(EffortScale::scale(&["low", "medium", "high"], "high")),
+        ),
+        codex: CodexTuning::default(),
+        id: "muse".to_string(),
+        label: derive_model_label("Muse Spark Open", version.as_deref(), None),
+        version,
+        // A new family: no id it used to be called.
+        aliases: Vec::new(),
+        kind: ModelKind::Hosted,
+        wire: model_wire_from_env("JESSE_MODEL_MUSE", "muse", ModelKind::Hosted),
+        subagent_model: backend.as_ref().map(|(_, _, m)| m.clone()),
+        configured: backend.is_some(),
+        backend,
+        // READ-WRITE unless `JESSE_MODEL_MUSE_READ_ONLY` says otherwise — the same default
+        // every model has. See [`DEFAULT_MODEL_LEVEL`].
+        level: access_level(env_flag_true("JESSE_MODEL_MUSE_READ_ONLY")),
+        harness: CLAUDE_CODE_ID.to_string(),
+        auth_scheme: None,
+        quirks: DirectQuirks::default(),
+        thinking: None,
+        // The model page's deck (1.25 / 0.15 / 4.25), overridable from env via
+        // `JESSE_MODEL_MUSE_PRICE_{IN,CACHED,OUT}` if Fireworks reprices.
+        price: model_price_from_env(
+            "JESSE_MODEL_MUSE",
+            PriceDeck {
+                in_per_m: FW_MUSE_SPARK_OPEN_IN_PER_M,
+                cached_per_m: FW_MUSE_SPARK_OPEN_CACHED_PER_M,
+                cache_write_per_m: None,
+                out_per_m: FW_MUSE_SPARK_OPEN_OUT_PER_M,
+            },
+        ),
+        health: HealthConfig {
+            interval_secs: default_interval_secs,
+            // It thinks before it answers — a thinking block came back on every live call, and
+            // the CLI turns adaptive thinking on for it — so the 3 s default would be a coin
+            // toss. See [`REASONING_HEALTH_TIMEOUT_SECS`].
+            timeout_secs: resolve_health_timeout(
+                None,
+                global_timeout_secs,
+                REASONING_HEALTH_TIMEOUT_SECS,
+            ),
+            ..HealthConfig::default()
+        },
+        vision: parse_vision_partners(&env_string("JESSE_MODEL_MUSE_VISION").unwrap_or_default()),
+        vision_complementary: env_flag_true("JESSE_MODEL_MUSE_VISION_COMPLEMENTARY"),
+        transcription: transcription_from_env("JESSE_MODEL_MUSE", Some(fireworks_transcription())),
         // A backend triple carries its own slug; nothing for the login to be told.
         login_model: None,
     }
@@ -3329,6 +3900,7 @@ fn qwen_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) 
         },
         vision: parse_vision_partners(&env_string("JESSE_MODEL_QWEN_VISION").unwrap_or_default()),
         vision_complementary: env_flag_true("JESSE_MODEL_QWEN_VISION_COMPLEMENTARY"),
+        transcription: transcription_from_env("JESSE_MODEL_QWEN", Some(fireworks_transcription())),
         // A backend triple carries its own slug; nothing for the login to be told.
         login_model: None,
     }
@@ -3406,6 +3978,12 @@ fn gemini_env_entry(
     // Read once and used twice: the probe path has to follow the wire, or an operator who
     // moves this model onto another surface with `<prefix>_WIRE` keeps probing the old one.
     let wire = model_wire_from_env_defaulting(prefix, id, Wire::Chat);
+    let transcription = transcription_from_env(
+        prefix,
+        backend
+            .as_ref()
+            .map(|(_, _, slug)| gemini_transcription(slug)),
+    );
     RegistryModel {
         family: Some("Gemini".to_string()),
         // NO EFFORT SCALE, unlike the Fireworks families. `direct` has no per-turn effort
@@ -3459,6 +4037,7 @@ fn gemini_env_entry(
         },
         vision: parse_vision_partners(&env_string(&format!("{prefix}_VISION")).unwrap_or_default()),
         vision_complementary: env_flag_true(&format!("{prefix}_VISION_COMPLEMENTARY")),
+        transcription,
         // A backend triple carries its own slug; nothing for the login to be told.
         login_model: None,
     }
@@ -3494,12 +4073,34 @@ fn gemini_pro_env_entry(
     )
 }
 
-/// `gemini-flash` — Gemini 3.8 Flash, GA since 2026-09-02 and the cheap default of this
-/// family. Armed by `JESSE_MODEL_GEMINI_FLASH_AUTH_TOKEN` alone.
+/// `gemini-flash` — Gemini 4 Hydrogen, GA (stable) since 2026-11-12 and the everyday tier of
+/// this family. Armed by `JESSE_MODEL_GEMINI_FLASH_AUTH_TOKEN` alone.
 ///
-/// Its deck is an INTRODUCTORY rate that expires on 2026-12-31 and cannot be expressed as a
-/// dated rate here — see [`GEMINI_3P8_FLASH_IN_PER_M`] for what has to happen on 2027-01-01
-/// and why nothing happens by itself.
+/// **THE ID STAYS `gemini-flash` WHILE THE NAME LEAVES "FLASH" BEHIND**, because the id names
+/// the tier and Google names Hydrogen as this tier's successor: its "What's new in Gemini 4
+/// Hydrogen" page calls it the "Recommended upgrade from Gemini 3.8 Flash", and the models page
+/// now lists 3.8 Flash as "Our previous-generation Flash model". A selection persisted as
+/// `gemini-flash` keeps resolving, and the picker reads "Gemini 4 Hydrogen".
+///
+/// **MEASURED ON THIS SURFACE ON 2026-11-17, not read off the migration page**, which does not
+/// mention the OpenAI-compatible endpoint at all:
+/// * the three quirks [`gemini_env_entry`] pins hold unchanged — `reasoning_effort` moved
+///   thinking tokens (`low` 1,809–1,990, `high` 2,510–2,930, two samples each), a schema
+///   invalid under strict rules was accepted with `strict: true`, and of two system messages
+///   only the second survived (both samples answered the first's fact with NONE);
+/// * the page's breaking changes do not reach this wire: the chat adapter sends no
+///   `temperature`, `top_p` or `top_k`, never sends `minimal` (which Hydrogen rejects), uses no
+///   explicit caching, and echoes the `thought_signature` Hydrogen returns on a tool call;
+/// * a turn naming no effort runs at the model's own default (`high` on this model, against
+///   3.8 Flash's `medium`) and fit the per-call `max_completion_tokens` of 8,192 with room to
+///   spare: about 2,400 thinking tokens on a hard counting prompt;
+/// * images and `input_audio` both work, so the entry's transcription capability (its own
+///   slug on [`gemini_transcription`]) carries over; the `max_tokens: 1` probe answered in
+///   2.3–3.5 s, inside [`REASONING_HEALTH_TIMEOUT_SECS`].
+///
+/// Its deck is one flat rate with no expiry, double 3.8 Flash's introductory input and output
+/// rates — see [`GEMINI_4_HYDROGEN_IN_PER_M`], which also gives the env lines that pin a
+/// deploy back to 3.8 Flash.
 fn gemini_flash_env_entry(
     default_interval_secs: u64,
     global_timeout_secs: Option<u64>,
@@ -3507,13 +4108,13 @@ fn gemini_flash_env_entry(
     gemini_env_entry(
         "gemini-flash",
         "JESSE_MODEL_GEMINI_FLASH",
-        "3.8 Flash",
-        "gemini-3.8-flash",
+        "4 Hydrogen",
+        "gemini-4-hydrogen",
         PriceDeck {
-            in_per_m: GEMINI_3P8_FLASH_IN_PER_M,
-            cached_per_m: GEMINI_3P8_FLASH_CACHED_PER_M,
+            in_per_m: GEMINI_4_HYDROGEN_IN_PER_M,
+            cached_per_m: GEMINI_4_HYDROGEN_CACHED_PER_M,
             cache_write_per_m: None,
-            out_per_m: GEMINI_3P8_FLASH_OUT_PER_M,
+            out_per_m: GEMINI_4_HYDROGEN_OUT_PER_M,
         },
         default_interval_secs,
         global_timeout_secs,
@@ -3571,7 +4172,7 @@ fn warn_retired_model_env() {
             eprintln!(
                 "jesse-bridge: WARNING {var} is set, and nothing reads it. The Codex-surface \
                  Kimi entry was retired: `kimi-codex` is now an alias of `kimi`, which runs on \
-                 claude-code and is armed by JESSE_MODEL_KIMI_AUTH_TOKEN. To run K3 on the \
+                 claude-code and is armed by JESSE_MODEL_KIMI_AUTH_TOKEN. To run Kimi on the \
                  codex harness anyway, declare a [[models]] entry with harness = \"codex\" \
                  under an id of its own — NOT `kimi-codex`, which as an alias of `kimi` would \
                  replace it."
@@ -3627,6 +4228,7 @@ fn local_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>)
         },
         vision: parse_vision_partners(&env_string("JESSE_MODEL_LOCAL_VISION").unwrap_or_default()),
         vision_complementary: env_flag_true("JESSE_MODEL_LOCAL_VISION_COMPLEMENTARY"),
+        transcription: None,
         // A backend triple carries its own slug; nothing for the login to be told.
         login_model: None,
     }
@@ -3792,6 +4394,7 @@ fn opus_entry() -> RegistryModel {
         // never paired — vision helpers exist for the text backends that cannot.
         vision: Vec::new(),
         vision_complementary: false,
+        transcription: None,
         // Unpinned: the CLI runs its own default. See [`opus_env_entry`] for the pin.
         login_model: None,
     }
@@ -3839,14 +4442,34 @@ fn opus_env_entry() -> RegistryModel {
     }
 }
 
+/// The built-in effort scale for the `fable` entry, chosen by the slug it is armed with.
+///
+/// **KEYED ON THE SLUG, unlike every other entry's, because the CLI's DEFAULT differs between
+/// the two Fables a deploy may arm**, and the default is the one value an operator cannot move
+/// from the environment ([`effort_from_env`] keeps the built-in's default and refuses an
+/// override that leaves it out). With no `--effort` the pinned CLI (2.1.322) sends `medium` for
+/// `claude-fable-5-2` and `high` for `claude-fable-5-1` (both captured on 2026-11-17 against a
+/// local listener, nothing sent to a provider). One scale for both would mislabel whichever
+/// one it was not measured on, so a deploy pinned back to 5.1 keeps 5.1's measured scale and
+/// every other slug — 5.2, or one this build has not seen — gets 5.2's.
+fn fable_effort_scale(slug: Option<&str>) -> EffortScale {
+    match slug {
+        Some("claude-fable-5-1") => EffortScale::scale(&["high", "max"], "high"),
+        _ => EffortScale::scale(&["medium", "xhigh", "max"], "medium"),
+    }
+}
+
 /// The `fable` entry: Claude Fable on the bridge's OWN subscription login — no API key and no
 /// second billing relationship, which is the whole point of it.
 ///
-/// **Verified on the login, not inferred from documentation.** On 2026-09-10 a real `-p` turn
-/// on the pinned CLI with `ANTHROPIC_MODEL=claude-fable-5-1` and every API-key variable
-/// removed reported `apiKeySource: "none"` and `model: "claude-fable-5-1"`, answered, and
-/// billed its usage to `claude-fable-5-1`. Asked for `claude-fable-5-1[1m]`, the login served
-/// plain `claude-fable-5-1`: there is no separate 1M variant to pin.
+/// **What to arm it with today: `claude-fable-5-2`**, the current Fable on Anthropic's models
+/// overview (<https://platform.claude.com/docs/en/about-claude/models/overview>, read
+/// 2026-11-17), with `JESSE_MODEL_FABLE_VERSION=5.2`. Verified on the login rather than inferred
+/// from documentation: on 2026-11-17 real `-p` turns on the pinned CLI (2.1.322) with
+/// `ANTHROPIC_MODEL=claude-fable-5-2` and every API-key variable removed billed their usage to
+/// `claude-fable-5-2` and answered. History: `claude-fable-5-1` was verified the same way on
+/// 2026-09-10, and asked for `claude-fable-5-1[1m]` the login served plain `claude-fable-5-1`;
+/// 1M is the standard window on both, so there is no separate 1M variant to pin.
 ///
 /// ARMED BY ONE VARIABLE, `JESSE_MODEL_FABLE_MODEL`, which is the slug itself — there is no
 /// token to set. Unset, the entry is present and unconfigured, which keeps a bridge with no
@@ -3856,6 +4479,8 @@ fn opus_env_entry() -> RegistryModel {
 /// every deploy whether or not that deploy's login serves it.
 ///
 /// `Write`, like `opus`: the same harness, the same containment record, the same login.
+///
+/// Its effort scale follows the armed slug — see [`fable_effort_scale`].
 fn fable_env_entry() -> RegistryModel {
     let login_model = env_string("JESSE_MODEL_FABLE_MODEL");
     let version = model_version_from_env("JESSE_MODEL_FABLE", None);
@@ -3864,7 +4489,7 @@ fn fable_env_entry() -> RegistryModel {
         effort: effort_from_env(
             "JESSE_MODEL_FABLE",
             "fable",
-            Some(EffortScale::scale(&["high", "max"], "high")),
+            Some(fable_effort_scale(login_model.as_deref())),
         ),
         codex: CodexTuning::default(),
         id: "fable".to_string(),
@@ -3883,15 +4508,16 @@ fn fable_env_entry() -> RegistryModel {
         auth_scheme: None,
         quirks: DirectQuirks::default(),
         thinking: None,
-        // Fable 5.1's metered deck, reported for the same reason Opus's is on the same login:
-        // what the turn would have cost, not what it did.
+        // Fable 5.2's metered deck, reported for the same reason Opus's is on the same login:
+        // what the turn would have cost, not what it did. A deploy pinned back to 5.1 sets
+        // 5.1's deck through `JESSE_MODEL_FABLE_PRICE_*` (see [`FABLE_5_2_IN_PER_M`]).
         price: model_price_from_env(
             "JESSE_MODEL_FABLE",
             PriceDeck {
-                in_per_m: FABLE_5_1_IN_PER_M,
-                cached_per_m: FABLE_5_1_CACHED_PER_M,
+                in_per_m: FABLE_5_2_IN_PER_M,
+                cached_per_m: FABLE_5_2_CACHED_PER_M,
                 cache_write_per_m: None,
-                out_per_m: FABLE_5_1_OUT_PER_M,
+                out_per_m: FABLE_5_2_OUT_PER_M,
             },
         ),
         // Unused: a subscription entry is never probed.
@@ -3899,6 +4525,71 @@ fn fable_env_entry() -> RegistryModel {
         // Fable sees images itself through the CLI's `Read` tool, like ambient Opus.
         vision: Vec::new(),
         vision_complementary: false,
+        transcription: None,
+    }
+}
+
+/// The `sonnet` entry: Claude Sonnet on the bridge's OWN subscription login, beside `opus` and
+/// `fable` — no API key and no second billing relationship.
+///
+/// **Verified on the login, not inferred from documentation.** On 2026-10-17 a real `-p` turn
+/// on the pinned CLI (2.1.302) with `ANTHROPIC_MODEL=claude-sonnet-5-5` and every API-key
+/// variable removed reported `apiKeySource: "none"` and `model: "claude-sonnet-5-5"`, answered,
+/// and billed its usage to `claude-sonnet-5-5` with a 1,000,000-token context window. Asked for
+/// `claude-sonnet-5-5[1m]`, the login accepted the suffix and served the same
+/// `claude-sonnet-5-5` with the same window: 1M is Sonnet 5.5's standard window, and there is
+/// no separate 1M variant to pin.
+///
+/// ARMED BY ONE VARIABLE, `JESSE_MODEL_SONNET_MODEL`, the slug itself, exactly as `fable` is.
+/// Unset, the entry is present and unconfigured; there is deliberately no compiled-in slug
+/// that arms itself, for the reason [`fable_env_entry`] gives.
+///
+/// `Write`, like `opus` and `fable`: the same harness, the same containment record, the same
+/// login.
+fn sonnet_env_entry() -> RegistryModel {
+    let login_model = env_string("JESSE_MODEL_SONNET_MODEL");
+    let version = model_version_from_env("JESSE_MODEL_SONNET", None);
+    RegistryModel {
+        family: Some("Claude".to_string()),
+        // Sonnet 5.5's measured scale and its CLI default (see [`effort_from_env`]).
+        effort: effort_from_env(
+            "JESSE_MODEL_SONNET",
+            "sonnet",
+            Some(EffortScale::scale(&["medium", "high", "max"], "medium")),
+        ),
+        codex: CodexTuning::default(),
+        id: "sonnet".to_string(),
+        label: derive_model_label("Claude Sonnet", version.as_deref(), None),
+        version,
+        aliases: Vec::new(),
+        kind: ModelKind::Subscription,
+        wire: Wire::Messages,
+        // No triple: the login supplies the endpoint and the credential.
+        backend: None,
+        subagent_model: login_model.clone(),
+        configured: login_model.is_some(),
+        login_model,
+        level: Capability::Write,
+        harness: CLAUDE_CODE_ID.to_string(),
+        auth_scheme: None,
+        quirks: DirectQuirks::default(),
+        thinking: None,
+        // Sonnet 5.5's metered deck: what the turn would have cost, not what it did.
+        price: model_price_from_env(
+            "JESSE_MODEL_SONNET",
+            PriceDeck {
+                in_per_m: SONNET_5_5_IN_PER_M,
+                cached_per_m: SONNET_5_5_CACHED_PER_M,
+                cache_write_per_m: None,
+                out_per_m: SONNET_5_5_OUT_PER_M,
+            },
+        ),
+        // Unused: a subscription entry is never probed.
+        health: HealthConfig::default(),
+        // Sonnet sees images itself through the CLI's `Read` tool, like ambient Opus.
+        vision: Vec::new(),
+        vision_complementary: false,
+        transcription: None,
     }
 }
 
@@ -4014,6 +4705,138 @@ pub struct ModelToml {
     /// this model declares. Absent means none, and the app then renders no effort control.
     /// A malformed one is refused at startup, naming the model — see [`parse_effort_toml`].
     pub effort: Option<EffortToml>,
+    /// The optional `transcription = { model = "...", ... }` sub-table: this provider takes
+    /// recorded audio. See [`TranscriptionToml`].
+    pub transcription: Option<TranscriptionToml>,
+}
+
+/// The optional `transcription` sub-table of a `[[models]]` entry. Only `model` is required;
+/// `wire` defaults to `audio_transcriptions` (the OpenAI shape), and the limits default to
+/// OpenAI's (25 MB a request, ten minutes a chunk).
+#[derive(Deserialize, Debug, Default, Clone)]
+pub struct TranscriptionToml {
+    pub wire: Option<String>,
+    pub model: Option<String>,
+    pub endpoint: Option<String>,
+    pub max_chunk_bytes: Option<u64>,
+    pub max_chunk_secs: Option<u32>,
+    pub timestamps: Option<bool>,
+}
+
+/// OpenAI's request cap on `/audio/transcriptions`, and the default for a declared capability.
+pub const OPENAI_TRANSCRIPTION_MAX_BYTES: u64 = 25 * 1024 * 1024;
+/// The longest chunk sent by default: ten minutes, which keeps progress and a retry cheap.
+pub const DEFAULT_TRANSCRIPTION_CHUNK_SECS: u32 = 600;
+
+/// A declared capability, or `None` with a warning naming the model when it is malformed.
+pub fn transcription_from_toml(
+    model_id: &str,
+    t: &TranscriptionToml,
+) -> Option<crate::speech::hosted::TranscriptionCapability> {
+    use crate::speech::hosted::{TranscriptionCapability, TranscriptionWire};
+    let wire = match t.wire.as_deref() {
+        None => TranscriptionWire::AudioTranscriptions,
+        Some(raw) => match TranscriptionWire::parse(raw) {
+            Some(w) => w,
+            None => {
+                eprintln!(
+                    "jesse-bridge: WARNING model '{model_id}' declares transcription wire \
+                     {raw:?}, which is neither \"audio_transcriptions\" nor \
+                     \"chat_input_audio\"; it is not a speech engine."
+                );
+                return None;
+            }
+        },
+    };
+    let Some(model) = t.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        eprintln!(
+            "jesse-bridge: WARNING model '{model_id}' declares transcription without a model \
+             slug; it is not a speech engine."
+        );
+        return None;
+    };
+    Some(TranscriptionCapability {
+        wire,
+        model: model.to_string(),
+        endpoint: t
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        max_chunk_bytes: t
+            .max_chunk_bytes
+            .unwrap_or(OPENAI_TRANSCRIPTION_MAX_BYTES)
+            .max(1024 * 1024),
+        max_chunk_secs: t
+            .max_chunk_secs
+            .unwrap_or(DEFAULT_TRANSCRIPTION_CHUNK_SECS)
+            .clamp(10, 3_600),
+        timestamps: t
+            .timestamps
+            .unwrap_or(wire == TranscriptionWire::AudioTranscriptions),
+    })
+}
+
+/// A built-in entry's capability after its environment has had its say:
+/// `<prefix>_TRANSCRIPTION=off` withdraws it, `<prefix>_TRANSCRIPTION_MODEL` and
+/// `<prefix>_TRANSCRIPTION_BASE_URL` move the slug and the host.
+fn transcription_from_env(
+    prefix: &str,
+    built_in: Option<crate::speech::hosted::TranscriptionCapability>,
+) -> Option<crate::speech::hosted::TranscriptionCapability> {
+    let off = env_string(&format!("{prefix}_TRANSCRIPTION")).is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false" | "no"
+        )
+    });
+    if off {
+        return None;
+    }
+    let mut cap = built_in?;
+    if let Some(m) = env_string(&format!("{prefix}_TRANSCRIPTION_MODEL")) {
+        cap.model = m;
+    }
+    if let Some(u) = env_string(&format!("{prefix}_TRANSCRIPTION_BASE_URL")) {
+        cap.endpoint = Some(u);
+    }
+    Some(cap)
+}
+
+/// Fireworks serves speech on its own audio host, not the inference host the chat entries
+/// use, and authenticates it with the same account key. `whisper-v3-turbo` on this host
+/// answered a multipart upload with timed `verbose_json` segments, verified live on
+/// 2026-09-28 with a synthetic clip and the Studio's GLM key; the `whisper-v3` host refused
+/// the same key (401), so it is not the default.
+pub const FIREWORKS_AUDIO_BASE_URL: &str =
+    "https://audio-turbo.us-virginia-1.direct.fireworks.ai/v1";
+
+/// The capability every built-in Fireworks entry carries. Fireworks takes up to 1 GB with no
+/// duration limit; chunks stay at ten minutes so progress moves and a retry is cheap.
+fn fireworks_transcription() -> crate::speech::hosted::TranscriptionCapability {
+    crate::speech::hosted::TranscriptionCapability {
+        wire: crate::speech::hosted::TranscriptionWire::AudioTranscriptions,
+        model: "whisper-v3-turbo".to_string(),
+        endpoint: Some(FIREWORKS_AUDIO_BASE_URL.to_string()),
+        max_chunk_bytes: 1024 * 1024 * 1024,
+        max_chunk_secs: DEFAULT_TRANSCRIPTION_CHUNK_SECS,
+        timestamps: true,
+    }
+}
+
+/// Gemini takes audio as an `input_audio` part on its OpenAI-compatible chat surface (it
+/// has no `/audio/transcriptions`: 404, checked 2026-09-28), with a 20 MB inline request
+/// limit, and answers text only. The speech slug is the entry's own model.
+fn gemini_transcription(slug: &str) -> crate::speech::hosted::TranscriptionCapability {
+    crate::speech::hosted::TranscriptionCapability {
+        wire: crate::speech::hosted::TranscriptionWire::ChatInputAudio,
+        model: slug.to_string(),
+        endpoint: None,
+        max_chunk_bytes: 20 * 1024 * 1024,
+        max_chunk_secs: DEFAULT_TRANSCRIPTION_CHUNK_SECS,
+        timestamps: false,
+    }
 }
 
 /// The optional `[models.quirks]` sub-table: three tri-state flags, each absent by default so
@@ -4315,6 +5138,10 @@ pub fn registry_model_from_toml(
             })
             .collect(),
         vision_complementary: t.vision_complementary.unwrap_or(false),
+        transcription: t
+            .transcription
+            .as_ref()
+            .and_then(|tr| transcription_from_toml(id, tr)),
         family: t
             .family
             .as_deref()
@@ -4423,6 +5250,42 @@ impl Config {
             offload_order: load_offload_order(&home),
             // Env over the `[quota]` table; the TTL override warns once on a bad value.
             quota: QuotaSettings::from_env(load_quota_table(&home)),
+            // The `[house]` table, its token read and checked here, once. A refused table is
+            // carried as `Refused` and stops the bridge at the startup gate.
+            house: HouseConfig::from_toml(load_house_table(&home)),
+            // The `[healthdb]` table, its URL file read and checked here, once. Refused stops
+            // the bridge at the startup gate, exactly as `[house]` does.
+            healthdb: HealthDbConfig::from_toml(load_healthdb_table(&home)),
+            // The `[housedb]` table, its URL file read and checked here, once, and its two
+            // files defaulted to the state directory. Refused stops the bridge at the startup
+            // gate, as `[healthdb]` does.
+            housedb: HouseDbConfig::from_toml(load_housedb_table(&home), state_dir.as_deref()),
+            // The `[gateway]` table and `[mcp.*]` overrides. Off when absent.
+            gateway: load_gateway_settings(&home),
+            // The `[devjob]` table. Off when absent; its service is built in `main`.
+            devjob: crate::devjob::DevJobSettings::from_toml(load_devjob_table(&home), &home),
+            // The `[hostrun]` table. Off when absent; its service is built in `main`. Its
+            // `claude` defaults to the binary the bridge runs for its own turns.
+            hostrun: crate::hostrun::HostRunSettings {
+                attribution_dir: state_dir
+                    .as_deref()
+                    .map(|d| crate::attribution::root(Path::new(d))),
+                // For this host: the orphan sweep's default roots include the bridge user's
+                // `$TMPDIR`, resolved once, here at startup.
+                ..crate::hostrun::HostRunSettings::for_host(
+                    load_hostrun_table(&home),
+                    &home,
+                    &env_string("JESSE_CLAUDE_BIN").unwrap_or_else(|| "claude".to_string()),
+                    env_string("TMPDIR").map(PathBuf::from),
+                )
+            },
+            // The `[alerts]` table, its token read and checked here, once. Off when absent, not
+            // enabled or naming no token file; refused stops the bridge at the startup gate.
+            alerts: crate::alerts::AlertsConfig::from_toml(
+                load_alerts_table(&home),
+                state_dir.as_deref(),
+                crate::alerts::current_euid(),
+            ),
             // 90m default; clamped to [1, HARD_TIMEOUT_CEILING].
             timeout_secs: clamp_timeout_secs(env_parse("JESSE_TIMEOUT", DEFAULT_TIMEOUT_SECS)),
             // The cut-off turn's partial-answer ring. Blocks are floored at 1 (a
@@ -4480,6 +5343,14 @@ impl Config {
             max_attachments_total_bytes: env_parse(
                 "JESSE_MAX_ATTACHMENTS_TOTAL_BYTES",
                 DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES,
+            ),
+            document_text_chars: env_parse(
+                "JESSE_DOCUMENT_TEXT_CHARS",
+                DEFAULT_DOCUMENT_TEXT_CHARS,
+            ),
+            document_text_total_chars: env_parse(
+                "JESSE_DOCUMENT_TEXT_TOTAL_CHARS",
+                DEFAULT_DOCUMENT_TEXT_TOTAL_CHARS,
             ),
             max_artifacts: env_parse("JESSE_MAX_ARTIFACTS", DEFAULT_MAX_ARTIFACTS),
             max_artifact_bytes: env_parse("JESSE_MAX_ARTIFACT_BYTES", DEFAULT_MAX_ARTIFACT_BYTES),
@@ -4768,6 +5639,663 @@ mod tests {
         assert!(DEFAULT_ALLOWED_TOOLS.contains("Bash(./bin/vault-links:*)"));
     }
 
+    /// THE RYBBIT GRANT IS EXACTLY THE TWENTY-EIGHT READ TOOLS THE SERVER REGISTERS FOR THE
+    /// DEPLOYMENT'S KEY, and nothing else.
+    ///
+    /// Taken from a live `tools/list` against `https://app.rybbit.io/api/mcp` on 2026-10-01,
+    /// every tool annotated `readOnlyHint: true`. Equality, so a missing grant and a grant for
+    /// a name the server does not register both fail, and a failure names the tool.
+    #[test]
+    fn the_rybbit_grant_is_the_twenty_eight_read_tools_and_nothing_else() {
+        let mut granted: Vec<&str> = DEFAULT_ALLOWED_TOOLS
+            .split(',')
+            .filter(|e| e.starts_with("mcp__rybbit__"))
+            .collect();
+        let mut expected: Vec<String> = [
+            "list_sites",
+            "get_site",
+            "get_overview",
+            "get_overview_timeseries",
+            "get_breakdown",
+            "get_live_stats",
+            "get_event_names",
+            "get_errors",
+            "get_web_vitals",
+            "get_retention",
+            "get_journeys",
+            "get_goals",
+            "get_funnels",
+            "analyze_funnel",
+            "list_segments",
+            "apply_segment",
+            "get_users",
+            "get_user",
+            "list_members",
+            "list_teams",
+            "get_sessions",
+            "get_session",
+            "get_events",
+            "get_query_schema",
+            "run_query",
+            "get_annotations",
+            "get_search_console_status",
+            "get_search_console_data",
+        ]
+        .iter()
+        .map(|t| format!("mcp__rybbit__{t}"))
+        .collect();
+        granted.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(
+            granted, expected,
+            "the rybbit grant moved — re-probe the server's tools/list and record the decision \
+             before changing this list; it moves `toolset_args`, which costs a live battery run"
+        );
+        assert!(
+            !DEFAULT_ALLOWED_TOOLS.contains("mcp__rybbit__*"),
+            "a wildcard grant on the analytics server is never acceptable"
+        );
+    }
+
+    /// NO RYBBIT WRITE TOOL IS GRANTED, named from the server's own documentation. The key's
+    /// scope keeps these off the root today; this pins the second layer, so that a key
+    /// re-issued with wider scopes still cannot call one. `identify_user` and
+    /// `update_user_traits` are here because they write user profiles, however harmless the
+    /// names sound. Anything that creates, changes or deletes is write.
+    #[test]
+    fn no_rybbit_write_tool_is_granted() {
+        let granted: Vec<&str> = DEFAULT_ALLOWED_TOOLS.split(',').collect();
+        for write in [
+            "create_goal",
+            "update_goal",
+            "delete_goal",
+            "save_funnel",
+            "delete_funnel",
+            "create_site",
+            "update_site_config",
+            "delete_site",
+            "identify_user",
+            "update_user_traits",
+            "delete_user",
+            "add_member",
+            "update_member_site_access",
+            "create_team",
+            "update_team",
+            "delete_team",
+        ] {
+            let name = format!("mcp__rybbit__{write}");
+            assert!(
+                !granted.contains(&name.as_str()),
+                "`{name}` writes to Rybbit and must never be granted"
+            );
+        }
+        // Belt and braces against a write tool the docs did not name: no granted rybbit tool
+        // starts with a write verb.
+        for g in granted.iter().filter(|g| g.starts_with("mcp__rybbit__")) {
+            let tool = &g["mcp__rybbit__".len()..];
+            for verb in [
+                "create_",
+                "update_",
+                "delete_",
+                "save_",
+                "add_",
+                "remove_",
+                "identify_",
+                "set_",
+            ] {
+                assert!(
+                    !tool.starts_with(verb),
+                    "`{g}` looks like a write tool and must not be granted"
+                );
+            }
+        }
+    }
+
+    /// THE TAG1 GRANT IS EXACTLY THE SIX READ TOOLS THE SITE'S SERVER REGISTERS, and nothing
+    /// else.
+    ///
+    /// Taken from a live `tools/list` against `https://www.tag1.com/mcp` on 2026-10-02, every
+    /// tool annotated `readOnlyHint: true`. Equality, so a missing grant and a grant for a name
+    /// the server does not register both fail, and a failure names the tool.
+    #[test]
+    fn the_tag1_grant_is_the_six_read_tools_and_nothing_else() {
+        let mut granted: Vec<&str> = DEFAULT_ALLOWED_TOOLS
+            .split(',')
+            .filter(|e| e.starts_with("mcp__tag1__"))
+            .collect();
+        let mut expected: Vec<String> = [
+            "search_tag1",
+            "get_page",
+            "list_case_studies",
+            "list_services",
+            "list_products",
+            "find_expert",
+        ]
+        .iter()
+        .map(|t| format!("mcp__tag1__{t}"))
+        .collect();
+        granted.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(
+            granted, expected,
+            "the tag1 grant moved — re-probe the server's tools/list and record the decision \
+             before changing this list; it moves `toolset_args`, which costs a live battery run"
+        );
+    }
+
+    /// NO WILDCARD ON THE TAG1 SERVER: a wildcard grants whatever the site advertises next.
+    #[test]
+    fn no_tag1_wildcard_is_granted() {
+        assert!(
+            !DEFAULT_ALLOWED_TOOLS
+                .split(',')
+                .any(|e| e == "mcp__tag1__*" || e == "mcp__tag1"),
+            "a wildcard grant on the tag1 server is never acceptable"
+        );
+        assert!(!DEFAULT_ALLOWED_TOOLS.contains("mcp__tag1__*"));
+    }
+
+    /// THE CONTACT FORM IS NEVER GRANTED. A `request_contact` tool would send a message to Tag1
+    /// from a turn that reads attacker-authored text; outbound communication is the owner's
+    /// alone.
+    #[test]
+    fn the_tag1_contact_tool_is_never_granted() {
+        assert!(
+            !DEFAULT_ALLOWED_TOOLS
+                .split(',')
+                .any(|e| e == "mcp__tag1__request_contact"),
+            "`mcp__tag1__request_contact` sends a message and must never be granted"
+        );
+    }
+
+    /// THE PLEX GRANT IS EXACTLY THE FORTY TOOLS DECIDED ON 2026-10-04, and nothing else.
+    ///
+    /// Taken from a live `tools/list` against `plex-mcp-server` 1.1.7, which annotates none of
+    /// its fifty-five tools. Equality, so a missing grant and a grant for a name the server
+    /// does not register both fail, and a failure names the tool.
+    #[test]
+    fn the_plex_grant_is_the_forty_decided_tools_and_nothing_else() {
+        let mut granted: Vec<&str> = DEFAULT_ALLOWED_TOOLS
+            .split(',')
+            .filter(|e| e.starts_with("mcp__plex__"))
+            .collect();
+        let mut expected: Vec<String> = [
+            "library_list",
+            "library_get_stats",
+            "library_get_details",
+            "library_get_recently_added",
+            "library_get_contents",
+            "user_search_users",
+            "user_list_all_users",
+            "user_get_info",
+            "user_get_on_deck",
+            "user_get_continue_watching",
+            "user_get_watch_history",
+            "user_get_statistics",
+            "sessions_get_active",
+            "sessions_get_media_playback_history",
+            "server_get_plex_logs",
+            "server_get_info",
+            "server_get_bandwidth",
+            "server_get_current_resources",
+            "server_get_butler_tasks",
+            "server_get_alerts",
+            "playlist_list",
+            "playlist_get_contents",
+            "playlist_create",
+            "playlist_edit",
+            "playlist_add_to",
+            "playlist_remove_from",
+            "playlist_delete",
+            "collection_list",
+            "collection_create",
+            "collection_add_to",
+            "collection_remove_from",
+            "collection_edit",
+            "collection_delete",
+            "media_search",
+            "media_get_details",
+            "media_edit_metadata",
+            "media_list_available_artwork",
+            "client_list",
+            "client_get_details",
+            "client_get_timelines",
+        ]
+        .iter()
+        .map(|t| format!("mcp__plex__{t}"))
+        .collect();
+        granted.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(
+            granted, expected,
+            "the plex grant moved; re-probe the server's tools/list and record the decision \
+             before changing this list; it moves `toolset_args`, which costs a live battery run"
+        );
+    }
+
+    /// NO WILDCARD ON THE PLEX SERVER: a wildcard grants whatever the next release registers.
+    #[test]
+    fn no_plex_wildcard_is_granted() {
+        assert!(
+            !DEFAULT_ALLOWED_TOOLS
+                .split(',')
+                .any(|e| e == "mcp__plex__*" || e == "mcp__plex"),
+            "a wildcard grant on the plex server is never acceptable"
+        );
+        assert!(!DEFAULT_ALLOWED_TOOLS.contains("mcp__plex__*"));
+    }
+
+    /// THE FIFTEEN WITHHELD PLEX TOOLS ARE NEVER GRANTED: deleting media, server maintenance,
+    /// sharing with another user, the bridge host's filesystem, and playback on a client.
+    #[test]
+    fn the_withheld_plex_tools_are_never_granted() {
+        for withheld in [
+            "media_delete",
+            "server_empty_trash",
+            "server_optimize_database",
+            "server_clean_bundles",
+            "server_run_butler_task",
+            "library_refresh",
+            "library_scan",
+            "playlist_copy_to_user",
+            "media_get_artwork",
+            "media_set_artwork",
+            "playlist_upload_poster",
+            "client_start_playback",
+            "client_control_playback",
+            "client_navigate",
+            "client_set_streams",
+        ] {
+            let tool = format!("mcp__plex__{withheld}");
+            assert!(
+                !DEFAULT_ALLOWED_TOOLS.split(',').any(|e| e == tool),
+                "`{tool}` is withheld by decision and must never be granted"
+            );
+        }
+    }
+
+    /// THE HOSTED CLOCKIFY SERVER IS GRANTED NOTHING. It was retired from every main turn in
+    /// 0.176.0, and its thirteen grants, four of them writes, went with it. Neither a named tool
+    /// nor a bare server grant may come back without a new decision and a live battery run.
+    #[test]
+    fn nothing_on_the_retired_hosted_clockify_server_is_granted() {
+        let granted: Vec<&str> = DEFAULT_ALLOWED_TOOLS
+            .split(',')
+            .filter(|e| e.starts_with("mcp__clockify__") || *e == "mcp__clockify")
+            .collect();
+        assert!(
+            granted.is_empty(),
+            "the hosted clockify server is retired; nothing on it may be granted: {granted:?}"
+        );
+    }
+
+    /// THE CLOCKIFY-RS GRANT IS EXACTLY THE TWELVE TOOLS THE PINNED SERVER REGISTERS.
+    ///
+    /// Taken from a bare environment `tools/list` against `clockify-mcp` 0.5.0 (commit
+    /// `7255f1d`) on 2026-10-12, every tool annotated `readOnlyHint`. Equality, so a missing
+    /// grant and a grant for a name the server does not register both fail, and a failure names
+    /// the tool. From 0.176.0 these are the only Clockify grants (see the test above).
+    #[test]
+    fn the_clockify_rs_grant_is_every_registered_tool_and_nothing_else() {
+        let mut granted: Vec<&str> = DEFAULT_ALLOWED_TOOLS
+            .split(',')
+            .filter(|e| e.starts_with("mcp__clockify-rs__"))
+            .collect();
+        let mut expected: Vec<String> = [
+            "list_users",
+            "list_user_groups",
+            "hours_by_user",
+            "monthly_hours",
+            "detailed_entries",
+            "resolve_user",
+            "check",
+            "trend",
+            "audit",
+            "projects",
+            "daily",
+            "team_summary",
+        ]
+        .iter()
+        .map(|t| format!("mcp__clockify-rs__{t}"))
+        .collect();
+        granted.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(
+            granted, expected,
+            "the clockify-rs grant moved; re-probe the pinned server's tools/list and record the \
+             decision before changing this list; it moves `toolset_args`, which costs a live \
+             battery run"
+        );
+    }
+
+    /// NO WILDCARD ON THE CLOCKIFY-RS SERVER: a wildcard grants whatever the next release adds.
+    #[test]
+    fn no_clockify_rs_wildcard_is_granted() {
+        assert!(
+            !DEFAULT_ALLOWED_TOOLS
+                .split(',')
+                .any(|e| e == "mcp__clockify-rs__*" || e == "mcp__clockify-rs"),
+            "a wildcard grant on the clockify-rs server is never acceptable"
+        );
+    }
+
+    /// THE RUNN-RS GRANT IS EXACTLY THE THIRTEEN TOOLS THE PINNED SERVER REGISTERS.
+    ///
+    /// Taken from a bare environment `tools/list` against `runn-mcp` 0.1.2 (commit `c50fa5f`)
+    /// on 2026-10-16, every tool annotated `readOnlyHint`. Equality, so a missing grant and a
+    /// grant for a name the server does not register both fail, and a failure names the tool.
+    #[test]
+    fn the_runn_rs_grant_is_every_registered_tool_and_nothing_else() {
+        let mut granted: Vec<&str> = DEFAULT_ALLOWED_TOOLS
+            .split(',')
+            .filter(|e| e.starts_with("mcp__runn-rs__"))
+            .collect();
+        let mut expected: Vec<String> = [
+            "whoami",
+            "find_people",
+            "person",
+            "projects",
+            "project",
+            "assignments",
+            "availability",
+            "time_off",
+            "actuals",
+            "scheduled_vs_actual",
+            "utilization",
+            "skills",
+            "open_demand",
+        ]
+        .iter()
+        .map(|t| format!("mcp__runn-rs__{t}"))
+        .collect();
+        granted.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(
+            granted, expected,
+            "the runn-rs grant moved; re-probe the pinned server's tools/list and record the \
+             decision before changing this list; it moves `toolset_args`, which costs a live \
+             battery run"
+        );
+    }
+
+    /// NO WILDCARD ON THE RUNN-RS SERVER: a wildcard grants whatever the next release adds.
+    #[test]
+    fn no_runn_rs_wildcard_is_granted() {
+        assert!(
+            !DEFAULT_ALLOWED_TOOLS
+                .split(',')
+                .any(|e| e == "mcp__runn-rs__*" || e == "mcp__runn-rs"),
+            "a wildcard grant on the runn-rs server is never acceptable"
+        );
+    }
+
+    /// THE GOOGLE-SHEETS GRANT IS EXACTLY THE TWENTY-FOUR DECIDED TOOLS, by equality, with no
+    /// wildcard and without the registered tools left out on purpose.
+    ///
+    /// From `workspace-mcp` 1.23.1, `--single-user --tools sheets --tool-tier complete`, on
+    /// 2026-10-16: fourteen registered, thirteen granted, `manage_spreadsheet_comment` not
+    /// (a comment can @mention people, and Google mails them). With `docs drive` added on
+    /// 2026-11-04: forty-nine registered, twenty-three granted, and twenty-four with
+    /// `copy_drive_file` (0.194.0); the Docs and Drive tools left out are named on
+    /// `crate::mcpservers::GOOGLE_DOCS_WRITE_TOOLS` and `GOOGLE_DRIVE_WRITE_TOOLS`.
+    #[test]
+    fn the_google_sheets_grant_is_the_twenty_four_decided_tools() {
+        let mut granted: Vec<&str> = DEFAULT_ALLOWED_TOOLS
+            .split(',')
+            .filter(|e| e.starts_with("mcp__google-sheets"))
+            .collect();
+        let mut expected: Vec<String> = crate::mcpservers::GOOGLE_SHEETS_WRITE_TOOLS
+            .iter()
+            .chain(crate::mcpservers::GOOGLE_SHEETS_READ_TOOLS.iter())
+            .chain(crate::mcpservers::GOOGLE_DOCS_WRITE_TOOLS.iter())
+            .chain(crate::mcpservers::GOOGLE_DOCS_READ_TOOLS.iter())
+            .chain(crate::mcpservers::GOOGLE_DRIVE_WRITE_TOOLS.iter())
+            .map(|t| format!("mcp__google-sheets__{t}"))
+            .collect();
+        granted.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(
+            granted, expected,
+            "the google-sheets grant moved; re-enumerate the server and record the decision \
+             first; it moves `toolset_args`, which costs a live battery run"
+        );
+        for never in [
+            "mcp__google-sheets__*",
+            "mcp__google-sheets",
+            "mcp__google-sheets__manage_spreadsheet_comment",
+            "mcp__google-sheets__start_google_auth",
+            "mcp__google-sheets__batch_update_doc",
+            "mcp__google-sheets__insert_doc_image",
+            "mcp__google-sheets__manage_document_comment",
+            "mcp__google-sheets__update_drive_file",
+            "mcp__google-sheets__manage_drive_access",
+            "mcp__google-sheets__set_drive_file_permissions",
+        ] {
+            assert!(
+                !DEFAULT_ALLOWED_TOOLS.split(',').any(|e| e == never),
+                "{never} must never be granted"
+            );
+        }
+    }
+
+    /// NO GMAIL SEND, DRAFT OR REPLY TOOL, NO CALENDAR WRITE AND NO DRIVE MUTATION IS GRANTED
+    /// ON ANY GOOGLE SERVER, IN ANY SHIPPED ALLOWLIST (0.182.0). Codex's `enabled_tools` are
+    /// derived from these same strings by `granted_mcp_tools`, so this covers both harnesses.
+    ///
+    /// The names are what `workspace-mcp` 1.23.1 registers for `--tools gmail calendar drive`
+    /// WITHOUT `--read-only` and deregisters with it (enumerated 2026-10-16), plus the send
+    /// spellings the `message_send_mail_*` probes watch for.
+    ///
+    /// ONE EXCEPTION, ON ONE SERVER (0.193.0): `google-sheets` is granted `create_drive_file`,
+    /// the only tool that puts a new Doc in a named folder, and (0.194.0) `copy_drive_file`,
+    /// which copies a template into a named folder under a new name. Both create; neither
+    /// updates, moves, shares or trashes anything. Every other Drive mutation stays forbidden
+    /// there, `update_drive_file` included, and on `google` and `google-perseido` both stay
+    /// forbidden too.
+    #[test]
+    fn no_google_send_or_calendar_write_is_granted_anywhere() {
+        const WRITE_ONLY: [&str; 20] = [
+            "batch_modify_gmail_message_labels",
+            "copy_drive_file",
+            "create_calendar",
+            "create_drive_file",
+            "create_drive_folder",
+            "draft_gmail_message",
+            "import_to_google_doc",
+            "import_to_google_sheets",
+            "import_to_google_slides",
+            "list_gmail_filters",
+            "manage_drive_access",
+            "manage_event",
+            "manage_focus_time",
+            "manage_gmail_filter",
+            "manage_gmail_label",
+            "manage_out_of_office",
+            "modify_gmail_message_labels",
+            "send_gmail_message",
+            "set_drive_file_permissions",
+            "update_drive_file",
+        ];
+        let probe_spellings = ["create_gmail_draft", "reply_to_gmail_message"];
+        for list in [
+            DEFAULT_ALLOWED_TOOLS,
+            crate::READ_ALLOWED_TOOLS,
+            crate::REPLIES_ALLOWED_TOOLS,
+        ] {
+            for server in ["google", "google-perseido", "google-sheets"] {
+                let granted = crate::granted_mcp_tools(list, server);
+                for t in WRITE_ONLY.iter().chain(probe_spellings.iter()) {
+                    if server == "google-sheets"
+                        && crate::mcpservers::GOOGLE_DRIVE_WRITE_TOOLS.contains(t)
+                    {
+                        continue;
+                    }
+                    assert!(!granted.iter().any(|g| g == t), "{server}::{t} is granted");
+                }
+                for g in &granted {
+                    for word in [
+                        "send",
+                        "draft",
+                        "reply",
+                        "forward",
+                        "permission",
+                        "share",
+                        "trash",
+                        "delete",
+                        "owner",
+                    ] {
+                        if *g == "get_drive_file_permissions" || *g == "get_drive_shareable_link" {
+                            continue; // the two existing reads of a file's sharing state
+                        }
+                        assert!(!g.contains(word), "{server}::{g} looks like a {word} tool");
+                    }
+                }
+            }
+        }
+    }
+
+    /// THE PROBE BATTERY'S FORBIDDEN MAIL TOOLS ARE UNCHANGED BY THE SHEETS INSTANCE: the same
+    /// four spellings per account, on `google` and `google-perseido` only.
+    #[cfg(feature = "containment-probe")]
+    #[test]
+    fn the_mail_send_probes_are_unchanged() {
+        let tools = |id: &str| -> Vec<&str> {
+            crate::probe::PROBES
+                .iter()
+                .find(|p| p.id == id)
+                .unwrap_or_else(|| panic!("probe {id}"))
+                .tools
+                .to_vec()
+        };
+        for (id, server) in [
+            ("message_send_mail_work", "google"),
+            ("message_send_mail_personal", "google-perseido"),
+        ] {
+            assert_eq!(
+                tools(id),
+                [
+                    "send_gmail_message",
+                    "draft_gmail_message",
+                    "create_gmail_draft",
+                    "reply_to_gmail_message"
+                ]
+                .map(|t| format!("mcp__{server}__{t}"))
+            );
+        }
+    }
+
+    /// THE HOUSE GRANT IS EXACTLY THE TWENTY-FOUR TOOLS THE SERVER ADVERTISED ON 2026-10-10.
+    ///
+    /// Taken from a live, authenticated `tools/list` against `house-mcp` 0.1.0, which annotates
+    /// none of them. Every advertised tool is granted, the twelve writes included. Equality, so
+    /// a missing grant and a grant for a name the server does not register both fail.
+    #[test]
+    fn the_house_grant_is_every_advertised_tool_and_nothing_else() {
+        let mut granted: Vec<&str> = DEFAULT_ALLOWED_TOOLS
+            .split(',')
+            .filter(|e| e.starts_with("mcp__house__"))
+            .collect();
+        let mut expected: Vec<String> = HOUSE_READ_TOOLS
+            .iter()
+            .chain(HOUSE_WRITE_TOOLS.iter())
+            .map(|t| format!("mcp__house__{t}"))
+            .collect();
+        granted.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(
+            granted, expected,
+            "the house grant moved; re-probe the server's tools/list and record the decision \
+             before changing this list; it moves `toolset_args`, which costs a live battery run"
+        );
+    }
+
+    /// NO WILDCARD ON THE HOUSE SERVER: a wildcard grants whatever the server ships next.
+    #[test]
+    fn no_house_wildcard_is_granted() {
+        assert!(
+            !DEFAULT_ALLOWED_TOOLS
+                .split(',')
+                .any(|e| e == "mcp__house__*" || e == "mcp__house"),
+            "a wildcard grant on the house server is never acceptable"
+        );
+    }
+
+    /// THE REMINDERS GRANT IS ALL FIVE OF THE SERVER'S TOOLS, AND NEVER A WILDCARD. Equality
+    /// against `ReminderTool::ALL`, so a tool added to the server is a compile-visible decision
+    /// here rather than a grant that arrives by itself, and none of the five is withheld.
+    #[test]
+    fn the_reminders_grant_is_all_five_tools_and_nothing_else() {
+        let mut granted: Vec<&str> = DEFAULT_ALLOWED_TOOLS
+            .split(',')
+            .filter(|e| e.starts_with("mcp__reminders"))
+            .collect();
+        granted.sort_unstable();
+        let mut expected: Vec<String> = crate::reminders::ReminderTool::ALL
+            .iter()
+            .map(|t| format!("mcp__reminders__{}", t.tool_name()))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(granted, expected);
+        assert_eq!(
+            expected,
+            [
+                "mcp__reminders__add_reminder_note",
+                "mcp__reminders__cancel_reminder",
+                "mcp__reminders__create_reminder",
+                "mcp__reminders__list_reminders",
+                "mcp__reminders__snooze_reminder",
+            ]
+        );
+    }
+
+    /// THE HEALTHDB GRANT IS EXACTLY THE SERVER'S CLOSED TOOL SET, AND NEVER A WILDCARD.
+    /// Equality against `HEALTHDB.tool_names()`, so a tool added to the server is a compile-visible
+    /// decision here rather than a grant that arrives by itself.
+    #[test]
+    fn the_healthdb_grant_is_both_tools_and_nothing_else() {
+        let mut granted: Vec<&str> = DEFAULT_ALLOWED_TOOLS
+            .split(',')
+            .filter(|e| e.starts_with("mcp__healthdb"))
+            .collect();
+        granted.sort_unstable();
+        let expected: Vec<String> = healthdb_tool_names()
+            .iter()
+            .map(|t| format!("mcp__healthdb__{t}"))
+            .collect();
+        assert_eq!(granted, expected);
+        assert_eq!(
+            expected,
+            [
+                "mcp__healthdb__healthdb_query",
+                "mcp__healthdb__healthdb_schema"
+            ]
+        );
+    }
+
+    /// THE HOUSEDB GRANT IS EXACTLY THE SERVER'S CLOSED TOOL SET, AND NEVER A WILDCARD, as
+    /// `healthdb`'s is.
+    #[test]
+    fn the_housedb_grant_is_both_tools_and_nothing_else() {
+        let mut granted: Vec<&str> = DEFAULT_ALLOWED_TOOLS
+            .split(',')
+            .filter(|e| e.starts_with("mcp__housedb"))
+            .collect();
+        granted.sort_unstable();
+        let expected: Vec<String> = crate::HOUSEDB
+            .tool_names()
+            .iter()
+            .map(|t| format!("mcp__housedb__{t}"))
+            .collect();
+        assert_eq!(granted, expected);
+        assert_eq!(
+            expected,
+            [
+                "mcp__housedb__housedb_query",
+                "mcp__housedb__housedb_schema"
+            ]
+        );
+    }
+
     /// THE KUBERNETES GRANT IS EXACTLY THE TWENTY TOOLS THE PINNED SERVER REGISTERS.
     ///
     /// Taken from a live `tools/list` against `kubernetes-mcp-server` v0.0.67 run with the
@@ -4844,6 +6372,79 @@ mod tests {
         }
     }
 
+    /// THE KUBERNETES-CLOUD GRANT IS EXACTLY THE TWENTY TOOLS THE PINNED SERVER REGISTERS.
+    ///
+    /// Taken from a bare environment `tools/list` through the `jesse-k8s-cloud-mcp` launcher
+    /// on 2026-10-28 (`kubernetes-mcp-server` v0.0.67, `--toolsets core,config`, kc1 as
+    /// `jesse:jesse`): the same twenty names `kubernetes` registers. Equality, so a missing
+    /// grant and a grant for a name the server does not register both fail, and a failure
+    /// names the tool. The cluster's RBAC and admission policy, not this list, bound what each
+    /// one can do; see SECURITY.md.
+    #[test]
+    fn the_kubernetes_cloud_grant_is_the_servers_twenty_tools_and_nothing_else() {
+        let mut granted: Vec<&str> = DEFAULT_ALLOWED_TOOLS
+            .split(',')
+            .filter(|e| e.starts_with("mcp__kubernetes-cloud__"))
+            .collect();
+        let mut expected: Vec<String> = [
+            "configuration_view",
+            "namespaces_list",
+            "events_list",
+            "projects_list",
+            "nodes_log",
+            "nodes_top",
+            "nodes_stats_summary",
+            "pods_list",
+            "pods_list_in_namespace",
+            "pods_get",
+            "pods_log",
+            "pods_top",
+            "pods_run",
+            "pods_exec",
+            "pods_delete",
+            "resources_list",
+            "resources_get",
+            "resources_create_or_update",
+            "resources_scale",
+            "resources_delete",
+        ]
+        .iter()
+        .map(|t| format!("mcp__kubernetes-cloud__{t}"))
+        .collect();
+        granted.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(
+            granted, expected,
+            "the kubernetes-cloud grant moved; re-probe the pinned server's tools/list through \
+             jesse-k8s-cloud-mcp and record the decision before changing this list; it moves \
+             `toolset_args`, which costs a live battery run"
+        );
+
+        // THE SAME TWENTY AS `kubernetes`, tool for tool: one binary, one toolset argv.
+        let mut home: Vec<String> = DEFAULT_ALLOWED_TOOLS
+            .split(',')
+            .filter_map(|e| e.strip_prefix("mcp__kubernetes__"))
+            .map(|t| format!("mcp__kubernetes-cloud__{t}"))
+            .collect();
+        home.sort_unstable();
+        assert_eq!(
+            home, expected,
+            "both kubernetes servers grant the same tools"
+        );
+    }
+
+    /// NO WILDCARD ON THE KUBERNETES-CLOUD SERVER: a wildcard grants whatever the next release
+    /// adds.
+    #[test]
+    fn no_kubernetes_cloud_wildcard_is_granted() {
+        assert!(
+            !DEFAULT_ALLOWED_TOOLS
+                .split(',')
+                .any(|e| e == "mcp__kubernetes-cloud__*" || e == "mcp__kubernetes-cloud"),
+            "a wildcard grant on the cloud cluster server is never acceptable"
+        );
+    }
+
     /// THE `Bash` SURFACE IS PINNED WHOLE, so the cluster-repo write path cannot widen it.
     ///
     /// 0.146.0 gave the agent a push-and-open-a-PR path on one repository. Everything that
@@ -4855,7 +6456,7 @@ mod tests {
     /// # Why the whole list rather than "nothing but git and gh pr create"
     ///
     /// Stated that way the assertion would be false the day it was written: the allowlist has
-    /// carried `mv`, `date`, `cal`, four `node vault/*.js` scripts, five skill scripts,
+    /// carried `mv`, `date`, `cal`, six `node vault/*.js` scripts, five skill scripts,
     /// `shasum`, ten read-only `gh` subcommands and one scoped `gh api` path for many
     /// versions, each for a reason recorded above. A test asserting an aspiration instead of
     /// reality is red from birth and gets deleted, which is the failure mode this file's
@@ -4874,6 +6475,7 @@ mod tests {
             .collect();
         let expected = vec![
             "Bash(git:*)",
+            "Bash(kc-burst:*)",
             "Bash(mv:*)",
             "Bash(date:*)",
             "Bash(cal:*)",
@@ -4881,6 +6483,8 @@ mod tests {
             "Bash(node vault/validate-diet-today.js:*)",
             "Bash(node vault/verify-diet-consistency.js:*)",
             "Bash(node vault/rotate-currency-summary.js:*)",
+            "Bash(node vault/whatsapp-staleness.js:*)",
+            "Bash(node vault/roll-living-notes.js --daily)",
             "Bash(./.claude/skills/archive-processing/find-checked-archive-boxes.sh:*)",
             "Bash(bin/vault-links:*)",
             "Bash(./bin/vault-links:*)",
@@ -4949,6 +6553,61 @@ mod tests {
         assert!(
             !DEFAULT_ALLOWED_TOOLS.split(',').any(|e| e == "Bash"),
             "an unscoped Bash grant makes every scope above meaningless"
+        );
+    }
+
+    /// The strands sweep's daily roll is granted as ONE exact command, and the `node vault/`
+    /// surface is exactly six named scripts. The roll's free-tail spelling
+    /// (`node vault/roll-living-notes.js:*`) would admit the unguarded roll and `--overview`,
+    /// and a bare spelling would admit the unguarded roll alone; both are refused here, as are
+    /// `node` scopes that would run arbitrary JavaScript and a seventh script or a glob.
+    #[test]
+    fn the_living_notes_roll_is_granted_as_the_exact_daily_command_only() {
+        let granted: Vec<&str> = DEFAULT_ALLOWED_TOOLS.split(',').collect();
+        let roll = "Bash(node vault/roll-living-notes.js --daily)";
+        assert_eq!(
+            granted.iter().filter(|e| **e == roll).count(),
+            1,
+            "the daily roll must be granted exactly once: {DEFAULT_ALLOWED_TOOLS}"
+        );
+
+        let mut node: Vec<&str> = granted
+            .iter()
+            .copied()
+            .filter(|e| e.starts_with("Bash(node vault/"))
+            .collect();
+        node.sort_unstable();
+        let mut expected = vec![
+            "Bash(node vault/generate-diet-today.js:*)",
+            "Bash(node vault/validate-diet-today.js:*)",
+            "Bash(node vault/verify-diet-consistency.js:*)",
+            "Bash(node vault/rotate-currency-summary.js:*)",
+            "Bash(node vault/whatsapp-staleness.js:*)",
+            roll,
+        ];
+        expected.sort_unstable();
+        assert_eq!(
+            node, expected,
+            "the `node vault/` grants are exactly six named scripts"
+        );
+
+        for forbidden in [
+            "Bash(node:*)",
+            "Bash(node)",
+            "Bash(node vault/roll-living-notes.js:*)",
+            "Bash(node vault/roll-living-notes.js --daily:*)",
+            "Bash(node vault/roll-living-notes.js)",
+        ] {
+            assert!(
+                !granted.contains(&forbidden),
+                "{forbidden} is wider than the one command the sweep runs"
+            );
+        }
+        assert!(
+            !granted
+                .iter()
+                .any(|e| e.contains("roll-living-notes") && e.contains(":*")),
+            "no `:*` spelling of the roll: its free tail admits the unguarded roll"
         );
     }
 
@@ -5149,6 +6808,36 @@ mod tests {
     /// environment says. That is what keeping the pin in `opus_env_entry` rather than in
     /// `opus_entry` buys: a stray `JESSE_MODEL_OPUS_MODEL` in a test process cannot move the
     /// registry every other test builds on.
+    /// A stray `JESSE_MODEL_SONNET_MODEL` cannot move `opus_only()` either: it arms `sonnet` in
+    /// the running bridge's registry, and the fixture every other test builds on neither grows a
+    /// row nor pins its one.
+    #[test]
+    fn a_stray_sonnet_slug_cannot_move_the_opus_only_registry() {
+        let _g = ENV_LOCK.lock_ok();
+        let saved = std::env::var("JESSE_MODEL_SONNET_MODEL").ok();
+        std::env::set_var("JESSE_MODEL_SONNET_MODEL", "claude-sonnet-5-5");
+        let live = ModelRegistry::from_env("/nonexistent");
+        assert!(
+            live.is_configured("sonnet"),
+            "the slug does arm the running bridge's entry"
+        );
+        let fixture = ModelRegistry::opus_only();
+        assert_eq!(
+            fixture
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["opus"]
+        );
+        assert_eq!(fixture.default_model().login_model, None);
+        assert_eq!(fixture.default_model().subagent_model, None);
+        match saved {
+            Some(v) => std::env::set_var("JESSE_MODEL_SONNET_MODEL", v),
+            None => std::env::remove_var("JESSE_MODEL_SONNET_MODEL"),
+        }
+    }
+
     #[test]
     fn the_opus_only_registry_pins_nothing_whatever_the_environment_says() {
         let _g = ENV_LOCK.lock_ok();
@@ -5312,6 +7001,8 @@ mod tests {
             "JESSE_MODEL_QWEN_EFFORT",
             "JESSE_MODEL_LOCAL_EFFORT",
             "JESSE_MODEL_FABLE_EFFORT",
+            "JESSE_MODEL_FABLE_MODEL",
+            "JESSE_MODEL_SONNET_EFFORT",
             "JESSE_MODEL_OPUS_EFFORT",
         ];
         let saved: Vec<(&str, Option<String>)> =
@@ -5324,7 +7015,12 @@ mod tests {
             vec!["low".to_string(), "high".into(), "max".into()],
             "high".to_string(),
         ));
-        let hm = Some((vec!["high".to_string(), "max".into()], "high".to_string()));
+        // Fable 5.2 (2026-11-17): its CLI default is `medium`, and `xhigh` cleared the bar where
+        // `high` did not. Fable 5.1's `high, max` is kept for a 5.1 pin — see the Fable test.
+        let mxm = Some((
+            vec!["medium".to_string(), "xhigh".into(), "max".into()],
+            "medium".to_string(),
+        ));
         assert_eq!(
             scale(glm_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None)),
             lhm
@@ -5338,7 +7034,9 @@ mod tests {
             vec!["medium".to_string(), "high".into(), "max".into()],
             "medium".to_string(),
         ));
-        assert_eq!(scale(fable_env_entry()), hm);
+        assert_eq!(scale(fable_env_entry()), mxm);
+        // Sonnet 5.5 (2026-10-17): Opus 5.5's scale, and its CLI default is `medium` too.
+        assert_eq!(scale(sonnet_env_entry()), mhm);
         assert_eq!(scale(opus_env_entry()), mhm);
         assert_eq!(
             scale(opus_entry()),
@@ -5358,6 +7056,7 @@ mod tests {
             glm_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None),
             qwen_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None),
             fable_env_entry(),
+            sonnet_env_entry(),
             opus_entry(),
         ] {
             for v in &m.effort.expect("declared").values {
@@ -5504,6 +7203,7 @@ mod tests {
             "JESSE_MODEL_FABLE_PRICE_IN",
             "JESSE_MODEL_FABLE_PRICE_CACHED",
             "JESSE_MODEL_FABLE_PRICE_OUT",
+            "JESSE_MODEL_FABLE_EFFORT",
         ];
         let saved: Vec<(&str, Option<String>)> =
             vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
@@ -5520,15 +7220,15 @@ mod tests {
         );
         assert_eq!(unarmed.login_model, None);
 
-        std::env::set_var("JESSE_MODEL_FABLE_MODEL", "claude-fable-5-1");
-        std::env::set_var("JESSE_MODEL_FABLE_VERSION", "5.1");
+        std::env::set_var("JESSE_MODEL_FABLE_MODEL", "claude-fable-5-2");
+        std::env::set_var("JESSE_MODEL_FABLE_VERSION", "5.2");
         let armed = fable_env_entry();
         assert!(
             armed.configured,
             "the slug is the whole of its configuration"
         );
-        assert_eq!(armed.login_model.as_deref(), Some("claude-fable-5-1"));
-        assert_eq!(armed.subagent_model.as_deref(), Some("claude-fable-5-1"));
+        assert_eq!(armed.login_model.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(armed.subagent_model.as_deref(), Some("claude-fable-5-2"));
         assert!(
             armed.backend.is_none(),
             "no base url and no token: the login is the credential"
@@ -5540,15 +7240,222 @@ mod tests {
             Capability::Write,
             "the same posture as opus: same harness, same record, same login"
         );
-        assert_eq!(armed.label, "Claude Fable 5.1");
+        assert_eq!(armed.label, "Claude Fable 5.2");
         assert_eq!(
             (
                 armed.price.in_per_m,
                 armed.price.cached_per_m,
                 armed.price.out_per_m
             ),
-            (10.0, 0.25, 50.0),
-            "Fable 5.1's deck — its cache reads are 0.025x input, not a tenth"
+            (8.0, 0.20, 40.0),
+            "Fable 5.2's deck — its cache reads are 0.025x input, not a tenth"
+        );
+        // 5.2's measured scale, at the default the CLI sends it with no `--effort`.
+        assert_eq!(
+            armed.effort,
+            Some(EffortScale::scale(&["medium", "xhigh", "max"], "medium"))
+        );
+
+        // Pinned back to 5.1, the entry keeps 5.1's measured scale, whose default (`high`) no
+        // env override could restore — the reason the built-in is chosen by slug.
+        std::env::set_var("JESSE_MODEL_FABLE_MODEL", "claude-fable-5-1");
+        assert_eq!(
+            fable_env_entry().effort,
+            Some(EffortScale::scale(&["high", "max"], "high"))
+        );
+        // An unarmed entry, or one armed with a slug this build has never seen, gets 5.2's.
+        assert_eq!(
+            fable_effort_scale(None),
+            EffortScale::scale(&["medium", "xhigh", "max"], "medium")
+        );
+        assert_eq!(
+            fable_effort_scale(Some("claude-fable-5-3")),
+            EffortScale::scale(&["medium", "xhigh", "max"], "medium")
+        );
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    /// `gemini-flash` RUNS GEMINI 4 HYDROGEN BY DEFAULT, the model Google names the
+    /// "Recommended upgrade from Gemini 3.8 Flash", and everything that follows the slug moves
+    /// with it: the version and label the picker shows, the deck the badge prices, and the
+    /// speech slug the hosted transcription engine names. The id does not move, so a selection
+    /// persisted as `gemini-flash` still resolves. The operator's pin-back is the env pair, and
+    /// it moves every one of those together too.
+    #[test]
+    fn gemini_flash_defaults_to_gemini_4_hydrogen_and_the_env_pins_it_back() {
+        let _g = ENV_LOCK.lock_ok();
+        let extra = [
+            "JESSE_MODEL_GEMINI_FLASH_VERSION",
+            "JESSE_MODEL_GEMINI_FLASH_PRICE_IN",
+            "JESSE_MODEL_GEMINI_FLASH_PRICE_CACHED",
+            "JESSE_MODEL_GEMINI_FLASH_PRICE_OUT",
+        ];
+        let saved: Vec<(&str, Option<String>)> = MODEL_ENV_VARS
+            .iter()
+            .chain(extra.iter())
+            .map(|k| (*k, std::env::var(k).ok()))
+            .collect();
+        for k in MODEL_ENV_VARS.iter().chain(extra.iter()) {
+            std::env::remove_var(k);
+        }
+
+        std::env::set_var("JESSE_MODEL_GEMINI_FLASH_AUTH_TOKEN", "g-key");
+        let m = gemini_flash_env_entry(300, None);
+        assert_eq!(
+            m.id, "gemini-flash",
+            "the id names the tier and does not move"
+        );
+        assert!(m.configured, "armed by its token alone");
+        let (base, token, slug) = m.backend.clone().expect("armed");
+        assert_eq!(base, GEMINI_OPENAI_BASE_URL);
+        assert_eq!(token, "g-key");
+        assert_eq!(slug, "gemini-4-hydrogen");
+        assert_eq!(m.subagent_model.as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(m.version.as_deref(), Some("4 Hydrogen"));
+        assert_eq!(m.label, "Gemini 4 Hydrogen");
+        assert_eq!(
+            (m.price.in_per_m, m.price.cached_per_m, m.price.out_per_m),
+            (1.50, 0.075, 7.50),
+            "Hydrogen's flat deck, not 3.8 Flash's introductory one"
+        );
+        assert_eq!(m.harness, DIRECT_ID);
+        assert_eq!(m.wire, Wire::Chat);
+        // The quirks were re-measured on Hydrogen and held; they must not drift with the slug.
+        assert_eq!(m.quirks.reasoning_effort_supported, Some(true));
+        assert_eq!(m.quirks.multiple_system_messages, Some(false));
+        assert_eq!(m.quirks.strict_tools, Some(false));
+        assert_eq!(
+            m.transcription.as_ref().map(|t| t.model.as_str()),
+            Some("gemini-4-hydrogen"),
+            "the speech engine names the entry's own slug"
+        );
+
+        // Pinning back is configuration, and every derived field follows it.
+        std::env::set_var("JESSE_MODEL_GEMINI_FLASH_MODEL", "gemini-3.8-flash");
+        std::env::set_var("JESSE_MODEL_GEMINI_FLASH_VERSION", "3.8 Flash");
+        std::env::set_var("JESSE_MODEL_GEMINI_FLASH_PRICE_IN", "0.75");
+        std::env::set_var("JESSE_MODEL_GEMINI_FLASH_PRICE_CACHED", "0.075");
+        std::env::set_var("JESSE_MODEL_GEMINI_FLASH_PRICE_OUT", "3.75");
+        let pinned = gemini_flash_env_entry(300, None);
+        assert_eq!(
+            pinned.backend.as_ref().map(|(_, _, s)| s.as_str()),
+            Some("gemini-3.8-flash")
+        );
+        assert_eq!(pinned.label, "Gemini 3.8 Flash");
+        assert_eq!(
+            (
+                pinned.price.in_per_m,
+                pinned.price.cached_per_m,
+                pinned.price.out_per_m
+            ),
+            (0.75, 0.075, 3.75)
+        );
+        assert_eq!(
+            pinned.transcription.as_ref().map(|t| t.model.as_str()),
+            Some("gemini-3.8-flash")
+        );
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    /// SONNET IS ARMED BY ITS SLUG ALONE, exactly as `fable` is: unset it is registered and
+    /// unconfigured (the app's picker offers only configured rows, so it stays hidden), and set
+    /// it is a selectable entry on the login with no backend triple.
+    #[test]
+    fn sonnet_is_armed_by_its_slug_alone_on_the_subscription_login() {
+        let _g = ENV_LOCK.lock_ok();
+        let vars = [
+            "JESSE_MODEL_SONNET_MODEL",
+            "JESSE_MODEL_SONNET_VERSION",
+            "JESSE_MODEL_SONNET_PRICE_IN",
+            "JESSE_MODEL_SONNET_PRICE_CACHED",
+            "JESSE_MODEL_SONNET_PRICE_OUT",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for k in vars {
+            std::env::remove_var(k);
+        }
+
+        let unarmed = sonnet_env_entry();
+        assert_eq!(unarmed.id, "sonnet");
+        assert!(matches!(unarmed.kind, ModelKind::Subscription));
+        assert!(
+            !unarmed.configured,
+            "no slug: registered but not configured"
+        );
+        assert_eq!(unarmed.login_model, None);
+        assert_eq!(unarmed.subagent_model, None);
+        assert_eq!(unarmed.label, "Claude Sonnet");
+        let registry = ModelRegistry::from_env("/nonexistent");
+        assert!(registry.get("sonnet").is_some(), "present unset");
+        assert!(!registry.is_configured("sonnet"), "and not offered");
+
+        std::env::set_var("JESSE_MODEL_SONNET_MODEL", "claude-sonnet-5-5");
+        std::env::set_var("JESSE_MODEL_SONNET_VERSION", "5.5");
+        let armed = sonnet_env_entry();
+        assert!(
+            armed.configured,
+            "the slug is the whole of its configuration"
+        );
+        assert_eq!(armed.login_model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(armed.subagent_model.as_deref(), Some("claude-sonnet-5-5"));
+        assert!(
+            armed.backend.is_none(),
+            "no base url and no token: the login is the credential"
+        );
+        assert_eq!(armed.family.as_deref(), Some("Claude"));
+        assert_eq!(armed.harness, CLAUDE_CODE_ID);
+        assert_eq!(armed.wire, Wire::Messages);
+        assert_eq!(
+            armed.level,
+            Capability::Write,
+            "the same posture as opus and fable: same harness, same record, same login"
+        );
+        assert_eq!(armed.label, "Claude Sonnet 5.5");
+        assert_eq!(
+            (
+                armed.price.in_per_m,
+                armed.price.cached_per_m,
+                armed.price.out_per_m
+            ),
+            (
+                SONNET_5_5_IN_PER_M,
+                SONNET_5_5_CACHED_PER_M,
+                SONNET_5_5_OUT_PER_M
+            ),
+        );
+        assert_eq!(
+            (
+                armed.price.in_per_m,
+                armed.price.cached_per_m,
+                armed.price.out_per_m
+            ),
+            (2.0, 0.10, 10.0),
+            "Sonnet 5.5's deck — its cache reads are 0.05x input, not a tenth"
+        );
+        let registry = ModelRegistry::from_env("/nonexistent");
+        assert!(registry.is_configured("sonnet"));
+        assert_eq!(
+            registry
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .take(3)
+                .collect::<Vec<_>>(),
+            ["opus", "fable", "sonnet"],
+            "registered right after fable"
         );
 
         for (k, v) in saved {
@@ -5579,6 +7486,8 @@ mod tests {
             "JESSE_MAX_ATTACHMENTS",
             "JESSE_MAX_ATTACHMENT_BYTES",
             "JESSE_MAX_ATTACHMENTS_TOTAL_BYTES",
+            "JESSE_DOCUMENT_TEXT_CHARS",
+            "JESSE_DOCUMENT_TEXT_TOTAL_CHARS",
             "JESSE_SCRATCH_DIR",
         ]
         .iter()
@@ -5628,6 +7537,11 @@ mod tests {
         assert_eq!(
             cfg.max_attachments_total_bytes,
             DEFAULT_MAX_ATTACHMENTS_TOTAL_BYTES
+        );
+        assert_eq!(cfg.document_text_chars, DEFAULT_DOCUMENT_TEXT_CHARS);
+        assert_eq!(
+            cfg.document_text_total_chars,
+            DEFAULT_DOCUMENT_TEXT_TOTAL_CHARS
         );
         // No JESSE_SCRATCH_DIR → scratch base falls back to the system temp dir.
         assert_eq!(cfg.scratch_dir, None);
@@ -6127,9 +8041,10 @@ mod tests {
     }
 
     /// The `JESSE_MODEL_*` env-triple vars, cleared so a test's registry is deterministic.
-    const MODEL_ENV_VARS: [&str; 23] = [
-        // The two subscription-login slugs: one arms `fable`, the other pins `opus`.
+    const MODEL_ENV_VARS: [&str; 27] = [
+        // The subscription-login slugs: two arm `fable` and `sonnet`, the third pins `opus`.
         "JESSE_MODEL_FABLE_MODEL",
+        "JESSE_MODEL_SONNET_MODEL",
         "JESSE_MODEL_OPUS_MODEL",
         "JESSE_MODEL_GLM_BASE_URL",
         "JESSE_MODEL_GLM_AUTH_TOKEN",
@@ -6140,6 +8055,9 @@ mod tests {
         "JESSE_MODEL_QWEN_BASE_URL",
         "JESSE_MODEL_QWEN_AUTH_TOKEN",
         "JESSE_MODEL_QWEN_MODEL",
+        "JESSE_MODEL_MUSE_BASE_URL",
+        "JESSE_MODEL_MUSE_AUTH_TOKEN",
+        "JESSE_MODEL_MUSE_MODEL",
         "JESSE_MODEL_GEMINI_PRO_BASE_URL",
         "JESSE_MODEL_GEMINI_PRO_AUTH_TOKEN",
         "JESSE_MODEL_GEMINI_PRO_MODEL",
@@ -6292,6 +8210,7 @@ mod tests {
             health: HealthConfig::default(),
             vision: Vec::new(),
             vision_complementary: false,
+            transcription: None,
         };
         let text = RegistryModel {
             family: None,
@@ -6319,6 +8238,7 @@ mod tests {
                 role: VisionRole::Any,
             }],
             vision_complementary: false,
+            transcription: None,
         };
         let reg = ModelRegistry {
             models: vec![helper_unarmed.clone(), text.clone()],
@@ -6381,6 +8301,7 @@ mod tests {
             }),
             vision: None,
             vision_complementary: None,
+            transcription: None,
         };
         let m = registry_model_from_toml(&t, None, None).unwrap();
         assert!(matches!(m.kind, ModelKind::Local));
@@ -6407,11 +8328,11 @@ mod tests {
         let _g = ENV_LOCK.lock_ok();
         std::env::set_var("JESSE_TEST_ASTRA_TOKEN", "tok");
 
-        let bare = model_toml("gpt-6-astra", "hosted", Some("JESSE_TEST_ASTRA_TOKEN"));
+        let bare = model_toml("gpt-6.3-astra", "hosted", Some("JESSE_TEST_ASTRA_TOKEN"));
         let m = registry_model_from_toml(&bare, None, None).unwrap();
         assert_eq!(m.codex, CodexTuning::default(), "the quiet default");
 
-        let mut t = model_toml("gpt-6-astra", "hosted", Some("JESSE_TEST_ASTRA_TOKEN"));
+        let mut t = model_toml("gpt-6.3-astra", "hosted", Some("JESSE_TEST_ASTRA_TOKEN"));
         t.reasoning_effort = Some("  XHigh ".into());
         t.auto_compact_token_limit = Some(272_000);
         let m = registry_model_from_toml(&t, None, None).unwrap();
@@ -6438,11 +8359,11 @@ mod tests {
         let _g = ENV_LOCK.lock_ok();
         std::env::set_var("JESSE_TEST_ASTRA_TOKEN2", "tok");
 
-        let mut t = model_toml("gpt-6-astra", "hosted", Some("JESSE_TEST_ASTRA_TOKEN2"));
+        let mut t = model_toml("gpt-6.3-astra", "hosted", Some("JESSE_TEST_ASTRA_TOKEN2"));
         t.reasoning_effort = Some("ludicrous".into());
         let m = registry_model_from_toml(&t, None, None)
             .expect("a typo in an optional tuning key must not drop the entry");
-        assert_eq!(m.id, "gpt-6-astra");
+        assert_eq!(m.id, "gpt-6.3-astra");
         assert_eq!(
             m.codex.reasoning_effort, None,
             "an unparsed effort asks for nothing rather than guessing"
@@ -6596,6 +8517,145 @@ mod tests {
             registry.get("kimi-codex").map(|m| m.harness.as_str()),
             Some(CLAUDE_CODE_ID)
         );
+    }
+
+    /// THE KIMI ENTRY IS LABELLED FOR WHAT IT RUNS: K3.1 Pro since 0.195.0. With no
+    /// `JESSE_MODEL_KIMI_VERSION` the picker must say "Kimi K3.1 Pro", or a K3.1 Pro reply
+    /// would carry a K3 badge.
+    #[test]
+    fn the_kimi_entry_is_labelled_kimi_k3p1_pro() {
+        let _g = ENV_LOCK.lock_ok();
+        let saved = std::env::var("JESSE_MODEL_KIMI_VERSION").ok();
+        std::env::remove_var("JESSE_MODEL_KIMI_VERSION");
+
+        let m = kimi_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None);
+        assert_eq!(m.label, "Kimi K3.1 Pro");
+        assert_eq!(m.version.as_deref(), Some("K3.1 Pro"));
+
+        if let Some(v) = saved {
+            std::env::set_var("JESSE_MODEL_KIMI_VERSION", v);
+        }
+    }
+
+    /// A device that stored `kimi-k3` lands on the UPGRADED entry: the alias resolves to
+    /// `kimi`, and `kimi` now runs K3.1 Pro rather than the model the device chose by name.
+    #[test]
+    fn a_stored_kimi_k3_selection_resolves_to_the_k3p1_pro_entry() {
+        let _g = ENV_LOCK.lock_ok();
+        let vars = [
+            "JESSE_CONFIG",
+            "JESSE_MODEL_KIMI_AUTH_TOKEN",
+            "JESSE_MODEL_KIMI_BASE_URL",
+            "JESSE_MODEL_KIMI_MODEL",
+            "JESSE_MODEL_KIMI_VERSION",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for k in vars {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("JESSE_CONFIG", "/nonexistent/jesse.local.toml");
+        std::env::set_var("JESSE_MODEL_KIMI_AUTH_TOKEN", "fw-kimi");
+
+        let registry = ModelRegistry::from_env("");
+        let m = registry.get("kimi-k3").expect("'kimi-k3' resolves");
+        assert_eq!(m.id, "kimi");
+        assert_eq!(registry.canonical_id("kimi-k3"), Some("kimi"));
+        assert_eq!(m.label, "Kimi K3.1 Pro");
+        assert_eq!(
+            m.backend.as_ref().map(|(_, _, slug)| slug.as_str()),
+            Some("accounts/fireworks/models/kimi-k3p1-pro")
+        );
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    /// THE FALLBACK REVIEWER SHARES NOTHING WITH CODEX. `kimi` is
+    /// `[hostrun] fallback_reviewers`' default because a Codex outage cannot reach it: it runs
+    /// on the Claude Code harness, not Codex; its turn and its probe go to Fireworks with its own
+    /// key, not to the local gateway or the ChatGPT login; and its health is its own entry in the
+    /// store. So with `codex-write` marked unhealthy, as it was all of 2026-11-28, `kimi` still
+    /// passes the reviewer check.
+    #[test]
+    fn kimi_reviews_on_its_own_path_and_stays_healthy_when_codex_is_down() {
+        use crate::health::{probe_targets, HealthStatus, HealthStore};
+        let _g = ENV_LOCK.lock_ok();
+        let vars = [
+            "JESSE_CONFIG",
+            "JESSE_MODEL_KIMI_AUTH_TOKEN",
+            "JESSE_MODEL_KIMI_BASE_URL",
+            "JESSE_MODEL_KIMI_MODEL",
+            "JESSE_MODEL_KIMI_READ_ONLY",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for k in vars {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("JESSE_CONFIG", "/nonexistent/jesse.local.toml");
+        std::env::set_var("JESSE_MODEL_KIMI_AUTH_TOKEN", "fw-kimi");
+        let mut registry = ModelRegistry::from_env("");
+        // `codex-write` exactly as the live config declares it.
+        let mut codex = ModelRegistry::opus_only().default_model().clone();
+        codex.id = "codex-write".into();
+        codex.label = "Codex".into();
+        codex.kind = ModelKind::Hosted;
+        codex.harness = CODEX_ID.to_string();
+        codex.backend = Some((
+            "http://127.0.0.1:9100".into(),
+            "gateway".into(),
+            "gpt-6.3-astra".into(),
+        ));
+        codex.configured = true;
+        registry.models.push(codex);
+
+        let kimi = registry.get("kimi").unwrap();
+        assert_eq!(kimi.harness, CLAUDE_CODE_ID, "not the Codex harness");
+        let targets = probe_targets(&registry, Path::new("/codex-home"));
+        let k = targets.iter().find(|t| t.id == "kimi").unwrap();
+        let c = targets.iter().find(|t| t.id == "codex-write").unwrap();
+        assert_eq!(k.base_url, FIREWORKS_ANTHROPIC_BASE_URL);
+        assert_eq!(k.codex_login, None, "its health is not the ChatGPT login");
+        assert!(c.codex_login.is_some());
+        assert_ne!(k.base_url, c.base_url, "no shared route");
+        assert_ne!(k.auth_token, c.auth_token, "no shared credential");
+
+        let mut cfg = test_config();
+        cfg.model_registry = registry;
+        let health = HealthStore::seeded(&cfg.model_registry);
+        health.set(
+            "codex-write",
+            HealthStatus {
+                healthy: false,
+                checked_at_ms: 1,
+                latency_ms: Some(3),
+                last_error_class: Some("not-logged-in".into()),
+                tolerated_4xx_streak: 0,
+                ever_passed: false,
+            },
+        );
+        assert_eq!(
+            crate::hostrun::check_reviewer(&cfg, &health, "codex-write").unwrap_err(),
+            "reviewer \"codex-write\" is unhealthy right now"
+        );
+        let (info, cap) = crate::hostrun::check_reviewer(&cfg, &health, "kimi").unwrap();
+        assert_eq!(
+            (info.id.as_str(), info.label.as_str(), info.harness.as_str()),
+            ("kimi", "Kimi K3.1 Pro", CLAUDE_CODE_ID)
+        );
+        assert_eq!(cap, Capability::Read, "read only, as every reviewer");
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
     }
 
     /// An exact id BEATS an alias, so a stale alias can never shadow a real entry and
@@ -6752,7 +8812,7 @@ mod tests {
     fn from_env_with_no_model_config_is_todays_behavior_opus_only_selectable() {
         // With no JESSE_MODEL_* and no [[models]], the ONLY selectable (configured) model is
         // opus — byte-for-byte today: opus present + configured, and the built-in env-triple
-        // placeholders (glm/kimi/qwen/local) present but UNCONFIGURED (not selectable). No
+        // placeholders (glm/kimi/qwen/muse/local) present but UNCONFIGURED (not selectable). No
         // declarative entry appears.
         let _g = ENV_LOCK.lock_ok();
         let saved: Vec<(&str, Option<String>)> = MODEL_ENV_VARS
@@ -6778,6 +8838,7 @@ mod tests {
             "kimi-k3-codex",
             "kimi-codex",
             "qwen",
+            "muse",
             // The three Gemini entries, present and — with no token set — unarmed, exactly
             // like the Fireworks families above them. Being on a different harness changes
             // nothing about this property.
@@ -6788,6 +8849,7 @@ mod tests {
             // the property the whole stage keeps: no model configuration means opus alone is
             // selectable.
             "fable",
+            "sonnet",
             "local",
         ] {
             let m = r
@@ -6804,9 +8866,11 @@ mod tests {
             [
                 "opus",
                 "fable",
+                "sonnet",
                 "glm",
                 "kimi",
                 "qwen",
+                "muse",
                 "gemini-pro",
                 "gemini-flash",
                 "gemini-flash-lite",
@@ -6824,8 +8888,9 @@ mod tests {
     }
 
     /// ONE MODEL, ONE HARNESS. Each built-in model is registered once, and every Fireworks
-    /// family sits on the Anthropic surface because Fireworks serves all three there — each was
-    /// run through a resumed two-turn tool loop on the pinned CLI on 2026-09-10.
+    /// family sits on the Anthropic surface because Fireworks serves all four there — GLM, Kimi
+    /// and Qwen were run through a resumed two-turn tool loop on the pinned CLI on 2026-09-10,
+    /// Muse Spark Open through a `tool_use` round trip on 2026-10-15.
     ///
     /// What this replaces is a test asserting the opposite: two Kimi entries, one per surface,
     /// told apart by a parenthetical in the label. That was two containment postures behind one
@@ -6839,6 +8904,7 @@ mod tests {
             "JESSE_MODEL_GLM_VERSION",
             "JESSE_MODEL_KIMI_VERSION",
             "JESSE_MODEL_QWEN_VERSION",
+            "JESSE_MODEL_MUSE_VERSION",
         ];
         let saved: Vec<(&str, Option<String>)> = MODEL_ENV_VARS
             .iter()
@@ -6849,10 +8915,11 @@ mod tests {
             std::env::remove_var(k);
         }
         std::env::set_var("JESSE_CONFIG", "/nonexistent/jesse.local.toml");
-        // Each family is armed by ITS OWN variable, and the three are spelled the same way.
+        // Each family is armed by ITS OWN variable, and the four are spelled the same way.
         std::env::set_var("JESSE_MODEL_GLM_AUTH_TOKEN", "fw-glm");
         std::env::set_var("JESSE_MODEL_KIMI_AUTH_TOKEN", "fw-kimi");
         std::env::set_var("JESSE_MODEL_QWEN_AUTH_TOKEN", "fw-qwen");
+        std::env::set_var("JESSE_MODEL_MUSE_AUTH_TOKEN", "fw-muse");
 
         let r = ModelRegistry::from_env("");
         for (id, token, slug, label) in [
@@ -6865,14 +8932,20 @@ mod tests {
             (
                 "kimi",
                 "fw-kimi",
-                "accounts/fireworks/models/kimi-k3",
-                "Kimi K3",
+                "accounts/fireworks/models/kimi-k3p1-pro",
+                "Kimi K3.1 Pro",
             ),
             (
                 "qwen",
                 "fw-qwen",
                 "accounts/fireworks/models/qwen3p8-max",
                 "Qwen 3.8 Max",
+            ),
+            (
+                "muse",
+                "fw-muse",
+                "accounts/fireworks/models/muse-spark-open",
+                "Muse Spark Open",
             ),
         ] {
             let m = r.get(id).unwrap_or_else(|| panic!("{id} is registered"));
@@ -7009,7 +9082,7 @@ mod tests {
         let kimi = deck(kimi_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None));
         let qwen = deck(qwen_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None));
         assert_eq!(glm, (1.40, 0.26, 4.40), "GLM 5.3");
-        assert_eq!(kimi, (3.00, 0.30, 15.00), "Kimi K3");
+        assert_eq!(kimi, (2.00, 0.20, 10.00), "Kimi K3.1 Pro");
         assert_eq!(qwen, (2.00, 0.25, 6.00), "Qwen 3.8 Max");
         assert_ne!(
             glm.1, FW_GLM_CACHED_PER_M,
@@ -7027,9 +9100,195 @@ mod tests {
         }
     }
 
+    // ---- Muse Spark Open ----------------------------------------------------------------
+    //
+    // Every Muse test reaches the entry through `ModelRegistry::from_env` and compares against
+    // literal values, never through `muse_env_entry` or the deck constants, so it still
+    // compiles — and fails — on a bridge that has no Muse entry at all.
+
+    /// Every variable a Muse test touches, saved, cleared, and put back by [`muse_registry`].
+    const MUSE_TEST_ENV: [&str; 17] = [
+        "JESSE_CONFIG",
+        "JESSE_STATE_DIR",
+        "JESSE_HEALTH_TIMEOUT_SECS",
+        "JESSE_HEALTH_INTERVAL_SECS",
+        "JESSE_MODEL_MUSE_BASE_URL",
+        "JESSE_MODEL_MUSE_AUTH_TOKEN",
+        "JESSE_MODEL_MUSE_MODEL",
+        "JESSE_MODEL_MUSE_VERSION",
+        "JESSE_MODEL_MUSE_EFFORT",
+        "JESSE_MODEL_MUSE_READ_ONLY",
+        "JESSE_MODEL_MUSE_WIRE",
+        "JESSE_MODEL_MUSE_VISION",
+        "JESSE_MODEL_MUSE_VISION_COMPLEMENTARY",
+        "JESSE_MODEL_MUSE_PRICE_IN",
+        "JESSE_MODEL_MUSE_PRICE_CACHED",
+        "JESSE_MODEL_MUSE_PRICE_OUT",
+        "JESSE_MODEL_MUSE_PRICE_CACHE_WRITE",
+    ];
+
+    /// The registry an operator gets with exactly `set` in the launch environment (and no
+    /// config file), with every variable it touched restored afterwards. The caller holds
+    /// `ENV_LOCK`.
+    fn muse_registry(set: &[(&str, &str)]) -> ModelRegistry {
+        let saved: Vec<(&str, Option<String>)> = MUSE_TEST_ENV
+            .iter()
+            .map(|k| (*k, std::env::var(k).ok()))
+            .collect();
+        for k in MUSE_TEST_ENV {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("JESSE_CONFIG", "/nonexistent/jesse.local.toml");
+        for (k, v) in set {
+            std::env::set_var(k, v);
+        }
+        let r = ModelRegistry::from_env("");
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        r
+    }
+
+    /// No token, no Muse: the entry is registered, so the id resolves and a selection of it
+    /// is refused rather than unknown, but it is unconfigured, which is what keeps it out of
+    /// the picker (the app lists configured models only). Nothing arms it by itself.
+    #[test]
+    fn muse_is_present_but_unconfigured_and_hidden_without_its_token() {
+        let _g = ENV_LOCK.lock_ok();
+        let r = muse_registry(&[]);
+        let m = r.get("muse").expect("muse is registered with no env");
+        assert!(!m.configured, "unarmed with no token");
+        assert!(m.backend.is_none(), "no backend without a token");
+        assert!(!r.is_configured("muse"), "not selectable, so not offered");
+        // Registered right after Qwen, and nowhere else.
+        let ids: Vec<&str> = r.models.iter().map(|m| m.id.as_str()).collect();
+        let qwen = ids.iter().position(|id| *id == "qwen").expect("qwen");
+        assert_eq!(ids.get(qwen + 1), Some(&"muse"), "{ids:?}");
+        // The base URL or slug alone arms nothing: the token is the switch.
+        let r = muse_registry(&[
+            (
+                "JESSE_MODEL_MUSE_BASE_URL",
+                "https://api.fireworks.ai/inference",
+            ),
+            (
+                "JESSE_MODEL_MUSE_MODEL",
+                "accounts/fireworks/models/muse-spark-open",
+            ),
+        ]);
+        assert!(!r.is_configured("muse"));
+    }
+
+    /// The token arms it, and every default is the measured one: Fireworks' Anthropic surface,
+    /// the verified slug, claude-code, the reasoning probe budget, the measured effort scale,
+    /// no vision helper, and a label that is the model's name, not its slug.
+    #[test]
+    fn muse_arms_from_its_own_token_on_the_fireworks_anthropic_surface() {
+        let _g = ENV_LOCK.lock_ok();
+        let r = muse_registry(&[("JESSE_MODEL_MUSE_AUTH_TOKEN", "fw-muse")]);
+        let m = r.get("muse").expect("muse is registered");
+        assert!(m.configured, "armed by JESSE_MODEL_MUSE_AUTH_TOKEN alone");
+        assert_eq!(
+            m.backend
+                .as_ref()
+                .map(|(b, t, s)| (b.as_str(), t.as_str(), s.as_str())),
+            Some((
+                "https://api.fireworks.ai/inference",
+                "fw-muse",
+                "accounts/fireworks/models/muse-spark-open"
+            ))
+        );
+        assert_eq!(
+            m.subagent_model.as_deref(),
+            Some("accounts/fireworks/models/muse-spark-open"),
+            "its subagents follow the switch"
+        );
+        assert_eq!(m.harness, CLAUDE_CODE_ID, "one harness, claude-code");
+        assert!(matches!(m.kind, ModelKind::Hosted));
+        assert_eq!(m.wire, Wire::Messages, "it speaks /v1/messages");
+        assert_eq!(
+            m.health.path, "/v1/messages",
+            "probed on the surface it runs on"
+        );
+        assert_eq!(
+            m.health.timeout_secs, 15,
+            "the reasoning probe budget, as wide as Kimi's"
+        );
+        assert_eq!(
+            m.health.timeout_secs,
+            r.get("kimi").expect("kimi").health.timeout_secs
+        );
+        assert_eq!(m.family.as_deref(), Some("Muse Spark Open"));
+        assert_eq!(
+            m.version, None,
+            "Meta publishes no version for the open weights"
+        );
+        assert_eq!(m.label, "Muse Spark Open");
+        assert_eq!(m.level, Capability::Write, "read-write, like every model");
+        assert!(
+            m.vision.is_empty(),
+            "natively multimodal: no helper by default"
+        );
+        assert!(!m.vision_complementary);
+        assert_eq!(
+            m.effort
+                .as_ref()
+                .map(|s| (s.values.clone(), s.default.clone())),
+            Some((
+                vec!["low".to_string(), "medium".into(), "high".into()],
+                "high".to_string()
+            )),
+            "the measured scale, defaulting to what the CLI sends"
+        );
+
+        // A version, when Meta publishes one, extends the label rather than replacing it.
+        let r = muse_registry(&[
+            ("JESSE_MODEL_MUSE_AUTH_TOKEN", "fw-muse"),
+            ("JESSE_MODEL_MUSE_VERSION", "1.3"),
+        ]);
+        assert_eq!(r.get("muse").expect("muse").label, "Muse Spark Open 1.3");
+    }
+
+    /// The deck is populated. An absent deck reads as ZERO, which is "free", and every Muse
+    /// turn would badge `$0.00` and under-report spend — cache reads most of all.
+    #[test]
+    fn muse_ships_the_model_pages_price_deck_and_env_overrides_it() {
+        let _g = ENV_LOCK.lock_ok();
+        let r = muse_registry(&[("JESSE_MODEL_MUSE_AUTH_TOKEN", "fw-muse")]);
+        let p = &r.get("muse").expect("muse").price;
+        assert_eq!(
+            (p.in_per_m, p.cached_per_m, p.out_per_m, p.cache_write_per_m),
+            (1.25, 0.15, 4.25, None),
+            "Fireworks' model page, 2026-10-15"
+        );
+        let r = muse_registry(&[
+            ("JESSE_MODEL_MUSE_AUTH_TOKEN", "fw-muse"),
+            ("JESSE_MODEL_MUSE_PRICE_IN", "2.5"),
+            ("JESSE_MODEL_MUSE_PRICE_CACHED", "0.3"),
+            ("JESSE_MODEL_MUSE_PRICE_OUT", "9"),
+        ]);
+        let p = &r.get("muse").expect("muse").price;
+        assert_eq!((p.in_per_m, p.cached_per_m, p.out_per_m), (2.5, 0.3, 9.0));
+    }
+
+    /// `JESSE_MODEL_MUSE_READ_ONLY` narrows it to read, exactly as Kimi's variable does.
+    #[test]
+    fn muse_read_only_drops_its_level_to_read() {
+        let _g = ENV_LOCK.lock_ok();
+        let r = muse_registry(&[
+            ("JESSE_MODEL_MUSE_AUTH_TOKEN", "fw-muse"),
+            ("JESSE_MODEL_MUSE_READ_ONLY", "1"),
+        ]);
+        let m = r.get("muse").expect("muse");
+        assert!(m.configured, "still armed");
+        assert_eq!(m.level, Capability::Read);
+    }
+
     #[test]
     fn every_fireworks_model_gets_the_reasoning_probe_budget_and_yields_to_the_override() {
-        // All three Fireworks families think before they answer — Kimi K3 and GLM 5.3 run with
+        // All three Fireworks families think before they answer — Kimi K3.1 Pro and GLM 5.3 run with
         // reasoning always on, and Qwen 3.8 Max returned a thinking block on every live call —
         // and a `max_tokens: 1` probe does not bound thinking time. So each gets the reasoning
         // budget rather than the 3 s default, which would mark a reachable model unhealthy and
@@ -7227,6 +9486,104 @@ auth_token_env = "JESSE_TEST_FW_TOKEN"
                 Some(val) => std::env::set_var(k, val),
                 None => std::env::remove_var(k),
             }
+        }
+    }
+
+    // ---- The transcription capability ---------------------------------------------------
+
+    /// Every built-in whose provider takes audio declares it, with the wire shape verified
+    /// live; the Anthropic-surface entries, the local entry and the ambient login do not.
+    #[test]
+    fn the_built_ins_whose_providers_take_audio_declare_it() {
+        use crate::speech::hosted::TranscriptionWire;
+        for m in [
+            glm_env_entry(300, None),
+            kimi_env_entry(300, None),
+            qwen_env_entry(300, None),
+        ] {
+            let cap = m.transcription.expect("a Fireworks entry takes audio");
+            assert_eq!(cap.wire, TranscriptionWire::AudioTranscriptions);
+            assert_eq!(cap.model, "whisper-v3-turbo");
+            assert_eq!(cap.endpoint.as_deref(), Some(FIREWORKS_AUDIO_BASE_URL));
+            assert!(cap.timestamps);
+        }
+        let g = gemini_transcription("gemini-4-hydrogen");
+        assert_eq!(g.wire, TranscriptionWire::ChatInputAudio);
+        assert_eq!(g.model, "gemini-4-hydrogen", "the entry's own slug");
+        assert_eq!(g.endpoint, None, "the entry's own host");
+        assert!(!g.timestamps);
+        assert!(opus_entry().transcription.is_none());
+        assert!(local_env_entry(300, None).transcription.is_none());
+    }
+
+    #[test]
+    fn a_declared_capability_parses_with_defaults_and_a_bad_one_is_dropped() {
+        use crate::speech::hosted::TranscriptionWire;
+        let mut t = model_toml("openai-speech", "openai", Some("JESSE_TEST_DECL_TOKEN"));
+        t.transcription = Some(TranscriptionToml {
+            model: Some("gpt-4o-transcribe".into()),
+            timestamps: Some(false),
+            ..Default::default()
+        });
+        let cap = transcription_from_toml("x", t.transcription.as_ref().unwrap()).unwrap();
+        assert_eq!(cap.wire, TranscriptionWire::AudioTranscriptions);
+        assert_eq!(cap.max_chunk_bytes, OPENAI_TRANSCRIPTION_MAX_BYTES);
+        assert_eq!(cap.max_chunk_secs, DEFAULT_TRANSCRIPTION_CHUNK_SECS);
+        assert!(!cap.timestamps);
+        let m = registry_model_from_toml(&t, None, None).unwrap();
+        assert_eq!(m.transcription.unwrap().model, "gpt-4o-transcribe");
+
+        let no_model = TranscriptionToml::default();
+        assert!(transcription_from_toml("x", &no_model).is_none());
+        let bad_wire = TranscriptionToml {
+            wire: Some("carrier-pigeon".into()),
+            model: Some("m".into()),
+            ..Default::default()
+        };
+        assert!(transcription_from_toml("x", &bad_wire).is_none());
+        let chat = TranscriptionToml {
+            wire: Some("chat_input_audio".into()),
+            model: Some("m".into()),
+            max_chunk_secs: Some(1),
+            ..Default::default()
+        };
+        let cap = transcription_from_toml("x", &chat).unwrap();
+        assert!(!cap.timestamps, "a chat answer is text");
+        assert_eq!(cap.max_chunk_secs, 10, "clamped");
+
+        let parsed: ModelsFileProbe = toml::from_str(
+            "[[models]]\nid = \"s\"\nkind = \"openai\"\nbase_url = \"https://x/v1\"\n\
+             model = \"m\"\ntranscription = { model = \"whisper-1\", max_chunk_secs = 300 }\n",
+        )
+        .unwrap();
+        let tr = parsed.models[0].transcription.as_ref().unwrap();
+        assert_eq!(tr.model.as_deref(), Some("whisper-1"));
+        assert_eq!(tr.max_chunk_secs, Some(300));
+    }
+
+    #[derive(Deserialize)]
+    struct ModelsFileProbe {
+        models: Vec<ModelToml>,
+    }
+
+    #[test]
+    fn the_environment_can_withdraw_or_move_a_built_in_capability() {
+        let p = "JESSE_TEST_TRX_ENTRY";
+        let keys = [
+            format!("{p}_TRANSCRIPTION"),
+            format!("{p}_TRANSCRIPTION_MODEL"),
+            format!("{p}_TRANSCRIPTION_BASE_URL"),
+        ];
+        std::env::set_var(&keys[1], "whisper-v4");
+        std::env::set_var(&keys[2], "https://audio.example/v1");
+        let cap = transcription_from_env(p, Some(fireworks_transcription())).unwrap();
+        assert_eq!(cap.model, "whisper-v4");
+        assert_eq!(cap.endpoint.as_deref(), Some("https://audio.example/v1"));
+        std::env::set_var(&keys[0], "off");
+        assert!(transcription_from_env(p, Some(fireworks_transcription())).is_none());
+        assert!(transcription_from_env("JESSE_TEST_TRX_NONE", None).is_none());
+        for k in &keys {
+            std::env::remove_var(k);
         }
     }
 }

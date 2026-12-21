@@ -50,6 +50,9 @@ public enum VaultTickOutcome: Equatable, Sendable {
 
 /// Ticking one box in one note, through whatever can write.
 public struct VaultNoteTicker: Sendable {
+    /// The writer queues every write for the Studio (`VaultWriteOutbox`), a strand step's
+    /// tick included: the record carries the step, and the bridge starts the turn that
+    /// closes it. So a tick here is a write and nothing more.
     private let writer: any VaultNoteWriting
 
     public init(writer: any VaultNoteWriting) {

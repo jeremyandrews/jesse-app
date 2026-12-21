@@ -51,11 +51,12 @@ final class VaultIndexTests: XCTestCase {
         try reindex(index)
 
         XCTAssertEqual(index.folders(), [
-            VaultFolderCount(path: "Bicycle", noteCount: 1),
-            VaultFolderCount(path: "People", noteCount: 1),
-            VaultFolderCount(path: "Suppliers", noteCount: 1),
-            VaultFolderCount(path: "Workshop", noteCount: 3),
-            VaultFolderCount(path: "Workshop/archive", noteCount: 1),
+            VaultFolderCount(path: "Bicycle", noteCount: 1, directCount: 1, subfolderCount: 0),
+            VaultFolderCount(path: "People", noteCount: 1, directCount: 1, subfolderCount: 0),
+            VaultFolderCount(path: "Suppliers", noteCount: 1, directCount: 1, subfolderCount: 0),
+            VaultFolderCount(path: "Workshop", noteCount: 3, directCount: 2, subfolderCount: 1),
+            VaultFolderCount(path: "Workshop/archive", noteCount: 1, directCount: 1,
+                             subfolderCount: 0),
         ])
         XCTAssertFalse(index.folders().contains { $0.path.hasPrefix(".obsidian") },
                        "a dot directory is not indexed, so it is not a folder to pick")
@@ -378,6 +379,25 @@ final class VaultIndexTests: XCTestCase {
                            "target \(target)")
         }
         XCTAssertNil(index.resolve(target: "Overview"), "and the ambiguous one still refuses")
+    }
+
+    /// The empty note Obsidian leaves at a literal `todo-list/…` path is indexed like any
+    /// file, and must still never be what a link resolves to — in SQL exactly as in the
+    /// pure resolver.
+    func testTheIndexNeverResolvesALinkToAStrayTodoListFile() throws {
+        VaultFixture.writeCorpus(in: root)
+        _ = VaultFixture.write("", to: "todo-list/Suppliers/Terrasole.md", in: root)
+        let index = try makeIndex()
+        try reindex(index)
+        let paths = index.allPaths()
+        XCTAssertTrue(paths.contains("todo-list/Suppliers/Terrasole.md"), "the stray is indexed")
+
+        for target in ["todo-list/Suppliers/Terrasole", "Terrasole", "terrasole"] {
+            XCTAssertEqual(index.resolve(target: target), "Suppliers/Terrasole.md",
+                           "target \(target)")
+            XCTAssertEqual(index.resolve(target: target),
+                           VaultWikiLink.resolve(target: target, among: paths))
+        }
     }
 
     /// Reopening the same database sees what the last run wrote. Obvious, and the thing

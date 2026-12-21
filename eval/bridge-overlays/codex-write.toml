@@ -1,0 +1,17 @@
+# Arms `codex-write` for a jesse-eval bridge run: the Codex harness at write, off the codex
+# CLI's own subscription login (`~/.codex`, which the bridge copies into a per-turn
+# CODEX_HOME under the scratch state dir). Mirrors the deployment's entry of the same id.
+#
+# `base_url` and `auth_token_env` are required by the parser and used by nothing: the turn
+# runs on the ChatGPT login, and since bridge 0.230.3 so does the health probe (it checks
+# that login and never contacts `base_url`). Pass `--pass-env JESSE_CODEX_TOKEN` so the
+# variable resolves.
+[[models]]
+id = "codex-write"
+label = "Codex (write)"
+kind = "hosted"
+base_url = "http://127.0.0.1:9100"
+model = "gpt-6.3-astra"
+auth_token_env = "JESSE_CODEX_TOKEN"
+harness = "codex"
+level = "write"

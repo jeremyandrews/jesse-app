@@ -71,6 +71,11 @@ public enum IntentReplayOutcome: Equatable, Sendable {
     /// Nothing was attempted — no network, no day, or the run was cut short. The intent
     /// stays queued.
     case deferred
+    /// The bridge answered with a final no for something nobody is shown — a timed
+    /// reminder's action against a reminder the bridge no longer has. The row is DELETED
+    /// rather than kept as a refusal: neither pending list shows reminder actions, so a
+    /// refused row would sit in the store forever with nobody able to see or dismiss it.
+    case dropped
 }
 
 /// Replays the offline capture queue, oldest first.
@@ -86,6 +91,9 @@ public final class IntentReplayer {
     /// diet snapshot, which is a reason to defer rather than to refuse: not knowing what
     /// day it is is not evidence that the day changed.
     private let dietDay: @MainActor () -> String?
+    /// The bridge's reminder routes, for the two reminder kinds. `nil` defers them — a
+    /// replayer with no way to reach the routes must not drop a pressed button.
+    private let reminders: (@MainActor () -> any ReminderActing)?
     private let now: @MainActor () -> Date
 
     /// Whether a run is in progress. One at a time — see the file note.
@@ -96,12 +104,14 @@ public final class IntentReplayer {
                 makeClient: @escaping @MainActor () -> any TodayProviding,
                 tell: (any IntentTellSending)? = nil,
                 dietDay: @escaping @MainActor () -> String? = { nil },
+                reminders: (@MainActor () -> any ReminderActing)? = nil,
                 now: @escaping @MainActor () -> Date = { Date() }) {
         self.store = store
         self.day = day
         self.makeClient = makeClient
         self.tell = tell
         self.dietDay = dietDay
+        self.reminders = reminders
         self.now = now
     }
 
@@ -157,6 +167,9 @@ public final class IntentReplayer {
             outcome = await replayStartNewDay(intent)
         case .logWorkouts:
             outcome = await replayWorkoutLog(intent)
+        case .reminderDone, .reminderSnooze, .reminderCancel,
+             .reminderNoteAdd, .reminderNoteDelete:
+            outcome = await replayReminderAction(intent)
         case .processUpdates:
             // Never captured (see `PendingIntentKind.processUpdates`); a row of this
             // kind can only have come from a build that did capture it, and running a
@@ -356,6 +369,67 @@ public final class IntentReplayer {
         intent.payload.origin.flatMap(ThreadOrigin.init(rawValue:)) ?? .phone
     }
 
+    // MARK: - The reminder kinds
+
+    /// A held Done, Snooze, Cancel or note, sent now. No day guard: the reminder is the
+    /// bridge's own object and its id is the whole identity. A throw — still unreachable, a
+    /// `5xx`, an auth failure — leaves it queued; any final answer settles it.
+    ///
+    /// A snooze by minutes replayed late is still sent: the bridge reschedules from the
+    /// moment it RECEIVES the snooze, so a late one is a reminder that comes back later than
+    /// asked, which is the honest consequence of the button having been pressed offline. A
+    /// snooze to an instant ("Tomorrow 09:00") whose instant has already passed asked for the
+    /// reminder back by now, so it is sent as the shortest snooze there is: the reminder
+    /// comes back at once rather than its original length later (another night).
+    func replayReminderAction(_ intent: PendingIntentRecord) async -> IntentReplayOutcome {
+        guard let id = intent.payload.reminderId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !id.isEmpty else { return .dropped }
+        guard let reminders else { return .deferred }
+        let client = reminders()
+        let result: ReminderActionResult
+        do {
+            switch intent.kind {
+            case .reminderSnooze:
+                if let until = intent.payload.snoozeUntil {
+                    if until > now() {
+                        // "Tomorrow 09:00" pressed offline still means tomorrow 09:00.
+                        result = try await client.reminderSnooze(id: id, until: until)
+                    } else {
+                        result = try await client.reminderSnooze(id: id, minutes: 1)
+                    }
+                } else {
+                    result = try await client.reminderSnooze(
+                        id: id, minutes: intent.payload.minutes ?? Self.defaultSnoozeMinutes)
+                }
+            case .reminderCancel:
+                result = try await client.reminderCancel(id: id)
+            case .reminderNoteAdd:
+                guard let text = intent.payload.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !text.isEmpty else { return .dropped }
+                result = try await client.reminderAddNote(id: id, text: text,
+                                                          key: intent.payload.noteKey)
+            case .reminderNoteDelete:
+                guard let noteId = intent.payload.noteId, !noteId.isEmpty else { return .dropped }
+                result = try await client.reminderDeleteNote(id: id, noteId: noteId)
+            case .reminderDone:
+                result = try await client.reminderDone(id: id)
+            default:
+                // A kind routed here with no branch of its own: sending some other press in
+                // its place would act on the reminder in a way nobody asked for. Keep it.
+                return .deferred
+            }
+        } catch {
+            return .deferred
+        }
+        switch result {
+        case .applied: return .applied
+        case .unknownReminder, .refused: return .dropped
+        }
+    }
+
+    /// What a held snooze with no stored length asks for — the bridge's own default.
+    nonisolated static let defaultSnoozeMinutes = 10
+
     // MARK: - Store bookkeeping
 
     private func fetch(_ client: any TodayProviding) async -> TodaySnapshot? {
@@ -390,6 +464,9 @@ public final class IntentReplayer {
             if let itemId = next.itemId { day.settleOptimism(itemId: itemId) }
         case .deferred:
             next.state = .queued
+        case .dropped:
+            store.delete(id: intent.id)
+            return
         }
         store.update(next)
     }
@@ -409,7 +486,7 @@ public final class IntentReplayer {
     static let busyNotice =
         "The day file was being rewritten while this was sent, so it wasn't applied."
     static let conflictNotice =
-        "The bridge refused this change."
+        "Jesse didn't accept this change."
     static let noItemNotice =
         "This was saved without an item to apply it to."
     static let emptyLogNotice =

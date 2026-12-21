@@ -165,6 +165,70 @@ public enum StrandState: String, CaseIterable, Codable, Equatable, Hashable, Sen
     public var isDormant: Bool { self == .dormant }
 }
 
+/// One checkbox line of a strand note, as `annotate_strands` serves it under `drafts`.
+///
+/// `studioRunnable` is the bridge's own answer to "would a person's start of this line with
+/// no repository be accepted", so the app never re-derives eligibility. It does NOT say
+/// whether the line already has a live run: the start route answers that with a 409, and the
+/// app checks the runs list first so it never offers a second start.
+public struct StrandDraft: Decodable, Equatable, Hashable, Identifiable, Sendable {
+    public var id: String
+    public var text: String
+    /// `queue`, `later`, `running` or `done`. A string, for `StrandFinding.code`'s reason.
+    public var section: String
+    public var checked: Bool
+    public var studioRunnable: Bool
+    /// The line's plain title (`work::line_title`): the words before its first colon, cut
+    /// at 57 characters. Nil from a bridge that predates the Work view.
+    public var title: String?
+    /// Whether the Work view may offer `Start` on this line: runnable, not under Later,
+    /// waiting on nothing, its draft aimed at this bridge's machine, and no live run. Nil from
+    /// an older bridge, which the view treats as not startable.
+    public var startable: Bool?
+    /// Why `startable` is false, in the bridge's words. Nil when it is startable.
+    public var startableReason: String?
+
+    public init(id: String, text: String = "", section: String = "queue",
+                checked: Bool = false, studioRunnable: Bool = false,
+                title: String? = nil, startable: Bool? = nil, startableReason: String? = nil) {
+        self.id = id
+        self.text = text
+        self.section = section
+        self.checked = checked
+        self.studioRunnable = studioRunnable
+        self.title = title
+        self.startable = startable
+        self.startableReason = startableReason
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, text, section, checked, title, startable
+        case studioRunnable = "studio_runnable"
+        case startableReason = "startable_reason"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        section = try c.decodeIfPresent(String.self, forKey: .section) ?? ""
+        checked = try c.decodeIfPresent(Bool.self, forKey: .checked) ?? false
+        studioRunnable = try c.decodeIfPresent(Bool.self, forKey: .studioRunnable) ?? false
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        startable = try c.decodeIfPresent(Bool.self, forKey: .startable)
+        startableReason = try c.decodeIfPresent(String.self, forKey: .startableReason)
+    }
+
+    /// What the line is called on screen: the bridge's title, else its own text.
+    public var displayTitle: String {
+        if let title, !title.isEmpty { return title }
+        return text
+    }
+
+    /// An open line the strand's view lists: unchecked and not yet done.
+    public var isOpen: Bool { !checked && section != "done" }
+}
+
 /// One status note, as the bridge parsed and audited it.
 public struct Strand: Decodable, Equatable, Hashable, Identifiable, Sendable {
     /// The file stem of `Strands/<slug>.md`, and the only way a client addresses one.
@@ -183,13 +247,47 @@ public struct Strand: Decodable, Equatable, Hashable, Identifiable, Sendable {
     public var next: StrandNext?
     public var counts: StrandCounts
     public var findings: [StrandFinding]
+    /// The slug of the live strand this one sits under, or nil at the top level. Only
+    /// ever the bridge's word: the app never reads a note to find it. A declared parent
+    /// the bridge could not resolve arrives as nil with a `PARENT-MISSING` finding.
+    public var parent: String?
+    /// Whether the bridge sent `parent` at all, `null` included. False only from a
+    /// bridge that predates the key, and what hides the `Tree` lens rather than drawing
+    /// every strand at the top level as if the vault had no tree.
+    public var servesParent: Bool
+    /// Its queued, running, needs-you and paused Studio runs, by the bridge's count
+    /// (`annotate_strands`). Nil from a bridge that predates Studio runs.
+    public var runsActive: Int?
+    /// How many of those are waiting on the owner (`runs_needs_you`). Nil from an older bridge.
+    public var runsNeedsYou: Int?
+    /// Every checkbox line, each with `studio_runnable`. Nil from a bridge that predates
+    /// Studio runs, which is different from a note with no lines.
+    public var drafts: [StrandDraft]?
+    /// The lead clause of the note's Now in plain words, ids reworded around their titles
+    /// (`work::row::headline`). Nil from a bridge before 0.205.0, or a Now with nothing usable.
+    public var headline: String?
+    /// The first action of a `you:` Waiting on, in plain words and as written
+    /// (`work::row::your_action`). Nil from a bridge before 0.205.0, or when the gate is not his.
+    public var yourAction: String?
+    /// Whether the bridge sent `your_action` at all, `null` included: false from a bridge before
+    /// 0.205.0 (and, by default, for a strand built in code), which is when the app reads the
+    /// Waiting on itself.
+    public var servesYourAction: Bool
+    /// The first queued Drafts line's title, cleaned for the row (`work::row::next_title`). Nil
+    /// from a bridge before 0.205.0, or with no queued line.
+    public var nextTitle: String?
 
     public var id: String { slug }
 
     public init(slug: String, title: String = "", group: TodayProject = .unfiled,
                 state: StrandState = .active, updated: String = "", repos: [String] = [],
                 now: String? = nil, waiting: StrandWaiting? = nil, next: StrandNext? = nil,
-                counts: StrandCounts = StrandCounts(), findings: [StrandFinding] = []) {
+                counts: StrandCounts = StrandCounts(), findings: [StrandFinding] = [],
+                parent: String? = nil, servesParent: Bool = true,
+                runsActive: Int? = nil, runsNeedsYou: Int? = nil,
+                drafts: [StrandDraft]? = nil,
+                headline: String? = nil, yourAction: String? = nil,
+                servesYourAction: Bool = false, nextTitle: String? = nil) {
         self.slug = slug
         self.title = title
         self.group = group
@@ -201,10 +299,24 @@ public struct Strand: Decodable, Equatable, Hashable, Identifiable, Sendable {
         self.next = next
         self.counts = counts
         self.findings = findings
+        self.parent = parent
+        self.servesParent = servesParent
+        self.runsActive = runsActive
+        self.runsNeedsYou = runsNeedsYou
+        self.drafts = drafts
+        self.headline = headline
+        self.yourAction = yourAction
+        self.servesYourAction = servesYourAction
+        self.nextTitle = nextTitle
     }
 
     private enum CodingKeys: String, CodingKey {
-        case slug, title, group, state, updated, repos, now, waiting, next, counts, findings
+        case slug, title, group, state, updated, repos, now, waiting, next, counts, findings,
+             parent, drafts, headline
+        case runsActive = "runs_active"
+        case runsNeedsYou = "runs_needs_you"
+        case yourAction = "your_action"
+        case nextTitle = "next_title"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -222,6 +334,17 @@ public struct Strand: Decodable, Equatable, Hashable, Identifiable, Sendable {
         next = try c.decodeIfPresent(StrandNext.self, forKey: .next)
         counts = try c.decodeIfPresent(StrandCounts.self, forKey: .counts) ?? StrandCounts()
         findings = try c.decodeIfPresent([StrandFinding].self, forKey: .findings) ?? []
+        // `contains` before the decode: an absent key and a `null` both decode to nil,
+        // and only the first means the bridge cannot say.
+        servesParent = c.contains(.parent)
+        parent = try c.decodeIfPresent(String.self, forKey: .parent)
+        runsActive = try c.decodeIfPresent(Int.self, forKey: .runsActive)
+        runsNeedsYou = try c.decodeIfPresent(Int.self, forKey: .runsNeedsYou)
+        drafts = try c.decodeIfPresent([StrandDraft].self, forKey: .drafts)
+        headline = try c.decodeIfPresent(String.self, forKey: .headline)
+        servesYourAction = c.contains(.yourAction)
+        yourAction = try c.decodeIfPresent(String.self, forKey: .yourAction)
+        nextTitle = try c.decodeIfPresent(String.self, forKey: .nextTitle)
     }
 
     /// The vault path of the note itself. One function, because the list, the reader and
@@ -277,6 +400,10 @@ public struct StrandsSnapshot: Decodable, Equatable, Sendable {
     public static func decode(from data: Data) throws -> StrandsSnapshot {
         try JSONDecoder().decode(StrandsSnapshot.self, from: data)
     }
+
+    /// Whether this bridge serves `parent`, which is what the `Tree` lens needs. False
+    /// for an empty board too, where there is no tree to draw.
+    public var servesParents: Bool { strands.contains { $0.servesParent } }
 
     /// The strand with `slug`, or nil.
     public func strand(slug: String) -> Strand? {

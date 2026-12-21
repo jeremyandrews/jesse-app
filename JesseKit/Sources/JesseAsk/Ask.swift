@@ -63,14 +63,20 @@ public struct AskDomain: Equatable, Sendable {
     public let key: String
     /// The domain's user-facing name, for a menu or a title that needs to say which screen.
     public let label: String
+    /// Whether a later ask about the same subject resumes the same conversation on ANY
+    /// day, rather than only today's. `false` for a reading (a Health or Ops screen),
+    /// which tomorrow is a different reading; `true` for a standing object whose discussion
+    /// carries on across days (a reminder, RM5).
+    public let resumesAcrossDays: Bool
     private let build: @Sendable (_ title: String, _ scope: String,
                                   _ range: String, _ snapshot: String) -> String
 
-    public init(key: String, label: String,
+    public init(key: String, label: String, resumesAcrossDays: Bool = false,
                 prompt: @escaping @Sendable (_ title: String, _ scope: String,
                                              _ range: String, _ snapshot: String) -> String) {
         self.key = key
         self.label = label
+        self.resumesAcrossDays = resumesAcrossDays
         self.build = prompt
     }
 
@@ -291,6 +297,15 @@ public struct AskContext: Equatable, Sendable, Identifiable {
     public var promptText: String {
         domain.prompt(title: title, scope: scope.word,
                       range: timeRange.label, snapshot: snapshotText)
+    }
+
+    /// The earliest a conversation may have been started and still be RESUMED by this ask,
+    /// rather than a new one staged. Today's start on the device's calendar for a reading
+    /// (the same press tomorrow is a different reading); no limit at all for a domain whose
+    /// subject carries on across days (`AskDomain.resumesAcrossDays`). Both shells' openers
+    /// read it, so the rule is decided here once.
+    public func resumeWindowStart(now: Date, calendar: Calendar = .current) -> Date {
+        domain.resumesAcrossDays ? .distantPast : calendar.startOfDay(for: now)
     }
 
     /// The single context-menu item's wording, adapted to what was pressed.

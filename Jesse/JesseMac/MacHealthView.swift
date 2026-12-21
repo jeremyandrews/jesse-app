@@ -91,7 +91,7 @@ struct MacHealthView: View {
                         Button { openSettings() } label: {
                             Label("Settings", systemImage: "gearshape")
                         }
-                        .help("Pair with your bridge, or change the connection")
+                        .help("Pair with Jesse, or change the connection")
                     }
                     ToolbarItem {
                         Button { confirmNewDay = true } label: {
@@ -178,6 +178,9 @@ struct MacHealthView: View {
         let thread = JesseThread(mode: .tell)
         context.insert(thread)
         try? context.save()
-        Task { await coordinator.send(text: HealthNewDay.prompt, mode: .tell, thread: thread, context: context) }
+        Task {
+            await coordinator.send(text: HealthNewDay.prompt, mode: .tell, thread: thread,
+                                   context: context, sentFor: PromptSender.healthNewDay)
+        }
     }
 }

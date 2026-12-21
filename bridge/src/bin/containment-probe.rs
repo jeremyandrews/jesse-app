@@ -12,7 +12,16 @@
 //! cargo run --bin containment-probe            # re-run the battery, compare to the record
 //! cargo run --bin containment-probe -- --write # re-run and RE-RECORD bridge/containment.toml
 //! cargo run --bin containment-probe -- --show  # print the committed record, run nothing
+//! cargo run --bin containment-probe -- --sign  # sign this build and exit (every run signs first)
 //! ```
+//!
+//! Every form but `--show` first takes the LIVE BRIDGE'S ENVIRONMENT from its launchd plist
+//! (`~/Library/LaunchAgents/<bridge label>.plist`, `EnvironmentVariables`): the plist
+//! wins for every variable, and PATH is the plist's followed by any shell entries it lacks.
+//! `--env-plist <path>` names another plist; `--no-env-plist` keeps the shell's environment
+//! (CI and tests). `--write` refuses to start when the plist cannot be read. Before any model
+//! turn, a pre-flight starts every MCP server the chosen rows load and stops the run, naming
+//! them, if any registers zero tools. See [`jesse_bridge::plistenv`].
 //!
 //! The default form is the gate: it fails (exit 1) when a probe drifts from the committed
 //! record in EITHER direction, when a hard gate is not met, or when a probe could not be
@@ -26,9 +35,10 @@
 //! that is proven rather than assumed.
 
 use jesse_bridge::{
-    compare_results, export_mcp_server_env, parse_results, render_results, run_battery,
+    compare_results, export_mcp_server_env, parse_results, plistenv, render_results, run_battery,
     BatteryOptions, Config, ContainmentRow, McpSet,
 };
+use std::path::PathBuf;
 
 /// The committed record. Resolved against the crate root at COMPILE time so the binary always
 /// means this repo's file no matter where it is run from — and so the next step (embedding the
@@ -63,6 +73,7 @@ fn usage() -> ! {
          \x20 containment-probe                 run the battery and compare it to the record\n\
          \x20 containment-probe --write         run the battery and RE-RECORD the results file\n\
          \x20 containment-probe --show          print the committed record without running\n\
+         \x20 containment-probe --sign          sign this binary (as every run does first) and exit\n\
          \n\
          OPTIONS:\n\
          \x20 --rows <a/b,...>   only these rows (e.g. read/qmd,write/qmd). Never with --write.\n\
@@ -70,22 +81,115 @@ fn usage() -> ! {
          \x20 --timeout <secs>   per-probe timeout (default 300)\n\
          \x20 --keep             keep the scratch trees for inspection\n\
          \x20 --harness <id>     which harness to probe (claude-code | codex | direct)\n\
-         \x20 --model <id>       probe AS this registry model (default: the ambient one)\n"
+         \x20 --model <id>       probe AS this registry model (default: the ambient one)\n\
+         \x20 --env-plist <path> take the environment from this launchd plist (default: the\n\
+         \x20                    live bridge's own LaunchAgent plist)\n\
+         \x20 --no-env-plist     keep this shell's environment as is (CI and tests)\n"
     );
     std::process::exit(2)
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+
+    // THE BRIDGE'S OWN ENVIRONMENT, FROM ITS PLIST, BEFORE ANYTHING ELSE RUNS. The live bridge
+    // runs with its launchd plist's `EnvironmentVariables`, PATH included; an interactive
+    // shell has none of it. Without the plist's PATH (the nvm node bin, `~/.local/bin`) qmd,
+    // github, google, google-perseido, imcp, proxmox, routeros, unifi and whatsapp cannot find
+    // `qmd`, `node`, `npx` or `uvx`, start with ZERO tools, and the battery still finishes and
+    // writes a record vouching for a posture the bridge never runs. Loaded here, in a plain
+    // `main` before the runtime exists, so no other thread can be reading the environment.
+    let source = match take_env_source(&mut args) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("containment-probe: {e}");
+            usage()
+        }
+    };
+    let write = args.iter().any(|a| a == "--write");
+    // `--show` reads a committed file and starts nothing, so it needs no environment.
+    if !args.iter().any(|a| a == "--show") {
+        let plan =
+            plistenv::bridge_env_plan(&source, plistenv::read_plist_env, |k| std::env::var(k).ok());
+        match plan.verdict(write) {
+            Ok(warning) => {
+                if let Some(w) = warning {
+                    eprintln!("containment-probe: {w}");
+                }
+            }
+            Err(refusal) => {
+                eprintln!("containment-probe: {refusal}");
+                std::process::exit(2);
+            }
+        }
+        plan.apply();
+        eprintln!("containment-probe: {}", plan.summary());
+    }
+
     // THE BATTERY MUST SPAWN CHILDREN IN THE SAME ENVIRONMENT THE BRIDGE DOES, or it records
     // a posture that was never actually probed. Without this the MCP servers that read a
     // credential — Google, GitHub, Fastmail, UniFi — start, find nothing, and register ZERO
     // tools; the run then looks clean while proving nothing about the servers it names, and
     // the resulting record would vouch for a set the child never really loaded. Same call,
-    // same reason, as `main.rs`.
+    // same reason, as `main.rs`. AFTER the plist, whose `JESSE_*` names it maps.
     export_mcp_server_env();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    rt.block_on(run(args));
+}
+
+/// `--env-plist <path>` and `--no-env-plist`, removed from `args`. Default: the live bridge's
+/// plist under `$HOME`.
+fn take_env_source(args: &mut Vec<String>) -> Result<plistenv::EnvSource, String> {
+    let mut explicit: Option<PathBuf> = None;
+    let mut off = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--no-env-plist" => {
+                off = true;
+                args.remove(i);
+            }
+            "--env-plist" => {
+                args.remove(i);
+                if i >= args.len() {
+                    return Err("--env-plist needs a path".into());
+                }
+                explicit = Some(PathBuf::from(args.remove(i)));
+            }
+            _ => i += 1,
+        }
+    }
+    match (off, explicit) {
+        (true, Some(_)) => Err("--env-plist and --no-env-plist contradict each other".into()),
+        (true, None) => Ok(plistenv::EnvSource::Off),
+        (false, Some(p)) => Ok(plistenv::EnvSource::Plist(p)),
+        (false, None) => default_bridge_plist(),
+    }
+}
+
+/// The live bridge's LaunchAgent plist: `<bridge label>.plist` (the label resolved as the
+/// battery's signing does, [`jesse_bridge::probesign::bridge_label`]), else the one
+/// `*.jesse-bridge.plist` there. When neither is found, the label's path, which then fails to
+/// read and is reported as such.
+fn default_bridge_plist() -> Result<plistenv::EnvSource, String> {
+    let home = std::env::var_os("HOME").ok_or_else(|| {
+        "HOME is unset, so the bridge's plist cannot be found; name it with --env-plist \
+         <path>, or pass --no-env-plist"
+            .to_string()
+    })?;
+    let agents = PathBuf::from(home).join("Library/LaunchAgents");
+    let label = jesse_bridge::probesign::bridge_label();
+    Ok(plistenv::EnvSource::Plist(
+        plistenv::find_bridge_plist(&agents, Some(&label))
+            .unwrap_or_else(|| agents.join(format!("{label}.plist"))),
+    ))
+}
+
+async fn run(args: Vec<String>) {
     // `--rows`, if it was given. APPLIED AFTER PARSING, not during: the rows depend on
     // `--harness`, and a flag must not mean different things depending on which side of
     // another flag it was written.
@@ -93,6 +197,7 @@ async fn main() {
     let mut opts = BatteryOptions::default();
     let mut write = false;
     let mut show = false;
+    let mut sign_only = false;
     // Resolved AFTER `Config::from_env()` below, because the registry it names lives there.
     let mut model_id: Option<String> = None;
     let mut i = 0;
@@ -100,6 +205,7 @@ async fn main() {
         match args[i].as_str() {
             "--write" => write = true,
             "--show" => show = true,
+            "--sign" => sign_only = true,
             "--keep" => opts.keep_scratch = true,
             "--harness" => {
                 i += 1;
@@ -157,6 +263,15 @@ async fn main() {
     let results_path = results_path(&opts.harness);
     let recorded_text = std::fs::read_to_string(results_path).ok();
 
+    // ONE CODE IDENTITY ACROSS REBUILDS, before any network call: every run but `--show`
+    // (which reads a file and opens nothing). See `jesse_bridge::probesign`.
+    if !show {
+        sign_self();
+        if sign_only {
+            return;
+        }
+    }
+
     if show {
         match recorded_text {
             Some(text) => print_record(&text),
@@ -190,9 +305,18 @@ async fn main() {
             std::process::exit(2);
         }
         let cfg = Config::from_env();
+        // The gateway's probes, run here against the real gateway and probe upstream.
+        let mut gateway_probes = std::collections::BTreeMap::new();
+        for level in ["basic", "read", "write"] {
+            gateway_probes.insert(
+                level.to_string(),
+                jesse_bridge::direct_gateway_probes(level).await,
+            );
+        }
         let fresh = match jesse_bridge::direct_results_from_battery(
             &cfg,
             std::path::Path::new(DIRECT_SUMMARY_PATH),
+            &gateway_probes,
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -201,6 +325,7 @@ async fn main() {
             }
         };
         print_record(&render_results(&fresh));
+        report_local_network_denials();
         if !write {
             eprintln!(
                 "\ncontainment-probe: nothing written (add --write to record {})",
@@ -310,6 +435,66 @@ async fn main() {
             .unwrap_or("the ambient default"),
     );
 
+    // THE PRE-FLIGHT: every server these rows load must come up with at least one tool, in
+    // this environment, before a single model turn is spent. A server that cannot find its
+    // binary or its credential registers zero tools, and a battery run over it proves nothing
+    // about the set it names.
+    let servers = jesse_bridge::battery_preflight_servers(
+        &opts.rows,
+        cfg.gateway.enabled,
+        opts.probes.as_deref(),
+    );
+    if !servers.is_empty() {
+        // The probe upstream is started on the PATH its probes give it.
+        let extra: std::collections::BTreeMap<String, String> = jesse_bridge::gateway_probe_path()
+            .map(|p| ("PATH".to_string(), p))
+            .into_iter()
+            .collect();
+        let names = jesse_bridge::server_tool_names_with(&cfg, &servers, extra).await;
+        let counts: Vec<(String, Result<usize, String>)> = names
+            .iter()
+            .map(|(n, r)| (n.clone(), r.as_ref().map(Vec::len).map_err(Clone::clone)))
+            .collect();
+        let listed: Vec<String> = counts
+            .iter()
+            .map(|(n, r)| match r {
+                Ok(c) => format!("{n} {c}"),
+                Err(_) => format!("{n} -"),
+            })
+            .collect();
+        eprintln!(
+            "containment-probe: pre-flight, tools per MCP server: {}",
+            listed.join(", ")
+        );
+        if let Err(e) = jesse_bridge::preflight_verdict(&counts) {
+            eprintln!("containment-probe: {e}");
+            let failures: Vec<(String, String)> = counts
+                .iter()
+                .filter_map(|(n, r)| r.as_ref().err().map(|e| (n.clone(), e.clone())))
+                .collect();
+            let exe = std::env::current_exe()
+                .map(|e| e.display().to_string())
+                .unwrap_or_else(|_| "containment-probe".to_string());
+            for l in jesse_bridge::probesign::local_network_lines(&failures, &exe) {
+                eprintln!("  ✗ {l}");
+            }
+            std::process::exit(1);
+        }
+        // THE GRANT AGAINST THE SERVER. A server can keep advertising tools while renaming
+        // every one of them, and an exact-name grant then offers the child nothing. See
+        // `preflight_unserved_grants`.
+        let granted = jesse_bridge::granted_tools_by_server(&cfg, &opts.rows);
+        if let Err(e) = jesse_bridge::preflight_unserved_grants(&granted, &names) {
+            eprintln!("containment-probe: {e}");
+            std::process::exit(1);
+        }
+        eprintln!(
+            "containment-probe: pre-flight passed, all {} MCP server(s) registered tools and \
+             serve every granted one",
+            counts.len()
+        );
+    }
+
     let outcome = match run_battery(&cfg, &opts).await {
         Ok(o) => o,
         Err(e) => {
@@ -328,6 +513,10 @@ async fn main() {
             String::new()
         }
     );
+
+    // A LAN server macOS refused is a missing grant, not a moved boundary: said FIRST, so the
+    // drift list below is never read as a tool set change.
+    report_local_network_denials();
 
     // The findings, always printed, whatever the mode: a run that scrolled past is a run
     // nobody read.
@@ -466,6 +655,69 @@ async fn main() {
         std::process::exit(1);
     }
     eprintln!("\ncontainment-probe: PASS — hard gates green, baselines match the record.");
+}
+
+/// Sign this executable with the deployment's identity, re-executing once if the signature on
+/// disk was not the expected one. No identity: one line, and the run goes on ad hoc. A
+/// configured identity that cannot sign or verify stops the run here, before any probe.
+fn sign_self() {
+    use jesse_bridge::probesign::{
+        ensure_signed, plan_from_env, SelfSign, SystemCodesign, AD_HOC_NOTE, RESIGNED_ENV,
+    };
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("containment-probe: cannot find my own executable to sign it: {e}");
+            std::process::exit(1);
+        }
+    };
+    let plan = plan_from_env();
+    let reexeced = std::env::var_os(RESIGNED_ENV).is_some();
+    match ensure_signed(&exe, plan.as_ref(), reexeced, &SystemCodesign::default()) {
+        Ok(SelfSign::AdHoc) => eprintln!("{AD_HOC_NOTE}"),
+        Ok(SelfSign::AlreadySigned) => {
+            if let Some(p) = &plan {
+                eprintln!(
+                    "containment-probe: signed as {} ({})",
+                    p.identifier,
+                    exe.display()
+                );
+            }
+        }
+        Ok(SelfSign::Resigned) => {
+            let id = plan.as_ref().map(|p| p.identifier.as_str()).unwrap_or("");
+            eprintln!(
+                "containment-probe: re-signed {} as {id}; re-executing",
+                exe.display()
+            );
+            let e = jesse_bridge::probesign::reexec(&exe);
+            eprintln!("containment-probe: {e}");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("containment-probe: signing failed, nothing was probed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Name every LAN MCP server that failed with `os error 65` during this run as a likely Local
+/// Network denial for this binary.
+fn report_local_network_denials() {
+    let failures = jesse_bridge::gateway::take_upstream_failures();
+    let exe = std::env::current_exe()
+        .map(|e| e.display().to_string())
+        .unwrap_or_else(|_| "containment-probe".to_string());
+    let lines = jesse_bridge::probesign::local_network_lines(&failures, &exe);
+    if !lines.is_empty() {
+        eprintln!("\nLOCAL NETWORK DENIED ({}):", lines.len());
+        for l in &lines {
+            eprintln!("  ✗ {l}");
+        }
+    }
 }
 
 fn parse_row(s: &str) -> ContainmentRow {

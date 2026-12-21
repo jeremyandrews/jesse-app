@@ -22,6 +22,12 @@
 #                                   version guard. Use when you already ran
 #                                   scripts/local-ci-macos.sh by hand.
 #
+# FAIL FAST. The macOS suite runs every step and reports every failure, not only
+# the first (scripts/local-ci-macos.sh says how). For the old behaviour, stopping
+# at the first failing step, set it in the environment, since a hook takes no
+# arguments:
+#     JESSE_CI_FAIL_FAST=1 git push   same as scripts/local-ci-macos.sh --fail-fast
+#
 # Depends only on git and the in-repo scripts.
 set -euo pipefail
 
@@ -44,6 +50,13 @@ done
 
 if [ -z "$base" ]; then
   base="$(git rev-parse --verify --quiet '@{u}' || true)"
+fi
+# A NEW branch has no remote sha and no upstream yet, and the HEAD~1 fallback below
+# then measures only its last commit: a branch whose last commit touches only
+# scripts/ pushed its app changes with the macOS checks skipped as "no changes".
+# What the remote does not have yet is everything since the integration branch.
+if [ -z "$base" ]; then
+  base="$(git merge-base HEAD "${VERSION_GUARD_UPSTREAM:-origin/main}" 2>/dev/null || true)"
 fi
 if [ -z "$base" ]; then
   base="HEAD~1"

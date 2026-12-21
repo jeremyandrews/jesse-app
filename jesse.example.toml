@@ -182,6 +182,280 @@ Answer the question I asked, not the one you wish I had asked.
 # fireworks_account_id = "my-account"
 
 # =============================================================================
+# [house]: the house model's MCP server (optional)
+# =============================================================================
+#
+# `house-mcp` holds a spatial model of the house and grounds (sites, floors, rooms, objects,
+# files, notes) and answers spatial questions: what_is_at, nearest, in_space, measure,
+# render_plan and more. With this table present, every Claude Code and Codex main turn
+# registers it as the `house` server, with all of its tools granted, writes included (each
+# write takes a `reason` the server records). Without the table the server is not registered
+# on any turn. A `direct` turn (0.170.0) connects it over HTTP from this same table: the
+# twelve reads at `read`, all twenty four at `write`, nothing at `basic`.
+#
+# url: the server's Streamable HTTP endpoint. https:// only.
+#
+# token_file: a file holding the read and write bearer token, ONE line. It must be a regular
+# file owned by the user the bridge runs as, with mode 0600 exactly; anything else refuses to
+# start, naming the problem. The bridge reads it once at start and hands it to a child only as
+# the JESSE_HOUSE_TOKEN environment variable, never on a command line or in a file it writes.
+#
+# ca_file (optional): the PEM certificate of the CA that signed the server's certificate, when
+# it is a private one. The harness children (claude, codex) verify the server through the
+# macOS keychain, so trust the CA there too. This file is for the bridge's OWN HTTP client,
+# which cannot see the keychain and uses it for a startup reachability check (advisory: a
+# failure is a warning, never a refusal to start). Verification is never switched off.
+#
+# Changing this table needs a restart; the token file is read only at start.
+#
+# [house]
+# url = "https://house.example/mcp"
+# token_file = "/path/to/house-token"
+# ca_file = "/path/to/house-ca.crt"
+
+# =============================================================================
+# [healthdb]: the health archive in Postgres (optional)
+# =============================================================================
+#
+# With this table present the bridge archives Apple Health samples the phone sends to
+# POST /jesse/health/ingest (quantity, category, workout and route batches, upserted by
+# HealthKit UUID) and, unless mirror_diet is false, mirrors the diet CSVs (food, exercise,
+# weight, vitals, daily targets) every 10 minutes. Everything goes into the `raw` schema,
+# which the database must already have, owned by the role in the URL; the bridge creates its
+# tables there on first connect. Without the table nothing is built, no connection is ever
+# made, and the route answers 503 {"error":"not_configured"}.
+#
+# url_file: a file holding the connection URL, ONE line, password included, for example
+#   postgres://health:PASSWORD@healthdb.pozza:5432/health?sslmode=verify-full
+# It must be a regular file owned by the user the bridge runs as, with no group or other
+# permission (chmod 600); anything else refuses to start, naming the problem. The URL is
+# never logged.
+#
+# ca_file: the PEM certificate of the CA that signed the server's certificate. TLS is always
+# verify-full against it (the host name in the URL must match the certificate), whatever the
+# URL's own sslmode says. A missing or unreadable file refuses to start.
+#
+# mirror_diet (optional, default true): false turns the diet CSV mirror off and leaves the
+# ingest route on.
+#
+# ro_url_file (optional): a file holding the connection URL of the READ-ONLY role, for example
+#   postgres://health_ro:PASSWORD@healthdb.pozza:5432/health?sslmode=verify-full
+# for the jesse-healthdb-mcp server turns read the archive through. Same checks as url_file
+# (regular file, owned by the bridge's user, chmod 600) and the same ca_file; a URL naming the
+# same role as url_file is refused. The bridge never connects with it: it hands the server the
+# file's PATH, and the server reads it. Without it no read server is ever started.
+#
+# If Postgres is down at start the bridge still starts; the route answers
+# 503 {"error":"unavailable"} until it can connect. Changing this table needs a restart.
+#
+# [healthdb]
+# url_file = "/path/to/healthdb-url"
+# ca_file = "/path/to/healthdb-ca.crt"
+# mirror_diet = true
+# ro_url_file = "/path/to/healthdb-ro-url"
+
+# =============================================================================
+# [housedb]: the house's history in Postgres, read only (optional)
+# =============================================================================
+#
+# With this table present the bridge can start jesse-housedb-mcp (housedb_schema,
+# housedb_query) over Home Assistant's recorder database on the home cluster: database
+# `homeassistant` on househistorydb.pozza:5432, with the daily rollups the cluster keeps in
+# schema `analytics` (house_daily_energy, house_daily_air, house_daily_plant,
+# house_alarm_changes, house_frozen_sensors, house_unavailable). It is the same server as
+# jesse-healthdb-mcp with another configuration: one statement, BEGIN READ ONLY, 15 s
+# statement timeout, at most 500 rows. The bridge itself never connects to this database.
+# Without the table nothing is started.
+#
+# ro_url_file (optional, default <state_dir>/housedb-ro-url, normally
+#   ~/.jesse-bridge/housedb-ro-url): a file holding the READ-ONLY role's URL, ONE line,
+#   password included, for example
+#   postgres://house_ro:PASSWORD@househistorydb.pozza:5432/homeassistant?sslmode=verify-full
+#   The ks-cluster repository prints it: apps/house-history/bin/credentials.sh ro (drop its
+#   sslrootcert parameter; ca_file below is what is checked). Same checks as [healthdb]'s
+#   url_file: a regular file owned by the user the bridge runs as, chmod 600, or the bridge
+#   refuses to start, naming the problem. The URL is never logged; the bridge hands the
+#   server the file's PATH and the server reads it.
+#
+# ca_file (optional, default <state_dir>/housedb-ca.crt, normally
+#   ~/.jesse-bridge/housedb-ca.crt): the PEM certificate of the house-history Cluster's own
+#   CA (apps/house-history/bin/credentials.sh ca), not pozza-ca and not healthdb's. TLS is
+#   always verify-full against it. A missing or unreadable file refuses to start.
+#
+# An empty table uses both defaults. Changing this table needs a restart.
+#
+# [housedb]
+# ro_url_file = "/path/to/housedb-ro-url"
+# ca_file = "/path/to/housedb-ca.crt"
+
+# -----------------------------------------------------------------------------
+# [gateway]: the tool gateway (optional, OFF by default)
+# -----------------------------------------------------------------------------
+#
+# With `enabled = true` the bridge brokers every MCP call: each child is handed a credential-free
+# stub (`jesse-gateway-mcp`) per server, under the server's own name, and its environment is
+# cleared; the bridge starts or calls each upstream itself with only the variable names its row
+# lists. Off means exactly the behaviour before 0.177.0. Rollback is `false` and a restart.
+# See SECURITY.md ("The tool gateway") and bridge/README.md.
+#
+# listen (optional): host:port for the token-checked TCP listener (`POST /mcp/<server>`). Off when
+#   absent; the Studio does not set it.
+# child_url (optional): hand children `--url <child_url> --token-file <path>` instead of a socket.
+# socket_dir (optional): where the per-turn `0700` socket directories go; default <state_dir>/gw.
+# stub (optional): the stub's path; default beside the bridge binary, then PATH. Missing is fatal.
+#
+# [gateway]
+# enabled = true
+#
+# [mcp.<name>]: per-deployment overrides of one server row, read only while the gateway is on:
+#   transport = "bridge_stdio" | "http", url, placement = "gateway" | "child" (qmd only), and at
+#   most one of bearer_env = "VAR", header_env = { "header" = "VAR" }, client_cert = "<name>"
+#   (a [gateway.client_certs.<name>] table with cert_file, key_file and ca_file). imcp alone
+#   also takes command = "<absolute path>": another build of the iMCP helper in place of
+#   /Applications/iMCP.app/Contents/MacOS/imcp-server (bridge README, "The iMCP helper").
+#
+# [mcp.imcp]
+# command = "/opt/imcp/imcp-server"
+#
+# [mcp.slack]
+# transport = "http"
+# url = "http://slack-mcp.jesse:8080/mcp"
+# bearer_env = "SLACK_ADAPTER_TOKEN"
+
+# -----------------------------------------------------------------------------
+# [devjob]: coding agents on the cluster (optional, OFF by default; needs [gateway])
+# -----------------------------------------------------------------------------
+#
+# With `enabled = true` a main write turn gets `devjob_start`, `devjob_status` and `devjob_list`:
+# start a coding agent Job in the k3s cluster's namespace, follow it, and get its report in
+# `Inbox/<date>-dev-job-<slug>.md`. The bridge holds the kubeconfig and nothing else reads it,
+# which is why it refuses to boot without `[gateway] enabled`, with an unreadable kubeconfig, or
+# with an image not pinned by digest. A `[[schedule]]` entry with `kind = "devjob"` (repo, agent,
+# branch_slug, prompt_file, optional model, test_command, timeout in minutes, capped at 240) does
+# the same on a clock. `devjob_start` with `host = "cloud"` ([devjob.cloud], see
+# docs/devjob-cloud.md) has its own, usually higher, timeout cap (`max_timeout_minutes`); a
+# scheduled entry never runs there. See SECURITY.md ("Coding agents on the cluster") and
+# bridge/README.md.
+#
+# A devjob entry with `strand` instead runs a strand's next step: at each fire, the first eligible
+# `## Drafts` line of Strands/<Note>.md whose linked prompt under Projects/drafts/ names the strand
+# and the line's id and opts in with `devjob-repo` in its front matter. agent, model and timeout
+# are defaults the prompt may override (devjob-agent, devjob-model, devjob-timeout, devjob-test):
+#
+# [[schedule]]
+# id = "jesse-app-queue"
+# at = "02:20"
+# kind = "devjob"
+# strand = "Jesse-App"
+#
+# kubeconfig (optional): default ~/.kube/ks-jesse.yaml.
+# namespace (optional): default "jesse-dev".
+# image (optional): a `<repository>@sha256:<digest>` reference; default the pinned agent image.
+# max_concurrent (optional): running Jobs at once; default 2. More are queued suspended.
+# default_agent (optional): claude | codex | gemini; default claude.
+# workflow_repos (optional): owner/name repositories whose Studio and cloud prompts end with the
+#   standing "Review and merge (standing)." paragraph and one line on who merges (on the cloud,
+#   only for a run that merges at green). Default the eleven in
+#   bridge/src/hostrun/review.rs (DEFAULT_WORKFLOW_REPOS); [] turns it off. local/ repositories
+#   never get it.
+# land_round_agent_minutes (optional, bridge 0.263.0, DJ76): an automatic land round's agent time
+#   limit, on the cloud (the Job's CI waits and merge come after it, outside it) and on the
+#   Studio. A land round that runs out of it, or whose agent says `needs a normal round`, hands
+#   its work to a normal round, which a land_rounds_only pool never takes. Default 60; 0 refuses
+#   to boot. See "A land round only lands" in docs/devjob-cloud.md.
+# main_red_hold (optional, bridge 0.264.0, DJ77): whether a red `main` holds runs at CI instead
+#   of burning their rounds. The bridge reads each tracked repository's default branch check runs
+#   every 10 minutes; a pull request red only where `main` is red waits (`main red: <checks>`,
+#   outside the land round cap), rounds are told `main` is red and may stop with `Blocked by main
+#   red: <checks>`, and the queue moves runs that name the failing tests within a priority.
+#   Default true. See "A red main holds runs at CI" in docs/devjob-cloud.md.
+#
+# [devjob.cloud] image channel (bridge 0.247.0, DJ61): cloud Jobs run the newest dev-agent build
+# that passed a smoke check, with no config edit and no restart; see "The image channel" in
+# docs/devjob-cloud.md. `image` in [devjob.cloud] or a pool table still parses but is ignored,
+# with one warning at startup. Every key is optional:
+# image_pin = "ghcr.io/jeremyandrews/jesse-dev-agent@sha256:<amd64 digest>"  # freeze this
+#                               # table's pool on one image; a pool table may set its own
+# image_repository = "ghcr.io/jeremyandrews/jesse-dev-agent"
+# image_source_repo = "jeremyandrews/k3s"   # whose workflow builds the image, and where a repair
+#                                            # run goes
+# image_workflow = "dev-agent-image.yaml"
+# image_poll_minutes = 10
+# image_auto = true             # false: never poll or smoke; pools without a pin stay on the
+#                               # channel's current image
+#
+# [devjob.cloud] model (bridge 0.260.0, DJ72): the model every Claude cloud Job runs when its
+# run names none of its own (a draft's devjob-model or a start's model wins). Default "opus";
+# a model id works too. A pool table may set its own. Empty refuses to boot.
+# model = "opus"
+#
+# [devjob]
+# enabled = true
+# workflow_repos = ["jeremyandrews/trovato", "jeremyandrews/jesse-app"]
+# land_round_agent_minutes = 60
+# main_red_hold = true
+
+# -----------------------------------------------------------------------------
+# [hostrun]: coding agents on the Mac Studio (optional, OFF by default)
+# -----------------------------------------------------------------------------
+#
+# With `enabled = true`, `devjob_start` takes `host = "studio"` and `POST /jesse/runs` starts a run:
+# Claude Code on this Mac, with no time limit, in its own worktree under `root`. See SECURITY.md
+# ("Coding agents on the Studio") and bridge/README.md.
+#
+# A run needs no GitHub repository: `local/<name>` is a repository that exists only on the Studio
+# (`<root>/local/<name>.git`, no remote, no pull request; the agent merges into its `main`). When
+# nothing names a repository a Studio run uses local/<strand slug>, local/scratch (a loose draft)
+# or local/<branch_slug> (a free prompt). The cluster refuses local repositories.
+#
+# root (optional): default ~/jesse-runs.
+# local_checkout_root (optional): default ~/jesse/Code/local. A plain checkout of each local
+#   repository's main, updated after every finished round, readable by bridge sessions. It may
+#   not overlap root.
+# max_concurrent, max_per_repo, stall_minutes, permission_mode, keep_days, min_free_gb,
+#   max_total_gb, label_prefix, auto_resume_interrupted, claude (optional).
+# default_reviewers (optional): who reviews a run that names no reviewer and does not say "none".
+#   Default ["codex-write"]; [] turns the default off, and then a start on any repository that
+#   is not local/ must name a reviewer: every change is reviewed. At most 3 registry ids.
+# review_timeout_minutes (optional): default 30, per reviewer answer. A review as a whole is
+#   also ended 30 minutes after it was asked for, and retried once by a fallback.
+# orphan_sweep_roots (optional): default ["/private/tmp", the bridge user's $TMPDIR]. The hourly
+#   cleanup removes an orphaned cargo build folder directly in one of them (the bridge user's,
+#   idle for orphan_sweep_min_age_hours, holding no git checkout, open in no running run).
+#   [] turns the sweep off.
+# orphan_sweep_min_age_hours (optional): default 6.
+# docker_prune (optional): default true. Once a day: stopped containers older than 24h, unused
+#   anonymous volumes (Docker 23+), dangling images, build cache older than 72h. Never system
+#   prune, never -a or --all.
+#
+# [hostrun]
+# enabled = true
+# local_checkout_root = "~/jesse/Code/local"
+
+# -----------------------------------------------------------------------------
+# [alerts]: Alertmanager's webhook starts Studio fix runs (optional, OFF by default)
+# -----------------------------------------------------------------------------
+#
+# POST /alerts/alertmanager takes Alertmanager's webhook (version 4) and starts one Studio run per
+# new firing alert. Needs [hostrun] enabled unless dry_run = true. See bridge/README.md
+# ("Alertmanager alerts start Studio runs").
+#
+# enabled (default false) and token_file (none) both needed: without either the route answers 404.
+#   token_file: one line, mode 0600, owned by the bridge's user. Not JESSE_TOKEN.
+# cooldown_minutes (optional): default 360. No new run for an alert key within this long.
+# max_runs_per_day (optional): default 12, per UTC day. Past it: recorded, and one push.
+# min_severity (optional): "warning" (default) or "critical". info and none never start a run.
+# repo (optional): default "jeremyandrews/k3s". The run's repository, where config fixes go.
+# ignore (optional): alert names that never start a run.
+# dry_run (optional): default false. Write each prompt to <state dir>/alert-dry-runs/ instead,
+#   with its own ledger (alert-ledger-dry-run.json).
+#
+# [alerts]
+# enabled = true
+# token_file = "/Users/you/.jesse-bridge/alert-token"   # absolute: ~ is not expanded
+# ignore = ["Watchdog", "InfoInhibitor"]
+
+# =============================================================================
 # [[models]] — the global model switch's registry (declarative, operator-configurable)
 # =============================================================================
 #
@@ -222,7 +496,7 @@ Answer the question I asked, not the one you wish I had asked.
 #
 #     id     model                                   version   deck (in / cached / out)
 #     glm    accounts/fireworks/models/glm-5p3       5.3       1.40 / 0.26 / 4.40
-#     kimi   accounts/fireworks/models/kimi-k3       K3        3.00 / 0.30 / 15.00
+#     kimi   accounts/fireworks/models/kimi-k3p1-pro K3.1 Pro  2.00 / 0.20 / 10.00
 #     qwen   accounts/fireworks/models/qwen3p8-max   3.8 Max   2.00 / 0.25 / 6.00
 #
 # Each DEFAULTS its base_url + slug to the live Fireworks values, so each is armed by ONE var
@@ -239,7 +513,7 @@ Answer the question I asked, not the one you wish I had asked.
 #
 #     id                 model                     version         deck (in / cached / out)
 #     gemini-pro         gemini-3.1-pro-preview    3.1 Pro         2.00 / 0.20  / 12.00
-#     gemini-flash       gemini-3.8-flash          3.8 Flash       0.75 / 0.075 /  3.75
+#     gemini-flash       gemini-4-hydrogen         4 Hydrogen      1.50 / 0.075 /  7.50
 #     gemini-flash-lite  gemini-3.5-flash-lite     3.5 Flash-Lite  0.30 / 0.03  /  2.50
 #
 #     JESSE_MODEL_GEMINI_PRO_AUTH_TOKEN=...          # an AI Studio / Gemini API key
@@ -253,14 +527,18 @@ Answer the question I asked, not the one you wish I had asked.
 # release. Worth knowing about that one: `gemini-3.1-pro-preview` is a PREVIEW model and no
 # Gemini 3.x Pro has ever reached GA — the newest stable Pro is `gemini-2.5-pro` from June
 # 2025 — so there is no stable slug to prefer, and Google retired its predecessor on about
-# four months' notice.
+# four months' notice. Gemini 4 dropped the tier names: Google calls `gemini-4-hydrogen` the
+# "Recommended upgrade from Gemini 3.8 Flash", which is why `gemini-flash` now runs it, but
+# names no Pro successor (`gemini-4-carbon` is "our strongest reasoning model"), so
+# `gemini-pro` stays on 3.1 Pro until someone decides Carbon is its tier.
 #
-# TWO THINGS THE COST BADGE UNDER-REPORTS FOR THIS FAMILY, both because `PriceDeck` is four
-# flat rates with no tier and no clock. Gemini 3.1 Pro charges DOUBLE input and 1.5x output
-# on a prompt over 200k tokens (4.00 / 0.40 / 18.00), and the Flash deck above is an
-# INTRODUCTORY rate that becomes 1.50 / 0.15 / 7.50 on 2027-01-01. Neither changes by itself:
-# on that date, either set `JESSE_MODEL_GEMINI_FLASH_PRICE_{IN,CACHED,OUT}` here or ship a
-# release. Context-cache STORAGE (billed per hour) has no field at all.
+# WHAT THE COST BADGE UNDER-REPORTS FOR THIS FAMILY, because `PriceDeck` is four flat rates
+# with no tier and no clock. Gemini 3.1 Pro charges DOUBLE input and 1.5x output on a prompt
+# over 200k tokens (4.00 / 0.40 / 18.00), and that does not change by itself. Context-cache
+# STORAGE (billed per hour on Pro and Flash-Lite) has no field at all; Hydrogen has no explicit
+# caching, so no storage charge. A deploy pinned back to `gemini-3.8-flash` must also set
+# `JESSE_MODEL_GEMINI_FLASH_PRICE_{IN,CACHED,OUT}`: its deck is 0.75 / 0.075 / 3.75 through
+# 2026-12-31 and 1.50 / 0.15 / 7.50 after.
 #
 # NO QUOTA SCOPE. `GET /jesse/models` reports `usage_scope: null` for all three and the picker
 # shows no usage subtitle, the same as a `local` model: the bridge can read Anthropic,
@@ -277,7 +555,47 @@ Answer the question I asked, not the one you wish I had asked.
 # resources; the first is "Qwen 3.8 Max" and has the published price, the second
 # ("Qwen3.8-2.4T-A95B") is a text-only FP8 resource with no row on the pricing page.
 #
-# THE SUBSCRIPTION LOGIN CAN RUN MORE THAN ONE CLAUDE MODEL, WITH NO API KEY. Two built-in
+# MUSE SPARK OPEN (`muse`) is the fourth Fireworks family, Meta's open-weights model (816B
+# total / 42B active MoE, text + image in, ~1M context), and it is armed the same way, by one
+# variable holding a Fireworks key:
+#
+#     JESSE_MODEL_MUSE_AUTH_TOKEN=fw-...
+#
+#     id     model                                       version   deck (in / cached / out)
+#     muse   accounts/fireworks/models/muse-spark-open   (none)    1.25 / 0.15 / 4.25
+#
+# Defaults: base_url https://api.fireworks.ai/inference, harness claude-code, read-write,
+# 15s probe budget, effort low | medium | high (default high), no vision helper. The label is
+# "Muse Spark Open" with no version, because Meta publishes none for the open weights (its
+# card's license block reads `version: Muse Spark Open`); the hosted Muse Spark 1.2 is a
+# different model. JESSE_MODEL_MUSE_VERSION adds one. Measured 2026-10-15:
+#   * slug listed by GET /inference/v1/models (image input, tools, 1,048,576 context);
+#   * /v1/messages answered a plain turn, and a one-tool turn returned a well-formed
+#     `tool_use` block with stop_reason tool_use, so it is a claude-code entry;
+#   * a two-colour PNG was described correctly on 8 of 10 calls (the first image call on
+#     each of two surfaces dropped the image; every later call saw it), so it reads images
+#     itself and stays UNPAIRED, like `kimi`;
+#   * effort, output tokens on one prompt, two samples each: low 1,759 / 1,131, medium
+#     2,053 / 2,001, high 4,128 / 3,877, xhigh 4,279 / 3,921, max 3,129 / 3,181. `xhigh` sat
+#     on `high` and `max` came out below it, so neither is declared;
+#   * deck from https://fireworks.ai/models/fireworks/muse-spark-open; neither pricing page
+#     had a row for it on that date.
+# The equivalent explicit entry, to override any field (an entry with id "muse" REPLACES
+# the built-in rather than appearing beside it):
+#
+# [[models]]
+# id = "muse"
+# family = "Muse Spark Open"
+# kind = "hosted"
+# base_url = "https://api.fireworks.ai/inference"
+# model = "accounts/fireworks/models/muse-spark-open"
+# auth_token_env = "JESSE_MODEL_MUSE_AUTH_TOKEN"
+# harness = "claude-code"
+# price = { in_per_m = 1.25, cached_per_m = 0.15, out_per_m = 4.25 }
+# health = { path = "/v1/messages", timeout_secs = 15 }   # it thinks; 3s is a coin toss
+# effort = { kind = "scale", values = ["low", "medium", "high"], default = "high" }
+#
+# THE SUBSCRIPTION LOGIN CAN RUN MORE THAN ONE CLAUDE MODEL, WITH NO API KEY. Three built-in
 # entries sit on the bridge's OWN login — no base_url, no token, nothing metered, no second
 # billing relationship:
 #
@@ -290,21 +608,34 @@ Answer the question I asked, not the one you wish I had asked.
 #               the same model with the same window for `claude-opus-5-5[1m]`.
 #   * `fable` — Claude Fable on the same login (kind "subscription"). ARMED BY ITS SLUG,
 #               because there is no token to set:
-#                   JESSE_MODEL_FABLE_MODEL=claude-fable-5-1
-#                   JESSE_MODEL_FABLE_VERSION=5.1              # picker reads "Claude Fable 5.1"
-#               Unset, it is listed and disabled as "not configured". Verified on the
-#               subscription login 2026-09-10: a real turn ran `claude-fable-5-1` with
-#               apiKeySource "none". Level `write`, like opus: same harness, same record.
+#                   JESSE_MODEL_FABLE_MODEL=claude-fable-5-2
+#                   JESSE_MODEL_FABLE_VERSION=5.2              # picker reads "Claude Fable 5.2"
+#               Unset, the apps hide it (GET /jesse/models still reports it, with
+#               configured=false). Verified on the subscription login 2026-11-17: real
+#               turns ran `claude-fable-5-2` with no API-key variable set (5.1 was verified
+#               the same way on 2026-09-10). Level `write`, like opus: same harness, same record.
+#   * `sonnet` — Claude Sonnet on the same login (kind "subscription"), armed by its slug
+#               exactly as fable is:
+#                   JESSE_MODEL_SONNET_MODEL=claude-sonnet-5-5
+#                   JESSE_MODEL_SONNET_VERSION=5.5             # picker reads "Claude Sonnet 5.5"
+#               Unset, the apps hide it (GET /jesse/models still reports it, with
+#               configured=false). Verified on the subscription login 2026-10-17: a real
+#               turn ran `claude-sonnet-5-5` with apiKeySource "none" and a 1M window; the
+#               `[1m]` form serves the same model, so pin the plain slug. Level `write`.
+#               Deck (Sonnet 5.5: 2.00 / 0.10 / 10.00 — cache reads 0.05x input); override
+#               with JESSE_MODEL_SONNET_PRICE_*.
 #
-# Pin opus when you arm fable, so "Claude Opus" in the picker stays Opus if the CLI's own
+# Pin opus when you arm fable or sonnet, so "Claude Opus" in the picker stays Opus if the CLI's own
 # default ever moves. A subscription entry is NOT health-probed (the login has no endpoint
 # to probe), so a slug the login does not serve shows up as a failed turn, not a red row.
-# Its deck (Fable 5.1: 10.00 / 0.25 / 50.00) is what the turn WOULD cost on the metered API,
+# Its deck (Fable 5.2: 8.00 / 0.20 / 40.00) is what the turn WOULD cost on the metered API,
 # the same thing the badge reports for opus; override with JESSE_MODEL_FABLE_PRICE_*.
 #
 # Adding a model is a PURE CONFIG EDIT here plus ONE env var for its token — no bridge
-# code change. Each model is health-probed on an interval; the apps only offer a model
-# that is CONFIGURED (its token env var is set) AND HEALTHY (its last probe passed).
+# code change. Each model is health-probed on an interval; the apps list only a model that
+# is CONFIGURED (its token env var is set), and let it be picked only while it is also
+# HEALTHY (its last probe passed); a configured model that fails its probe shows disabled
+# as "unreachable".
 #
 # Fields (id, kind, base_url, model are REQUIRED; the rest are optional):
 #   id             stable key the switch persists — A FAMILY NAME, NO VERSION IN IT
@@ -471,9 +802,12 @@ Answer the question I asked, not the one you wish I had asked.
 #                  answer is a control that silently does nothing, which is the one thing the
 #                  picker is not allowed to offer. The built-ins' scales were set from live
 #                  turns, not vendor tables (see `effort_from_env` in bridge/src/config.rs):
-#                    glm, qwen ... low, high, max     opus, fable ... high, max
-#                    kimi ........ none — `low` and `max` did not differ measurably on
-#                                  Fireworks, whatever its vendor documents
+#                    glm, qwen ... low, high, max     fable ......... high, max
+#                    opus, sonnet  medium, high, max (their CLI default is `medium`)
+#                    muse ........ low, medium, high
+#                    kimi ........ none. On K3 `low` and `max` did not differ measurably on
+#                                  Fireworks; K3.1 Pro (2026-11-05) does move with effort,
+#                                  and JESSE_MODEL_KIMI_EFFORT=low,high,max declares it
 #                  Re-declare a built-in from the launch env as JESSE_MODEL_<ID>_EFFORT=low,high,max
 #                  (an EMPTY value removes its control). The default of a built-in is always
 #                  `high`, because that is what the claude CLI sends when a turn names none.
@@ -535,12 +869,13 @@ Answer the question I asked, not the one you wish I had asked.
 #                  own built-in limit.
 #
 #                  NOTE THE `model_` PREFIX ON THE WIRE KEY. The unprefixed
-#                  `auto_compact_token_limit` is rejected by codex-cli 0.153.4 as an unknown
-#                  configuration field; the operator-facing key here is the short name and
-#                  the bridge emits the long one.
+#                  `auto_compact_token_limit` is rejected by codex-cli 0.153.4, 0.169.0 and
+#                  0.177.3 as an unknown configuration field; the operator-facing key here is the
+#                  short name and the bridge emits the long one.
 #
-#                  WHAT IT IS FOR: a large context is not uniformly priced. `gpt-6-astra`
-#                  carries ~1.05M tokens but bills input at 2x and output at 1.5x above 272K,
+#                  WHAT IT IS FOR: a large context is not uniformly priced. `gpt-6.3-astra`
+#                  and `gpt-6.2-sol` carry a 1.05M-token window, but a request above 272K
+#                  input tokens bills input and cached input at 2x and output at 1.5x,
 #                  so an operator who wants the model without the surcharge caps the session
 #                  below that line — e.g. `auto_compact_token_limit = 272000`. It is a cost
 #                  control, not a containment control.
@@ -576,8 +911,9 @@ Answer the question I asked, not the one you wish I had asked.
 #                  passing probe still speaks for the turn.
 #                  A THINKING model needs a wider timeout than 3s — it emits reasoning
 #                  before its first token even at max_tokens 1, and nothing bounds how long
-#                  that takes. Kimi K3 on Fireworks was measured at 1.2–5.4s (2026-08-04).
-#                  The built-in glm, kimi and qwen entries all think, and all set 15.
+#                  that takes. Kimi K3 on Fireworks was measured at 1.2–5.4s (2026-08-04);
+#                  K3.1 Pro, the current `kimi` default, at 0.85–1.26s (2026-11-05).
+#                  The built-in glm, kimi, qwen and muse entries all think, and all set 15.
 #                  A TIMEOUT is confirmed before it counts: the probe is asked once more
 #                  with at least 45s, and only that answer is recorded. A backend queued
 #                  behind a long generation (the single-request local gateway) is busy, not
@@ -589,7 +925,7 @@ Answer the question I asked, not the one you wish I had asked.
 #   full [[models]] block. Seconds, floored at 5; a zero/unparseable value is ignored with
 #   a startup warning. Priority per model, highest first: an explicit per-model
 #   health.interval_secs (below) > JESSE_HEALTH_INTERVAL_SECS > the built-in 60s default.
-#   Applies to the env-triple models (glm, kimi, qwen, local) and any [[models]] entry
+#   Applies to the env-triple models (glm, kimi, qwen, muse, local) and any [[models]] entry
 #   that omits its own interval_secs. Does NOT change the per-probe timeout or path.
 #
 # THREE WAYS TO REACH AN OPENAI-SHAPED MODEL, and they are not interchangeable:
@@ -724,9 +1060,17 @@ Answer the question I asked, not the one you wish I had asked.
 # picker label and nothing else, so the turn silently ran on the CLI's built-in default. If
 # you are reading an older deployment's logs, that is why its argv names no model.
 #
-# THE CLI VERSION MATTERS FOR THE SLUG YOU PICK. `gpt-6-astra` needs codex-cli 0.153.1 or
-# newer; the whole harness is measured against 0.153.4. An older binary takes the override
-# and then rejects the model name. `JESSE_CODEX_BIN` names the binary this harness runs.
+# THE CLI VERSION MATTERS FOR THE SLUG YOU PICK. `gpt-6.3-astra` needs codex-cli 0.177.1 or
+# newer, and `gpt-6.2-sol` 0.166.0 or newer; the whole harness is measured against 0.177.3.
+# On the ChatGPT subscription login the model list is served by OpenAI per client version:
+# on 2026-12-12 it listed `gpt-6.3-astra` to 0.177.1 and 0.177.3 and not to 0.177.0 or older,
+# and on 2026-11-17 it listed the 6.2 models to 0.166.0 onward and not to 0.165.0 or older.
+# An older binary takes the override and then rejects the model name.
+# `JESSE_CODEX_BIN` names the binary this harness runs.
+#
+# Prices are OpenAI's published Standard rates per 1M tokens for requests up to 272K input
+# tokens (developers.openai.com/api/docs/models/gpt-6.3-astra and .../gpt-6.2-sol). They feed
+# the cost badge only; a subscription login is not billed per token.
 #
 # Arm it with: JESSE_CODEX_TOKEN=...
 # [[models]]
@@ -737,16 +1081,34 @@ Answer the question I asked, not the one you wish I had asked.
 # base_url = "http://127.0.0.1:8900"       # health probe only on this path; the turn does
 #                                          # not use it — auth and endpoint come from the
 #                                          # subscription login in ~/.codex
-# model = "gpt-6-astra"                    # emitted as `-c model="gpt-6-astra"`; needs
-#                                          # codex-cli >= 0.153.1
+# model = "gpt-6.3-astra"                  # emitted as `-c model="gpt-6.3-astra"`; needs
+#                                          # codex-cli >= 0.177.1
 # auth_token_env = "JESSE_CODEX_TOKEN"     # the NAME of the env var, never the token
 #                                          # read-write by default: OS-sandboxed writes,
 #                                          # scoped to the vault
 # reasoning_effort = "xhigh"               # optional; low|medium|high|xhigh|max. Omit for
 #                                          # the model's own default — there is no "none"
-# auto_compact_token_limit = 272000        # optional; caps the session under Astra's 272K
-#                                          # line, above which input bills 2x and output 1.5x
-# price = { in_per_m = 1.25, cached_per_m = 0.13, out_per_m = 10.00 }
+# auto_compact_token_limit = 272000        # optional; caps the session under the 272K
+#                                          # input line, above which input and cached input
+#                                          # bill 2x and output 1.5x
+# price = { in_per_m = 8.00, cached_per_m = 0.40, out_per_m = 40.00 }
+# health = { interval_secs = 30, timeout_secs = 3 }
+#
+# A SECOND CODEX ENTRY, ON GPT 6.2 SOL. Same harness, same login, same binary; only the slug,
+# the effort and the price differ. Each entry is its own picker row. Sol has the same 1.05M
+# window and the same 272K pricing line as Astra, at a quarter of the price.
+# [[models]]
+# id = "codex-sol"
+# label = "Codex Sol"
+# kind = "hosted"
+# harness = "codex"
+# base_url = "http://127.0.0.1:8900"
+# model = "gpt-6.2-sol"                    # emitted as `-c model="gpt-6.2-sol"`; needs
+#                                          # codex-cli >= 0.166.0
+# auth_token_env = "JESSE_CODEX_TOKEN"
+# reasoning_effort = "medium"
+# auto_compact_token_limit = 272000
+# price = { in_per_m = 2.00, cached_per_m = 0.10, out_per_m = 10.00 }
 # health = { interval_secs = 30, timeout_secs = 3 }
 
 # ---------------------------------------------------------------------------
@@ -766,7 +1128,7 @@ Answer the question I asked, not the one you wish I had asked.
 # backend. That is a real egress of user uploads (consistent with running a hosted text
 # model there). Keep uploads local by pairing a local-only helper alias instead.
 #
-# DO NOT PAIR A NATIVELY-MULTIMODAL MODEL. `kimi` (K3) reads images itself, so leaving it
+# DO NOT PAIR A NATIVELY-MULTIMODAL MODEL. `kimi` (K3.1 Pro) reads images itself, so leaving it
 # UNPAIRED is what gives it vision: attachments take the CLI Read-tool path and the child
 # hands the model the actual image. Pairing it would transcribe the image to text first
 # and hide the pixels from a model that can see them — worse answers AND a second billed

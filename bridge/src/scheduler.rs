@@ -1067,12 +1067,78 @@ fn should_push(job: &ScheduleJob, outcome: Outcome, reason: &str, cascaded: bool
     if outcome == Outcome::Ran && reason == SPEECH_MODELS_CURRENT {
         return false;
     }
+    // A turn that looked and found nothing is the machine working too, and it said so with
+    // the sentinel. Only a CLEAN run can carry this reason (see `settle_clean_turn`), so a
+    // failure, a skip or a fire that wrote nothing still pushes whatever its reply said.
+    if outcome == Outcome::Ran && reason == QUIET_REASON {
+        return false;
+    }
+    // A strand entry that found nothing eligible is the queue working: a quiet night.
+    if outcome == Outcome::Ran && reason.starts_with(crate::strandjobs::NOTHING_ELIGIBLE) {
+        return false;
+    }
     true
 }
 
 /// The reason a weekly speech-model check records when every tier already had its target.
 /// Compared by value in [`should_push`].
 pub const SPEECH_MODELS_CURRENT: &str = "speech models current";
+
+/// The whole reply a scheduled turn gives to say "nothing changed, nothing needs Jeremy".
+/// Matched against the TRIMMED reply as a whole, never as a substring or a prefix: a reply
+/// that mentions the word while reporting something is a report, and is pushed.
+pub const QUIET_SENTINEL: &str = "JESSE_QUIET";
+
+/// The reason a quiet run records. Compared by value in [`should_push`].
+pub const QUIET_REASON: &str = "quiet: nothing to report";
+
+/// Whether a scheduled turn's reply is the quiet sentinel.
+pub fn is_quiet_reply(reply: &str) -> bool {
+    reply.trim() == QUIET_SENTINEL
+}
+
+/// Settle the outcome of a turn that finished CLEANLY, from the output contract's verdict
+/// and the reply. A quiet reply wins over both the contract and the operator reason: the
+/// turn looked and said there was nothing to do, so an unmatched `expect_output` is the
+/// absence of work, not a job that failed to write it. Everything else is as before.
+fn settle_clean_turn(
+    contract: (Outcome, String),
+    reply: &str,
+    operator: bool,
+) -> (Outcome, String) {
+    if is_quiet_reply(reply) {
+        return (Outcome::Ran, QUIET_REASON.to_string());
+    }
+    let (outcome, reason) = contract;
+    if operator && outcome == Outcome::Ran {
+        (outcome, OPERATOR_FIRE_REASON.to_string())
+    } else {
+        (outcome, reason)
+    }
+}
+
+/// Mark a quiet run's conversation READ through its latest reply, so it raises neither
+/// the badge nor an unread dot. The conversation and its transcript are kept; this only
+/// moves the read mark, the same register a device moves when it opens the transcript,
+/// with the bridge's clock as the last-writer-wins stamp.
+fn mark_conversation_read(
+    conversations: &ConversationStore,
+    flags: &FlagStore,
+    conversation_id: &str,
+    now_ms: u64,
+) {
+    let Some(rec) = conversations.get(conversation_id) else {
+        return;
+    };
+    flags.apply(
+        conversation_id,
+        &FlagUpdate {
+            read_through_ms: Some(rec.last_reply_ms),
+            read_updated_ms: Some(now_ms),
+            ..Default::default()
+        },
+    );
+}
 
 /// The consecutive-failure counts that send an escalation push, and nothing between them.
 ///
@@ -1309,11 +1375,14 @@ async fn run_chain(sched: Arc<Scheduler>, st: AppState, schedule: Arc<Schedule>,
     // expires is skipped and recorded, never started hours late.
     //
     // A chain made ONLY of built-in jobs (the weekly speech-model check) touches no working
-    // tree, so it neither waits behind nor holds up the lock that keeps two agents off one.
-    let needs_tree = schedule
-        .chain(&run.start_at)
-        .iter()
-        .any(|id| schedule.get(id).is_some_and(|j| j.builtin.is_none()));
+    // tree, so it neither waits behind nor holds up the lock that keeps two agents off one. A
+    // `devjob` runs on the cluster in a clone of its own, and its one vault write (the report)
+    // takes the write lock, so it does not need the tree either.
+    let needs_tree = schedule.chain(&run.start_at).iter().any(|id| {
+        schedule
+            .get(id)
+            .is_some_and(|j| j.builtin.is_none() && !j.is_devjob())
+    });
     let now = sched.clock().now_ms();
     let deadline_ms = due.due_ms + head.catch_up_secs.saturating_mul(1000);
     let wait = Duration::from_millis(deadline_ms.saturating_sub(now));
@@ -1393,6 +1462,18 @@ async fn run_chain(sched: Arc<Scheduler>, st: AppState, schedule: Arc<Schedule>,
             // model slot, no output contract — and lands in the record like any other member.
             MemberDecision::Run if job.builtin.is_some() => {
                 run_builtin(&sched, &st, job, &run).await
+            }
+            // A DEVJOB starts a coding agent on the cluster exactly as the tool does, and waits
+            // for its report. Its output contract is checked like a turn's, before and after.
+            MemberDecision::Run if job.is_devjob() => {
+                match output_already_fresh(&sched, &st, job, &run) {
+                    Some(path) => {
+                        broken_by.insert(id.clone(), id.clone());
+                        sched.state.set_output_path(&job.id, Some(path));
+                        RunResult::skipped(OUTPUT_FRESH_SKIP)
+                    }
+                    None => run_devjob(&sched, &st, job, &run).await,
+                }
             }
             MemberDecision::Run => match output_already_fresh(&sched, &st, job, &run) {
                 Some(path) => {
@@ -1521,6 +1602,9 @@ async fn run_one(
     let start_ms = system_time_to_ms(SystemTime::now());
     let mut req = JesseRequest::scheduled(&job.mode, prompt, job.model.clone());
     req.set_return_line(run.return_line.clone());
+    // Not typed by the owner: the apps fold this prompt away under the schedule's name.
+    req.set_sent_for(scheduled_sent_for(&job.id));
+    req.set_origin(format!("schedule:{}", job.id));
     // A REJECTION HERE IS A FAILURE, NOT A SKIP — and the line between the two is
     // whose decision it was. The slot wait above is the SCHEDULER deciding to stand
     // down, which is a skip. Everything below is the turn path refusing a turn the
@@ -1569,7 +1653,7 @@ async fn run_one(
                 // the job DID ITS WORK is a separate question, and one only the job's own
                 // declaration can answer. A job with no `expect_output` skips all of this
                 // and is `ran`, exactly as before.
-                let (outcome, reason) = match verify_output(sched, st, job, run, start_ms) {
+                let contract = match verify_output(sched, st, job, run, start_ms) {
                     OutputVerdict::NoContract => (Outcome::Ran, String::new()),
                     OutputVerdict::Satisfied(path) => {
                         sched.state.set_output_path(&job.id, Some(path));
@@ -1586,11 +1670,17 @@ async fn run_one(
                         )
                     }
                 };
-                let reason = if run.is_operator() && outcome == Outcome::Ran {
-                    OPERATOR_FIRE_REASON.to_string()
-                } else {
-                    reason
-                };
+                let (outcome, reason) = settle_clean_turn(contract, response, run.is_operator());
+                // A QUIET RUN LEAVES NOTHING UNREAD. Its reply was stamped on the way into
+                // the job store, so the read mark goes through that stamp.
+                if reason == QUIET_REASON {
+                    mark_conversation_read(
+                        &st.conversations,
+                        &st.flags,
+                        &conversation_id,
+                        system_time_to_ms(SystemTime::now()),
+                    );
+                }
                 return RunResult {
                     outcome,
                     reason,
@@ -1691,6 +1781,230 @@ async fn run_builtin(
         reply: None,
         conversation_id: None,
         transient: false,
+    }
+}
+
+/// How often a scheduled devjob's Job is read while the scheduler waits for its report.
+const DEVJOB_POLL: Duration = Duration::from_secs(15);
+
+/// How long past a run's Kubernetes deadline the scheduler still waits for its report: the
+/// watcher's pass interval, a log read and a vault write, with room to spare.
+const DEVJOB_REPORT_GRACE: Duration = Duration::from_secs(600);
+
+/// The longest a scheduled devjob may wait in the queue before the scheduler gives up on it.
+const DEVJOB_QUEUE_CEILING: Duration = Duration::from_secs(24 * 3600);
+
+/// A scheduled devjob's outcome, from its Job's annotations once it is reported: `failed` from
+/// a failed report; otherwise `ran`, unless the output contract is unmet.
+pub fn devjob_outcome(
+    job_name: &str,
+    outcome: Option<&str>,
+    pull_request: Option<&str>,
+    contract_missing: Option<&str>,
+) -> (Outcome, String) {
+    let what = outcome.unwrap_or("reported");
+    let pr = pull_request.map(|u| format!(" ({u})")).unwrap_or_default();
+    if outcome == Some(crate::devjob::RunOutcome::Failed.label()) {
+        return (Outcome::Failed, format!("dev job {job_name}: failed"));
+    }
+    match contract_missing {
+        Some(patterns) => (
+            Outcome::FiredNoOutput,
+            format!("dev job {job_name}: {what}{pr}, but nothing matching {patterns} was written"),
+        ),
+        None => (Outcome::Ran, format!("dev job {job_name}: {what}{pr}")),
+    }
+}
+
+/// Run one `kind = "devjob"` job: read the prompt (the fixed form) or pick the strand's first
+/// eligible line (the strand form, [`crate::strandjobs::fire`]), start the run exactly as
+/// `devjob_start` does, and wait for its report. `fired-no-output` when no report lands within
+/// the run's own Kubernetes deadline (counted from when it leaves the queue) plus
+/// [`DEVJOB_REPORT_GRACE`]. A strand fire with nothing eligible is `ran`, with its reason.
+async fn run_devjob(
+    sched: &Arc<Scheduler>,
+    st: &AppState,
+    job: &ScheduleJob,
+    run: &ChainRun,
+) -> RunResult {
+    if !job.is_devjob() {
+        return RunResult::failed("not a devjob");
+    }
+    let Some(svc) = st.cfg.devjob.service() else {
+        return RunResult::failed(
+            "`kind = \"devjob\"` needs [devjob] enabled (and [gateway] enabled) on this bridge",
+        );
+    };
+    let origin = format!("schedule:{}", job.id);
+    let (spec, start, step, started, fire_ms) = match (&job.devjob, &job.devjob_strand) {
+        (Some(template), _) => {
+            let prompt = match job.prompt.load(Path::new(&st.cfg.vault)) {
+                Ok(p) => p,
+                Err(e) => return RunResult::failed(e),
+            };
+            let slug = sched
+                .clock()
+                .expand_tokens(&template.branch_slug, run.calendar_ms);
+            let spec = match template.spec(slug, prompt) {
+                Ok(s) => s,
+                Err(e) => return RunResult::failed(format!("the run's spec is invalid: {e}")),
+            };
+            let started = Instant::now();
+            let fire_ms = system_time_to_ms(SystemTime::now());
+            sched.state.started_without_turn(&job.id, fire_ms);
+            let start = match svc.start(&spec, &origin).await {
+                Ok(s) => s,
+                Err(e) => return RunResult::failed(format!("the dev job did not start: {e}")),
+            };
+            (spec, start, None, started, fire_ms)
+        }
+        (None, Some(template)) => {
+            let started = Instant::now();
+            let fire_ms = system_time_to_ms(SystemTime::now());
+            sched.state.started_without_turn(&job.id, fire_ms);
+            let date = sched
+                .clock()
+                .expand_tokens("{year}{month}{day}", run.calendar_ms);
+            let studio = st.cfg.hostrun.service();
+            match crate::strandjobs::fire(
+                &svc,
+                studio.as_ref(),
+                &notes_root(&st.cfg),
+                template,
+                &date,
+                &origin,
+            )
+            .await
+            {
+                crate::strandjobs::StrandFire::Failed(e) => return RunResult::failed(e),
+                // A Studio run has no clock: the entry has done its part once the run exists. The
+                // report reaches the vault through the hostrun watcher, never through this wait.
+                crate::strandjobs::StrandFire::StartedStudio { run_id, step } => {
+                    let reason = format!(
+                        "studio run {run_id} started for {} in Strands/{}",
+                        step.id, step.note
+                    );
+                    eprintln!("jesse-bridge: schedule FIRE id={} {reason}", job.id);
+                    return RunResult {
+                        outcome: Outcome::Ran,
+                        reason,
+                        job_id: None,
+                        duration_ms: Some(started.elapsed().as_millis() as u64),
+                        reply: None,
+                        conversation_id: None,
+                        transient: false,
+                    };
+                }
+                crate::strandjobs::StrandFire::Nothing(reason) => {
+                    eprintln!(
+                        "jesse-bridge: schedule FIRE id={} strand={} — {reason}",
+                        job.id, template.note
+                    );
+                    return RunResult {
+                        outcome: Outcome::Ran,
+                        reason,
+                        job_id: None,
+                        duration_ms: Some(started.elapsed().as_millis() as u64),
+                        reply: None,
+                        conversation_id: None,
+                        transient: false,
+                    };
+                }
+                crate::strandjobs::StrandFire::Started {
+                    started: start,
+                    step,
+                    spec,
+                } => (*spec, start, Some(step), started, fire_ms),
+            }
+        }
+        (None, None) => return RunResult::failed("not a devjob"),
+    };
+    eprintln!(
+        "jesse-bridge: schedule FIRE id={} devjob={} repo={} agent={} queued={}{}{}",
+        job.id,
+        start.job_name,
+        spec.repo,
+        spec.agent.label(),
+        start.queued,
+        step.map(|s| format!(" strand={} step={} prompt={}", s.note, s.id, s.prompt))
+            .unwrap_or_default(),
+        if run.is_operator() { " (operator)" } else { "" }
+    );
+    let deadline = Duration::from_secs(spec.active_deadline_secs()) + DEVJOB_REPORT_GRACE;
+    let finished = |outcome, reason| RunResult {
+        outcome,
+        reason,
+        job_id: None,
+        duration_ms: Some(started.elapsed().as_millis() as u64),
+        reply: None,
+        conversation_id: None,
+        transient: false,
+    };
+    loop {
+        tokio::time::sleep(DEVJOB_POLL).await;
+        let now = system_time_to_ms(SystemTime::now());
+        match svc.view(&start.job_name).await {
+            Ok(Some(v)) if v.reported => {
+                let missing =
+                    if v.outcome.as_deref() == Some(crate::devjob::RunOutcome::Failed.label()) {
+                        None
+                    } else {
+                        match verify_output(sched, st, job, run, fire_ms) {
+                            OutputVerdict::Missing(p) => {
+                                sched.state.set_output_path(&job.id, None);
+                                Some(p)
+                            }
+                            OutputVerdict::Satisfied(p) => {
+                                sched.state.set_output_path(&job.id, Some(p));
+                                None
+                            }
+                            OutputVerdict::NoContract => None,
+                        }
+                    };
+                let (outcome, reason) = devjob_outcome(
+                    &start.job_name,
+                    v.outcome.as_deref(),
+                    v.pull_request.as_deref(),
+                    missing.as_deref(),
+                );
+                return finished(outcome, reason);
+            }
+            Ok(Some(v)) => {
+                // The deadline runs from when the Job left the queue, as Kubernetes's does.
+                let released = v.started_ms.filter(|_| !v.suspended);
+                let overdue = match released {
+                    Some(s) => now.saturating_sub(s) > deadline.as_millis() as u64,
+                    None => started.elapsed() > DEVJOB_QUEUE_CEILING,
+                };
+                if overdue {
+                    return finished(
+                        Outcome::FiredNoOutput,
+                        format!(
+                            "dev job {}: no report landed in the Inbox within its deadline",
+                            start.job_name
+                        ),
+                    );
+                }
+            }
+            Ok(None) => {
+                return finished(
+                    Outcome::FiredNoOutput,
+                    format!(
+                        "dev job {}: the Job is gone and no report was written",
+                        start.job_name
+                    ),
+                )
+            }
+            Err(e) => {
+                eprintln!(
+                    "jesse-bridge: schedule id={} devjob: {e} — retrying",
+                    job.id
+                );
+                if started.elapsed() > deadline + DEVJOB_QUEUE_CEILING {
+                    return finished(Outcome::FiredNoOutput, e);
+                }
+            }
+        }
     }
 }
 
@@ -1914,14 +2228,6 @@ pub async fn push_schedule_outcome(
         );
         return;
     };
-    let Some(token) = st.devices.get() else {
-        eprintln!(
-            "jesse-bridge: schedule PUSH id={schedule_id} outcome={} — no device registered, \
-             nothing sent",
-            outcome.label()
-        );
-        return;
-    };
     // The morning chain (by default) rewrites the day file in full, so its outcome push
     // also asks the phone to refresh the two cached snapshots — see `push_prefetch_jobs`.
     let prefetch = wants_prefetch(schedule_id, &push_prefetch_jobs());
@@ -1937,22 +2243,13 @@ pub async fn push_schedule_outcome(
     // Every push the bridge sends to the phone carries the unread count, so a scheduled
     // run's alert leaves the icon showing the same number the Chats tab does.
     let badge = Some(unread_conversation_count(&st.conversations, &st.flags));
-    match apns.push_payload(&token, payload, badge).await {
-        PushOutcome::Sent => eprintln!(
-            "jesse-bridge: schedule PUSH id={schedule_id} outcome={} sent",
-            outcome.label()
-        ),
-        PushOutcome::DeadToken => {
-            st.devices.clear();
-            eprintln!(
-                "jesse-bridge: schedule PUSH id={schedule_id} — device token rejected (410 \
-                 dead) — cleared"
-            );
-        }
-        PushOutcome::Failed(e) => {
-            eprintln!("jesse-bridge: schedule PUSH id={schedule_id} failed: {e} — swallowed")
-        }
-    }
+    let tally = push_to_devices(apns, &st.devices, "schedule", schedule_id, payload, badge).await;
+    eprintln!(
+        "jesse-bridge: schedule PUSH id={schedule_id} outcome={} sent to {} of {} device(s)",
+        outcome.label(),
+        tally.sent,
+        tally.devices()
+    );
 }
 
 /// Push the CONSECUTIVE-FAILURE escalation. Same client, same swallow-every-error
@@ -1989,30 +2286,14 @@ async fn push_alert(st: &AppState, schedule_id: &str, payload: Vec<u8>, what: &s
         );
         return;
     };
-    let Some(token) = st.devices.get() else {
-        eprintln!(
-            "jesse-bridge: schedule PUSH id={schedule_id} {what} — no device registered, \
-             nothing sent"
-        );
-        return;
-    };
     // Same rule as the outcome push: every push to the phone restates the unread count.
     let badge = Some(unread_conversation_count(&st.conversations, &st.flags));
-    match apns.push_payload(&token, payload, badge).await {
-        PushOutcome::Sent => {
-            eprintln!("jesse-bridge: schedule PUSH id={schedule_id} {what} sent")
-        }
-        PushOutcome::DeadToken => {
-            st.devices.clear();
-            eprintln!(
-                "jesse-bridge: schedule PUSH id={schedule_id} {what} — device token rejected \
-                 (410 dead) — cleared"
-            );
-        }
-        PushOutcome::Failed(e) => {
-            eprintln!("jesse-bridge: schedule PUSH id={schedule_id} {what} failed: {e} — swallowed")
-        }
-    }
+    let tally = push_to_devices(apns, &st.devices, "schedule", schedule_id, payload, badge).await;
+    eprintln!(
+        "jesse-bridge: schedule PUSH id={schedule_id} {what} sent to {} of {} device(s)",
+        tally.sent,
+        tally.devices()
+    );
 }
 
 // ---- The boot table ----------------------------------------------------------
@@ -2399,11 +2680,32 @@ fn schedule_row(sched: &Scheduler, schedule: &Schedule, job: &ScheduleJob) -> Va
         "profiles": job.profiles.names(),
         "mode": job.mode,
         // A built-in job has no prompt; it says which task it runs instead.
-        "prompt": match job.builtin {
-            Some(task) => format!("builtin:{}", task.label()),
-            None => job.prompt.label(),
+        "prompt": match (job.builtin, &job.devjob_strand) {
+            (Some(task), _) => format!("builtin:{}", task.label()),
+            (None, Some(d)) => format!("strand:{}", d.note),
+            (None, None) => job.prompt.label(),
         },
         "builtin": job.builtin.map(|t| t.label()),
+        // WHAT THE JOB RUNS: `turn`, `builtin` or `devjob` (`kind` is head or link).
+        "runs": if job.is_devjob() { "devjob" } else if job.builtin.is_some() { "builtin" } else { "turn" },
+        "devjob": match (&job.devjob, &job.devjob_strand) {
+            (Some(d), _) => json!({
+                "repo": d.repo,
+                "agent": d.agent.label(),
+                "model": d.model,
+                "branch_slug": d.branch_slug,
+                "test_command": d.test_command,
+                "timeout_minutes": d.timeout_minutes,
+            }),
+            // A strand entry's defaults; the repository and the rest come from the picked prompt.
+            (None, Some(d)) => json!({
+                "strand": d.note,
+                "agent": d.agent.map(|a| a.label()),
+                "model": d.model,
+                "timeout_minutes": d.timeout_minutes,
+            }),
+            (None, None) => Value::Null,
+        },
         "notify": job.notify,
         "timeout_secs": job.timeout_secs,
         "catch_up_secs": job.is_head().then_some(job.catch_up_secs),
@@ -2739,6 +3041,122 @@ mod tests {
             ..Default::default()
         }]);
         s.jobs.into_iter().next().unwrap()
+    }
+
+    // ---- quiet runs: the `JESSE_QUIET` sentinel ------------------------------
+
+    /// A clean run whose whole reply is the sentinel, bare or padded with whitespace, is
+    /// recorded as quiet and not pushed.
+    #[test]
+    fn a_quiet_reply_does_not_push_even_with_surrounding_whitespace() {
+        let j = job("archive", true);
+        for reply in ["JESSE_QUIET", "  JESSE_QUIET\n", "\n\n\tJESSE_QUIET \r\n"] {
+            let (outcome, reason) = settle_clean_turn((Outcome::Ran, String::new()), reply, false);
+            assert_eq!(outcome, Outcome::Ran, "{reply:?}");
+            assert_eq!(reason, QUIET_REASON, "{reply:?}");
+            assert!(!should_push(&j, outcome, &reason, false), "{reply:?}");
+        }
+    }
+
+    /// The sentinel is the whole reply or nothing: inside a report, or as a prefix, it is
+    /// a report, and a report is pushed.
+    #[test]
+    fn a_reply_that_merely_contains_the_sentinel_pushes() {
+        let j = job("archive", true);
+        for reply in [
+            "Archived 3 notes. JESSE_QUIET",
+            "JESSE_QUIET but one file could not be moved",
+            "JESSE_QUIETLY",
+            "jesse_quiet",
+            "",
+        ] {
+            let (outcome, reason) = settle_clean_turn((Outcome::Ran, String::new()), reply, false);
+            assert_ne!(reason, QUIET_REASON, "{reply:?}");
+            assert!(should_push(&j, outcome, &reason, false), "{reply:?}");
+        }
+    }
+
+    /// A failure is never silenced. A failed turn never reaches `settle_clean_turn`, and
+    /// its reason is the error, so whatever the reply said it pushes — and a failure that
+    /// somehow carried the quiet reason still pushes, because the rule is keyed on `ran`.
+    #[test]
+    fn a_failure_whose_reply_is_the_sentinel_still_pushes() {
+        let j = job("archive", true);
+        assert!(should_push(
+            &j,
+            Outcome::Failed,
+            "the turn was cancelled",
+            false
+        ));
+        assert!(should_push(&j, Outcome::Failed, QUIET_REASON, false));
+        assert!(should_push(&j, Outcome::FiredNoOutput, QUIET_REASON, false));
+    }
+
+    /// A quiet reply wins over an unmatched output contract: the turn looked and found
+    /// nothing to write, which is not a job that failed to write it.
+    #[test]
+    fn a_quiet_run_with_unmatched_expect_output_is_quiet_not_fired_no_output() {
+        let contract = (
+            Outcome::FiredNoOutput,
+            "the turn completed but wrote nothing matching [\"Inbox/x.md\"]".to_string(),
+        );
+        let (outcome, reason) = settle_clean_turn(contract.clone(), "JESSE_QUIET\n", false);
+        assert_eq!(outcome, Outcome::Ran);
+        assert_eq!(reason, QUIET_REASON);
+
+        // Without the sentinel the contract stands, exactly as before.
+        assert_eq!(settle_clean_turn(contract.clone(), "done", false), contract);
+        // And the operator reason is unchanged for a non-quiet clean run.
+        assert_eq!(
+            settle_clean_turn((Outcome::Ran, String::new()), "done", true),
+            (Outcome::Ran, OPERATOR_FIRE_REASON.to_string())
+        );
+    }
+
+    /// A quiet run is recorded as `ran` with the quiet reason in the record and the
+    /// ledger, and resets the failure streak like any other clean run.
+    #[test]
+    fn a_quiet_run_records_its_reason_and_resets_the_streak() {
+        let ledger = std::env::temp_dir().join(format!(
+            "jesse-quiet-{}/Inbox/scheduled-jobs-ledger.jsonl",
+            random_hex()
+        ));
+        let s = ScheduleStateStore::new(None).with_ledger(Some(ledger.clone()));
+        s.finished("archive", Outcome::Failed, "boom", 1, None);
+        s.finished("archive", Outcome::FiredNoOutput, "nothing", 2, Some(1));
+        assert_eq!(s.get("archive").consecutive_failures, 2);
+
+        s.finished("archive", Outcome::Ran, QUIET_REASON, 3, Some(1));
+        let rec = s.get("archive");
+        assert_eq!(rec.consecutive_failures, 0);
+        assert_eq!(rec.outcome(), Some(Outcome::Ran));
+        assert_eq!(rec.last_reason, QUIET_REASON);
+
+        let text = std::fs::read_to_string(&ledger).unwrap();
+        let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(last["outcome"], "fired");
+        assert_eq!(last["reason"], QUIET_REASON);
+        let _ = std::fs::remove_dir_all(ledger.parent().unwrap().parent().unwrap());
+    }
+
+    /// A quiet run's conversation is marked read through its reply: no badge, no dot, and
+    /// the conversation itself is kept.
+    #[test]
+    fn a_quiet_runs_conversation_is_marked_read() {
+        let convs = ConversationStore::new(None);
+        let flags = FlagStore::new(None);
+        let cid = convs.mint(Some("scheduled"), 1_000).conversation_id;
+        convs.note_reply(&cid, 5_000);
+        assert_eq!(unread_conversation_count(&convs, &flags), 1);
+
+        mark_conversation_read(&convs, &flags, &cid, 6_000);
+        assert_eq!(unread_conversation_count(&convs, &flags), 0);
+        assert_eq!(flags.get(&cid).read_through_ms, 5_000);
+        assert!(convs.get(&cid).is_some(), "the conversation is kept");
+
+        // An unknown conversation is a no-op, not a flags row.
+        mark_conversation_read(&convs, &flags, "no-such-conversation", 6_000);
+        assert_eq!(flags.get("no-such-conversation"), SessionFlags::default());
     }
 
     // ---- built-in jobs: the weekly speech-model check -------------------------
@@ -4259,5 +4677,61 @@ prompt = "go"
             .find(|r| r.starts_with("overnight-wrapup"))
             .unwrap();
         assert!(wrapup.contains("home,away"), "{wrapup}");
+    }
+}
+
+#[cfg(test)]
+mod strand_entry_tests {
+    use super::*;
+
+    fn strand_schedule() -> Schedule {
+        validate_schedule(&[ScheduleToml {
+            id: Some("queue".to_string()),
+            at: Some("02:20".to_string()),
+            kind: Some("devjob".to_string()),
+            strand: Some("Jesse-App".to_string()),
+            agent: Some("codex".to_string()),
+            timeout: Some(60),
+            ..Default::default()
+        }])
+    }
+
+    /// `GET /jesse/schedule` names the strand under `devjob`, and the prompt as `strand:<note>`.
+    #[test]
+    fn the_endpoint_shows_a_strand_entry_with_its_strand() {
+        let schedule = strand_schedule();
+        assert!(schedule.invalid.is_empty(), "{:?}", schedule.invalid);
+        let sched = Scheduler::new(Arc::new(schedule.clone()), None);
+        let row = schedule_row(&sched, &schedule, schedule.get("queue").unwrap());
+        assert_eq!(row["runs"], "devjob");
+        assert_eq!(row["prompt"], "strand:Jesse-App");
+        assert_eq!(
+            row["devjob"],
+            json!({ "strand": "Jesse-App", "agent": "codex", "model": null, "timeout_minutes": 60 })
+        );
+    }
+
+    /// A fire with nothing eligible is `ran`, and not pushed; a strand failure still is.
+    #[test]
+    fn nothing_eligible_is_a_quiet_ran() {
+        let schedule = strand_schedule();
+        let job = schedule.get("queue").unwrap();
+        let reason = format!(
+            "{}Jesse-App: A1: in flight",
+            crate::strandjobs::NOTHING_ELIGIBLE
+        );
+        assert!(!should_push(job, Outcome::Ran, &reason, false));
+        assert!(should_push(
+            job,
+            Outcome::Failed,
+            "strand Jesse-App is done (its front matter says state: done)",
+            false
+        ));
+        assert!(should_push(
+            job,
+            Outcome::Ran,
+            "dev job agent-x: no changes",
+            false
+        ));
     }
 }

@@ -24,6 +24,16 @@ import Observation
 public struct OfflineLookupSettings: @unchecked Sendable {
     public static let enabledKey = "vault.offlineLookup.enabled"
     public static let measuredPromptKey = "vault.offlineLookup.measuredPromptCharacters"
+    /// The app's owner-name setting. NOT a key of this feature's own — it is the app's
+    /// one personalization value, which `PromptStore` reads for the prompts it builds, and
+    /// declared here because this package cannot see that enum and the string must exist
+    /// exactly once. `PromptStore` reads it back from here.
+    ///
+    /// WRITTEN IN ONE PLACE: the `ownerName` setter below. The field that calls it is
+    /// `OwnerNameSettingsRows` (Settings › Vault folder › Owner name), embedded in the
+    /// iPhone's `SettingsView` and the Mac's `MacSettingsView`; `PromptStore.ownerName`'s
+    /// setter delegates to the same setter.
+    public static let ownerNameKey = "jesse.owner.name"
 
     private let defaults: UserDefaults
 
@@ -67,9 +77,40 @@ public struct OfflineLookupSettings: @unchecked Sendable {
         VaultRetrievalBudget.forMeasuredPrompt(measuredPromptCharacters)
     }
 
-    /// The Settings row's second line.
-    public var description: String {
-        VaultRetrievalBudget.describe(measuredPromptCharacters)
+    /// How the vault names the owner, or nil when this device has no name for him.
+    ///
+    /// ONE NAME, OR SEVERAL SEPARATED BY COMMAS (`Jeremy, Jeremiah, Jeremia, Andrews`).
+    /// A person has more than one name in his own notes — the short one in prose, the
+    /// legal one in capitals on a booking, the local spelling, the surname in a list —
+    /// and a prefix term matches exactly one of them. The retriever treats the whole list
+    /// as ONE concept (`LookupQuery.ownerForms`); a setting holding a single name behaves
+    /// exactly as it always did. What a SENTENCE calls him is the first form alone, which
+    /// is what `PromptStore.ownerName` answers with.
+    ///
+    /// Nil rather than a placeholder: `PromptStore.ownerName` answers "the user" on an
+    /// unset device because it is building a SENTENCE, and handing "the user" to the index
+    /// as a keyword would require a note to contain the word "user". A device with no name
+    /// set must retrieve exactly as it did before this existed.
+    ///
+    /// SET by `OwnerNameSettingsRows`, the "Owner name" field in the Vault folder section
+    /// of both Settings screens (`SettingsView` on the iPhone, `MacSettingsView` on the
+    /// Mac), and by `PromptStore.ownerName`'s setter, which delegates here. The setter is
+    /// the only code that writes `ownerNameKey`: it stores the trimmed value, and removes
+    /// the key when that is empty, so a cleared field reads back as nil.
+    public var ownerName: String? {
+        get {
+            let value = (defaults.string(forKey: Self.ownerNameKey) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return value.isEmpty ? nil : value
+        }
+        nonmutating set {
+            let value = (newValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if value.isEmpty {
+                defaults.removeObject(forKey: Self.ownerNameKey)
+            } else {
+                defaults.set(value, forKey: Self.ownerNameKey)
+            }
+        }
     }
 }
 
@@ -135,9 +176,32 @@ public final class OfflineLookupDiagnostics {
     public func clear() { records = [] }
 }
 
+/// What a composer asks of the on-device path: where a send goes, and what the device makes
+/// of a question it takes.
+///
+/// A protocol over the two calls the apps actually make, so a test can drive the whole send
+/// path — routed offline, answered, refused, queued — without a vault folder, an index, or a
+/// model on the host. The production conformance is `OfflineAnswerService` below and there is
+/// no other; this exists to make the app's own behaviour testable, not to invite a second
+/// implementation of the offline pipeline.
+@MainActor
+public protocol OfflineAnswering: AnyObject {
+    /// The route one send takes.
+    func route(reachability: BridgeReachabilityState) -> OfflineSendRoute
+    /// Answer one question from the copy of the vault on this device.
+    func answer(_ question: String) async -> VaultAnswerOutcome
+    /// The line the reply ends with when this device cannot resolve "my", or nil.
+    func ownerNameNotice(for question: String) -> String?
+}
+
+public extension OfflineAnswering {
+    /// Nothing to say, for a conformance that has no settings to read (the tests' fakes).
+    func ownerNameNotice(for question: String) -> String? { nil }
+}
+
 /// Gate, retrieve, answer.
 @MainActor
-public final class OfflineAnswerService {
+public final class OfflineAnswerService: OfflineAnswering {
     /// See the GOTCHA in this target's `Package.swift` comment.
     nonisolated deinit {}
 
@@ -155,7 +219,9 @@ public final class OfflineAnswerService {
     private let settings: OfflineLookupSettings
     private let diagnostics: OfflineLookupDiagnostics
     private let timeLimit: TimeInterval
-    private let now: @Sendable () -> Date
+    /// ONE CLOCK for the whole turn: the day the retriever resolves "today" against, the
+    /// day the prompt states, and the stopwatch the diagnostics row is timed with.
+    private let clock: VaultClock
 
     public init(source: VaultIndexSource = .shared,
                 generator: any VaultAnswerGenerating,
@@ -164,7 +230,7 @@ public final class OfflineAnswerService {
                 settings: OfflineLookupSettings = OfflineLookupSettings(),
                 diagnostics: OfflineLookupDiagnostics = .shared,
                 timeLimit: TimeInterval = VaultAnswerer.defaultTimeLimit,
-                now: @escaping @Sendable () -> Date = { Date() }) {
+                clock: VaultClock = .device) {
         self.source = source
         self.generator = generator
         self.embedding = embedding
@@ -172,7 +238,7 @@ public final class OfflineAnswerService {
         self.settings = settings
         self.diagnostics = diagnostics
         self.timeLimit = timeLimit
-        self.now = now
+        self.clock = clock
     }
 
     /// Whether this device can take the on-device route at all. Read by the composer's
@@ -208,14 +274,14 @@ public final class OfflineAnswerService {
     /// refusals, because "why did it queue that?" is the question the list exists to
     /// answer.
     public func answer(_ question: String) async -> VaultAnswerOutcome {
-        let started = now()
+        let started = clock.now()
         func finish(_ outcome: VaultAnswerOutcome, gate: String,
                     hits: Int = 0, chunks: Int = 0, characters: Int = 0)
             -> VaultAnswerOutcome {
             diagnostics.record(OfflineLookupRecord(
                 question: question, gateVerdict: gate, hitCount: hits,
                 chunkCount: chunks, characters: characters,
-                elapsed: now().timeIntervalSince(started), outcome: outcome.label))
+                elapsed: clock.now().timeIntervalSince(started), outcome: outcome.label))
             return outcome
         }
 
@@ -229,16 +295,30 @@ public final class OfflineAnswerService {
             return finish(.unanswered(.noHits), gate: "passed")
         }
 
-        let retriever = VaultRetriever(index: index, expander: expander, embedding: embedding)
+        // THE OWNER'S NAME GOES IN HERE, from the same setting the app's own prompts read.
+        // A first-person question ("what's my birthday") means nothing to an index over
+        // notes that call him by name, and this is the one place on the offline path that
+        // knows both.
+        let retriever = VaultRetriever(index: index, expander: expander,
+                                       embedding: embedding, ownerName: settings.ownerName,
+                                       clock: clock)
         let retrieved = await retriever.retrieve(question: question, budget: settings.budget)
         guard !retrieved.chunks.isEmpty else {
             return finish(.unanswered(.noHits), gate: "passed", hits: retrieved.hitCount)
         }
 
-        let outcome = await VaultAnswerer(generator: generator, timeLimit: timeLimit)
+        let outcome = await VaultAnswerer(generator: generator, timeLimit: timeLimit,
+                                          clock: clock, ownerName: settings.ownerName)
             .answer(question: question, chunks: retrieved.chunks)
         return finish(outcome, gate: "passed", hits: retrieved.hitCount,
                       chunks: retrieved.chunks.count, characters: retrieved.characters)
+    }
+
+    /// The line an offline reply to `question` ends with when this device cannot tell whose
+    /// "my" it means, or nil. Read from the same setting the retriever just used, so the
+    /// footer can never disagree with the search it describes.
+    public func ownerNameNotice(for question: String) -> String? {
+        OfflineLookupReply.ownerNameNotice(question: question, ownerName: settings.ownerName)
     }
 
     /// Warm the model when a composer on an unreachable device gains focus. Silent

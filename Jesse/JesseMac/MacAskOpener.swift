@@ -29,15 +29,19 @@ enum MacAskOpener {
         return stage(context, coordinator: coordinator)
     }
 
-    /// Today's conversation about this exact reading, if one was started and sent. Only
-    /// sent conversations exist to be found — a staged thread is not in the store.
+    /// Today's conversation about this exact reading, if one was started and sent — or, for
+    /// a domain whose subject carries on across days (a reminder), the conversation about it
+    /// from any day. Only sent conversations exist to be found — a staged thread is not in
+    /// the store.
     static func resumable(_ context: AskContext, modelContext: ModelContext,
                           now: Date = Date()) -> JesseThread? {
         let key = context.scopeKey
-        let dayStart = Calendar.current.startOfDay(for: now)
+        // Today's start for a reading; no limit for a reminder, whose discussion carries on
+        // across days (`AskContext.resumeWindowStart`).
+        let since = context.resumeWindowStart(now: now)
         var descriptor = FetchDescriptor<JesseThread>(
             predicate: #Predicate { thread in
-                thread.askScopeKey == key && thread.createdAt >= dayStart && !thread.isArchived
+                thread.askScopeKey == key && thread.createdAt >= since && !thread.isArchived
             },
             sortBy: [SortDescriptor(\.updatedAt, order: .reverse)])
         descriptor.fetchLimit = 1

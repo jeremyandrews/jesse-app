@@ -136,6 +136,21 @@ pub struct AppState {
     // `JESSE_SPEECH=off`. Its pipeline is handed none of the rest of this struct — see
     // `crate::speech`.
     pub speech: Arc<crate::speech::SpeechService>,
+    // THE STRAND TICK LEDGER: which ticked strand steps have started their turn, which
+    // are still settling, and the tick turn in flight. Shared by the scan task `main`
+    // spawns and `POST /jesse/strands/{slug}/ticks`. Persisted to
+    // `<state_dir>/strand-ticks.json`; in memory with no state dir. See
+    // [`crate::strandticks`].
+    pub strand_ticks: Arc<crate::strandticks::TickLedger>,
+    // The ids of the app's vault writes already applied, and the lock that serialises
+    // `POST /jesse/vault/writes`. See `vaultwrites`.
+    pub vault_writes: Arc<crate::vaultwrites::VaultWriteLedger>,
+    // THE HEALTH ARCHIVE: the lazy Postgres pool behind `POST /jesse/health/ingest` and the
+    // diet mirror. `None` unless `[healthdb]` is ready, and set by `main` (as `apns` is), so
+    // `AppState::new` never builds a pool and the tests never touch a database by accident.
+    // `None` IS the unconfigured posture: the route answers `not_configured` and no task,
+    // pool or connection exists. See [`crate::healthdb`].
+    pub healthdb: Option<Arc<HealthDb>>,
 }
 
 impl AppState {
@@ -148,6 +163,10 @@ impl AppState {
         let retrieval_grace = Duration::from_secs(cfg.retrieval_grace_secs);
         let jobs_dir = cfg.jobs_dir();
         let device_file = cfg.device_file();
+        let strand_ticks = Arc::new(crate::strandticks::TickLedger::new(cfg.strand_ticks_file()));
+        let vault_writes = Arc::new(crate::vaultwrites::VaultWriteLedger::new(
+            cfg.vault_writes_file(),
+        ));
         let titles_file = cfg.titles_file();
         let flags_file = cfg.flags_file();
         let conversations_file = cfg.conversations_file();
@@ -225,6 +244,10 @@ impl AppState {
             profile,
             scheduler,
             artifacts,
+            strand_ticks,
+            vault_writes,
+            // `main` installs the pool when `[healthdb]` is ready.
+            healthdb: None,
         };
         // GIVE THE IN-PROCESS HARNESS ITS BROKER. This is the first point in the process where
         // both exist: the harness registry is built inside `Config::from_env`, and the broker
@@ -448,6 +471,7 @@ mod tests {
                     health: HealthConfig::default(),
                     vision: Vec::new(),
                     vision_complementary: false,
+                    transcription: None,
                 },
                 RegistryModel {
                     family: None,
@@ -472,6 +496,7 @@ mod tests {
                     health: HealthConfig::default(),
                     vision: Vec::new(),
                     vision_complementary: false,
+                    transcription: None,
                 },
             ],
         };

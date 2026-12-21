@@ -309,19 +309,19 @@ public enum ArtifactResolver {
     public static func message(for error: ArtifactFetchError, filename: String) -> String {
         switch error {
         case .notConfigured:
-            return "Set the bridge host and token in Settings."
+            return "Set the host and token in Settings."
         case .unreachable(let host):
             return "Couldn't reach \(host)."
         case .authFailed:
-            return "The bridge rejected the token — check it in Settings."
+            return "Jesse didn't accept the token. Check it in Settings."
         case .unknown:
-            return "The bridge doesn't have \(filename). It may have been produced by a different bridge."
+            return "Jesse doesn't have \(filename)."
         case .expired:
-            return "\(filename) is no longer stored on the bridge."
+            return "Jesse no longer has \(filename)."
         case .decodeFailed:
             return "Couldn't read \(filename)."
         case .server(let code):
-            return "The bridge returned \(code) for \(filename)."
+            return "Jesse returned \(code) for \(filename)."
         }
     }
 

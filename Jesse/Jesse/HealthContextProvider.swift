@@ -1,5 +1,8 @@
+import CoreLocation
 import Foundation
 import HealthKit
+import UIKit
+import JesseNetworking
 
 /// Errors from the windowed metric-series reads. Caught and degraded to `[]` by
 /// `series(for:windowDays:)`, so they never surface — a failed read just means
@@ -34,6 +37,10 @@ nonisolated struct HealthContextProvider: HealthContextProviding {
             HKQuantityType(.distanceSwimming),
             HKQuantityType(.distanceWalkingRunning),
             HKQuantityType(.distanceCycling),
+            // The GPS route: the per-turn block reduces its altitudes to ascent, descent
+            // and range for a recorder that writes no elevation metadata; the health
+            // archive uploads it whole to the bridge's ingest endpoint, and nowhere else.
+            HKSeriesType.workoutRoute(),
         ]
         for id in quantityReadIdentifiers { types.insert(HKQuantityType(id)) }
         for id in categoryReadIdentifiers { types.insert(HKCategoryType(id)) }
@@ -65,11 +72,18 @@ nonisolated struct HealthContextProvider: HealthContextProviding {
     /// The best-effort metric reads, injected so tests drive the isolation/timeout
     /// branches without HealthKit data. Defaults to the live HealthKit queries.
     private let fetches: HealthMetricFetches
+    /// Whether HealthKit's store can be read at all. Locked, it is encrypted and every
+    /// query fails, so the gather is skipped and the snapshot says why it is empty.
+    private let protectedDataAvailable: @Sendable () async -> Bool
 
     init(timeout: Duration = .milliseconds(1500),
          window: TimeInterval = WorkoutContextFormatter.windowHours * 3600,
          limit: Int = WorkoutContextFormatter.maxWorkouts,
-         fetches: HealthMetricFetches? = nil) {
+         fetches: HealthMetricFetches? = nil,
+         protectedDataAvailable: @escaping @Sendable () async -> Bool = {
+             await MainActor.run { UIApplication.shared.isProtectedDataAvailable }
+         }) {
+        self.protectedDataAvailable = protectedDataAvailable
         self.timeout = timeout
         self.window = window
         self.limit = limit
@@ -80,7 +94,8 @@ nonisolated struct HealthContextProvider: HealthContextProviding {
     }
 
     func snapshot() async -> HealthSnapshot {
-        await HealthContextTimeout.orEmpty(within: timeout) {
+        guard await protectedDataAvailable() else { return .locked }
+        return await HealthContextTimeout.orEmpty(within: timeout) {
             await HealthContextGather.snapshot(fetches)
         }
     }
@@ -305,11 +320,18 @@ nonisolated struct HealthContextProvider: HealthContextProviding {
     /// a failed, denied or empty read leaves its field nil and the formatter omits
     /// it, exactly as the running dynamics have always degraded. The reads inside
     /// one workout run concurrently too.
-    private static func enrich(_ base: WorkoutSummary, workout w: HKWorkout) async -> WorkoutSummary {
+    private static func enrich(_ base: WorkoutSummary, workout w: HKWorkout,
+                               routeBound: Duration = routeReadBound) async -> WorkoutSummary {
         let isSwim = base.swim != nil
         let needsStrokes = isSwim && base.swim?.strokeCount == nil
         let onFoot = base.isFootDistance
         let isRun = w.workoutActivityType == .running
+
+        // The route is read only when the recorder wrote no ascent metadata (Apple's
+        // Workout app does; Runna and other third parties do not), through the cache,
+        // and under its own hard bound, so a slow route costs its four numbers on this
+        // turn only and never the line.
+        let needsRoute = onFoot && base.elevationAscendedM == nil
 
         // Each of these makes its own HKHealthStore inside the query: the store is
         // not Sendable and must never be captured across a task boundary.
@@ -327,6 +349,10 @@ nonisolated struct HealthContextProvider: HealthContextProviding {
             try await sumOverWorkout(.stepCount, unit: .count(), workout: w)
         }
         async let splits: [Double]? = when(onFoot) { try await perKmSplits(for: w) }
+        async let route: RouteElevation? = needsRoute
+            ? await routeCache.elevation(for: w.uuid, workoutEnd: w.endDate,
+                                         within: routeBound) { await readRoute(w) }
+            : nil
 
         var s = await dynamics ?? base
         if let e = await effort {
@@ -337,7 +363,133 @@ nonisolated struct HealthContextProvider: HealthContextProviding {
         if let water = await water { s.swim?.waterTemperatureC = water }
         s.stepCount = await steps
         if let splits = await splits, !splits.isEmpty { s.splitSecondsPerKm = splits }
+        s.routeElevation = await route
         return s
+    }
+
+    // MARK: Workout detail backfill
+
+    /// How long the backfill waits for one route. There is no turn deadline on a backfill;
+    /// this is only a ceiling against a read that never answers.
+    static let backfillRouteBound: Duration = .seconds(60)
+
+    /// Every workout that started on or after `since`, oldest first, reduced and enriched
+    /// with EXACTLY the per-workout reads the feed uses (`summary(for:)` and `enrich`: route
+    /// elevation through the same cache and reducer, splits, laps, swim detail, effort,
+    /// running dynamics), with no turn deadline. Delivered in pages of `pageSize`
+    /// summaries, so the caller can post each page as it is read; `onPage` gets the page,
+    /// how many workouts have been read so far, and the total.
+    static func backfillWorkouts(
+        since: Date, pageSize: Int,
+        onPage: @Sendable ([WorkoutSummary], Int, Int) async throws -> Void
+    ) async throws {
+        guard HKHealthStore.isHealthDataAvailable() else { return }
+        let store = HKHealthStore()
+        let predicate = HKQuery.predicateForSamples(withStart: since, end: nil, options: [])
+        let sort = [NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)]
+        let workouts: [HKWorkout] = try await withCheckedThrowingContinuation { cont in
+            let q = HKSampleQuery(sampleType: .workoutType(), predicate: predicate,
+                                  limit: HKObjectQueryNoLimit, sortDescriptors: sort) { _, samples, error in
+                if let error { cont.resume(throwing: error); return }
+                cont.resume(returning: (samples as? [HKWorkout]) ?? [])
+            }
+            store.execute(q)
+        }
+        let total = workouts.count
+        var read = 0
+        let size = max(1, pageSize)
+        for pageStart in stride(from: 0, to: total, by: size) {
+            let page = Array(workouts[pageStart..<min(total, pageStart + size)])
+            // A page's workouts are enriched concurrently, as the feed does, and put
+            // back in order.
+            var enriched: [(Int, WorkoutSummary)] = await withTaskGroup(
+                of: (Int, WorkoutSummary).self
+            ) { group in
+                for (i, w) in page.enumerated() {
+                    group.addTask {
+                        (i, await enrich(summary(for: w), workout: w,
+                                         routeBound: backfillRouteBound))
+                    }
+                }
+                var acc: [(Int, WorkoutSummary)] = []
+                for await pair in group { acc.append(pair) }
+                return acc
+            }
+            enriched.sort { $0.0 < $1.0 }
+            read += page.count
+            try await onPage(enriched.map(\.1), read, total)
+        }
+    }
+
+    /// How long one gather waits for a route that is not cached yet. A read that
+    /// misses it is NOT lost: it runs on and lands in `routeCache`, so the next gather
+    /// renders it.
+    ///
+    /// The ceiling is the gather's own 1.5 s bound, which empties the whole block on
+    /// overrun. Before the route wait starts, the gather has already run the workout
+    /// sample query; the other per-workout reads run alongside the route, not after
+    /// it. 900 ms leaves 600 ms of that 1.5 s for the sample query and for those
+    /// concurrent reads to finish. No device timing went into the number: the
+    /// `route read` log line (series, points, milliseconds, inside or late) is where
+    /// the real figure comes from, and this should be tuned from it.
+    static let routeReadBound: Duration = .milliseconds(900)
+
+    /// The one route elevation cache, in Application Support, shared by every gather
+    /// for the life of the process and across launches.
+    static let routeCache = RouteElevationCache(
+        fileURL: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first?.appendingPathComponent("JesseRouteElevation", isDirectory: true)
+            .appendingPathComponent("route-elevation.json"),
+        report: { r in
+            let timing = r.withinBound ? "inside bound" : "late"
+            let fate = r.cached ? "cached" : "not cached"
+            Log.health.notice("route read: \(r.seriesCount) series, \(r.pointCount) points, \(r.milliseconds) ms, \(timing), \(fate)")
+        })
+
+    /// One read of the workout's route for the cache: the reduction plus its sizes,
+    /// `.noRoutes` when the workout owns no route series, `.failed` on any error.
+    private static func readRoute(_ w: HKWorkout) async -> RouteReadResult {
+        do { return try await routeElevation(for: w) } catch { return .failed }
+    }
+
+    /// The workout's route reduced to ascent, descent and altitude range. Each
+    /// `CLLocation` is mapped to its altitude and vertical accuracy at once and
+    /// dropped: no coordinate is kept, logged or returned, because nothing positional
+    /// may enter the per-turn block. (The health archive uploads whole routes to the
+    /// bridge's ingest endpoint; that is the one place a route leaves the phone.) A
+    /// workout may own several route series (one per segment); their readings are
+    /// joined in start order.
+    private static func routeElevation(for w: HKWorkout) async throws -> RouteReadResult {
+        guard HKHealthStore.isHealthDataAvailable() else { return .failed }
+        let store = HKHealthStore()
+        let routesQuery = HKAnchoredObjectQueryDescriptor(
+            predicates: [.sample(type: HKSeriesType.workoutRoute(),
+                                 predicate: HKQuery.predicateForObjects(from: w))],
+            anchor: nil)
+        let routes = try await routesQuery.result(for: store).addedSamples
+            .compactMap { $0 as? HKWorkoutRoute }
+            .sorted { $0.startDate < $1.startDate }
+        guard !routes.isEmpty else { return .noRoutes }
+
+        var samples: [AltitudeSample] = []
+        for route in routes {
+            try await readRouteLocations(route, store: store) { location in
+                samples.append(AltitudeSample(location))
+            }
+        }
+        return .reduced(RouteElevationReducer.reduce(samples),
+                        seriesCount: routes.count, pointCount: samples.count)
+    }
+
+    /// Walk every location HealthKit saved for one route, in order, every batch until done,
+    /// handing each to `each`. Shared by the elevation reduction above, which keeps two
+    /// numbers of each and drops the rest, and the health archive's route upload, which
+    /// keeps the location for the bridge's ingest endpoint and nowhere else.
+    static func readRouteLocations(_ route: HKWorkoutRoute, store: HKHealthStore,
+                                   _ each: (CLLocation) -> Void) async throws {
+        for try await location in HKWorkoutRouteQueryDescriptor(route).results(for: store) {
+            each(location)
+        }
     }
 
     /// Run one read and flatten every failure to nil, so a thrown, denied or empty
@@ -363,7 +515,7 @@ nonisolated struct HealthContextProvider: HealthContextProviding {
     /// `@Sendable` handler and hand-guarding the continuation against a second
     /// resume. A one-shot sample query has neither hazard and answers the same
     /// question.
-    private static func effortScore(for w: HKWorkout) async -> (score: Double, userRated: Bool)? {
+    static func effortScore(for w: HKWorkout) async -> (score: Double, userRated: Bool)? {
         if let rated = await bestEffort({ try await effortSample(.workoutEffortScore, for: w) }) {
             return (rated, true)
         }
@@ -423,15 +575,18 @@ nonisolated struct HealthContextProvider: HealthContextProviding {
         let hrStats = w.statistics(for: HKQuantityType(.heartRate))
         let avgHR = hrStats?.averageQuantity()?.doubleValue(for: bpm)
         let maxHR = hrStats?.maximumQuantity()?.doubleValue(for: bpm)
+        let onFoot = [.running, .walking, .hiking].contains(w.workoutActivityType)
         return WorkoutSummary(
             activityName: activityName(w.workoutActivityType),
             start: w.startDate,
             duration: w.duration,
+            elapsed: w.endDate.timeIntervalSince(w.startDate),
             distanceMeters: distanceMeters(for: w),
             activeEnergyKcal: kcal,
             averageHeartRateBPM: avgHR,
             maxHeartRateBPM: maxHR,
             source: w.sourceRevision.source.name,
+            brandName: w.metadata?[HKMetadataKeyWorkoutBrandName] as? String,
             productType: w.sourceRevision.productType,
             isIndoor: metaBool(w.metadata, HKMetadataKeyIndoorWorkout),
             averageMETs: metaQuantity(w.metadata, HKMetadataKeyAverageMETs,
@@ -449,7 +604,18 @@ nonisolated struct HealthContextProvider: HealthContextProviding {
             weatherHumidityPercent: metaQuantity(w.metadata, HKMetadataKeyWeatherHumidity,
                                                  .percent())
                 .flatMap { WorkoutContextFormatter.humidityPercent(fromRaw: $0) },
-            swim: swimDetail(for: w))
+            weatherConditionRawValue: metaNumber(w.metadata, HKMetadataKeyWeatherCondition)
+                .map { Int($0) },
+            // A run's laps (manual, or a coach app's intervals) are the same `.lap`
+            // events a swim carries; swims keep their own roll-up in `swimDetail`.
+            lapCount: onFoot ? lapEventCount(w) : nil,
+            swim: swimDetail(for: w),
+            // Identity for the structured record only; none of it reaches the line. The
+            // zone is the IANA name the recorder stamped, kept only when it parses.
+            workoutUUID: w.uuid.uuidString,
+            timeZoneIdentifier: (w.metadata?[HKMetadataKeyTimeZone] as? String)
+                .flatMap { TimeZone(identifier: $0)?.identifier },
+            sourceBundle: w.sourceRevision.source.bundleIdentifier)
     }
 
     /// The swim aggregates that need no query: pool length and location from the
@@ -489,6 +655,12 @@ nonisolated struct HealthContextProvider: HealthContextProviding {
             d.lapsByStroke = r.lapsByStroke
         }
         return d.isEmpty ? nil : d
+    }
+
+    /// The number of `.lap` events on a workout, or nil when it has none.
+    private static func lapEventCount(_ w: HKWorkout) -> Int? {
+        let n = (w.workoutEvents ?? []).filter { $0.type == .lap }.count
+        return n > 0 ? n : nil
     }
 
     // MARK: Metadata accessors
@@ -533,7 +705,10 @@ nonisolated struct HealthContextProvider: HealthContextProviding {
 
     // MARK: Sleep (last night)
 
-    private static func liveSleep() async throws -> SleepSummary? {
+    /// The newest sleep session in the last 36 hours, the same read the health block's sleep
+    /// line comes from. Internal so `HealthAutoTrigger` asks the same question when last
+    /// night arrives late, rather than a second sleep query of its own.
+    static func liveSleep() async throws -> SleepSummary? {
         guard HKHealthStore.isHealthDataAvailable() else { return nil }
         let store = HKHealthStore()
         // Look back 36h and take the most recent contiguous session (the last night).
@@ -723,7 +898,7 @@ nonisolated struct HealthContextProvider: HealthContextProviding {
     // MARK: Distance / activity naming
 
     /// First available distance statistic (swim / walk-run / cycle) in meters.
-    private static func distanceMeters(for w: HKWorkout) -> Double? {
+    static func distanceMeters(for w: HKWorkout) -> Double? {
         for id in [HKQuantityTypeIdentifier.distanceSwimming,
                    .distanceWalkingRunning,
                    .distanceCycling] {
@@ -742,7 +917,7 @@ nonisolated struct HealthContextProvider: HealthContextProviding {
     ///
     /// "Swim" is load-bearing beyond display: the pure formatter reads it to decide
     /// the whole-meter distance format and the swim detail segments.
-    private static func activityName(_ t: HKWorkoutActivityType) -> String {
+    static func activityName(_ t: HKWorkoutActivityType) -> String {
         switch t {
         case .swimming: return "Swim"
         case .running: return "Run"
@@ -815,5 +990,99 @@ nonisolated struct HealthContextProvider: HealthContextProviding {
         case .trackAndField: return "Track and field"
         default: return "Workout"
         }
+    }
+}
+
+// MARK: - Daily vitals (the Studio's vitals ledger)
+
+nonisolated extension HealthContextProvider {
+    /// The last `days` local days of vitals, one `VitalsDay` per date that knows anything,
+    /// oldest first. Every rule (night to wake date, averaging, blanks) is `DailyVitals`';
+    /// this only reads.
+    ///
+    /// ALL OR NOTHING, unlike the per-turn gather. The bridge REPLACES a day it is sent, so a
+    /// read that silently failed for one metric would erase that metric from a row that had
+    /// it. Any query error therefore throws and nothing is sent; the next refresh tries
+    /// again. (A locked phone is the common case: HealthKit's store is encrypted then, and
+    /// every query fails.)
+    static func dailyVitals(days: Int, now: Date = Date()) async throws -> [VitalsDay] {
+        guard HKHealthStore.isHealthDataAvailable(), days > 0 else { return [] }
+        let tz = TimeZone.current
+        let dates = DailyVitals.dayKeys(endingAt: now, days: days, timeZone: tz)
+        let bpm = HKUnit.count().unitDivided(by: .minute())
+
+        async let sleep = sleepSamples(days: days, now: now)
+        async let resting = dailyQuantity(.restingHeartRate, unit: bpm,
+                                          options: .discreteAverage, days: days)
+        async let hrv = dailyQuantity(.heartRateVariabilitySDNN, unit: .secondUnit(with: .milli),
+                                      options: .discreteAverage, days: days)
+        async let steps = dailyQuantity(.stepCount, unit: .count(),
+                                        options: .cumulativeSum, days: days)
+        async let kcal = dailyQuantity(.activeEnergyBurned, unit: .kilocalorie(),
+                                       options: .cumulativeSum, days: days)
+        async let resp = endDatedReadings(.respiratoryRate, unit: bpm, days: days, now: now)
+        async let temp = endDatedReadings(.appleSleepingWristTemperature, unit: .degreeCelsius(),
+                                          days: days, now: now)
+
+        func byDay(_ points: [MetricSeriesPoint]) -> [String: Double] {
+            Dictionary(points.map { (DailyVitals.dayKey($0.date, timeZone: tz), $0.value) },
+                       uniquingKeysWith: { _, last in last })
+        }
+        let quantities = DailyVitals.Quantities(
+            restingHr: byDay(try await resting),
+            hrv: byDay(try await hrv),
+            steps: byDay(try await steps),
+            activeKcal: byDay(try await kcal),
+            respRate: DailyVitals.averageByEndDay(try await resp, timeZone: tz),
+            wristTempC: DailyVitals.averageByEndDay(try await temp, timeZone: tz))
+        let nights = SleepReducer.nights(try await sleep, timeZone: tz)
+        return DailyVitals.assemble(dates: dates, nights: nights, quantities: quantities)
+    }
+
+    /// Every sleep sample that could belong to a night waking inside the window: from 18
+    /// hours before its first day, so the first night's evening half is included.
+    private static func sleepSamples(days: Int, now: Date) async throws -> [SleepSample] {
+        let start = Calendar.current.startOfDay(for: now)
+            .addingTimeInterval(-Double(days - 1) * 86_400 - 18 * 3600)
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: now, options: [])
+        let store = HKHealthStore()
+        let samples: [HKCategorySample] = try await withCheckedThrowingContinuation { cont in
+            let q = HKSampleQuery(sampleType: HKCategoryType(.sleepAnalysis), predicate: predicate,
+                                  limit: HKObjectQueryNoLimit, sortDescriptors: nil) { _, s, error in
+                if let error { cont.resume(throwing: error); return }
+                cont.resume(returning: (s as? [HKCategorySample]) ?? [])
+            }
+            store.execute(q)
+        }
+        return samples.map(sleepSample(from:))
+    }
+
+    /// Each sample of a quantity type ending inside the window, as its end instant and
+    /// value. For the overnight signals, which are dated by the morning they end on.
+    private static func endDatedReadings(_ id: HKQuantityTypeIdentifier, unit: HKUnit,
+                                         days: Int, now: Date) async throws
+        -> [(end: Date, value: Double)] {
+        let start = Calendar.current.startOfDay(for: now)
+            .addingTimeInterval(-Double(days - 1) * 86_400)
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: now,
+                                                    options: [.strictEndDate])
+        let store = HKHealthStore()
+        let samples: [HKQuantitySample] = try await withCheckedThrowingContinuation { cont in
+            let q = HKSampleQuery(sampleType: HKQuantityType(id), predicate: predicate,
+                                  limit: HKObjectQueryNoLimit, sortDescriptors: nil) { _, s, error in
+                if let error { cont.resume(throwing: error); return }
+                cont.resume(returning: (s as? [HKQuantitySample]) ?? [])
+            }
+            store.execute(q)
+        }
+        return samples.map { (end: $0.endDate, value: $0.quantity.doubleValue(for: unit)) }
+    }
+}
+
+extension AltitudeSample {
+    /// The ONLY lift from a route location into the per-turn health block's path: its altitude
+    /// and vertical accuracy. The coordinate is not read, so nothing downstream can carry it.
+    nonisolated init(_ location: CLLocation) {
+        self.init(altitude: location.altitude, verticalAccuracy: location.verticalAccuracy)
     }
 }

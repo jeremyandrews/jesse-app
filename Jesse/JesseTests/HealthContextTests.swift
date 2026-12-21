@@ -1,6 +1,7 @@
 import XCTest
 import HealthKit
 @testable import Jesse
+import JesseCore
 import JesseDietDisplay
 import JesseNetworking
 
@@ -32,7 +33,8 @@ final class HealthContextTests: XCTestCase {
     private func fullDaily() -> DailySummary {
         DailySummary(
             sleep: SleepSummary(totalMinutes: 438, deepMinutes: 82, remMinutes: 95,
-                                coreMinutes: 248, awakeMinutes: 18, isNap: false),
+                                coreMinutes: 248, awakeMinutes: 18, isNap: false,
+                                start: date(2026, 7, 3, 23, 30), end: date(2026, 7, 4, 7, 0)),
             restingHeartRateBPM: 52,
             hrvSDNNms: 68,
             hrEvents: [
@@ -76,10 +78,101 @@ final class HealthContextTests: XCTestCase {
     func testSleepNapLabel() {
         let nap = DailySummary(sleep: SleepSummary(totalMinutes: 47, deepMinutes: nil,
                                                    remMinutes: nil, coreMinutes: 47,
-                                                   awakeMinutes: nil, isNap: true))
+                                                   awakeMinutes: nil, isNap: true,
+                                                   start: date(2026, 7, 4, 10, 50),
+                                                   end: date(2026, 7, 4, 11, 37)))
         let line = DailySummaryFormatter.lines(from: nap, now: now, timeZone: utc).first
-        XCTAssertEqual(line, "Sleep (nap): 0.8h total, 47m core")
-        XCTAssertTrue(line!.contains("(nap)"))
+        XCTAssertEqual(line, "Sleep (nap, ended 2026-07-04 11:37): 0.8h total, 47m core")
+        XCTAssertTrue(line!.contains("(nap, ended "))
+    }
+
+    // MARK: - Daily-summary formatter: which night the sleep line names
+
+    /// The 2026-11-08 morning, in the owner's zone: woke 08:36, a turn at 08:51.
+    private let rome = TimeZone(identifier: "Europe/Rome")!
+    private func romeDate(_ y: Int, _ mo: Int, _ d: Int, _ h: Int, _ mi: Int) -> Date {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = rome
+        return cal.date(from: DateComponents(year: y, month: mo, day: d, hour: h, minute: mi))!
+    }
+    private func night(endingOn day: Int, at hour: Int, _ minute: Int,
+                       isNap: Bool = false) -> SleepSummary {
+        SleepSummary(totalMinutes: 444, deepMinutes: 61, remMinutes: 102, coreMinutes: 268,
+                     awakeMinutes: 14, isNap: isNap,
+                     start: romeDate(2026, 11, day - 1, 23, 40),
+                     end: romeDate(2026, 11, day, hour, minute))
+    }
+
+    /// Last night keeps exactly the bytes it always had.
+    func testSleepLineForLastNightIsUnchangedByteForByte() {
+        let d = DailySummary(sleep: night(endingOn: 8, at: 8, 36))
+        XCTAssertEqual(DailySummaryFormatter.lines(from: d, now: romeDate(2026, 11, 8, 8, 51),
+                                                   timeZone: rome),
+                       ["Sleep (last night): 7.4h total, 61m deep, 102m REM, 268m core, 14m awake"])
+    }
+
+    /// The previous night, still the newest on the phone at 08:51, is never called last
+    /// night: the line says last night has not synced and dates the one it shows.
+    func testSleepLineForAnOlderNightSaysLastNightHasNotSynced() {
+        let d = DailySummary(sleep: night(endingOn: 7, at: 7, 10))
+        XCTAssertEqual(DailySummaryFormatter.lines(from: d, now: romeDate(2026, 11, 8, 8, 51),
+                                                   timeZone: rome),
+                       ["Sleep: last night not synced from the Watch yet; newest night on the phone ended Sat 2026-11-07 07:10: 7.4h total, 61m deep, 102m REM, 268m core, 14m awake"])
+    }
+
+    /// A nap is dated by its end.
+    func testSleepLineForANapIsDated() {
+        var nap = night(endingOn: 8, at: 14, 25, isNap: true)
+        nap.totalMinutes = 47
+        nap.deepMinutes = nil; nap.remMinutes = nil; nap.awakeMinutes = nil
+        nap.coreMinutes = 47
+        XCTAssertEqual(DailySummaryFormatter.lines(from: DailySummary(sleep: nap),
+                                                   now: romeDate(2026, 11, 8, 15, 0),
+                                                   timeZone: rome),
+                       ["Sleep (nap, ended 2026-11-08 14:25): 0.8h total, 47m core"])
+    }
+
+    /// After a send, the not synced line stamps one day key and last night the other; a turn
+    /// with no night to judge stamps neither.
+    func testSleepStampsRecordWhichLineWentOut() {
+        let suite = "HealthContextTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let at = romeDate(2026, 11, 8, 8, 51)
+        HealthSleepStamps.record(.unknown, now: at, defaults: defaults)
+        XCTAssertNil(defaults.string(forKey: HealthAutoTrigger.sleepNotSyncedDayKey))
+        XCTAssertNil(defaults.string(forKey: HealthAutoTrigger.sleepLastNightSentDayKey))
+        HealthSleepStamps.record(.notSynced, now: at, defaults: defaults)
+        XCTAssertEqual(defaults.string(forKey: HealthAutoTrigger.sleepNotSyncedDayKey),
+                       DietDay.stamp(for: at))
+        XCTAssertNil(defaults.string(forKey: HealthAutoTrigger.sleepLastNightSentDayKey))
+        HealthSleepStamps.record(.lastNight, now: at, defaults: defaults)
+        XCTAssertEqual(defaults.string(forKey: HealthAutoTrigger.sleepLastNightSentDayKey),
+                       DietDay.stamp(for: at))
+    }
+
+    /// The resolver reports which line it rendered, from the same snapshot and clock.
+    func testResolutionCarriesTheSleepState() async {
+        let at = romeDate(2026, 11, 8, 8, 51)
+        func state(_ snap: HealthSnapshot) async -> HealthContextResolver.SleepState {
+            await HealthContextResolver.resolution(enabled: true, provider: FakeProvider(snap: snap),
+                                                   now: at, timeZone: rome).sleep
+        }
+        let fresh = await state(HealthSnapshot(daily: DailySummary(sleep: night(endingOn: 8, at: 8, 36)),
+                                               workouts: []))
+        let stale = await state(HealthSnapshot(daily: DailySummary(sleep: night(endingOn: 7, at: 7, 10)),
+                                               workouts: []))
+        let nap = await state(HealthSnapshot(daily: DailySummary(sleep: night(endingOn: 8, at: 8, 36,
+                                                                              isNap: true)),
+                                             workouts: []))
+        let none = await state(HealthSnapshot(daily: DailySummary(restingHeartRateBPM: 52),
+                                              workouts: []))
+        let locked = await state(.locked)
+        XCTAssertEqual(fresh, .lastNight)
+        XCTAssertEqual(stale, .notSynced)
+        XCTAssertEqual(nap, .unknown)
+        XCTAssertEqual(none, .unknown)
+        XCTAssertEqual(locked, .unknown)
     }
 
     func testHREventsOmittedWhenNoneAndWhenStale() {
@@ -419,7 +512,7 @@ final class HealthContextTests: XCTestCase {
         Weight: 78.4 kg (2026-07-03)
 
         1 recent workout from Apple Health (last 48h, newest first):
-        Swim — 2026-07-04 06:30, 30m, 1500 m, 420 kcal, avg HR 132, max HR 158 (Apple Watch)
+        Swim — 2026-07-04 06:30, 30m00s, 1500 m, 420 kcal, avg HR 132, max HR 158 (Apple Watch)
         """
         XCTAssertEqual(block, expected)
     }
@@ -434,7 +527,7 @@ final class HealthContextTests: XCTestCase {
             now: now, timeZone: utc)
         XCTAssertEqual(block, """
         1 recent workout from Apple Health (last 48h, newest first):
-        Swim — 2026-07-04 06:30, 30m, 1500 m, 420 kcal, avg HR 132, max HR 158 (Apple Watch)
+        Swim — 2026-07-04 06:30, 30m00s, 1500 m, 420 kcal, avg HR 132, max HR 158 (Apple Watch)
         """)
     }
 
@@ -604,7 +697,9 @@ final class HealthContextTests: XCTestCase {
                            averageRunningPowerW: 245, groundContactTimeMs: 240,
                            verticalOscillationCm: 8.1, strideLengthM: 1.15,
                            isIndoor: false, averageMETs: 9.4,
-                           elevationAscendedM: 84, stepCount: 4400,
+                           stepCount: 4400, lapCount: 5,
+                           routeElevation: RouteElevation(ascentM: 100, descentM: 98,
+                                                          minAltitudeM: 284, maxAltitudeM: 354),
                            splitSecondsPerKm: [358, 361, 364, 359, 360, 362, 357, 363])
         }
         let w = probe(sourceLength: 1)
@@ -631,6 +726,8 @@ final class HealthContextTests: XCTestCase {
                            "rung \(rung) is the widest tier that fits")
             XCTAssertEqual(rung >= 1, !line.contains("splits/km"), "rung \(rung): splits")
             XCTAssertEqual(rung >= 2, !line.contains("avg METs"), "rung \(rung): detail")
+            XCTAssertEqual(rung >= 2, !line.contains("(route)"), "rung \(rung): route elevation")
+            XCTAssertEqual(rung >= 2, !line.contains("5 laps"), "rung \(rung): laps")
             XCTAssertEqual(rung >= 3, !line.contains("power 245 W"), "rung \(rung): dynamics")
         }
     }
@@ -656,6 +753,50 @@ final class HealthContextTests: XCTestCase {
         XCTAssertLessThanOrEqual(block.utf8.count, HealthContextFormatter.maxBytes)
         XCTAssertTrue(block.contains("5 recent workouts"), "all five workouts retained")
         XCTAssertTrue(block.contains("splits/km"), "with their splits")
+    }
+
+    /// Five newest workouts carrying EVERY segment, the new ones included (elapsed,
+    /// laps, route elevation and range, weather condition, brand), under a full daily
+    /// summary: the block stays inside the cap, keeps all five lines, and each line
+    /// is exactly one of its own tiers, shed from the right in the existing order.
+    func testFiveFullWorkoutsWithEveryNewSegmentStayUnderTheCap() {
+        let runs = (0..<5).map { i in
+            WorkoutSummary(activityName: "Run", start: date(2026, 7, 4, 5 + i, 0), duration: 3000,
+                           elapsed: 3125, distanceMeters: 9000, activeEnergyKcal: 560,
+                           averageHeartRateBPM: 152, maxHeartRateBPM: 176,
+                           source: "Apple Watch Ultra 2", brandName: "Runna",
+                           averageRunningPowerW: 248, groundContactTimeMs: 238,
+                           verticalOscillationCm: 8.3, strideLengthM: 1.18,
+                           productType: "Watch7,5", isIndoor: false, averageMETs: 9.4,
+                           effortScore: 7, effortScoreIsUserRated: true,
+                           stepCount: 4900, weatherTemperatureC: 18, weatherHumidityPercent: 60,
+                           weatherConditionRawValue: 3, lapCount: 9,
+                           routeElevation: RouteElevation(ascentM: 100, descentM: 98,
+                                                          minAltitudeM: 284, maxAltitudeM: 354),
+                           splitSecondsPerKm: Array(repeating: 361, count: 9))
+        }
+        let block = HealthContextFormatter.block(daily: fullDaily(), workouts: runs,
+                                                 now: now, timeZone: utc)!
+        XCTAssertLessThanOrEqual(block.utf8.count, HealthContextFormatter.maxBytes)
+        XCTAssertTrue(block.contains("5 recent workouts"), "all five workouts retained")
+
+        let lines = block.split(separator: "\n").map(String.init).filter { $0.hasPrefix("Run — ") }
+        XCTAssertEqual(lines.count, 5)
+        var previousRung = 0
+        for (line, w) in zip(lines, runs.sorted { $0.start > $1.start }) {
+            let base = WorkoutContextFormatter.baseLine(for: w, timeZone: utc)
+            let dyn = WorkoutContextFormatter.dynamicsSuffix(for: w)
+            let detail = WorkoutContextFormatter.detailSuffix(for: w)
+            let splits = WorkoutContextFormatter.splitsSuffix(for: w)
+            let tiers = [base + dyn + detail + splits, base + dyn + detail, base + dyn, base]
+            let rung = tiers.firstIndex(of: line)
+            XCTAssertNotNil(rung, "a line is always one whole tier")
+            XCTAssertGreaterThanOrEqual(rung ?? 0, previousRung, "older lines never keep more")
+            previousRung = rung ?? previousRung
+        }
+        XCTAssertTrue(lines[0].contains("ascent 100 m (route), descent 98 m (route), "
+                                        + "elevation 284 to 354 m"),
+                      "the newest line keeps its detail")
     }
 
     /// The whole point of the two ceilings: a maximum-size health block and a
@@ -713,6 +854,63 @@ final class HealthContextTests: XCTestCase {
         XCTAssertTrue(out!.contains("Swim — 2026-07-04 06:30"))
     }
 
+    // MARK: - A locked phone
+
+    /// A gather on a locked phone renders one fixed line in place of both subsections,
+    /// through the same formatter every other line goes through, and under the cap.
+    func testLockedSnapshotRendersTheLockedLineAlone() {
+        let block = HealthContextFormatter.block(snapshot: .locked, now: now, timeZone: utc)
+        XCTAssertEqual(block,
+                       "Apple Health unreadable: the phone was locked when this turn was sent.")
+        XCTAssertLessThanOrEqual(block!.utf8.count, HealthContextFormatter.maxBytes)
+        XCTAssertFalse(block!.contains(DailySummaryFormatter.header))
+    }
+
+    /// An unlocked snapshot renders byte for byte what the daily and workouts path always has.
+    func testUnlockedSnapshotIsByteIdenticalToTheOldPath() {
+        let snap = HealthSnapshot(daily: fullDaily(),
+                                  workouts: [swim(start: date(2026, 7, 4, 6, 30))])
+        XCTAssertEqual(
+            HealthContextFormatter.block(snapshot: snap, now: now, timeZone: utc),
+            HealthContextFormatter.block(daily: snap.daily, workouts: snap.workouts,
+                                         now: now, timeZone: utc))
+        XCTAssertNil(HealthContextFormatter.block(snapshot: .empty, now: now, timeZone: utc))
+    }
+
+    /// The resolver attaches the locked line and reports the lock, which is what lets the
+    /// send path hold an automatic workout log.
+    func testResolveLockedAttachesTheLineAndReportsTheLock() async {
+        let out = await HealthContextResolver.resolution(
+            enabled: true, provider: FakeProvider(snap: .locked), now: now, timeZone: utc)
+        XCTAssertEqual(out.block, HealthContextFormatter.lockedLine)
+        XCTAssertTrue(out.locked)
+        let unlocked = await HealthContextResolver.resolution(
+            enabled: true, provider: FakeProvider(snap: .empty), now: now, timeZone: utc)
+        XCTAssertFalse(unlocked.locked)
+    }
+
+    /// The two automatic Health turns, the workout log and the morning refresh, are held on a
+    /// locked phone; any other turn goes out.
+    func testOnlyTheLockedWorkoutLogAndMorningRefreshAreHeld() {
+        XCTAssertTrue(HealthContextLockHold.shouldHold(text: HealthWorkoutLog.prompt, locked: true))
+        XCTAssertFalse(HealthContextLockHold.shouldHold(text: HealthWorkoutLog.prompt, locked: false))
+        XCTAssertTrue(HealthContextLockHold.shouldHold(text: HealthNewDay.prompt, locked: true))
+        XCTAssertFalse(HealthContextLockHold.shouldHold(text: HealthNewDay.prompt, locked: false))
+        XCTAssertFalse(HealthContextLockHold.shouldHold(text: "How did I sleep?", locked: true))
+        XCTAssertTrue(HealthContextLockHold.shouldHold(text: HealthLateSleep.prompt, locked: true),
+                      "the late sleep turn is held too: sent locked it would log no sleep")
+        XCTAssertFalse(HealthContextLockHold.shouldHold(text: HealthLateSleep.prompt, locked: false))
+    }
+
+    /// A workout log staged by an older build and replayed after an upgrade carries the old
+    /// wording; it is held the same way.
+    func testALockedWorkoutLogInThePreviousWordingIsHeld() throws {
+        let old = try XCTUnwrap(HealthWorkoutLog.previousPrompts.first)
+        XCTAssertNotEqual(old, HealthWorkoutLog.prompt)
+        XCTAssertTrue(HealthContextLockHold.shouldHold(text: old, locked: true))
+        XCTAssertFalse(HealthContextLockHold.shouldHold(text: old, locked: false))
+    }
+
     // MARK: - Timeout
 
     func testTimeoutFastOperationReturnsItsValue() async {
@@ -731,11 +929,37 @@ final class HealthContextTests: XCTestCase {
 
     // MARK: - Gather: per-metric failure isolation
 
+    // MARK: - Bounded single read
+
+    func testBoundedReadReturnsAFastValue() async {
+        let v = await BoundedRead.orNil(within: .seconds(2)) { 42 }
+        XCTAssertEqual(v, 42)
+    }
+
+    /// The route read's bound must hold even when the read ignores cancellation, as
+    /// a HealthKit query behind a checked continuation does: the caller resumes at
+    /// the bound with nil, and the workout line keeps everything else.
+    func testBoundedReadGivesUpOnAReadThatIgnoresCancellation() async {
+        let clock = ContinuousClock()
+        let started = clock.now
+        let v: Int? = await BoundedRead.orNil(within: .milliseconds(100)) {
+            await withCheckedContinuation { cont in
+                DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+                    cont.resume(returning: 7)
+                }
+            }
+        }
+        XCTAssertNil(v)
+        XCTAssertLessThan(clock.now - started, .seconds(1))
+    }
+
     func testGatherIsolatesAFailingMetric() async {
         struct Boom: Error {}
         var f = HealthMetricFetches.empty
         f.sleep = { SleepSummary(totalMinutes: 400, deepMinutes: nil, remMinutes: nil,
-                                 coreMinutes: nil, awakeMinutes: nil, isNap: false) }
+                                 coreMinutes: nil, awakeMinutes: nil, isNap: false,
+                                 start: Date(timeIntervalSince1970: 0),
+                                 end: Date(timeIntervalSince1970: 24_000)) }
         f.restingHR = { 52 }
         f.hrv = { throw Boom() }                       // one read fails…
         f.workouts = { throw Boom() }                  // …and so does the workout read

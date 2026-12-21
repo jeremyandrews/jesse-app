@@ -1,5 +1,6 @@
 import Foundation
 import JesseCore
+import JesseVault
 
 /// Per-mode custom prompts, persisted in UserDefaults (these aren't secret,
 /// unlike the bearer token, so not Keychain). Each mode has two *slots*:
@@ -52,25 +53,37 @@ enum PromptStore {
 
     /// UserDefaults key for the owner's display name — the personalization the app
     /// threads into locally-built prompt context (e.g. the diet-coach rollup).
-    private static let ownerNameKey = "jesse.owner.name"
+    ///
+    /// Defined in `OfflineLookupSettings` and read from there rather than spelled twice:
+    /// the offline vault answerer needs the same name (a first-person question is a
+    /// question about whoever this is), and two literals in two modules is how the two
+    /// halves would come to disagree about which setting they mean.
+    private static let ownerNameKey = OfflineLookupSettings.ownerNameKey
 
     /// How the app refers to the owner in prompt context it builds itself. Default
     /// "the user" (the generic identity a fresh install reads with). Set it in
-    /// Settings to a real name; the bridge's own wrappers are personalized
-    /// separately via its `jesse.local.toml` persona. A blank value reads as the
-    /// default so an empty field never sends "".
+    /// Settings › Vault folder › Owner name: the shared `OwnerNameSettingsRows` field,
+    /// embedded in the iPhone's `SettingsView` and the Mac's `MacSettingsView`, which
+    /// writes through `OfflineLookupSettings.ownerName`'s setter. The bridge's own
+    /// wrappers are personalized separately via its `jesse.local.toml` persona. A blank
+    /// value reads as the default so an empty field never sends "".
+    ///
+    /// THE SETTER DELEGATES to `OfflineLookupSettings.ownerName`, so the key is written in
+    /// one place: trimmed, and removed rather than stored empty.
+    ///
+    /// THE FIRST FORM ONLY. The setting may hold several spellings of the same person
+    /// separated by commas, because the offline retriever needs every way his own notes
+    /// name him (`OfflineLookupSettings.ownerName`). A sentence needs one name, and the
+    /// first is the one he is called; "Jeremy, Jeremiah, Jeremia, Andrews" in the middle
+    /// of a coach rollup would read as four people.
     static var ownerName: String {
         get {
             let v = (defaults.string(forKey: ownerNameKey) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(separator: ",").first
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
             return v.isEmpty ? "the user" : v
         }
-        set {
-            defaults.set(
-                newValue.trimmingCharacters(in: .whitespacesAndNewlines),
-                forKey: ownerNameKey
-            )
-        }
+        set { OfflineLookupSettings(defaults: defaults).ownerName = newValue }
     }
 
     // MARK: - Reads

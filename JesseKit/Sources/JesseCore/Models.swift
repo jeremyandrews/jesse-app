@@ -210,6 +210,12 @@ public final class JesseThread {
     // code (matching `isFavorite`/`aiTitle`), and an old row with no value reads as
     // `.phone`.
     public var origin: String = ThreadOrigin.phone.rawValue
+    // What sent this conversation's OPENING turn when the owner did not type it, as the
+    // bridge recorded it (`sent_for` on the conversation list): "Scheduled: archive box",
+    // "Morning routine". It is how a device that never sent that turn still folds it away.
+    // Nil for a typed conversation and against a bridge that predates the field. Additive
+    // optional property, so SwiftData lightweight-migrates.
+    public var sentFor: String?
     // Whether this thread is archived: hidden from the main list (All / Favorites /
     // Watch) and shown only in the dedicated Archived view, from which it can be
     // restored. Distinct from deletion: archiving keeps the thread and its turns and
@@ -554,15 +560,6 @@ public final class JesseThread {
     /// 2 after a turn is appended (invalidation). Not persisted.
     public var orderedSortCount: Int { orderedMemo.sortCount }
 
-    /// The whole conversation as a role-labeled Markdown transcript, for copy /
-    /// share. Uses each turn's *raw* text so any links or formatting survive,
-    /// with a blank line between turns so it reads cleanly when pasted.
-    public var sharedTranscript: String {
-        orderedTurns
-            .map { "**\($0.isUser ? "You" : "Jesse"):** \($0.text)" }
-            .joined(separator: "\n\n")
-    }
-
     /// Max length of a derived thread title before it's truncated with an ellipsis.
     public static let titleCharacterLimit = 60
 
@@ -645,6 +642,26 @@ public final class Turn {
     // `AttachedContext.contextLabel`).
     public var contextLabel: String?
 
+    // What SENT this user turn when the owner did not type it: the label its folded prompt
+    // row shows ("Morning routine", "Health: start new day"). Set by the code that composed
+    // the prompt at the moment it creates the turn, from where the turn came from, never
+    // from its wording. Nil for a typed turn and for every turn stored before this field;
+    // `PromptFold.hint` decides those from the thread instead. Additive optional property,
+    // so SwiftData lightweight-migrates.
+    public var sentFor: String?
+
+    // The model's working narration for a JESSE reply (the bridge's `narration`): what it said
+    // on its way to a tool call, kept apart from `text` (the answer) so the transcript can
+    // fold it away. Nil for a reply with none and for every reply stored before this field.
+    // Additive optional property.
+    public var thinkingText: String?
+
+    // A JESSE turn that IS narration: a hydrated transcript line the bridge marked as said on
+    // the way to a tool call. It renders folded into the Thinking row of the answer after it,
+    // never as a bubble of its own. False for every other turn and for every turn stored
+    // before this field. Additive defaulted property.
+    public var isNarration: Bool = false
+
     public init(role: TurnRole, text: String, createdAt: Date = Date()) {
         self.id = UUID()
         self.role = role.rawValue
@@ -709,6 +726,31 @@ public final class TurnAttachment {
 
     public var isImage: Bool { mime.hasPrefix("image/") }
     public var isPDF: Bool { mime == "application/pdf" }
+    /// Word, RTF, PowerPoint, Excel or text: the bridge read its text, so history keeps no
+    /// preview, only the name, and the row draws an icon in its place.
+    public var isDocument: Bool { !isImage && !isPDF }
+
+    /// The SF Symbol for a row with no picture to show.
+    public var placeholderIcon: String {
+        if isImage { return "photo" }
+        if isPDF { return "doc.text" }
+        switch mime {
+        case "text/csv", "text/tab-separated-values",
+             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+            return "tablecells"
+        case "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+            return "rectangle.on.rectangle"
+        case "application/json": return "curlybraces"
+        default: return "doc.text"
+        }
+    }
+
+    /// What VoiceOver says for the row.
+    public var accessibilityDescription: String {
+        if isImage { return "Image attachment: \(filename)" }
+        if isPDF { return "PDF attachment: \(filename)" }
+        return "Document attachment: \(filename)"
+    }
 }
 
 /// One file JESSE returned on a `Turn`, as history holds it.
@@ -826,9 +868,16 @@ public enum OutboxState: String {
 /// live here rather than in memory so a relaunch resumes the same schedule rather than
 /// granting a fresh budget.
 ///
+/// Not every item is a message the user typed. An OFFLINE REVIEW (`isOfflineReview`) is
+/// staged by the app itself, in the same save as the on-device reply it reports, so that what
+/// a 3B model answered while the bridge was away reaches the bridge by itself rather than
+/// riding whatever message happens to be sent next. It is an ordinary outbox item in every
+/// other respect, which is the point: one retry schedule, one reconcile pass, one per-message
+/// Retry.
+///
 /// `id` IS the wire `request_id` (the bridge's idempotency key). All properties are
 /// defaulted so existing stores lightweight-migrate, matching how `TurnAttachment`
-/// was added — including the two above, which is what makes this a lightweight migration
+/// was added — including the four above, which is what makes this a lightweight migration
 /// and not a migration plan. Registered in `AppModelContainer` via `JesseSchemaV2`.
 @Model
 public final class OutboxItem {
@@ -864,6 +913,19 @@ public final class OutboxItem {
     // that has already used four of its five attempts must not get five more because the
     // app was killed.
     public var nextRetryAt: Date?
+    // Whether this message is an OFFLINE REVIEW rather than something the user typed: the
+    // record of what the on-device model answered while the bridge was unreachable, staged
+    // the moment it answered so the existing retry schedule delivers it by itself. It needs
+    // a flag of its own because it is found by kind — a second answer on the same
+    // conversation is APPENDED to the review already staged rather than staging a second
+    // one, so a reconnect produces one review turn per conversation and not a queue of them.
+    public var isOfflineReview: Bool = false
+    // The exchanges this review is holding, JSON-encoded (`OfflineAnswerCarry.encode`).
+    // THE PAIRS ARE THE TRUTH and `text` is rendered from them, which is what makes the
+    // append possible after a relaunch: without them the only record of an earlier exchange
+    // would be the rendered text, and text cannot be appended to without reparsing it.
+    // Nil on every message that is not a review.
+    public var offlineReviewPairs: Data?
 
     @Relationship(deleteRule: .cascade, inverse: \OutboxAttachment.item)
     public var attachments: [OutboxAttachment] = []

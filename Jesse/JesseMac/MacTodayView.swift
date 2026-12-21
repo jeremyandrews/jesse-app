@@ -3,6 +3,7 @@ import SwiftData
 import JesseCore
 import JesseNetworking
 import JesseTodayDisplay
+import JesseAsk
 import JesseVault
 
 // The Mac's Today tab: the SAME day-file screen the iPhone shows, rendered from the
@@ -16,11 +17,11 @@ import JesseVault
 // Mac-only persistence, and no second idea of which rows are checked: check, move and
 // glance all go through the shared model to the same bridge endpoints the phone writes
 // to, so with both apps open the later action wins on the next refresh (the glance
-// flags are last-writer-wins bridge-side by construction). The one durable per-device
-// thing on this screen is the badge filter, kept in this Mac's own defaults through
-// `TodayViewPreferences`: the shared model holds view state but no storage, so which
-// preferences survive a relaunch is each shell's own decision. The view sort is
-// deliberately not one of them, on either platform.
+// flags are last-writer-wins bridge-side by construction). The durable per-device things
+// on this screen are the badge filter and the strand board's lens, kept in this Mac's own
+// defaults through `TodayViewPreferences`: the shared models hold view state but no
+// storage, so which preferences survive a relaunch is each shell's own decision. The
+// day's own sort is deliberately not one of them, on either platform.
 //
 // NO POLLING, exactly as on the phone. The screen refetches on the four things that can
 // actually have changed it: the shared view's own load-on-appear, ⌘R, the app becoming
@@ -42,8 +43,22 @@ struct MacTodayView: View {
     @State private var model: TodayDashboardModel
 
     /// The strand board, beside the day and independent of it: it reads a different
-    /// route, writes nothing, and shares only the on-disk cache.
+    /// route, writes nothing, and shares only the on-disk cache. Its lens is this Mac's
+    /// remembered one, applied in `init` before the board's first frame.
     @State private var strands: StrandsModel
+
+    /// The Studio runs: the Strands segment's Runs list, a strand's `Run on Studio` and every
+    /// run detail read this one model.
+    @State private var runs: StudioRunsModel
+
+    /// Put the Vault tab on screen with one note open: a Studio run's report. The shell's,
+    /// because only the shell selects a tab; this screen closes its own sheets first.
+    var onOpenVaultNote: (String) -> Void = { _ in }
+
+    /// **The one strand opener** for this tab, as on the iPhone: a row's strand chip, the
+    /// item detail's and a board row all open through it, into the one sheet attached
+    /// below. The note on THIS Mac when it holds one, the bridge's copy when it does not.
+    @State private var strandOpener: StrandOpener
 
     /// The note behind whichever item is open. ONE model for the whole tab, not one per
     /// pushed screen: it holds the per-item cache, and a fresh model per push would
@@ -96,17 +111,29 @@ struct MacTodayView: View {
     /// same shared `BridgeReachabilityModel` the phone drives.
     private let reachability = BridgeReachabilityModel.shared
 
-    init(configStore: MacConfigStore) {
+    init(configStore: MacConfigStore, onOpenVaultNote: @escaping (String) -> Void = { _ in }) {
         self.configStore = configStore
+        self.onOpenVaultNote = onOpenVaultNote
+        _runs = State(initialValue: StudioRunsModel(makeClient: {
+            JesseBridgeClient(config: configStore.config)
+        }))
         // The client CARRIES the on-disk cache (it holds the bridge's own bytes) and the
         // model READS it at launch, so a Mac opened with the Studio asleep still draws
         // the last day it was given. See `SnapshotCache`.
         _model = State(initialValue: TodayDashboardModel(makeClient: {
             JesseBridgeClient(config: configStore.config, snapshotCache: SnapshotCache.shared)
         }, cache: SnapshotCache.shared))
-        _strands = State(initialValue: StrandsModel(makeClient: {
+        let strands = StrandsModel(makeClient: {
             JesseBridgeClient(config: configStore.config, snapshotCache: SnapshotCache.shared)
-        }, cache: SnapshotCache.shared))
+        }, cache: SnapshotCache.shared)
+        // THE LENS THIS MAC WAS LAST LEFT IN, applied here rather than in a `.task`: a
+        // `.task` fires after the first frame, so the board would draw once in `Most
+        // recent` and then reorder itself under the reader. Nothing observes the model
+        // yet, so the assignment is free. The write-back is the `.onChange` below.
+        strands.sortKey = TodayViewPreferences().strandsLens
+        _strands = State(initialValue: strands)
+        _strandOpener = State(initialValue: StrandOpener(localNotes: VaultLocalNoteProvider(),
+                                                         remote: strands))
         // `localNotes` is the offline half, the same one the iPhone passes: with the bridge
         // unreachable the item's own wiki link is resolved against the Obsidian copy of the
         // vault on THIS Mac and the note is read from there.
@@ -135,9 +162,15 @@ struct MacTodayView: View {
                           onProcessUpdates: processUpdates,
                           onOpenLocalDayFile: Self.hasVaultFolder ? { openedDayFile = true } : nil,
                           strands: strands,
-                          // A strand's note opens from the copy on THIS Mac when it holds
-                          // one, exactly as a day row's note does.
-                          localNotes: VaultLocalNoteProvider())
+                          strandOpener: strandOpener,
+                          runs: runs,
+                          reminders: MacNotificationDelegate.reminders)
+                // Discuss on a reminder (RM5): the same Ask path the Health and Ops screens
+                // use on the Mac, staged and never fired, resumed on the reminder's id, in
+                // the same sheet an ask opens.
+                .environment(\.reminderDiscuss, ReminderDiscussAction { context, dismiss in
+                    openReminderDiscussion(context, dismiss: dismiss)
+                })
                 // DECLARATION ORDER IS LEFT-TO-RIGHT, ordered by clicks per day: Settings
                 // is opened least often, Refresh far more, so Refresh sits to its right.
                 // These two are the shell's half of this screen's toolbar and always
@@ -151,7 +184,7 @@ struct MacTodayView: View {
                         Button { openSettings() } label: {
                             Label("Settings", systemImage: "gearshape")
                         }
-                        .help("Pair with your bridge, or change the connection")
+                        .help("Pair with Jesse, or change the connection")
                     }
                     ToolbarItem {
                         Button { Task { await model.refresh() } } label: {
@@ -165,10 +198,32 @@ struct MacTodayView: View {
                     TodayDetailView(model: detailModel, item: item,
                                     isReadOnly: model.isReadOnly,
                                     onOpenLink: openLink,
-                                    onCloseAsStale: closeAsStale)
+                                    onCloseAsStale: closeAsStale,
+                                    strandOpener: strandOpener)
                         .navigationTitle("Item")
                 }
         }
+        // A strand's note, with the open items that name it above it. A line there
+        // selects that item and opens its detail, once the sheet has gone.
+        .strandNoteSheet(strandOpener, day: model.snapshot, strands: strands, runs: runs,
+                         onOpenLink: openLink) { item in
+            selection = item.id
+            openedItem = item
+        }
+        // A Studio run's report, from a run detail in either sheet: close both, then the shell
+        // puts the Vault tab up with the note open.
+        .environment(\.studioRunReport, StudioRunReportAction { path in
+            runs.presentsList = false
+            strandOpener.openedNote = nil
+            onOpenVaultNote(path)
+        })
+        // `Discuss this strand`, for the board's rows. Injected HERE rather than on the tab
+        // shell because it opens a conversation, and the thread that conversation needs
+        // while its sheet is up is held by this screen. It reaches the same staging and the
+        // same sheet an item's Discuss does.
+        .environment(\.strandDiscuss, StrandDiscussAction { target in
+            discuss(.discuss(strand: target))
+        })
         .sheet(isPresented: $openedDayFile) {
             // Its own stack inside the sheet, so a wiki link inside the day file pushes
             // rather than replacing what is on screen. The Done button is the stack's own,
@@ -185,8 +240,9 @@ struct MacTodayView: View {
         // after the agent acts. A Process-updates batch does its own unconditional
         // refetch when it lands (`MacTodayProcessRun`), and this conditional load costs
         // one round trip either way.
-        .onChange(of: coordinator.isRunning) { was, now in
-            guard was, !now else { return }
+        // Counted rather than watched as a Bool: with turns overlapping across conversations,
+        // "is anything running" can go true → true and never report the settle in between.
+        .onChange(of: coordinator.settleCount) { _, _ in
             Task { await model.load() }
         }
         // A `410` from the detail read means the item left the day file while the list
@@ -206,6 +262,11 @@ struct MacTodayView: View {
         // view sort, so the shell is where the preference becomes durable.
         .task { model.isBadgeFilterOn = viewPreferences.isBadgeFilterOn }
         .onChange(of: model.isBadgeFilterOn) { _, on in viewPreferences.isBadgeFilterOn = on }
+        // The lens the owner picked, remembered on this Mac. The CHOSEN key, never
+        // `effectiveSortKey`: that one reads `Most recent` until a board that serves
+        // parents has loaded, so storing it would erase a remembered `Tree` on every cold
+        // launch. There is no matching `.task` because the load happens in `init`.
+        .onChange(of: strands.sortKey) { _, key in viewPreferences.strandsLens = key }
         // Coming back covers the overnight case: a window left open on this tab has
         // already run its `.task`, so without this it keeps rendering yesterday's day.
         // A Mac that SLEPT never leaves `.active`, which is why this is `onReconnect`
@@ -216,6 +277,7 @@ struct MacTodayView: View {
             model.repinBadgeFilter()
             probe()
             Task { await model.load() }
+            Task { await MacNotificationDelegate.reminders.load() }
         }
         .task { probe() }
         .onChange(of: reachability.state) { _, _ in applyReachability() }
@@ -255,6 +317,21 @@ struct MacTodayView: View {
     /// Discuss: open a conversation about the item and start NOTHING. The item, its
     /// links and the frozen framing ride along as attached context and reach the bridge
     /// with Jeremy's own first message — see `MacTodayThreadOpener.stage`.
+    /// Discuss on a reminder: stage (or resume) its conversation through `MacAskOpener`, and
+    /// hand back the conversation sheet for the reminder screens to present. Dismissing a
+    /// staged conversation that was never sent drops its context with it.
+    private func openReminderDiscussion(_ ask: AskContext,
+                                        dismiss: @escaping @MainActor () -> Void) -> ReminderDiscussion {
+        let thread = MacAskOpener.open(ask, coordinator: coordinator, modelContext: context)
+        let staged = thread.modelContext == nil
+        let coordinator = self.coordinator
+        return ReminderDiscussion(
+            id: thread.id,
+            content: AnyView(MacAskSheet(thread: thread, onDone: dismiss)
+                .environment(coordinator)),
+            onDismiss: { if staged { coordinator.clearAttachedContext(for: thread.id) } })
+    }
+
     private func discuss(_ turn: TodayTurn) {
         let thread = MacTodayThreadOpener.stage(turn, coordinator: coordinator)
         stagedThreadID = thread.id
@@ -308,13 +385,17 @@ struct MacTodayView: View {
 
 /// A Today conversation, in a sheet.
 ///
+/// Internal, not private: the shell presents the same sheet for a strand discussion, which
+/// is the same act started from a different row, and a second sheet type for it would be a
+/// second set of frame numbers to keep in step.
+///
 /// The same `MacThreadDetailView` the Chats tab's detail pane uses, so a discussion
 /// opened from the day has the full composer — the mode picker, the per-conversation
 /// model picker, and the Return-sends AppKit text view. A macOS sheet has no
 /// swipe-to-dismiss, so it carries the Done button it needs to be closable at all, and
 /// a minimum size, because a sheet sizes to its content and a transcript has no
 /// intrinsic one.
-private struct MacTodayConversationSheet: View {
+struct MacTodayConversationSheet: View {
     let thread: JesseThread
     let onDone: () -> Void
 

@@ -134,21 +134,21 @@ pub const GEMINI_3P5_FLASH_LITE_IN_PER_M: f64 = 0.30;
 pub const GEMINI_3P5_FLASH_LITE_CACHED_PER_M: f64 = 0.03;
 pub const GEMINI_3P5_FLASH_LITE_OUT_PER_M: f64 = 2.50;
 
-/// Claude Opus 5.5 prices: $4 in / $0.20 cached / $20 out (Anthropic pricing, 2026-09-22). The
-/// deck of the ambient `opus` entry, and the fixed Opus side of the shadow audit.
+/// Claude Opus 5.6 prices: $4 in / $0.20 cached / $20 out (Anthropic pricing page,
+/// <https://platform.claude.com/docs/en/about-claude/pricing>, read 2026-12-21). The deck of the ambient `opus` entry, and the fixed Opus side of the shadow audit.
 ///
-/// **The cached rate is NOT a tenth of input**: cache reads on Opus 5.5 are priced at 0.05x
-/// input. The Opus 5 deck this replaced ($5 / $0.50 / $25) did follow the tenth rule, so a deck
-/// derived from it would read $0.40 and over-report every cache read two-fold.
-pub const OPUS_5_5_IN_PER_M: f64 = 4.00;
-pub const OPUS_5_5_CACHED_PER_M: f64 = 0.20;
-pub const OPUS_5_5_OUT_PER_M: f64 = 20.00;
+/// **The cached rate is NOT a tenth of input**: cache reads on Opus 5.6 are priced at 0.05x
+/// input, so a deck derived by the old tenth rule would read $0.40 and over-report every cache
+/// read two-fold. The figures are unchanged from Opus 5.5's (2026-09-22).
+pub const OPUS_5_6_IN_PER_M: f64 = 4.00;
+pub const OPUS_5_6_CACHED_PER_M: f64 = 0.20;
+pub const OPUS_5_6_OUT_PER_M: f64 = 20.00;
 
 /// Claude Fable 5.2 prices: $8 in / $0.20 cached / $40 out (Anthropic pricing page,
 /// <https://platform.claude.com/docs/en/about-claude/pricing>, read 2026-11-17). The DEFAULT
 /// deck for the `fable` registry entry, overridable via `JESSE_MODEL_FABLE_PRICE_{IN,CACHED,OUT}`.
 ///
-/// **The cached rate is NOT a tenth of input**, and not Opus 5.5's 0.05x either: the page
+/// **The cached rate is NOT a tenth of input**, and not Opus 5.6's 0.05x either: the page
 /// prices cache hits on Fable 5.2 (as on 5.1) at 0.025x input, and a deck derived by the old
 /// tenth rule would read $0.80 and over-report every cache read four-fold. It replaces Fable
 /// 5.1's deck ($10 / $0.25 / $50), still the right one for a deploy pinned back to
@@ -159,20 +159,21 @@ pub const FABLE_5_2_IN_PER_M: f64 = 8.00;
 pub const FABLE_5_2_CACHED_PER_M: f64 = 0.20;
 pub const FABLE_5_2_OUT_PER_M: f64 = 40.00;
 
-/// Claude Sonnet 5.5 prices: $2 in / $0.10 cached / $10 out (Anthropic pricing page,
-/// <https://platform.claude.com/docs/en/about-claude/pricing>, read 2026-10-17). The DEFAULT
+/// Claude Sonnet 5.6 prices: $2 in / $0.10 cached / $10 out (Anthropic pricing page,
+/// <https://platform.claude.com/docs/en/about-claude/pricing>, read 2026-12-22). The DEFAULT
 /// deck for the `sonnet` registry entry, overridable via
 /// `JESSE_MODEL_SONNET_PRICE_{IN,CACHED,OUT}`.
 ///
-/// **The cached rate is NOT a tenth of input**: the page prices cache hits on Sonnet 5.5 at
-/// 0.05x input (its footnote 2, shared with Opus 5.5), and lists $0.10 in that column. A deck
+/// **The cached rate is NOT a tenth of input**: the page prices cache hits on Sonnet 5.6 at
+/// 0.05x input (its footnote 2, shared with Opus 5.6), and lists $0.10 in that column. A deck
 /// derived by the old tenth rule would read $0.20 and over-report every cache read two-fold.
+/// The figures are unchanged from Sonnet 5.5's (2026-10-17).
 /// One flat rate across the whole 1M window: the page lists no long-context tier for it. On the
 /// subscription login none of this is billed per token; the badge reports what the turn would
 /// have cost on the metered API, as it does for `opus` and `fable`.
-pub const SONNET_5_5_IN_PER_M: f64 = 2.00;
-pub const SONNET_5_5_CACHED_PER_M: f64 = 0.10;
-pub const SONNET_5_5_OUT_PER_M: f64 = 10.00;
+pub const SONNET_5_6_IN_PER_M: f64 = 2.00;
+pub const SONNET_5_6_CACHED_PER_M: f64 = 0.10;
+pub const SONNET_5_6_OUT_PER_M: f64 = 10.00;
 
 /// Tripwire ceiling: Fireworks spend above this many dollars in a day fires a
 /// disarm tripwire in the daily audit note.
@@ -232,7 +233,7 @@ impl ShadowUsage {
     /// production path, so the audit compares the two decks against the one token
     /// vector that is always present: the shadow turn's.)
     pub fn opus_cost(&self) -> f64 {
-        self.cost(OPUS_5_5_IN_PER_M, OPUS_5_5_CACHED_PER_M, OPUS_5_5_OUT_PER_M)
+        self.cost(OPUS_5_6_IN_PER_M, OPUS_5_6_CACHED_PER_M, OPUS_5_6_OUT_PER_M)
     }
 }
 
@@ -1320,7 +1321,7 @@ mod tests {
         };
         // Fireworks: 1M in @1.40 + 1M cached @0.14 + 1M out @4.40 = 5.94.
         assert!((u.fw_glm_cost() - (1.40 + 0.14 + 4.40)).abs() < 1e-9);
-        // Opus 5.5: 1M in @4 + 1M cached @0.20 + 1M out @20 = 24.20.
+        // Opus 5.6: 1M in @4 + 1M cached @0.20 + 1M out @20 = 24.20.
         assert!((u.opus_cost() - (4.0 + 0.20 + 20.0)).abs() < 1e-9);
         // Empty usage costs nothing.
         assert_eq!(ShadowUsage::default().fw_glm_cost(), 0.0);

@@ -2685,9 +2685,9 @@ pub struct EffortScale {
     pub values: Vec<String>,
     /// What the harness sends when a turn names no effort — measured on the wire, not assumed.
     /// The claude CLI's own default is per model: `high` for the models captured 2026-09-10,
-    /// `medium` for Opus 5.5 (captured 2026-09-24). A claude-code scale's default is whatever
-    /// its model's CLI default is, so an app that shows no effort in the button label is
-    /// telling the truth about what runs.
+    /// `medium` for Opus 5.6 and Sonnet 5.6 (captured 2026-12-21 and -22). A claude-code
+    /// scale's default is whatever its model's CLI default is, so an app that shows no effort
+    /// in the button label is telling the truth about what runs.
     pub default: String,
 }
 
@@ -2738,11 +2738,13 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
 /// |--------------------------|---------------|----------------|----------------|----------------|------------------|---------------------|
 /// | GLM 5.3 (09-10)          | 1,176 / 2,824 | 5,462 / 3,646  | 6,234 / 5,976* | —              | 16,000+ / 10,531 | low, high, max      |
 /// | Qwen 3.8 Max (09-10)     | 4,197 / 6,286 | —              | 8,365 / 8,953* | —              | 9,580 / 11,803   | low, high, max      |
-/// | Opus 5.5 (09-24)         | 3,547 / 2,728 | 4,418 / 4,327* | 6,514 / 5,312  | 8,220 / 6,647  | 34,436 / 33,839  | medium, high, max   |
+/// | Opus 5.6 (12-21)         | 2,133 / 2,048 | 2,217 / 2,192* | 2,600 / 2,827  | 3,078 / 2,925  | 5,267 / 5,318    | medium, xhigh, max  |
+/// | Opus 5.5 (09-24, superseded)| 3,547 / 2,728 | 4,418 / 4,327* | 6,514 / 5,312 | 8,220 / 6,647 | 34,436 / 33,839 | medium, high, max (5.5 pin) |
 /// | Opus 5 (09-10, superseded)| 976 / 1,164  | —              | 682 / 1,774*   | —              | 4,974 / 4,095    | (was high, max)     |
 /// | Fable 5.2 (11-17)        | 521 / 570     | 620 / 514*     | 743 / 720      | 862 / 830      | 1,273 / 1,493    | medium, xhigh, max  |
 /// | Fable 5.1 (09-10)        | 973 / 3,470   | —              | 3,949 / 2,087* | —              | 5,635 / 5,547    | high, max (5.1 pin) |
-/// | Sonnet 5.5 (10-17)       | 1,011 / 947   | 962 / 933*     | 1,169 / 1,162  | 1,256 / 1,306  | 2,211 / 3,353    | medium, high, max   |
+/// | Sonnet 5.6 (12-22)       | 2,460 / 7,584 | 9,885 / 6,394* | 11,549 / 10,772 | 21,665 / 12,948 | 17,933 / 26,919 | medium, max         |
+/// | Sonnet 5.5 (10-17, superseded)| 1,011 / 947 | 962 / 933*  | 1,169 / 1,162  | 1,256 / 1,306  | 2,211 / 3,353    | medium, high, max (5.5 pin) |
 /// | Kimi K3.1 Pro (11-05)    | 917 / 947     | 1,828 / 1,297  | 1,355 / 1,405* | 4,162 / 3,888  | 3,605 / 4,223    | none (held, below)  |
 /// | Kimi K3 (09-10, superseded)| 6,039 / 3,035 | —            | —              | —              | 3,575 / 10,694   | none                |
 /// | Muse Spark Open (10-15)  | 1,759 / 1,131 | 2,053 / 2,001  | 4,128 / 3,877* | 4,279 / 3,921  | 3,129 / 3,181    | low, medium, high   |
@@ -2791,7 +2793,30 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
 /// built-in is chosen by slug ([`fable_effort_scale`]). `JESSE_MODEL_FABLE_EFFORT` re-declares
 /// `high` if a workload shows it doing something.
 ///
-/// **Opus 5.5 was measured on 2026-09-24**, on the pinned CLI (2.1.281) with
+/// **Opus 5.6 was measured on 2026-12-21** (local time, the sweep ran past midnight), on the
+/// CLI the bridge runs (2.1.354) with `ANTHROPIC_MODEL=claude-opus-5-6`, no API-key variables
+/// and no tools, on two prompts, every turn billed to `claude-opus-5-6` and every answer
+/// correct. The row above is the second (the multiples of 7 up to 1,000,000 with a prime digit
+/// sum); the first (the multiples of 11 up to 1,000,000 with a digit sum divisible by 7) read
+/// `low` 1,126 / 1,184, `medium` 1,240 / 1,195, `high` 1,271 / 1,222, `xhigh` 1,430 / 1,344,
+/// `max` 2,262 / 2,144. `xhigh` sat above `medium` and `high` in all four samples and `max`
+/// above `xhigh` in all four, so both are declared beside the default. `high` cleared `medium`
+/// on the second prompt only and overlapped it on the first. `low` read below `medium` on both,
+/// but all but touched it (1,184 against 1,195, 2,133 against 2,192). Neither cleared the bar;
+/// `JESSE_MODEL_OPUS_EFFORT` re-declares either if a workload shows it doing something.
+///
+/// **Sonnet 5.6 was measured on 2026-12-22**, the same way on the same CLI and the same two
+/// prompts, with `ANTHROPIC_MODEL=claude-sonnet-5-6`; every turn billed to it and every answer
+/// was correct. The row above is the second prompt; the first read `low` 1,011 / 1,041,
+/// `medium` 1,126 / 1,158, `high` 1,231 / 1,135, `xhigh` 1,802 / 1,579, `max` 2,240 / 2,765.
+/// `max` ran about two to four times `medium` on both, so it is declared. `xhigh` sat above
+/// `high` in all four samples but overlapped `max` on the second prompt; `high` overlapped
+/// `medium` on the first; `low` overlapped `medium` on the second. None of the three cleared
+/// the bar against both neighbours. `JESSE_MODEL_SONNET_EFFORT=medium,xhigh,max` re-declares
+/// the middle step. A 5.5 pin of either model keeps the scale measured on 5.5
+/// ([`opus_effort_scale`], [`sonnet_effort_scale`]).
+///
+/// **Opus 5.5 (superseded) was measured on 2026-09-24**, on the pinned CLI (2.1.281) with
 /// `ANTHROPIC_MODEL=claude-opus-5-5` and no API-key variables, in two sweeps. The row above is
 /// the second; the first (the same prompt without a no-tools sentence) read `medium` 4,076 /
 /// 4,967, `high` 5,846 / 5,532, `xhigh` 10,509 / (did not finish), `max` 32,052 / 23,028, and
@@ -2801,22 +2826,22 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
 /// touched `high` in it (6,647 against 6,514), so neither cleared the bar; both are
 /// re-declarable from the environment if a workload shows otherwise.
 ///
-/// **Sonnet 5.5 was measured on 2026-10-17**, on the pinned CLI (2.1.302) with
+/// **Sonnet 5.5 (superseded) was measured on 2026-10-17**, on the pinned CLI (2.1.302) with
 /// `ANTHROPIC_MODEL=claude-sonnet-5-5`, no API-key variables and no tools, on two prompts. The
 /// row above is the second (a digit-sum count); the first (a divisibility count) read `low`
 /// 845 / 861, `medium` 824 / 844, `high` 1,148 / 895, `xhigh` 1,091 / 1,071, `max` 2,313 /
 /// 3,618. The login accepted all five values. `low` was indistinguishable from `medium` on
 /// both prompts; `high` sat above both `medium` samples on both; `max` ran two to four times
 /// `medium`. `xhigh` fell inside `high`'s range on the first prompt and only just above it on
-/// the second, so it did not clear the bar. The declared scale is Opus 5.5's, and so is the
-/// default.
+/// the second, so it did not clear the bar. The scale declared then was Opus 5.5's, and so was
+/// the default.
 ///
 /// **The default is the model's CLI default, captured on the wire, and it is per model**: with
-/// no `--effort` the CLI sends `output_config.effort = "medium"` for `claude-opus-5-5` (pinned
-/// or as the unpinned default), `"medium"` for `claude-fable-5-2` (captured on 2.1.322,
-/// 2026-11-17) and `"high"` for `claude-fable-5-1` (captured 2026-09-24 against a
-/// local listener, nothing sent to a provider), `"medium"` for `claude-sonnet-5-5` (captured
-/// the same way on 2.1.302, 2026-10-17); `high` for the rest, captured 2026-09-10. An
+/// no `--effort` the CLI sends `output_config.effort = "medium"` for `claude-opus-5-6` (captured
+/// on 2.1.354, 2026-12-21) and `claude-sonnet-5-6` (the same CLI, 2026-12-22), `"medium"` for
+/// `claude-opus-5-5`, `claude-sonnet-5-5` (2.1.302, 2026-10-17) and `claude-fable-5-2` (2.1.322,
+/// 2026-11-17), and `"high"` for `claude-fable-5-1` (2026-09-24), all against a local listener
+/// with nothing sent to a provider; `high` for the rest, captured 2026-09-10. An
 /// override that leaves out the built-in's default is refused with a warning and the built-in
 /// scale stands. A picker that did not list the value a turn actually runs at would be
 /// describing a model that is not the one answering. The values themselves are held to what the
@@ -2834,8 +2859,8 @@ fn effort_from_env(prefix: &str, id: &str, built_in: Option<EffortScale>) -> Opt
         return None;
     }
     // The value a turn that names no effort runs at is the built-in's default, not a
-    // constant: the CLI's own default is per model (`medium` for Opus 5.5, `high` for the
-    // rest). A model with no built-in scale falls back to `high`, as before.
+    // constant: the CLI's own default is per model (`medium` for Opus 5.6, `high` for some
+    // others). A model with no built-in scale falls back to `high`, as before.
     let default = built_in
         .as_ref()
         .map_or_else(|| "high".to_string(), |s| s.default.clone());
@@ -4303,10 +4328,10 @@ impl ActiveModel {
             // Ambient opus runs on `claude-code`, which reads none of this.
             codex: CodexTuning::default(),
             price: PriceDeck {
-                in_per_m: OPUS_5_5_IN_PER_M,
-                cached_per_m: OPUS_5_5_CACHED_PER_M,
+                in_per_m: OPUS_5_6_IN_PER_M,
+                cached_per_m: OPUS_5_6_CACHED_PER_M,
                 cache_write_per_m: None,
-                out_per_m: OPUS_5_5_OUT_PER_M,
+                out_per_m: OPUS_5_6_OUT_PER_M,
             },
             // Ambient opus sees images natively (CLI Read tool); never uses the helper layer.
             vision: Vec::new(),
@@ -4357,9 +4382,9 @@ impl ActiveModel {
 fn opus_entry() -> RegistryModel {
     RegistryModel {
         family: Some("Claude".to_string()),
-        // Opus 5.5's measured scale and its CLI default (see [`effort_from_env`]). Unpinned,
-        // the CLI's default model is Opus 5.5 too (2026-09-24), so this describes that turn.
-        effort: Some(EffortScale::scale(&["medium", "high", "max"], "medium")),
+        // Opus 5.6's measured scale and its CLI default (see [`effort_from_env`]). Unpinned,
+        // the CLI's default model is Opus 5.6 too (2026-12-21), so this describes that turn.
+        effort: Some(opus_effort_scale(None)),
         codex: CodexTuning::default(),
         id: DEFAULT_MODEL_ID.to_string(),
         label: "Claude Opus".to_string(),
@@ -4384,10 +4409,10 @@ fn opus_entry() -> RegistryModel {
         quirks: DirectQuirks::default(),
         thinking: None,
         price: PriceDeck {
-            in_per_m: OPUS_5_5_IN_PER_M,
-            cached_per_m: OPUS_5_5_CACHED_PER_M,
+            in_per_m: OPUS_5_6_IN_PER_M,
+            cached_per_m: OPUS_5_6_CACHED_PER_M,
             cache_write_per_m: None,
-            out_per_m: OPUS_5_5_OUT_PER_M,
+            out_per_m: OPUS_5_6_OUT_PER_M,
         },
         health: HealthConfig::default(),
         // Ambient opus already sees images through the CLI's native Read tool, so it is
@@ -4410,20 +4435,22 @@ fn opus_entry() -> RegistryModel {
 /// no wire, no level, no base URL, and a `[[models]]` entry that tries to redefine `opus` is
 /// still refused.
 ///
-/// **What to pin today, measured rather than assumed: `claude-opus-5-5`.** On 2026-09-24 a real
-/// `-p` turn on the pinned CLI (2.1.281) with `ANTHROPIC_MODEL=claude-opus-5-5` and every
-/// API-key variable removed reported `apiKeySource: "none"` and `model: "claude-opus-5-5"`, and
-/// billed its usage to `claude-opus-5-5` with a 1,000,000-token context window: 1M is Opus
-/// 5.5's standard window, so the plain slug narrows nothing. Asked for `claude-opus-5-5[1m]`,
-/// the login accepted the suffix and served the same `claude-opus-5-5` with the same window;
-/// there is no separate 1M variant to pin. Pinning is worth doing alongside `fable`, so "Opus"
-/// in the picker stays Opus 5.5 if the CLI's default ever moves.
+/// **What to pin today, measured rather than assumed: `JESSE_MODEL_OPUS_MODEL=claude-opus-5-6`
+/// with `JESSE_MODEL_OPUS_VERSION=5.6`** (picker label "Claude Opus 5.6"). On 2026-12-21 a real
+/// `-p` turn on the CLI the bridge runs (2.1.354) with `ANTHROPIC_MODEL=claude-opus-5-6` and
+/// every API-key variable removed reported `apiKeySource: "none"` and
+/// `model: "claude-opus-5-6"`, and billed its usage to `claude-opus-5-6` with a 1,000,000-token
+/// context window: 1M is Opus 5.6's standard window, so the plain slug narrows nothing. Asked
+/// for `claude-opus-5-6[1m]`, the login accepted the suffix and served the same
+/// `claude-opus-5-6` with the same window; there is no separate 1M variant to pin. Pinning is
+/// worth doing alongside `fable`, so "Opus" in the picker stays Opus 5.6 if the CLI's default
+/// ever moves.
 ///
 /// History: on 2026-09-10 the CLI's own default was `claude-opus-5[1m]`, and the bare
 /// `claude-opus-5` would have narrowed the window, which is why the advice then was to pin the
-/// suffixed form. That no longer applies to 5.5. The unpinned default is still left alone,
-/// so an operator who sets nothing gets exactly the CLI's choice (on 2026-09-24,
-/// `claude-opus-5-5`).
+/// suffixed form. That has not applied since 5.5. The unpinned default is still left alone,
+/// so an operator who sets nothing gets exactly the CLI's choice (on 2026-12-21,
+/// `claude-opus-5-6`).
 ///
 /// [`opus_entry`] itself stays free of the environment, so [`ModelRegistry::opus_only`] — the
 /// test fixture and the no-config baseline — cannot be moved by a stray variable.
@@ -4436,9 +4463,31 @@ fn opus_env_entry() -> RegistryModel {
         // The subagents follow the pin, as they follow every other switch; unpinned they are
         // left to the CLI, exactly as before.
         subagent_model: login_model.clone(),
+        effort: effort_from_env(
+            "JESSE_MODEL_OPUS",
+            "opus",
+            Some(opus_effort_scale(login_model.as_deref())),
+        ),
         login_model,
-        effort: effort_from_env("JESSE_MODEL_OPUS", "opus", opus_entry().effort),
         ..opus_entry()
+    }
+}
+
+/// The built-in effort scale for the `opus` entry, chosen by the slug it is pinned to: a deploy
+/// still on Opus 5.5 keeps the scale measured on 5.5, and every other slug, or no pin at all,
+/// gets 5.6's. The login serves the `[1m]` form as the plain model, so both spellings match.
+fn opus_effort_scale(slug: Option<&str>) -> EffortScale {
+    match slug.map(|s| s.trim_end_matches("[1m]")) {
+        Some("claude-opus-5-5") => EffortScale::scale(&["medium", "high", "max"], "medium"),
+        _ => EffortScale::scale(&["medium", "xhigh", "max"], "medium"),
+    }
+}
+
+/// The built-in effort scale for the `sonnet` entry, chosen by slug as [`opus_effort_scale`] is.
+fn sonnet_effort_scale(slug: Option<&str>) -> EffortScale {
+    match slug.map(|s| s.trim_end_matches("[1m]")) {
+        Some("claude-sonnet-5-5") => EffortScale::scale(&["medium", "high", "max"], "medium"),
+        _ => EffortScale::scale(&["medium", "max"], "medium"),
     }
 }
 
@@ -4532,13 +4581,13 @@ fn fable_env_entry() -> RegistryModel {
 /// The `sonnet` entry: Claude Sonnet on the bridge's OWN subscription login, beside `opus` and
 /// `fable` — no API key and no second billing relationship.
 ///
-/// **Verified on the login, not inferred from documentation.** On 2026-10-17 a real `-p` turn
-/// on the pinned CLI (2.1.302) with `ANTHROPIC_MODEL=claude-sonnet-5-5` and every API-key
-/// variable removed reported `apiKeySource: "none"` and `model: "claude-sonnet-5-5"`, answered,
-/// and billed its usage to `claude-sonnet-5-5` with a 1,000,000-token context window. Asked for
-/// `claude-sonnet-5-5[1m]`, the login accepted the suffix and served the same
-/// `claude-sonnet-5-5` with the same window: 1M is Sonnet 5.5's standard window, and there is
-/// no separate 1M variant to pin.
+/// **Verified on the login, not inferred from documentation.** On 2026-12-22 a real `-p` turn
+/// on the CLI the bridge runs (2.1.354) with `ANTHROPIC_MODEL=claude-sonnet-5-6` and every
+/// API-key variable removed reported `apiKeySource: "none"` and `model: "claude-sonnet-5-6"`,
+/// answered, and billed its usage to `claude-sonnet-5-6` with a 1,000,000-token context window.
+/// Asked for `claude-sonnet-5-6[1m]`, the login accepted the suffix and served the same
+/// `claude-sonnet-5-6` with the same window: 1M is Sonnet 5.6's standard window, and there is
+/// no separate 1M variant to pin. (`claude-sonnet-5-5` was verified the same way on 2026-10-17.)
 ///
 /// ARMED BY ONE VARIABLE, `JESSE_MODEL_SONNET_MODEL`, the slug itself, exactly as `fable` is.
 /// Unset, the entry is present and unconfigured; there is deliberately no compiled-in slug
@@ -4551,11 +4600,11 @@ fn sonnet_env_entry() -> RegistryModel {
     let version = model_version_from_env("JESSE_MODEL_SONNET", None);
     RegistryModel {
         family: Some("Claude".to_string()),
-        // Sonnet 5.5's measured scale and its CLI default (see [`effort_from_env`]).
+        // Sonnet 5.6's measured scale and its CLI default (see [`effort_from_env`]).
         effort: effort_from_env(
             "JESSE_MODEL_SONNET",
             "sonnet",
-            Some(EffortScale::scale(&["medium", "high", "max"], "medium")),
+            Some(sonnet_effort_scale(login_model.as_deref())),
         ),
         codex: CodexTuning::default(),
         id: "sonnet".to_string(),
@@ -4574,14 +4623,14 @@ fn sonnet_env_entry() -> RegistryModel {
         auth_scheme: None,
         quirks: DirectQuirks::default(),
         thinking: None,
-        // Sonnet 5.5's metered deck: what the turn would have cost, not what it did.
+        // Sonnet 5.6's metered deck: what the turn would have cost, not what it did.
         price: model_price_from_env(
             "JESSE_MODEL_SONNET",
             PriceDeck {
-                in_per_m: SONNET_5_5_IN_PER_M,
-                cached_per_m: SONNET_5_5_CACHED_PER_M,
+                in_per_m: SONNET_5_6_IN_PER_M,
+                cached_per_m: SONNET_5_6_CACHED_PER_M,
                 cache_write_per_m: None,
-                out_per_m: SONNET_5_5_OUT_PER_M,
+                out_per_m: SONNET_5_6_OUT_PER_M,
             },
         ),
         // Unused: a subscription entry is never probed.
@@ -6815,7 +6864,7 @@ mod tests {
     fn a_stray_sonnet_slug_cannot_move_the_opus_only_registry() {
         let _g = ENV_LOCK.lock_ok();
         let saved = std::env::var("JESSE_MODEL_SONNET_MODEL").ok();
-        std::env::set_var("JESSE_MODEL_SONNET_MODEL", "claude-sonnet-5-5");
+        std::env::set_var("JESSE_MODEL_SONNET_MODEL", "claude-sonnet-5-6");
         let live = ModelRegistry::from_env("/nonexistent");
         assert!(
             live.is_configured("sonnet"),
@@ -6842,7 +6891,7 @@ mod tests {
     fn the_opus_only_registry_pins_nothing_whatever_the_environment_says() {
         let _g = ENV_LOCK.lock_ok();
         let saved = std::env::var("JESSE_MODEL_OPUS_MODEL").ok();
-        std::env::set_var("JESSE_MODEL_OPUS_MODEL", "claude-opus-5-5");
+        std::env::set_var("JESSE_MODEL_OPUS_MODEL", "claude-opus-5-6");
         assert_eq!(ModelRegistry::opus_only().default_model().login_model, None);
         match saved {
             Some(v) => std::env::set_var("JESSE_MODEL_OPUS_MODEL", v),
@@ -7003,7 +7052,9 @@ mod tests {
             "JESSE_MODEL_FABLE_EFFORT",
             "JESSE_MODEL_FABLE_MODEL",
             "JESSE_MODEL_SONNET_EFFORT",
+            "JESSE_MODEL_SONNET_MODEL",
             "JESSE_MODEL_OPUS_EFFORT",
+            "JESSE_MODEL_OPUS_MODEL",
         ];
         let saved: Vec<(&str, Option<String>)> =
             vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
@@ -7029,18 +7080,21 @@ mod tests {
             scale(qwen_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None)),
             lhm
         );
-        // Opus 5.5 (2026-09-24): its CLI default is `medium`, not `high`.
-        let mhm = Some((
-            vec!["medium".to_string(), "high".into(), "max".into()],
-            "medium".to_string(),
-        ));
         assert_eq!(scale(fable_env_entry()), mxm);
-        // Sonnet 5.5 (2026-10-17): Opus 5.5's scale, and its CLI default is `medium` too.
-        assert_eq!(scale(sonnet_env_entry()), mhm);
-        assert_eq!(scale(opus_env_entry()), mhm);
+        // Sonnet 5.6 (2026-12-22): only `max` cleared the bar; its CLI default is `medium` too.
+        assert_eq!(
+            scale(sonnet_env_entry()),
+            Some((
+                vec!["medium".to_string(), "max".into()],
+                "medium".to_string()
+            ))
+        );
+        // Opus 5.6 (2026-12-21): the same levels cleared the bar as on Fable 5.2, and its CLI
+        // default is `medium`, not `high`.
+        assert_eq!(scale(opus_env_entry()), mxm);
         assert_eq!(
             scale(opus_entry()),
-            mhm,
+            mxm,
             "the env-free fixture carries it too"
         );
         assert_eq!(
@@ -7091,7 +7145,7 @@ mod tests {
         std::env::set_var("JESSE_MODEL_OPUS_EFFORT", "high,max");
         assert_eq!(
             scale(opus_env_entry()),
-            mhm,
+            mxm,
             "an opus override without 'medium' keeps the built-in scale"
         );
         // ...and one with it is taken, still defaulting to `medium`.
@@ -7104,6 +7158,54 @@ mod tests {
             ))
         );
 
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    /// A PIN KEEPS THE SCALE MEASURED ON ITS OWN MODEL. A deploy still on 5.5 must not lose
+    /// `high`, which was measured there, nor be offered `xhigh`, which did not clear the bar.
+    #[test]
+    fn opus_and_sonnet_effort_scales_follow_the_pinned_slug() {
+        let _g = ENV_LOCK.lock_ok();
+        let vars = [
+            "JESSE_MODEL_OPUS_MODEL",
+            "JESSE_MODEL_OPUS_EFFORT",
+            "JESSE_MODEL_SONNET_MODEL",
+            "JESSE_MODEL_SONNET_EFFORT",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for k in vars {
+            std::env::remove_var(k);
+        }
+        let old: &[&str] = &["medium", "high", "max"];
+        for (opus, sonnet, want_opus, want_sonnet) in [
+            ("claude-opus-5-5", "claude-sonnet-5-5", old, old),
+            ("claude-opus-5-5[1m]", "claude-sonnet-5-5[1m]", old, old),
+            (
+                "claude-opus-5-6",
+                "claude-sonnet-5-6",
+                &["medium", "xhigh", "max"],
+                &["medium", "max"],
+            ),
+        ] {
+            std::env::set_var("JESSE_MODEL_OPUS_MODEL", opus);
+            std::env::set_var("JESSE_MODEL_SONNET_MODEL", sonnet);
+            assert_eq!(
+                opus_env_entry().effort,
+                Some(EffortScale::scale(want_opus, "medium")),
+                "{opus}"
+            );
+            assert_eq!(
+                sonnet_env_entry().effort,
+                Some(EffortScale::scale(want_sonnet, "medium")),
+                "{sonnet}"
+            );
+        }
         for (k, v) in saved {
             match v {
                 Some(val) => std::env::set_var(k, val),
@@ -7133,18 +7235,18 @@ mod tests {
         assert!(unpinned.backend.is_none());
         assert!(matches!(unpinned.kind, ModelKind::Ambient));
 
-        // The plain slug: on 2026-09-24 the login served `claude-opus-5-5` for it with a 1M
+        // The plain slug: on 2026-12-21 the login served `claude-opus-5-6` for it with a 1M
         // window, and served the same model for the `[1m]` form.
-        std::env::set_var("JESSE_MODEL_OPUS_MODEL", "claude-opus-5-5");
-        std::env::set_var("JESSE_MODEL_OPUS_VERSION", "5.5");
+        std::env::set_var("JESSE_MODEL_OPUS_MODEL", "claude-opus-5-6");
+        std::env::set_var("JESSE_MODEL_OPUS_VERSION", "5.6");
         let pinned = opus_env_entry();
-        assert_eq!(pinned.login_model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(pinned.login_model.as_deref(), Some("claude-opus-5-6"));
         assert_eq!(
             pinned.subagent_model.as_deref(),
-            Some("claude-opus-5-5"),
+            Some("claude-opus-5-6"),
             "the subagents follow the pin"
         );
-        assert_eq!(pinned.label, "Claude Opus 5.5");
+        assert_eq!(pinned.label, "Claude Opus 5.6");
         // Nothing else about the ambient contract moved.
         assert!(matches!(pinned.kind, ModelKind::Ambient));
         assert!(pinned.backend.is_none(), "no base url and no token");
@@ -7171,11 +7273,11 @@ mod tests {
         }
     }
 
-    /// The compiled-in Opus deck is Opus 5.5's, on every path that builds the ambient entry: the
+    /// The compiled-in Opus deck is Opus 5.6's, on every path that builds the ambient entry: the
     /// env-free fixture, the running bridge's entry, and the `ActiveModel` the title one-shot
     /// and the no-switch callers pass.
     #[test]
-    fn the_opus_deck_is_opus_5_5s() {
+    fn the_opus_deck_is_opus_5_6s() {
         let _g = ENV_LOCK.lock_ok();
         let deck = |p: PriceDeck| (p.in_per_m, p.cached_per_m, p.out_per_m);
         for (path, d) in [
@@ -7186,7 +7288,7 @@ mod tests {
             assert_eq!(
                 d,
                 (4.0, 0.20, 20.0),
-                "{path}: Opus 5.5's deck — its cache reads are 0.05x input, not a tenth"
+                "{path}: Opus 5.6's deck — its cache reads are 0.05x input, not a tenth"
             );
         }
     }
@@ -7402,15 +7504,15 @@ mod tests {
         assert!(registry.get("sonnet").is_some(), "present unset");
         assert!(!registry.is_configured("sonnet"), "and not offered");
 
-        std::env::set_var("JESSE_MODEL_SONNET_MODEL", "claude-sonnet-5-5");
-        std::env::set_var("JESSE_MODEL_SONNET_VERSION", "5.5");
+        std::env::set_var("JESSE_MODEL_SONNET_MODEL", "claude-sonnet-5-6");
+        std::env::set_var("JESSE_MODEL_SONNET_VERSION", "5.6");
         let armed = sonnet_env_entry();
         assert!(
             armed.configured,
             "the slug is the whole of its configuration"
         );
-        assert_eq!(armed.login_model.as_deref(), Some("claude-sonnet-5-5"));
-        assert_eq!(armed.subagent_model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(armed.login_model.as_deref(), Some("claude-sonnet-5-6"));
+        assert_eq!(armed.subagent_model.as_deref(), Some("claude-sonnet-5-6"));
         assert!(
             armed.backend.is_none(),
             "no base url and no token: the login is the credential"
@@ -7423,7 +7525,7 @@ mod tests {
             Capability::Write,
             "the same posture as opus and fable: same harness, same record, same login"
         );
-        assert_eq!(armed.label, "Claude Sonnet 5.5");
+        assert_eq!(armed.label, "Claude Sonnet 5.6");
         assert_eq!(
             (
                 armed.price.in_per_m,
@@ -7431,9 +7533,9 @@ mod tests {
                 armed.price.out_per_m
             ),
             (
-                SONNET_5_5_IN_PER_M,
-                SONNET_5_5_CACHED_PER_M,
-                SONNET_5_5_OUT_PER_M
+                SONNET_5_6_IN_PER_M,
+                SONNET_5_6_CACHED_PER_M,
+                SONNET_5_6_OUT_PER_M
             ),
         );
         assert_eq!(
@@ -7443,7 +7545,7 @@ mod tests {
                 armed.price.out_per_m
             ),
             (2.0, 0.10, 10.0),
-            "Sonnet 5.5's deck — its cache reads are 0.05x input, not a tenth"
+            "Sonnet 5.6's deck — its cache reads are 0.05x input, not a tenth"
         );
         let registry = ModelRegistry::from_env("/nonexistent");
         assert!(registry.is_configured("sonnet"));

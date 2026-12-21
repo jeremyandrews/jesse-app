@@ -3802,7 +3802,7 @@ at = "02:10"
 kind = "devjob"
 repo = "jeremyandrews/k3s"
 agent = "claude"                     # claude | codex | gemini
-# model = "claude-sonnet-5-5"        # the DEV AGENT's model; see below
+# model = "claude-sonnet-5-6"        # the DEV AGENT's model; see below
 branch_slug = "deps-{date}"          # the date tokens expand from the occurrence
 # test_command = "cargo test"
 # timeout = 120                      # minutes; default and cap 720 (the cluster's cap)
@@ -3836,7 +3836,7 @@ at = "02:20"
 kind = "devjob"
 strand = "Jesse-App"            # Strands/Jesse-App.md
 # agent = "claude"              # defaults; the prompt's front matter overrides each
-# model = "claude-sonnet-5-5"
+# model = "claude-sonnet-5-6"
 # timeout = 120                 # minutes
 ```
 
@@ -4812,7 +4812,7 @@ position-swapped `claude -p` calls** per pair: the shadow side wins a pair only 
 wins **both** orderings; disagreement is a tie. A line-count **watermark** plus a
 judged sidecar keep judging incremental and the log append-only. The note reports
 W/L/T today and cumulative, per-side latency percentiles, measured Fireworks cost vs
-the same turns on Opus (the Opus 5.5 deck: $4.00 in / $0.20 cached / $20.00 out per
+the same turns on Opus (the Opus 5.6 deck: $4.00 in / $0.20 cached / $20.00 out per
 million), a judge-spend estimate, and **tripwires** (any injection-style
 leak in a shadow answer, any shadow-child write attempt, or Fireworks spend above
 $5/day) — each instructing the operator to **disarm the triple**. The audit only

@@ -600,12 +600,12 @@ Answer the question I asked, not the one you wish I had asked.
 # billing relationship:
 #
 #   * `opus`  — the ambient default. Unset, it sets nothing on the child and runs whatever
-#               the CLI's default is (measured 2026-09-24: `claude-opus-5-5`), exactly as
+#               the CLI's default is (measured 2026-12-21: `claude-opus-5-6`), exactly as
 #               it always has.
-#                   JESSE_MODEL_OPUS_MODEL=claude-opus-5-5     # pin it (sent as ANTHROPIC_MODEL)
-#                   JESSE_MODEL_OPUS_VERSION=5.5               # picker reads "Claude Opus 5.5"
-#               Pin the plain slug: 1M is Opus 5.5's standard window, and the login serves
-#               the same model with the same window for `claude-opus-5-5[1m]`.
+#                   JESSE_MODEL_OPUS_MODEL=claude-opus-5-6     # pin it (sent as ANTHROPIC_MODEL)
+#                   JESSE_MODEL_OPUS_VERSION=5.6               # picker reads "Claude Opus 5.6"
+#               Pin the plain slug: 1M is Opus 5.6's standard window, and the login serves
+#               the same model with the same window for `claude-opus-5-6[1m]`.
 #   * `fable` — Claude Fable on the same login (kind "subscription"). ARMED BY ITS SLUG,
 #               because there is no token to set:
 #                   JESSE_MODEL_FABLE_MODEL=claude-fable-5-2
@@ -616,13 +616,13 @@ Answer the question I asked, not the one you wish I had asked.
 #               the same way on 2026-09-10). Level `write`, like opus: same harness, same record.
 #   * `sonnet` — Claude Sonnet on the same login (kind "subscription"), armed by its slug
 #               exactly as fable is:
-#                   JESSE_MODEL_SONNET_MODEL=claude-sonnet-5-5
-#                   JESSE_MODEL_SONNET_VERSION=5.5             # picker reads "Claude Sonnet 5.5"
+#                   JESSE_MODEL_SONNET_MODEL=claude-sonnet-5-6
+#                   JESSE_MODEL_SONNET_VERSION=5.6             # picker reads "Claude Sonnet 5.6"
 #               Unset, the apps hide it (GET /jesse/models still reports it, with
-#               configured=false). Verified on the subscription login 2026-10-17: a real
-#               turn ran `claude-sonnet-5-5` with apiKeySource "none" and a 1M window; the
+#               configured=false). Verified on the subscription login 2026-12-22: a real
+#               turn ran `claude-sonnet-5-6` with apiKeySource "none" and a 1M window; the
 #               `[1m]` form serves the same model, so pin the plain slug. Level `write`.
-#               Deck (Sonnet 5.5: 2.00 / 0.10 / 10.00 — cache reads 0.05x input); override
+#               Deck (Sonnet 5.6: 2.00 / 0.10 / 10.00 — cache reads 0.05x input); override
 #               with JESSE_MODEL_SONNET_PRICE_*.
 #
 # Pin opus when you arm fable or sonnet, so "Claude Opus" in the picker stays Opus if the CLI's own
@@ -803,7 +803,9 @@ Answer the question I asked, not the one you wish I had asked.
 #                  picker is not allowed to offer. The built-ins' scales were set from live
 #                  turns, not vendor tables (see `effort_from_env` in bridge/src/config.rs):
 #                    glm, qwen ... low, high, max     fable ......... high, max
-#                    opus, sonnet  medium, high, max (their CLI default is `medium`)
+#                    opus ........ medium, xhigh, max (its CLI default is `medium`)
+#                    sonnet ...... medium, max (its CLI default is `medium`)
+#                                  (both on 5.6; a 5.5 pin keeps medium, high, max)
 #                    muse ........ low, medium, high
 #                    kimi ........ none. On K3 `low` and `max` did not differ measurably on
 #                                  Fireworks; K3.1 Pro (2026-11-05) does move with effort,

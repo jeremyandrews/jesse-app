@@ -14,6 +14,58 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.265.0] - 2026-12-22
+
+**The `opus` and `sonnet` entries describe Claude Opus 5.6 and Claude Sonnet 5.6 (MV2).** Anthropic
+released both on 2026-12-21 (`claude-opus-5-6`, `claude-sonnet-5-6`; 1M context as the standard
+window, prices unchanged from 5.5). The pin mechanism, routing and the `fable` entry do not change.
+
+**Operators:** `JESSE_MODEL_OPUS_MODEL=claude-opus-5-6` with `JESSE_MODEL_OPUS_VERSION=5.6`, and
+`JESSE_MODEL_SONNET_MODEL=claude-sonnet-5-6` with `JESSE_MODEL_SONNET_VERSION=5.6`, in the launch
+environment, loaded by plist bootout and bootstrap (Ops, Reload bridge env), not by a deploy's
+kickstart.
+
+**What the login served**, on the CLI the bridge runs (2.1.354) with every API-key variable
+removed: each plain slug reported `apiKeySource: "none"` and its own init model, and billed its
+usage to itself with a 1,000,000-token window. Each `[1m]` form was accepted and served the same
+model with the same window, so pin the plain slugs. Unpinned, the CLI's default is now
+`claude-opus-5-6`.
+
+**The effort scales were re-measured, not copied**: two hard counting prompts, each level the CLI
+accepts, two samples per level, output tokens from the result event, every answer correct. `medium`
+is declared because it is the default, the value a turn that names no effort runs at. Any other
+level had to stand clear, on both prompts, of the default and of the declared levels beside it.
+Sonnet's `xhigh` and `max` overlapped on prompt 2, so only `max`, the stronger, is declared;
+Opus's `low` came within 11 tokens of `medium` on prompt 1, too close to count.
+
+| level | Opus 5.6, prompt 1 | prompt 2 | declared | Sonnet 5.6, prompt 1 | prompt 2 | declared |
+|-|-|-|-|-|-|-|
+| `low` | 1,126 / 1,184 | 2,133 / 2,048 | no | 1,011 / 1,041 | 2,460 / 7,584 | no |
+| `medium` (default) | 1,240 / 1,195 | 2,217 / 2,192 | yes | 1,126 / 1,158 | 9,885 / 6,394 | yes |
+| `high` | 1,271 / 1,222 | 2,600 / 2,827 | no | 1,231 / 1,135 | 11,549 / 10,772 | no |
+| `xhigh` | 1,430 / 1,344 | 3,078 / 2,925 | yes | 1,802 / 1,579 | 21,665 / 12,948 | no |
+| `max` | 2,262 / 2,144 | 5,267 / 5,318 | yes | 2,240 / 2,765 | 17,933 / 26,919 | yes |
+
+With no `--effort` the CLI sends `medium` for both slugs (captured against a local listener,
+nothing sent to a provider).
+
+### Changed
+- `opus` effort scale: `medium, high, max` is now `medium, xhigh, max`. `sonnet`:
+  `medium, high, max` is now `medium, max`. An entry still pinned to a 5.5 slug keeps
+  `medium, high, max`, the scale measured on 5.5. On 5.6 a `high` stored on a thread is no longer
+  declared: the apps drop it and the turn runs at the default, and a request that names it
+  is refused with a 400. `JESSE_MODEL_OPUS_EFFORT` and `JESSE_MODEL_SONNET_EFFORT` re-declare it.
+- Price constants `OPUS_5_5_*` and `SONNET_5_5_*` are now `OPUS_5_6_*` (4.00 / 0.20 / 20.00) and
+  `SONNET_5_6_*` (2.00 / 0.10 / 10.00), read from the pricing page. No figure changes.
+- Doc comments, `jesse.example.toml` and `bridge/README.md` name 5.6, including the two scheduled
+  devjob examples that name a Sonnet model.
+
+### Tests
+- New `opus_and_sonnet_effort_scales_follow_the_pinned_slug`.
+- The pin, scale and deck tests assert the 5.6 slugs, labels, scales and prices;
+  `the_opus_deck_is_opus_5_5s` is now `the_opus_deck_is_opus_5_6s`. An arbitrary slug still passes
+  through unchanged.
+
 ## [bridge 0.264.0] - 2026-12-20
 
 **A red `main` holds runs at CI instead of burning rounds (DJ77).** Root cause: the scheduler and

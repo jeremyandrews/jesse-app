@@ -4019,8 +4019,8 @@ shows `null` rather than a guess, and the first successful deploy fills it in.
 | Route | What it does |
 | --- | --- |
 | `GET /sentinel/status` | The whole picture, in one document. See below. |
-| `POST /sentinel/restart/{bridge\|autocommit\|lock-reaper\|qmd-update}` | `launchctl kickstart -k gui/<uid>/<label>`. For `bridge`, then polls `/health` for 60 s and answers `{restarted, healthy, version}`. |
-| `POST /sentinel/bridge/reload-env` | `bootout` + `bootstrap` from the bridge's plist, then the same health poll. **The only way a plist environment change takes effect** — `kickstart -k` re-execs with the old environment. |
+| `POST /sentinel/restart/{bridge\|autocommit\|lock-reaper\|qmd-update}` | `launchctl kickstart -k gui/<uid>/<label>`. For `bridge`, then polls `/health` for 60 s and answers `{restarted, healthy, version}`. A bridge that is **not loaded** cannot be kickstarted, so it is loaded from its plist instead (`attempts` in the answer); a disabled one is a `409`. |
+| `POST /sentinel/bridge/reload-env` | `bootout`, wait until launchd shows the label gone, `bootstrap` from the bridge's plist until launchd shows it loaded, then the health poll. **The only way a plist environment change takes effect** — `kickstart -k` re-execs with the old environment. See below. |
 | `POST /sentinel/git/unlock` | Removes `~/jesse/.git/index.lock` **only** if it is older than 180 s *and* `pgrep -u <uid> -x git` finds nothing, then kicks the autocommit. Otherwise `409` naming which condition failed. |
 | `POST /sentinel/artifacts/prune` | Deletes artifact directories older than 7 days; answers with the bytes freed. |
 | `POST /sentinel/jobs/{id}/fire` | Validates `{id}` against the bridge's live schedule, then forwards to `POST /jesse/schedule/{id}/fire` with the bridge token. |
@@ -4041,6 +4041,23 @@ caller IP, verb, outcome. Refusals are audited too. Tokens never are. The
 watchdog takes the same single-flight permit for its own actions (it waits rather
 than returning `409`), so an automatic kickstart can never land in the middle of a
 hand-run `reload-env`.
+
+An admitted verb **runs to completion whether or not its client is still there**. A
+phone that loses signal gets no answer, but the verb finishes, holds its permit until
+it does, and is audited.
+
+**`reload-env` in detail.** `launchctl bootout` can return before launchd has finished
+the teardown, and a `bootstrap` in that window fails with `5: Input/output error`. So
+the verb waits (up to 30 s, the `bootout` included) for the label to go, then tries the
+bootstrap up to 10 times, 2 s apart, inside 25 s. `launchctl print` decides whether it
+worked, not an exit status. The whole answer arrives within 90 s:
+
+- `200 {booted_out, bootstrapped, plist, attempts, healthy, version}` when it is loaded.
+- `502` with *"the bridge is NOT loaded, and the watchdog will keep trying"* and the last
+  error when every attempt failed. It fails within 75 s.
+- `502` with *"the old environment is still loaded"* when the label never went away.
+- `409`, with nothing unloaded, when the label is disabled: launchd would refuse to load
+  it again.
 
 ```bash
 S=http://<host>:8766
@@ -4130,7 +4147,7 @@ lost invisibly.
 | `ci` | `GET /repos/<repo>/actions/runs?head_sha=…`, then that run's jobs listing. Requires a **completed, successful** run containing a **job named `bridge` that concluded `success`**. `force` does **not** bypass this. |
 | `build` | `git checkout --detach <sha>`, read **`bridge/deploy-bins.toml` out of the checked-out commit**, then `cargo build --release --locked` with one `--bin` per name it lists, in `bridge/`, 20-minute ceiling, both streams to the log **as they arrive**. |
 | `stage` | Copy **those** binaries to `<bin dir>/jesse-bridge.d/<sha>/`, `chmod 755`, record where the links pointed in `deploys/previous`, then **atomically** repoint each symlink (create temp link, `rename`). |
-| `restart` | `launchctl kickstart -k`, then poll `/health` every 2 s for 90 s. Success needs `ok == true`, **`version` equal to the `[package] version` the commit declares**, no harness newly `containment_stale`, and **no `mcp_servers_unresolved`** — a server whose binary the child cannot execute is a lost capability, not a successful deploy. |
+| `restart` | `launchctl kickstart -k` (or, when the bridge is not loaded, load it from its plist), then poll `/health` every 2 s for 90 s. Success needs `ok == true`, **`version` equal to the `[package] version` the commit declares**, no harness newly `containment_stale`, and **no `mcp_servers_unresolved`** — a server whose binary the child cannot execute is a lost capability, not a successful deploy. |
 | `rollback` | Any failure in `restart`: repoint to `previous`, kickstart, poll again. `result: rolled_back`, or **`rolled_back_unhealthy`** if the old one did not come up either. |
 | `finish` | Prune `jesse-bridge.d/` to the three newest builds, push the outcome, record `running_sha`. |
 
@@ -4239,8 +4256,10 @@ windows, and in particular does not forget that it had already **given up**.
 
 | Condition | Action |
 | --- | --- |
-| `/health` failed **3 consecutive ticks** | kickstart the bridge |
-| more than **5 kickstarts in a rolling hour** | **stop restarting it**, push *"bridge keeps dying, stopped restarting it; last error …"*, at most hourly |
+| `/health` failed **3 consecutive ticks**, bridge loaded | kickstart the bridge |
+| the same, bridge **not loaded** | load it from its plist (audited as `load/bridge`) and push at once whether that worked |
+| the same, bridge not loaded and **disabled** | nothing; push that it is disabled, at most hourly |
+| more than **5 kickstarts or loads in a rolling hour** | **stop restarting it**, push *"bridge keeps dying, stopped restarting it; last error …"*, at most hourly |
 | autocommit's last status line is `UNPUBLISHED:` or carries `CONFLICT` for over **2 h** | push, at most once per 12 h. **Never resolves a conflict.** |
 | `index.lock` older than **10 min** with no git process | run the unlock verb; push if it recurs within the hour |
 | free space under **10 GB** | prune artifacts; push if still under |
@@ -4251,6 +4270,22 @@ windows, and in particular does not forget that it had already **given up**.
 Every automatic action is bounded, because a watchdog that can restart something
 forever is a worse outage than the one it is responding to. The two rules with
 no automatic action (conflict, `qmd`) are the two whose repair needs a decision.
+
+When `launchctl print` does not say whether the bridge is loaded (it hung, or failed with
+anything but *"Could not find service"*), the watchdog kickstarts. When the bridge is not
+loaded and `JESSE_SENTINEL_BRIDGE_PLIST` is not set, it kickstarts too, and the push names
+the missing setting.
+
+**Keeping the bridge down on purpose.** A plain `launchctl bootout` is undone after three
+missed checks. Disable the label first:
+
+```bash
+launchctl disable gui/$(id -u)/<label>     # the watchdog now leaves it alone
+launchctl bootout gui/$(id -u)/<label>
+# …and to bring it back:
+launchctl enable gui/$(id -u)/<label>
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist
+```
 
 Pushes reuse the bridge's APNs client, the same `JESSE_APNS_*` variables and the
 device the bridge has registered — `~/.jesse-bridge/device.json` is read on every
@@ -4291,7 +4326,7 @@ carrying a token that pairs nothing is worse than one carrying neither.
 | `JESSE_SENTINEL_PORT` | `8766` | |
 | `JESSE_SENTINEL_BRIDGE_URL` | `http://127.0.0.1:8765` | Where the bridge is. |
 | `JESSE_SENTINEL_STATE_DIR` | `~/.jesse-sentinel` | `state.json` + `sentinel.log`. |
-| `JESSE_SENTINEL_BRIDGE_PLIST` | — | Needed by `reload-env`; that verb refuses without it. |
+| `JESSE_SENTINEL_BRIDGE_PLIST` | — | Needed by `reload-env`, which refuses without it, and by the watchdog and `restart/bridge` to load a bridge that is not loaded. |
 | `JESSE_SENTINEL_CHILD_PATH` | — | Copy the bridge plist's `PATH` here. |
 | `JESSE_SENTINEL_VAULT_REPO` | `~/jesse` | The vault git repo. |
 | `JESSE_SENTINEL_BRIDGE_STATE_DIR` | `~/.jesse-bridge` | Where `artifacts/` and `device.json` live. |
@@ -5251,7 +5286,8 @@ process by port (`lsof -nP -iTCP:<scratch port> -sTCP:LISTEN`) and kill that PID
 pattern.
 
 **Stopping the LIVE bridge is a different operation entirely**: `launchctl bootout`, then
-`bootstrap` (see the build-order section above). `kill` on the live PID is not a stop —
+`bootstrap` (see the build-order section above). To keep it stopped, `launchctl disable` it
+before the `bootout`, or the sentinel's watchdog loads it again within minutes. `kill` on the live PID is not a stop —
 `KeepAlive` restarts it — and is never the right way to restart the service.
 
 ## Versioning

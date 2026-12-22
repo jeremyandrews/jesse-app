@@ -56,10 +56,10 @@ async fn status(
 
 /// The three gates every mutating verb passes, and the single-flight permit it must hold
 /// for the duration. Returns the permit so the caller cannot accidentally release it early.
-async fn admit_verb<'a>(
-    sen: &'a Sentinel,
+async fn admit_verb(
+    sen: &Sentinel,
     headers: &HeaderMap,
-) -> Result<tokio::sync::MutexGuard<'a, ()>, (StatusCode, Json<Value>)> {
+) -> Result<tokio::sync::OwnedMutexGuard<()>, (StatusCode, Json<Value>)> {
     check_auth(headers, &sen.cfg.token).map_err(|(s, m)| (s, Json(json!({ "error": m }))))?;
     if !sen.limiter.allow() {
         return Err((
@@ -69,7 +69,7 @@ async fn admit_verb<'a>(
             })),
         ));
     }
-    sen.verb_lock.try_lock().map_err(|_| {
+    sen.verb_lock.clone().try_lock_owned().map_err(|_| {
         (
             StatusCode::CONFLICT,
             Json(json!({
@@ -81,14 +81,20 @@ async fn admit_verb<'a>(
 }
 
 /// Run a verb behind the gates and audit whatever it returned.
+///
+/// THE VERB OUTLIVES ITS CLIENT. A server drops a handler whose connection closes, and dropping
+/// a verb at an `await` stops it halfway: `reload-env` between its `bootout` and its
+/// `bootstrap` left the bridge unloaded, by nothing worse than a phone losing signal. So once a
+/// verb is admitted it runs in a task of its own, with its permit and its audit line, and the
+/// handler only waits for the answer.
 async fn guarded(
     sen: &Arc<Sentinel>,
     headers: &HeaderMap,
     who: &str,
     name: &str,
-    run: impl Future<Output = VerbResult>,
+    run: impl Future<Output = VerbResult> + Send + 'static,
 ) -> (StatusCode, Json<Value>) {
-    let _permit = match admit_verb(sen, headers).await {
+    let permit = match admit_verb(sen, headers).await {
         Ok(p) => p,
         Err((status, body)) => {
             // A refused verb is audited too: "someone pressed this and was rate-limited"
@@ -98,21 +104,35 @@ async fn guarded(
             return (status, body);
         }
     };
-    match run.await {
-        Ok((status, body)) => {
-            sen.audit(who, name, &format!("ok {}", status.as_u16()));
+    let task = tokio::spawn({
+        let (sen, who, name) = (sen.clone(), who.to_string(), name.to_string());
+        async move {
+            let _permit = permit;
+            let (status, body, outcome) = match run.await {
+                Ok((status, body)) => (status, body, format!("ok {}", status.as_u16())),
+                Err((status, body)) => {
+                    let reason = body
+                        .get("error")
+                        .or_else(|| body.get("reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("failed");
+                    let outcome = format!("{} {reason}", status.as_u16());
+                    (status, body, outcome)
+                }
+            };
+            sen.audit(&who, &name, &outcome);
             (status, Json(body))
         }
-        Err((status, body)) => {
-            let reason = body
-                .get("error")
-                .or_else(|| body.get("reason"))
-                .and_then(Value::as_str)
-                .unwrap_or("failed");
-            sen.audit(who, name, &format!("{} {reason}", status.as_u16()));
-            (status, Json(body))
-        }
-    }
+    });
+    // Only a panic in the verb gets here: nothing cancels the task. The permit is released by
+    // the unwind.
+    task.await.unwrap_or_else(|_| {
+        sen.audit(who, name, "500 the verb panicked");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "the verb stopped unexpectedly; see the sentinel's log" })),
+        )
+    })
 }
 
 async fn restart(
@@ -135,7 +155,11 @@ async fn restart(
         );
     };
     let name = format!("restart/{}", slot.slug());
-    guarded(&sen, &headers, &who, &name, verb_restart(&sen, slot)).await
+    let verb = {
+        let sen = sen.clone();
+        async move { verb_restart(&sen, slot).await }
+    };
+    guarded(&sen, &headers, &who, &name, verb).await
 }
 
 async fn reload_env(
@@ -144,14 +168,11 @@ async fn reload_env(
     headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
     let who = caller(connect.as_ref());
-    guarded(
-        &sen,
-        &headers,
-        &who,
-        "bridge/reload-env",
-        verb_reload_env(&sen),
-    )
-    .await
+    let verb = {
+        let sen = sen.clone();
+        async move { verb_reload_env(&sen).await }
+    };
+    guarded(&sen, &headers, &who, "bridge/reload-env", verb).await
 }
 
 async fn git_unlock(
@@ -160,7 +181,11 @@ async fn git_unlock(
     headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
     let who = caller(connect.as_ref());
-    guarded(&sen, &headers, &who, "git/unlock", verb_git_unlock(&sen)).await
+    let verb = {
+        let sen = sen.clone();
+        async move { verb_git_unlock(&sen).await }
+    };
+    guarded(&sen, &headers, &who, "git/unlock", verb).await
 }
 
 async fn prune_artifacts(
@@ -169,14 +194,11 @@ async fn prune_artifacts(
     headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
     let who = caller(connect.as_ref());
-    guarded(
-        &sen,
-        &headers,
-        &who,
-        "artifacts/prune",
-        verb_prune_artifacts(&sen),
-    )
-    .await
+    let verb = {
+        let sen = sen.clone();
+        async move { verb_prune_artifacts(&sen).await }
+    };
+    guarded(&sen, &headers, &who, "artifacts/prune", verb).await
 }
 
 async fn job_fire(
@@ -216,7 +238,11 @@ async fn job(
     } else {
         format!("jobs/?/{}", verb_slug(verb))
     };
-    guarded(&sen, &headers, &who, &name, verb_job(&sen, verb, &id, body)).await
+    let run = {
+        let sen = sen.clone();
+        async move { verb_job(&sen, verb, &id, body).await }
+    };
+    guarded(&sen, &headers, &who, &name, run).await
 }
 
 fn verb_slug(v: JobVerb) -> &'static str {
@@ -254,7 +280,11 @@ async fn deploy(
 ) -> (StatusCode, Json<Value>) {
     let who = caller(connect.as_ref());
     let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    guarded(&sen, &headers, &who, "deploy", verb_deploy(&sen, body)).await
+    let verb = {
+        let sen = sen.clone();
+        async move { verb_deploy(&sen, body).await }
+    };
+    guarded(&sen, &headers, &who, "deploy", verb).await
 }
 
 #[cfg(test)]

@@ -75,7 +75,8 @@
 
 		<!-- The bridge's own plist, for POST /sentinel/bridge/reload-env. That verb does
 		     bootout + bootstrap, which is the ONLY way a plist environment change takes
-		     effect: `kickstart -k` re-execs with the old environment. -->
+		     effect: `kickstart -k` re-execs with the old environment. The watchdog and the
+		     restart verb load an unloaded bridge from it too. -->
 		<key>JESSE_SENTINEL_BRIDGE_PLIST</key>
 		<string>@@BRIDGE_PLIST@@</string>
 

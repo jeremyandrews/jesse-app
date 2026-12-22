@@ -29,8 +29,9 @@ use axum::{
 };
 use jesse_bridge::check_auth;
 use jesse_bridge::sentinel::{
-    now_ms, probe_tailscale, sentinel_app, tick, Bins, ProbeState, Sentinel, SentinelConfig,
-    ServiceSlot, DEFAULT_SENTINEL_PORT, MAX_KICKSTARTS_PER_HOUR, SERVICE_SLOTS, TAILSCALE_DOWN_MS,
+    now_ms, probe_tailscale, sentinel_app, tick, Bins, LoadTiming, ProbeState, Sentinel,
+    SentinelConfig, ServiceSlot, DEFAULT_SENTINEL_PORT, MAX_KICKSTARTS_PER_HOUR, SERVICE_SLOTS,
+    TAILSCALE_DOWN_MS,
 };
 use serde_json::{json, Value};
 
@@ -68,10 +69,15 @@ impl Drop for Scratch {
 /// Write an executable `/bin/sh` script that records its argv (one line per invocation) into
 /// `record`, then exits with `code`. `sleep_secs` makes it hang, for the timeout test.
 ///
+/// `launchctl print` and `print-disabled` are NOT recorded. They are reads: the sentinel looks
+/// at the label before it restarts the bridge, and the tests that count these lines are
+/// counting the times it changed something. A test about the looking uses [`FakeLaunchd`].
+///
 /// Plain POSIX shell: CI's `/bin/sh` is dash, so nothing bash-only appears here.
 fn shim(path: &Path, record: &Path, code: i32, sleep_secs: u32) -> PathBuf {
     let body = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{}exit {code}\n",
+        "#!/bin/sh\ncase \"$1\" in print|print-disabled) ;; *) printf '%s\\n' \"$*\" >> '{}' ;; esac\n\
+         {}exit {code}\n",
         record.display(),
         if sleep_secs > 0 {
             format!("sleep {sleep_secs}\n")
@@ -186,6 +192,7 @@ fn config(sc: &Scratch, bridge_url: &str) -> SentinelConfig {
         ci_job: "bridge".to_string(),
         deploy_health_timeout: Duration::from_secs(90),
         codesign_identity: None,
+        load_timing: LoadTiming::default(),
     }
 }
 
@@ -827,6 +834,510 @@ async fn each_restart_verb_targets_its_own_label() {
     }
     assert!(!audit.contains(SENTINEL_TOKEN), "{audit}");
     assert!(!audit.contains(BRIDGE_TOKEN), "{audit}");
+}
+
+// ---- An unloaded bridge (DJ83) ===========================================================
+//
+// These need a `launchctl` that REMEMBERS: `bootout` unloads the label, `bootstrap` loads it,
+// `print` answers 113 for a label that is not loaded and `kickstart` refuses one. The one-line
+// recording shim above answers 0 to everything, which is a launchd in which the failure these
+// tests are about cannot happen.
+
+/// A stateful fake launchd. Its state is files in one directory, so a test sets the scene by
+/// writing them and reads the outcome the same way.
+struct FakeLaunchd {
+    dir: PathBuf,
+    bin: PathBuf,
+}
+
+/// The line `launchctl` prints for the race: a `bootstrap` during an unfinished teardown.
+const EIO: &str = "Bootstrap failed: 5: Input/output error";
+
+impl FakeLaunchd {
+    fn new(sc: &Scratch, loaded: bool) -> FakeLaunchd {
+        let dir = sc.path("launchd");
+        std::fs::create_dir_all(&dir).unwrap();
+        let label = "com.example.test-bridge";
+        // POSIX shell only. `take NAME` consumes one from the counter file NAME, and fails
+        // when it is empty or absent.
+        let body = format!(
+            r#"#!/bin/sh
+d='{dir}'
+printf '%s\n' "$*" >> "$d/record"
+take() {{
+  n=$(cat "$d/$1" 2>/dev/null || echo 0)
+  [ "$n" -gt 0 ] || return 1
+  echo $((n - 1)) > "$d/$1"
+}}
+missing() {{
+  echo 'Could not find service "{label}" in domain for user gui: 501' >&2
+  exit 113
+}}
+case "$1" in
+print)
+  [ -e "$d/print-hangs" ] && exec sleep 5
+  [ -e "$d/print-errors" ] && {{ echo 'Bad request.' >&2; exit 64; }}
+  if [ -e "$d/loaded" ] || take linger; then
+    printf '%s = {{\n\tstate = running\n}}\n' "$2"
+    exit 0
+  fi
+  missing ;;
+print-disabled)
+  printf '\n\tdisabled services = {{\n\t\t"com.example.other" => disabled\n'
+  if [ -e "$d/disabled" ]; then w=disabled; else w=enabled; fi
+  printf '\t\t"{label}" => %s\n\t}}\n' "$w" ;;
+bootout)
+  [ -e "$d/loaded" ] || {{ echo 'Boot-out failed: 3: No such process' >&2; exit 3; }}
+  rm "$d/loaded"
+  if [ -e "$d/hold-bootout" ]; then
+    while [ ! -e "$d/go" ]; do sleep 0.05; done
+  fi ;;
+bootstrap)
+  [ -e "$d/bootstrap-hangs" ] && exec sleep 5
+  if [ -e "$d/loaded" ] || [ -e "$d/disabled" ] || [ "$(cat "$d/linger" 2>/dev/null || echo 0)" -gt 0 ] || take bootstrap-failures; then
+    echo '{EIO}' >&2
+    exit 5
+  fi
+  : > "$d/loaded" ;;
+kickstart)
+  case "$3" in *test-bridge) [ -e "$d/loaded" ] || missing ;; esac ;;
+esac
+exit 0
+"#,
+            dir = dir.display(),
+        );
+        let bin = write_executable(&dir.join("launchctl"), body);
+        let fake = FakeLaunchd { dir, bin };
+        if loaded {
+            fake.set("loaded", "");
+        }
+        fake
+    }
+    fn set(&self, name: &str, value: &str) {
+        std::fs::write(self.dir.join(name), value).unwrap();
+    }
+    fn loaded(&self) -> bool {
+        self.dir.join("loaded").exists()
+    }
+    /// How many times a subcommand ran.
+    fn count(&self, subcommand: &str) -> usize {
+        recorded(&self.dir.join("record"))
+            .iter()
+            .filter(|l| l.split(' ').next() == Some(subcommand))
+            .count()
+    }
+    /// A config using this launchd and a bridge plist that exists. The plist carries a secret,
+    /// so any test can assert that it never comes back out.
+    fn config(&self, sc: &Scratch, bridge_url: &str) -> SentinelConfig {
+        let mut cfg = config(sc, bridge_url);
+        let plist = sc.path("bridge.plist");
+        std::fs::write(&plist, format!("<string>{PLIST_SECRET}</string>")).unwrap();
+        cfg.bins.launchctl = Some(self.bin.clone());
+        cfg.bridge_plist = Some(plist);
+        quick(&mut cfg);
+        cfg
+    }
+}
+
+const PLIST_SECRET: &str = "plist-secret-cccccccccccc";
+const NO_BRIDGE: &str = "http://127.0.0.1:1";
+
+/// The alert bodies a sentinel pushed, through a transport that records instead of sending.
+#[derive(Clone, Default)]
+struct Pushes(Arc<std::sync::Mutex<Vec<Value>>>);
+
+impl jesse_bridge::ApnsTransport for Pushes {
+    fn post(
+        &self,
+        req: jesse_bridge::ApnsRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u16, String>> + Send>> {
+        self.0
+            .lock()
+            .unwrap()
+            .push(serde_json::from_slice(&req.payload).unwrap());
+        Box::pin(async { Ok(200) })
+    }
+}
+
+impl Pushes {
+    fn sentinel(&self, cfg: SentinelConfig) -> Arc<Sentinel> {
+        std::fs::write(&cfg.device_json, r#"{"token":"device"}"#).unwrap();
+        let apns = jesse_bridge::ApnsClient {
+            cfg: jesse_bridge::ApnsConfig {
+                key_id: "K".to_string(),
+                team_id: "T".to_string(),
+                topic: "com.example.app".to_string(),
+                host: "apns.invalid".to_string(),
+            },
+            pkcs8_der: Vec::new(),
+            // Already minted, so no signing key is needed.
+            jwt_cache: std::sync::Mutex::new(Some(("jwt".to_string(), Instant::now()))),
+            transport: Arc::new(self.clone()),
+        };
+        Sentinel::new(cfg, Some(Arc::new(apns)))
+    }
+    /// `(kind, body)` of everything pushed so far.
+    fn all(&self) -> Vec<(String, String)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                (
+                    v["sentinel"]["kind"].as_str().unwrap().to_string(),
+                    v["aps"]["alert"]["body"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+}
+
+async fn post_verb(sen: &Arc<Sentinel>, path: &str) -> (u16, Value) {
+    call(
+        sentinel_app(sen.clone()),
+        "POST",
+        path,
+        Some(SENTINEL_TOKEN),
+    )
+    .await
+}
+
+fn audit_log(sc: &Scratch) -> String {
+    std::fs::read_to_string(sc.path("state/sentinel.log")).unwrap_or_default()
+}
+
+async fn ticks(sen: &Arc<Sentinel>, n: usize) {
+    for _ in 0..n {
+        tick(sen).await;
+    }
+}
+
+/// THE REGRESSION. launchd refuses the first two bootstraps with the error in the live log, as
+/// it does while a teardown is unfinished, and the verb still ends with the bridge loaded.
+#[tokio::test]
+async fn reload_env_retries_a_bootstrap_that_raced_the_bootout() {
+    let sc = Scratch::new("reload-race");
+    let ld = FakeLaunchd::new(&sc, true);
+    ld.set("bootstrap-failures", "2");
+    let (url, _) = start_fake_bridge(json!({ "jobs": [] })).await;
+    let sen = Sentinel::new(ld.config(&sc, &url), None);
+
+    let (status, body) = post_verb(&sen, "/sentinel/bridge/reload-env").await;
+    assert!(ld.loaded(), "the bridge was left unloaded: {status} {body}");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["booted_out"], json!(true));
+    assert_eq!(body["bootstrapped"], json!(true));
+    assert_eq!(body["healthy"], json!(true));
+    assert_eq!(body["version"], json!("0.93.0-fake"));
+    assert!(body["plist"].is_string(), "{body}");
+    assert_eq!(body["attempts"], json!(3));
+    assert_eq!(ld.count("bootstrap"), 3);
+    assert!(!body.to_string().contains(PLIST_SECRET), "{body}");
+}
+
+/// `bootout` returned, but the label is still there: no bootstrap is tried until it is gone.
+#[tokio::test]
+async fn reload_env_waits_for_a_lingering_label_before_it_bootstraps() {
+    let sc = Scratch::new("reload-linger");
+    let ld = FakeLaunchd::new(&sc, true);
+    ld.set("linger", "3");
+    let (url, _) = start_fake_bridge(json!({ "jobs": [] })).await;
+    let sen = Sentinel::new(ld.config(&sc, &url), None);
+
+    let (status, body) = post_verb(&sen, "/sentinel/bridge/reload-env").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(ld.loaded());
+    // One bootstrap, so it was not spent on a teardown still in progress.
+    assert_eq!(body["attempts"], json!(1));
+    assert_eq!(ld.count("bootstrap"), 1);
+}
+
+/// A label that never goes away still has the OLD environment, and is not a success.
+#[tokio::test]
+async fn reload_env_reports_a_label_that_never_goes_away() {
+    let sc = Scratch::new("reload-stuck");
+    let ld = FakeLaunchd::new(&sc, true);
+    ld.set("linger", "100000");
+    let (url, _) = start_fake_bridge(json!({ "jobs": [] })).await;
+    let sen = Sentinel::new(ld.config(&sc, &url), None);
+
+    let (status, body) = post_verb(&sen, "/sentinel/bridge/reload-env").await;
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(body["bootstrapped"], json!(false));
+    assert_eq!(body["attempts"], json!(0));
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("old environment is still loaded"), "{error}");
+    assert_eq!(ld.count("bootstrap"), 0);
+}
+
+/// Every attempt fails: the answer says the bridge is down, and who is still trying.
+#[tokio::test]
+async fn reload_env_says_so_when_the_bridge_could_not_be_loaded() {
+    let sc = Scratch::new("reload-fails");
+    let ld = FakeLaunchd::new(&sc, true);
+    ld.set("bootstrap-failures", "100000");
+    let sen = Sentinel::new(ld.config(&sc, NO_BRIDGE), None);
+
+    let (status, body) = post_verb(&sen, "/sentinel/bridge/reload-env").await;
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(body["booted_out"], json!(true));
+    assert_eq!(body["bootstrapped"], json!(false));
+    assert_eq!(body["bootout"], json!("ok"));
+    let attempts = body["attempts"].as_u64().unwrap() as usize;
+    assert!(attempts > 1, "{body}");
+    assert_eq!(ld.count("bootstrap"), attempts);
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("the bridge is NOT loaded"), "{error}");
+    assert!(error.contains("watchdog will keep trying"), "{error}");
+    assert!(error.contains(EIO), "{error}");
+    assert!(!body.to_string().contains(PLIST_SECRET), "{body}");
+    assert!(!audit_log(&sc).contains(PLIST_SECRET));
+}
+
+/// A bootstrap that hangs is cut off at the deadline, not waited for.
+#[tokio::test]
+async fn reload_env_is_bounded_when_the_bootstrap_hangs() {
+    let sc = Scratch::new("reload-hangs");
+    let ld = FakeLaunchd::new(&sc, true);
+    ld.set("bootstrap-hangs", "");
+    let mut cfg = ld.config(&sc, NO_BRIDGE);
+    cfg.load_timing.load_within = Duration::from_millis(500);
+    let sen = Sentinel::new(cfg, None);
+
+    let started = Instant::now();
+    let (status, body) = post_verb(&sen, "/sentinel/bridge/reload-env").await;
+    assert_eq!(status, 502, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("the bridge is NOT loaded"), "{error}");
+    assert!(error.contains("timed out"), "{error}");
+    // The fake hangs for 5 s, so anything under that was the deadline.
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(4), "{took:?}");
+}
+
+/// Booting out a disabled label would leave nothing launchd is willing to load again.
+#[tokio::test]
+async fn reload_env_refuses_a_disabled_label_before_it_unloads_anything() {
+    let sc = Scratch::new("reload-disabled");
+    let ld = FakeLaunchd::new(&sc, true);
+    ld.set("disabled", "");
+    let sen = Sentinel::new(ld.config(&sc, NO_BRIDGE), None);
+
+    let (status, body) = post_verb(&sen, "/sentinel/bridge/reload-env").await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("launchctl enable"));
+    assert!(ld.loaded());
+    assert_eq!(ld.count("bootout"), 0);
+}
+
+/// THE LOST CLIENT. A phone that drops the connection between the `bootout` and the
+/// `bootstrap` must not leave the bridge unloaded. A real socket and a real server: whether
+/// the handler is dropped is the server's behaviour, not something the router alone shows.
+#[tokio::test]
+async fn a_client_that_disconnects_after_the_bootout_still_gets_the_bridge_loaded() {
+    use tokio::io::AsyncWriteExt;
+    let sc = Scratch::new("reload-disconnect");
+    let ld = FakeLaunchd::new(&sc, true);
+    ld.set("hold-bootout", "");
+    let (url, _) = start_fake_bridge(json!({ "jobs": [] })).await;
+    let sen = Sentinel::new(ld.config(&sc, &url), None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = sentinel_app(sen.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "POST /sentinel/bridge/reload-env HTTP/1.1\r\nHost: x\r\n\
+                 Authorization: Bearer {SENTINEL_TOKEN}\r\nContent-Length: 0\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    wait_for("the bootout", || !ld.loaded()).await;
+    drop(client);
+    // Long enough for the server to notice, and only then does the bootout return.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The verb is still running, so it still holds the permit.
+    assert!(sen.verb_lock.try_lock().is_err());
+    ld.set("go", "");
+
+    wait_for("the bridge to be loaded again", || ld.loaded()).await;
+    // The audit line is written too, although nobody was there to read the answer.
+    wait_for("the audit line", || {
+        audit_log(&sc).contains("bridge/reload-env ok 200")
+    })
+    .await;
+}
+
+async fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The watchdog loads a bridge that is not loaded, on the third miss, and says so at once.
+#[tokio::test]
+async fn the_watchdog_loads_an_unloaded_bridge_and_alerts() {
+    let sc = Scratch::new("wd-load");
+    let ld = FakeLaunchd::new(&sc, false);
+    ld.set("bootstrap-failures", "1");
+    let pushes = Pushes::default();
+    let sen = pushes.sentinel(ld.config(&sc, NO_BRIDGE));
+
+    ticks(&sen, 2).await;
+    assert!(!ld.loaded(), "two misses must change nothing");
+    ticks(&sen, 1).await;
+    assert!(ld.loaded());
+    assert_eq!(ld.count("kickstart"), 0);
+    assert!(audit_log(&sc).contains("watchdog load/bridge ok"));
+    // The same hourly budget as a kickstart.
+    assert_eq!(sen.state.lock().unwrap().kickstarts.len(), 1);
+    let all = pushes.all();
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].0, "bridge-down");
+    assert!(all[0].1.contains("was not loaded"), "{all:?}");
+    assert!(all[0].1.contains("loaded it"), "{all:?}");
+}
+
+/// A load that fails is reported on the first try, not when the budget is spent; the budget
+/// still ends the attempts, and the dedupe window still holds the alerts to one.
+#[tokio::test]
+async fn a_failed_load_alerts_at_once_and_spends_the_same_budget() {
+    let sc = Scratch::new("wd-load-fails");
+    let ld = FakeLaunchd::new(&sc, false);
+    ld.set("bootstrap-failures", "100000");
+    let pushes = Pushes::default();
+    let sen = pushes.sentinel(ld.config(&sc, NO_BRIDGE));
+
+    ticks(&sen, 3).await;
+    let all = pushes.all();
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].1.contains("could not load it"), "{all:?}");
+    assert!(all[0].1.contains(EIO), "{all:?}");
+
+    ticks(&sen, 3 * MAX_KICKSTARTS_PER_HOUR).await;
+    let spent = ld.count("bootstrap");
+    ticks(&sen, 6).await;
+    assert_eq!(ld.count("bootstrap"), spent, "the budget must stop it");
+    assert_eq!(audit_log(&sc).matches("load/bridge").count(), 6);
+    assert_eq!(pushes.all().len(), 1);
+}
+
+/// Loaded but silent is the ordinary case, and still a kickstart with nothing pushed.
+#[tokio::test]
+async fn the_watchdog_still_kickstarts_a_loaded_but_silent_bridge() {
+    let sc = Scratch::new("wd-kick");
+    let ld = FakeLaunchd::new(&sc, true);
+    let pushes = Pushes::default();
+    let sen = pushes.sentinel(ld.config(&sc, NO_BRIDGE));
+
+    ticks(&sen, 3).await;
+    assert_eq!(ld.count("kickstart"), 1);
+    assert_eq!(ld.count("bootstrap"), 0);
+    assert!(audit_log(&sc).contains("watchdog restart/bridge ok"));
+    assert!(pushes.all().is_empty(), "{:?}", pushes.all());
+}
+
+/// `launchctl disable` before `bootout` is how a person keeps the bridge down on purpose.
+#[tokio::test]
+async fn a_disabled_label_is_left_alone() {
+    let sc = Scratch::new("wd-disabled");
+    let ld = FakeLaunchd::new(&sc, false);
+    ld.set("disabled", "");
+    let pushes = Pushes::default();
+    let sen = pushes.sentinel(ld.config(&sc, NO_BRIDGE));
+
+    ticks(&sen, 9).await;
+    assert_eq!(ld.count("bootstrap"), 0);
+    assert_eq!(ld.count("kickstart"), 0);
+    let all = pushes.all();
+    assert_eq!(all.len(), 1, "once per window: {all:?}");
+    assert!(all[0].1.contains("disabled"), "{all:?}");
+    // Doing nothing costs no budget.
+    assert!(sen.state.lock().unwrap().kickstarts.is_empty());
+}
+
+/// The button on the phone repairs an unloaded bridge.
+#[tokio::test]
+async fn restart_bridge_loads_an_unloaded_bridge() {
+    let sc = Scratch::new("restart-load");
+    let ld = FakeLaunchd::new(&sc, false);
+    let (url, _) = start_fake_bridge(json!({ "jobs": [] })).await;
+    let sen = Sentinel::new(ld.config(&sc, &url), None);
+
+    let (status, body) = post_verb(&sen, "/sentinel/restart/bridge").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(ld.loaded());
+    assert_eq!(body["restarted"], json!(true));
+    assert_eq!(body["healthy"], json!(true));
+    assert_eq!(body["attempts"], json!(1));
+    assert_eq!(ld.count("kickstart"), 0);
+
+    // Loaded now, so a second press is the ordinary kickstart.
+    let (status, body) = post_verb(&sen, "/sentinel/restart/bridge").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(ld.count("kickstart"), 1);
+    assert_eq!(ld.count("bootstrap"), 1);
+}
+
+/// `launchctl print` that hangs, or fails for a reason other than "no such service", proves
+/// nothing about the label: today's kickstart, never a bootstrap.
+#[tokio::test]
+async fn an_unknown_state_falls_back_to_kickstart() {
+    for scene in ["print-hangs", "print-errors"] {
+        let sc = Scratch::new(scene);
+        let ld = FakeLaunchd::new(&sc, true);
+        ld.set(scene, "");
+        let mut cfg = ld.config(&sc, NO_BRIDGE);
+        cfg.load_timing.print_limit = Duration::from_millis(300);
+        let sen = Sentinel::new(cfg, None);
+        ticks(&sen, 3).await;
+        assert_eq!(ld.count("kickstart"), 1, "{scene}");
+        assert_eq!(ld.count("bootstrap"), 0, "{scene}");
+    }
+}
+
+/// With no plist configured nothing can load the bridge. The kickstart is still tried, and the
+/// missing setting is named where a person will read it.
+#[tokio::test]
+async fn without_a_plist_the_missing_setting_is_named() {
+    let sc = Scratch::new("no-plist");
+    let ld = FakeLaunchd::new(&sc, false);
+    let mut cfg = ld.config(&sc, NO_BRIDGE);
+    cfg.bridge_plist = None;
+    let pushes = Pushes::default();
+    let sen = pushes.sentinel(cfg);
+
+    ticks(&sen, 3).await;
+    assert_eq!(ld.count("kickstart"), 1);
+    let all = pushes.all();
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].1.contains("JESSE_SENTINEL_BRIDGE_PLIST"), "{all:?}");
+
+    let (status, body) = post_verb(&sen, "/sentinel/restart/bridge").await;
+    assert_eq!(status, 502, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("JESSE_SENTINEL_BRIDGE_PLIST"), "{error}");
+    assert_eq!(ld.count("kickstart"), 2);
+}
+
+/// Waits short enough for a test.
+fn quick(cfg: &mut SentinelConfig) {
+    cfg.load_timing = LoadTiming {
+        gone_poll: Duration::from_millis(10),
+        gone_within: Duration::from_secs(1),
+        retry_wait: Duration::from_millis(10),
+        max_attempts: 4,
+        ..LoadTiming::default()
+    };
 }
 
 // ---- The deploy pipeline ================================================================
@@ -1590,6 +2101,37 @@ async fn a_healthy_deploy_repoints_the_symlinks_and_records_the_sha() {
             .contains("already the running bridge"),
         "a redeploy of the running commit must be refused without force"
     );
+}
+
+/// A deploy onto a bridge that is not loaded loads it, instead of failing a kickstart and
+/// rolling back to binaries that a kickstart cannot start either.
+#[tokio::test]
+async fn a_deploy_loads_an_unloaded_bridge() {
+    let sc = Scratch::new("deploy-load");
+    let ld = FakeLaunchd::new(&sc, false);
+    let ours = ld.config(&sc, NO_BRIDGE);
+    let (w, sen) = deploy_world_with(
+        &sc,
+        vec![Health::up(NEW_VERSION)],
+        json!({ "jobs": [] }),
+        Ci::Green,
+        embedded_deploy_bins(),
+        |cfg| {
+            cfg.bins.launchctl = ours.bins.launchctl;
+            cfg.bridge_plist = ours.bridge_plist;
+            cfg.load_timing = ours.load_timing;
+        },
+    )
+    .await;
+    seed_installed(&w.bin_dir, OLD_VERSION);
+
+    let (status, body) = post_deploy(&sen, json!({ "ref": "main" })).await;
+    assert_eq!(status, 202, "{body}");
+    let rec = await_deploy(&sen).await;
+    assert_eq!(rec.result.as_deref(), Some("ok"), "{:?}", rec.reason);
+    assert!(ld.loaded());
+    assert_eq!(ld.count("bootstrap"), 1);
+    assert_eq!(ld.count("kickstart"), 0);
 }
 
 /// A `codesign` that records its argv and exits `sign_code` when asked to sign (`-f`) and

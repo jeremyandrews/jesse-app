@@ -8,6 +8,7 @@ use chrono::{Local, SecondsFormat};
 
 mod deploy;
 mod http;
+mod launchd;
 
 // Shared with the containment battery (`src/probesign.rs`), which signs its own executable the
 // way a deploy signs a staged one, under an identifier from the same scheme.
@@ -19,6 +20,7 @@ mod watchdog;
 
 pub use deploy::*;
 pub use http::*;
+pub use launchd::*;
 pub use probes::*;
 pub use state::*;
 pub use verbs::*;
@@ -65,6 +67,7 @@ pub const HEALTH_POLL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The ceiling on a restart verb as a whole (kickstart + poll). The spec's 90 s: the 60 s
 /// poll plus room for a `bootout`/`bootstrap` pair that is slower than a `kickstart`.
+/// `reload-env` holds its whole answer to it, retries included (see [`LoadTiming`]).
 pub const RESTART_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// The watchdog's tick.
@@ -309,6 +312,9 @@ pub struct SentinelConfig {
     /// grants do not carry over. Read from `JESSE_SENTINEL_CODESIGN_IDENTITY`, else from
     /// [`SentinelConfig::codesign_identity_file`], so it can be set without editing the plist.
     pub codesign_identity: Option<String>,
+    /// The waits and bounds around loading the bridge. Not read from the environment: the
+    /// default is the only production value, and tests shorten it.
+    pub load_timing: LoadTiming,
 }
 
 impl SentinelConfig {
@@ -447,6 +453,7 @@ impl SentinelConfig {
             bridge_state_dir,
             autocommit_log,
             codesign_identity,
+            load_timing: LoadTiming::default(),
         })
     }
 }
@@ -658,7 +665,10 @@ pub struct Sentinel {
     /// SINGLE FLIGHT over every mutating verb. Two concurrent `kickstart`s of the same job,
     /// or a prune racing a restart, are not operations anyone asked for; the loser gets 409
     /// and can press the button again.
-    pub verb_lock: tokio::sync::Mutex<()>,
+    ///
+    /// Shared, so a verb's permit can move into the task that runs it and be held until the
+    /// verb is done rather than until its client goes away (see `http.rs`).
+    pub verb_lock: Arc<tokio::sync::Mutex<()>>,
     pub http: reqwest::Client,
     pub apns: Option<Arc<ApnsClient>>,
     /// Whether a deploy is running IN THIS PROCESS. The lock file is the record across
@@ -677,7 +687,7 @@ impl Sentinel {
             version: env!("CARGO_PKG_VERSION"),
             state: Mutex::new(state),
             limiter: RateLimiter::new(VERB_RATE_PER_MIN),
-            verb_lock: tokio::sync::Mutex::new(()),
+            verb_lock: Arc::new(tokio::sync::Mutex::new(())),
             // No global timeout on the client: each call sets its own, because a 5 s probe
             // and a 60 s health poll are the same client.
             http: reqwest::Client::builder()
@@ -951,6 +961,7 @@ mod tests {
             ci_job: CI_JOB_NAME.to_string(),
             deploy_health_timeout: DEPLOY_HEALTH_TIMEOUT,
             codesign_identity: None,
+            load_timing: LoadTiming::default(),
         }
     }
 }

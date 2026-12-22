@@ -5268,7 +5268,10 @@ for the verb table and the watchdog rules.
   a separate port that no child process is told about and no allowlist grants. The
   agent cannot call it, and the containment posture is byte-for-byte what it was.
 - **What it can do.** Restart the four launchd jobs this deployment names,
-  `bootout`/`bootstrap` the bridge from its plist, delete a provably-stale
+  `bootout`/`bootstrap` the bridge from its plist (the `bootstrap` also runs by
+  itself, from the watchdog, the restart verb and a deploy, when the bridge is not
+  loaded; always that one configured plist, which is passed by path and never read,
+  logged or returned), delete a provably-stale
   `.git/index.lock`, delete artifact directories older than seven days, forward
   two of the bridge's own scheduler control verbs, and **replace the bridge
   binary with a build of any commit on `origin/main`**. That is a genuinely
@@ -5298,7 +5301,8 @@ for the verb table and the watchdog rules.
   unauthenticated attempt — appends a line to `<state dir>/sentinel.log`:
   timestamp, caller IP, verb, outcome. **No token, no request body, and no
   caller-supplied string that failed validation** is ever written there; a unit
-  test asserts that neither token appears in the file.
+  test asserts that neither token appears in the file. An admitted verb runs to
+  completion and is audited even if its client disconnects.
 - **`git/unlock` refuses unless it can prove the lock is dead.** The file must be
   older than 180 s *and* `pgrep -u <uid> -x git` must report no match. `pgrep`
   exiting anything other than 1 ("no match") is treated as "cannot prove", and the
@@ -5369,8 +5373,10 @@ for the verb table and the watchdog rules.
   against a record that fails this host's gate refuses to start by design, which
   the health poll sees as a failure and rolls back.
 
-- **The watchdog's automatic actions are bounded.** At most five bridge kickstarts
-  in a rolling hour and then it stops and says so; `tailscale up` once per outage;
+- **The watchdog's automatic actions are bounded.** At most six bridge restarts
+  (a kickstart, or a load when launchd no longer has the label) in a rolling hour and
+  then it stops and says so; it never loads a label disabled with `launchctl disable`,
+  which is how to keep the bridge down; `tailscale up` once per outage;
   the unlock verb only under the proof above. It never resolves a git conflict and
   never repairs `qmd` — both need a decision, and a process with no model has no
   business making one.

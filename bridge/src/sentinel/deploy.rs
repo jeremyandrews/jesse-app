@@ -1585,19 +1585,55 @@ fn read_health(
     }
 }
 
-/// `launchctl kickstart -k` the bridge, logged.
-async fn kickstart_bridge(sen: &Sentinel, log: &DeployLog) -> CmdOut {
+/// Bring the bridge up on whatever the symlinks now point at, logged: `launchctl kickstart -k`
+/// for a loaded bridge, and a load from its plist for one that is not (see `launchd.rs`).
+///
+/// Holds `verb_lock` while it does. The verb that started the deploy gave its permit back with
+/// the `202`, and a restart in the middle of an operator's `reload-env` would put back the very
+/// label that verb is waiting to see go. It WAITS, as the watchdog does: a deploy that has
+/// already swapped the binaries has to restart the bridge.
+async fn kickstart_bridge(sen: &Sentinel, log: &DeployLog) -> Result<(), String> {
     let target = sen.cfg.target(ServiceSlot::Bridge);
-    log.line(&format!("launchctl kickstart -k {target}"));
-    run_logged(
-        log,
-        None,
-        sen.cfg.bins.launchctl.as_ref(),
-        &["kickstart", "-k", &target],
-        &[],
-        RESTART_TIMEOUT,
-    )
-    .await
+    let _permit = sen.verb_lock.lock().await;
+    let repair = bridge_repair(sen).await;
+    match repair {
+        BridgeRepair::Kickstart | BridgeRepair::NoPlist => {
+            log.line(&format!("launchctl kickstart -k {target}"));
+            let kick = run_logged(
+                log,
+                None,
+                sen.cfg.bins.launchctl.as_ref(),
+                &["kickstart", "-k", &target],
+                &[],
+                RESTART_TIMEOUT,
+            )
+            .await;
+            if kick.ok() {
+                return Ok(());
+            }
+            let error = format!("launchctl kickstart failed: {}", kick.summary());
+            Err(match repair {
+                BridgeRepair::NoPlist => format!("{NO_PLIST} ({error})"),
+                _ => error,
+            })
+        }
+        BridgeRepair::Load => {
+            log.line(&format!(
+                "{target} is not loaded; loading it from its plist"
+            ));
+            match load_bridge(sen).await {
+                Ok(l) => {
+                    log.line(&format!("loaded in {}", attempts_text(l.attempts)));
+                    Ok(())
+                }
+                Err(e) => Err(format!("{} {}", e.headline(), e.detail())),
+            }
+        }
+        BridgeRepair::Disabled => Err(format!(
+            "the bridge is not loaded: {}",
+            disabled_advice(sen)
+        )),
+    }
 }
 
 // ---- The phases ------------------------------------------------------------------------
@@ -1959,8 +1995,11 @@ async fn phase_rollback(
     for e in &errors {
         log.line(&format!("rollback: {e}"));
     }
-    let kick = kickstart_bridge(sen, log).await;
-    let healthy = if kick.ok() {
+    let restarted = kickstart_bridge(sen, log).await;
+    let healthy = if let Err(e) = &restarted {
+        log.line(&format!("the rollback could not restart the bridge: {e}"));
+        false
+    } else {
         // The PREVIOUS version is not necessarily known (before the first successful deploy
         // there is no record of it), so the rollback poll asks only that the bridge answers.
         let (ok, version) = poll_health(sen, sen.cfg.deploy_health_timeout).await;
@@ -1974,9 +2013,6 @@ async fn phase_rollback(
             ));
         }
         ok
-    } else {
-        log.line(&format!("rollback kickstart failed: {}", kick.summary()));
-        false
     };
     let restore_note = if errors.is_empty() {
         String::new()
@@ -2085,16 +2121,16 @@ pub async fn run_deploy(
     };
 
     enter_phase(&sen, &log, "restart");
-    let kick = kickstart_bridge(&sen, &log).await;
-    let trouble = if !kick.ok() {
-        Some(format!("launchctl kickstart failed: {}", kick.summary()))
-    } else {
-        match poll_until_deployed(&sen, &log, &want_version, baseline.as_deref(), &tree).await {
-            Ok(v) => {
-                log.line(&format!("the bridge is up on {v}"));
-                None
+    let trouble = match kickstart_bridge(&sen, &log).await {
+        Err(e) => Some(e),
+        Ok(()) => {
+            match poll_until_deployed(&sen, &log, &want_version, baseline.as_deref(), &tree).await {
+                Ok(v) => {
+                    log.line(&format!("the bridge is up on {v}"));
+                    None
+                }
+                Err(e) => Some(e),
             }
-            Err(e) => Some(e),
         }
     };
     if let Some(why) = trouble {

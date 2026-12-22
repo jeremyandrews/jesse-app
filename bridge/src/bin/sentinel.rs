@@ -77,7 +77,8 @@ async fn main() {
         eprintln!(
             "jesse-sentinel: WARNING — JESSE_SENTINEL_BRIDGE_PLIST is not set; \
              POST /sentinel/bridge/reload-env has no file to bootstrap from and will refuse. \
-             It is the ONLY way a plist environment change takes effect."
+             It is the ONLY way a plist environment change takes effect. The watchdog and the \
+             restart verb cannot load a bridge that is not loaded, either."
         );
     }
     if cfg.child_path.is_none() {

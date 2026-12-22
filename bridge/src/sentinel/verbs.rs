@@ -53,37 +53,76 @@ pub async fn poll_health(sen: &Sentinel, window: Duration) -> (bool, Option<Stri
 /// "start it if it is not running". For the BRIDGE the verb then polls `/health`, because
 /// "the kickstart returned 0" and "the bridge is answering again" are different claims and
 /// only the second one is what the operator wanted to know.
+///
+/// A kickstart cannot start a label that is not loaded, so for the bridge, and only for it,
+/// the verb first asks launchd and loads an unloaded one from its plist instead.
 pub async fn verb_restart(sen: &Sentinel, slot: ServiceSlot) -> VerbResult {
-    let target = sen.cfg.target(slot);
-    let res = run_cmd(
-        sen.cfg.bins.launchctl.as_ref(),
-        &["kickstart", "-k", &target],
-        &[],
-        RESTART_TIMEOUT,
-    )
-    .await;
-    if !res.ok() {
-        return Err((
-            StatusCode::BAD_GATEWAY,
+    let failed = |status: StatusCode, error: String| {
+        (
+            status,
             json!({
                 "service": slot.slug(),
                 "label": sen.cfg.label(slot),
                 "restarted": false,
-                "error": res.summary(),
+                "error": error,
             }),
-        ));
-    }
+        )
+    };
+    let repair = match slot {
+        ServiceSlot::Bridge => bridge_repair(sen).await,
+        _ => BridgeRepair::Kickstart,
+    };
     let mut body = json!({
         "service": slot.slug(),
         "label": sen.cfg.label(slot),
         "restarted": true,
     });
+    match repair {
+        BridgeRepair::Kickstart | BridgeRepair::NoPlist => {
+            let res = kickstart(sen, slot).await;
+            if !res.ok() {
+                let mut error = res.summary();
+                if repair == BridgeRepair::NoPlist {
+                    error = format!("{NO_PLIST} ({error})");
+                }
+                return Err(failed(StatusCode::BAD_GATEWAY, error));
+            }
+        }
+        BridgeRepair::Load => match load_bridge(sen).await {
+            Ok(loaded) => body["attempts"] = json!(loaded.attempts),
+            Err(e) => {
+                let mut refusal = failed(
+                    StatusCode::BAD_GATEWAY,
+                    format!("{} {}", e.headline(), e.detail()),
+                );
+                refusal.1["attempts"] = json!(e.attempts);
+                return Err(refusal);
+            }
+        },
+        BridgeRepair::Disabled => {
+            return Err(failed(
+                StatusCode::CONFLICT,
+                format!("the bridge is not loaded: {}", disabled_advice(sen)),
+            ))
+        }
+    }
     if slot == ServiceSlot::Bridge {
         let (healthy, version) = poll_health(sen, HEALTH_POLL_TIMEOUT).await;
         body["healthy"] = json!(healthy);
         body["version"] = json!(version);
     }
     Ok((StatusCode::OK, body))
+}
+
+/// `launchctl kickstart -k` one service.
+pub async fn kickstart(sen: &Sentinel, slot: ServiceSlot) -> CmdOut {
+    run_cmd(
+        sen.cfg.bins.launchctl.as_ref(),
+        &["kickstart", "-k", &sen.cfg.target(slot)],
+        &[],
+        RESTART_TIMEOUT,
+    )
+    .await
 }
 
 /// `POST /sentinel/bridge/reload-env` — `bootout` then `bootstrap`, then the health poll.
@@ -96,9 +135,13 @@ pub async fn verb_restart(sen: &Sentinel, slot: ServiceSlot) -> VerbResult {
 ///
 /// The `bootout` is allowed to fail: a job that is not currently loaded boots out with a
 /// non-zero status, and refusing to bootstrap in that case would leave the bridge down when
-/// the whole point of the verb is to bring it up on a new environment. The `bootstrap` is
-/// the step whose failure matters.
+/// the whole point of the verb is to bring it up on a new environment. What matters is the
+/// STATE after it. The bootstrap waits until the label is gone, because one that races an
+/// unfinished teardown fails, and then it is retried until the label is loaded again.
+///
+/// The whole answer arrives inside `reload_within` (see [`LoadTiming`]), whatever launchd does.
 pub async fn verb_reload_env(sen: &Sentinel) -> VerbResult {
+    let deadline = Instant::now() + sen.cfg.load_timing.reload_within;
     let Some(plist) = sen.cfg.bridge_plist.clone() else {
         return Err((
             StatusCode::PRECONDITION_FAILED,
@@ -114,46 +157,96 @@ pub async fn verb_reload_env(sen: &Sentinel) -> VerbResult {
             json!({ "error": format!("bridge plist not found: {}", plist.display()) }),
         ));
     }
-    let target = sen.cfg.target(ServiceSlot::Bridge);
-    let domain = format!("gui/{}", sen.cfg.uid);
-    let plist_arg = plist.to_string_lossy().to_string();
+    // A disabled label that is still loaded keeps running, but once booted out launchd will
+    // not take it back. So this is asked before anything is torn down, and no answer is not
+    // taken for a no.
+    match bridge_disabled(sen).await {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err((
+                StatusCode::CONFLICT,
+                json!({
+                    "error": format!(
+                        "refusing to unload the bridge, because it could not be loaded again: {}",
+                        disabled_advice(sen)
+                    ),
+                }),
+            ))
+        }
+        Err(e) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                json!({
+                    "error": format!(
+                        "nothing was unloaded: launchctl print-disabled did not say whether \
+                         the bridge could be loaded again ({e})"
+                    ),
+                }),
+            ))
+        }
+    }
 
-    let out = run_cmd(
-        sen.cfg.bins.launchctl.as_ref(),
-        &["bootout", &target],
-        &[],
-        RESTART_TIMEOUT,
-    )
-    .await;
+    let (out, after) = unload_bridge(sen).await;
     let booted_out = out.ok();
-    let boot_in = run_cmd(
-        sen.cfg.bins.launchctl.as_ref(),
-        &["bootstrap", &domain, &plist_arg],
-        &[],
-        RESTART_TIMEOUT,
-    )
-    .await;
-    if !boot_in.ok() {
-        return Err((
+    let failed = |attempts: u32, error: String| {
+        (
             StatusCode::BAD_GATEWAY,
             json!({
                 "booted_out": booted_out,
                 "bootstrapped": false,
-                "plist": plist_arg,
+                "plist": plist.to_string_lossy(),
+                "attempts": attempts,
                 // The bootout's own summary is carried even when it "failed", because
                 // "was not loaded" is the usual reason and it explains the sequence.
                 "bootout": out.summary(),
-                "error": boot_in.summary(),
+                "error": error,
             }),
+        )
+    };
+    if after == LoadState::Loaded {
+        return Err(failed(
+            0,
+            format!(
+                "the bridge did not unload (bootout: {}), so the old environment is still \
+                 loaded. If it unloads later the watchdog will load it with the new one",
+                out.summary()
+            ),
         ));
     }
-    let (healthy, version) = poll_health(sen, HEALTH_POLL_TIMEOUT).await;
+    let loaded = match load_bridge(sen).await {
+        Ok(l) => l,
+        Err(e) => {
+            return Err(failed(
+                e.attempts,
+                format!(
+                    "{}, and the watchdog will keep trying; {}",
+                    e.headline(),
+                    e.detail()
+                ),
+            ))
+        }
+    };
+    // The label is loaded, but if launchd never showed it gone and never accepted a bootstrap,
+    // it may be the old one.
+    if after != LoadState::NotLoaded && !loaded.bootstrapped {
+        return Err(failed(
+            loaded.attempts,
+            "the bridge is loaded, but launchd never confirmed that it unloaded, so the old \
+             environment may still be loaded"
+                .to_string(),
+        ));
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    let (healthy, version) = timeout(left, poll_health(sen, HEALTH_POLL_TIMEOUT))
+        .await
+        .unwrap_or((false, None));
     Ok((
         StatusCode::OK,
         json!({
             "booted_out": booted_out,
             "bootstrapped": true,
-            "plist": plist_arg,
+            "plist": plist.to_string_lossy(),
+            "attempts": loaded.attempts,
             "healthy": healthy,
             "version": version,
         }),

@@ -179,20 +179,24 @@ impl WatchState {
             .count()
     }
 
-    /// Whether the kickstart budget is spent. Strictly MORE than the max, so the fifth
-    /// restart in an hour is still allowed and the sixth is not.
+    /// Whether the kickstart budget is spent. Strictly MORE than the max, and asked before a
+    /// restart is recorded, so the sixth restart in an hour is the last one allowed.
     pub fn budget_spent(&self, now_ms: u64) -> bool {
         self.kickstarts_last_hour(now_ms) > MAX_KICKSTARTS_PER_HOUR
+    }
+
+    /// Whether [`allow_push`](Self::allow_push) would say yes, recording nothing: for a caller
+    /// whose alert costs something to write.
+    pub fn push_due(&self, kind: AlertKind, now_ms: u64, window_ms: u64) -> bool {
+        self.last_push_ms
+            .get(kind.key())
+            .is_none_or(|t| now_ms.saturating_sub(*t) >= window_ms)
     }
 
     /// Whether an alert of this kind may fire now, given its window. Records the push when
     /// it returns true, so the caller cannot forget to.
     pub fn allow_push(&mut self, kind: AlertKind, now_ms: u64, window_ms: u64) -> bool {
-        let last = self.last_push_ms.get(kind.key()).copied();
-        let due = match last {
-            Some(t) => now_ms.saturating_sub(t) >= window_ms,
-            None => true,
-        };
+        let due = self.push_due(kind, now_ms, window_ms);
         if due {
             self.last_push_ms.insert(kind.key().to_string(), now_ms);
         }

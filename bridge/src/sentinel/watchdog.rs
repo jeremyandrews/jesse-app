@@ -5,8 +5,8 @@ use super::*;
 // One task, one 60 s tick, seven rules. This is the half of the sentinel that works when
 // nobody is looking, and every rule here was written to the same two constraints:
 //
-//   * FIX AT MOST ONE CLASS OF THING, AND SAY SO. The watchdog restarts a dead bridge,
-//     clears a provably-stale lock, prunes an over-full artifact store, and brings the
+//   * FIX AT MOST ONE CLASS OF THING, AND SAY SO. The watchdog restarts a dead bridge (or
+//     loads one launchd no longer has), clears a provably-stale lock, prunes an over-full artifact store, and brings the
 //     tailnet back up. It does NOT resolve a git conflict, does not touch the vault's
 //     contents, and does not repair `qmd` — those need a decision, and a process with no
 //     model has no business making one. For those it pushes and stops.
@@ -145,14 +145,19 @@ pub async fn push_alert(sen: &Sentinel, kind: AlertKind, window_ms: u64, body: &
 
 /// RULE 1 — the bridge is not answering.
 ///
-/// Three consecutive misses (three minutes) before the first kickstart, and at most five
-/// kickstarts in a rolling hour. Past that the watchdog STOPS and says so: a bridge that has
-/// died five times in an hour is not going to be fixed by a sixth restart, and continuing
+/// Three consecutive misses (three minutes) before the first restart, and at most six
+/// restarts in a rolling hour. Past that the watchdog STOPS and says so: a bridge that has
+/// died six times in an hour is not going to be fixed by a seventh restart, and continuing
 /// would overwrite the crash it is dying from with a fresh boot every twelve minutes.
 ///
-/// The misses counter resets on every kickstart, so the next one is three ticks away rather
+/// The misses counter resets on every restart, so the next one is three ticks away rather
 /// than immediate; the budget is a ROLLING hour, so once the oldest attempt ages out the
 /// watchdog is free to try again — which is what "retry once per hour" means here.
+///
+/// WHAT a restart is depends on launchd. A loaded bridge is kickstarted. One that is not
+/// loaded cannot be, so it is loaded from its plist, out of the same budget, and that is
+/// pushed at once: nothing about an unloaded bridge is routine. One that is also DISABLED is
+/// down because somebody meant it to be, and is left alone.
 async fn check_bridge(sen: &Arc<Sentinel>, now: u64) {
     let probe = timed("bridge", probe_bridge(sen)).await;
     if probe.state == ProbeState::Ok {
@@ -172,7 +177,7 @@ async fn check_bridge(sen: &Arc<Sentinel>, now: u64) {
         .error
         .clone()
         .unwrap_or_else(|| "unreachable".to_string());
-    let (should_kickstart, spent) = {
+    let (should_restart, spent) = {
         let mut st = sen.state.lock_ok();
         st.bridge_misses = st.bridge_misses.saturating_add(1);
         st.bridge_last_error = Some(error.clone());
@@ -181,46 +186,90 @@ async fn check_bridge(sen: &Arc<Sentinel>, now: u64) {
         let spent = st.budget_spent(now);
         if due && !spent {
             st.bridge_misses = 0;
-            st.note_kickstart(now);
         }
         if due && spent && st.bridge_gave_up_ms.is_none() {
             st.bridge_gave_up_ms = Some(now);
         }
         (due && !spent, spent)
     };
-    if should_kickstart {
-        let target = sen.cfg.target(ServiceSlot::Bridge);
-        // SINGLE FLIGHT, the same lock the HTTP verbs take. An operator pressing
-        // `restart/bridge` while the watchdog is mid-kickstart is exactly the double
-        // restart that lock exists to prevent, and a watchdog that ignored it would be the
-        // one caller able to cause it. It WAITS rather than skipping: a tick that arrives
-        // during a 90 s `reload-env` should act after it, not decide the bridge is fine.
-        let _permit = sen.verb_lock.lock().await;
-        let out = run_cmd(
-            sen.cfg.bins.launchctl.as_ref(),
-            &["kickstart", "-k", &target],
-            &[],
-            RESTART_TIMEOUT,
-        )
-        .await;
-        sen.audit(
-            "watchdog",
-            "restart/bridge",
-            &format!(
-                "{} (after {BRIDGE_MISSES_BEFORE_KICKSTART} missed health checks: {error})",
-                out.summary()
-            ),
-        );
-        sen.persist_state();
+    if should_restart {
+        if let Some(body) = restart_bridge(sen, now, &error).await {
+            push_alert(sen, AlertKind::BridgeDown, HOUR_MS, &body).await;
+        }
         return;
     }
-    if spent {
-        let body = format!(
-            "bridge keeps dying, stopped restarting it; last error {}",
-            error
-        );
+    // What to say means asking launchd, so it is asked only when the alert would be sent.
+    let due = |st: &WatchState| st.push_due(AlertKind::BridgeDown, now_ms(), HOUR_MS);
+    if spent && due(&sen.state.lock_ok()) {
+        let body = match bridge_repair(sen).await {
+            BridgeRepair::Kickstart => {
+                format!("bridge keeps dying, stopped restarting it; last error {error}")
+            }
+            BridgeRepair::Disabled => disabled_alert(sen),
+            BridgeRepair::NoPlist => NO_PLIST.to_string(),
+            BridgeRepair::Load => {
+                "the bridge is not loaded and loading it keeps failing; stopped trying until \
+                 the hourly budget allows more"
+                    .to_string()
+            }
+        };
         push_alert(sen, AlertKind::BridgeDown, HOUR_MS, &body).await;
     }
+}
+
+fn disabled_alert(sen: &Sentinel) -> String {
+    format!(
+        "the bridge is down and will be left down: {}",
+        disabled_advice(sen)
+    )
+}
+
+/// Bring the bridge up, once, by whichever means launchd's view of it calls for. Returns the
+/// alert to push, if this is worth one; the caller pushes it after the permit is released.
+async fn restart_bridge(sen: &Arc<Sentinel>, now: u64, error: &str) -> Option<String> {
+    // SINGLE FLIGHT, the same lock the HTTP verbs take. An operator pressing
+    // `restart/bridge` while the watchdog is mid-restart is exactly the double
+    // restart that lock exists to prevent, and a watchdog that ignored it would be the
+    // one caller able to cause it. It WAITS rather than skipping: a tick that arrives
+    // during a 90 s `reload-env` should act after it, not decide the bridge is fine. The
+    // label is looked at under the lock, so it is never seen halfway through a reload.
+    let _permit = sen.verb_lock.lock().await;
+    let repair = bridge_repair(sen).await;
+    if repair == BridgeRepair::Disabled {
+        return Some(disabled_alert(sen));
+    }
+    sen.state.lock_ok().note_kickstart(now);
+    let why = format!("after {BRIDGE_MISSES_BEFORE_KICKSTART} missed health checks: {error}");
+    let alert = if repair == BridgeRepair::Load {
+        let (outcome, alert) = match load_bridge(sen).await {
+            Ok(l) => {
+                let n = attempts_text(l.attempts);
+                (
+                    format!("ok in {n}"),
+                    format!("the bridge was not loaded; loaded it again ({n})"),
+                )
+            }
+            Err(e) => {
+                let result = match e.state {
+                    LoadState::Unknown(_) => "; tried to load it and could not confirm that it is",
+                    _ => " and the sentinel could not load it",
+                };
+                (
+                    format!("{} {}", e.headline(), e.detail()),
+                    format!("the bridge was not loaded{result} {}", e.detail()),
+                )
+            }
+        };
+        sen.audit("watchdog", "load/bridge", &format!("{outcome} ({why})"));
+        Some(alert)
+    } else {
+        let out = kickstart(sen, ServiceSlot::Bridge).await;
+        let outcome = out.summary();
+        sen.audit("watchdog", "restart/bridge", &format!("{outcome} ({why})"));
+        (repair == BridgeRepair::NoPlist).then(|| NO_PLIST.to_string())
+    };
+    sen.persist_state();
+    alert
 }
 
 /// RULE 2 — the vault is no longer reaching its remote.

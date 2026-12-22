@@ -25,10 +25,12 @@ merges) all at once when it landed.
   origin`, merge `origin/<base>`, never rebase, never force push. Replies, review hand offs, limit
   and restart resumes, the round after a merge, the normal round after a land round and the round a
   red `main` held get it where rounds are queued; a cloud continuation gets it in its own section,
-  with the red `main` note when `main` is red.
+  with the red `main` note when `main` is red. A cloud Job's prompt says that merging `origin/main`
+  into its own branch is the agent's to do, unlike merging the pull request.
 - **New key `[devjob] merge_base_every_hours`** (default 3; 0 turns it off). A round that has run
   that long since it started, or since it was last told, on a base that has commits its branch does
-  not, gets one message through the mailbox, on the Studio and the cloud. Never a land round.
+  not, gets one message through the mailbox, on the Studio and the cloud, looked for every 10 minutes.
+  Never a land round.
 - **Visible**: the message is in `devjob_status` (`merge_base: true`), in `runner.log` and on a line
   of the report. It is headed as the bridge's, not Jeremy's; one never read is neither reported as
   an undelivered message nor carried into the next round, which merges first anyway.

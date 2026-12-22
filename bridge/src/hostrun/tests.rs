@@ -200,6 +200,9 @@ struct FakeForge {
     /// What `branch_contains` answers for `<repo> <branch>`, whatever the commit; the branch is
     /// not there when absent.
     contains: Mutex<BTreeMap<String, bool>>,
+    /// When the newest commit of `<repo> <branch>` was made (RFC 3339), for
+    /// `branch_moved_since`; unanswered when absent.
+    newest: Mutex<BTreeMap<String, String>>,
 }
 
 impl Forge for FakeForge {
@@ -244,6 +247,13 @@ impl Forge for FakeForge {
         Ok(lock(&self.contains)
             .get(&format!("{repo} {branch}"))
             .copied())
+    }
+
+    fn branch_moved_since(&self, repo: &str, branch: &str, since: &str) -> Result<bool, String> {
+        lock(&self.newest)
+            .get(&format!("{repo} {branch}"))
+            .map(|at| ms_of(at) >= ms_of(since))
+            .ok_or_else(|| format!("no commits for {repo} {branch}"))
     }
 
     fn commit_ci(&self, repo: &str, sha: &str) -> Result<sys::CommitCi, String> {

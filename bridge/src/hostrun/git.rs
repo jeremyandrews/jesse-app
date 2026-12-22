@@ -1216,22 +1216,35 @@ pub fn branch_on_origin(root: &Path, repo: &str, branch: &str) -> Option<bool> {
 }
 
 /// Whether the commit `sha` is in the history of what `worktree` has checked out. One its
-/// repository does not have was never fetched, so it is not. `Err` when git could not say.
+/// repository does not have was never fetched, so it is not. `Err` when git could not say, which a
+/// commit that is there but cannot be read is.
 pub fn head_contains(worktree: &Path, sha: &str) -> Result<bool, String> {
     if sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!("{sha:?} is not a commit id"));
     }
     git(worktree, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
-    if git(worktree, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_err() {
-        return Ok(false);
+    let ask = |args: &[&str]| {
+        git_command()
+            .arg("-C")
+            .arg(worktree)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .map_err(|e| format!("could not run git: {e}"))
+    };
+    // A missing object is a silent 1; anything git complains of is not an answer.
+    let there = ask(&["cat-file", "-e", sha])?;
+    match (there.status.code(), there.stderr.is_empty()) {
+        (Some(0), _) => {}
+        (Some(1), true) => return Ok(false),
+        _ => {
+            return Err(format!(
+                "git cat-file failed: {}",
+                String::from_utf8_lossy(&there.stderr).trim()
+            ))
+        }
     }
-    let out = git_command()
-        .arg("-C")
-        .arg(worktree)
-        .args(["merge-base", "--is-ancestor", sha, "HEAD"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|e| format!("could not run git: {e}"))?;
+    let out = ask(&["merge-base", "--is-ancestor", sha, "HEAD"])?;
     match out.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),

@@ -392,6 +392,14 @@ pub trait Forge: Send + Sync {
         ))
     }
 
+    /// Whether `branch` of `repo` (`owner/name`) has a commit made at or after `since` (RFC 3339),
+    /// for a cloud run that has pushed nothing to compare ([`super::mergebase`]).
+    fn branch_moved_since(&self, repo: &str, branch: &str, since: &str) -> Result<bool, String> {
+        Err(format!(
+            "this forge cannot list {repo} {branch} since {since}"
+        ))
+    }
+
     /// The CI of commit `sha` on `repo` (`owner/name`) from its GitHub check runs, for the main
     /// health tracker (DJ77, [`super::mainhealth`]): the verdict, and every failing check run
     /// with the tests and files its output summary or annotations name. `Err` says why it could
@@ -1110,6 +1118,19 @@ impl Forge for GhForge {
             &format!("repos/{repo}/compare/{sha}...{branch}?per_page=1"),
         ])?)
         .map(Some)
+    }
+
+    fn branch_moved_since(&self, repo: &str, branch: &str, since: &str) -> Result<bool, String> {
+        if !names_a_path(repo) || !names_a_path(branch) || super::ms_of(since).is_none() {
+            return Err(format!("{repo:?} {branch:?} {since:?} cannot be listed"));
+        }
+        gh_read(&[
+            "api",
+            &format!("repos/{repo}/commits?sha={branch}&since={since}&per_page=1"),
+        ])?
+        .as_array()
+        .map(|commits| !commits.is_empty())
+        .ok_or_else(|| "the commit list is not a list".to_string())
     }
 
     fn commit_ci(&self, repo: &str, sha: &str) -> Result<CommitCi, String> {

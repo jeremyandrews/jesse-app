@@ -3,14 +3,15 @@
 //! ([`crate::hostrun::mergebase`]). Until then only land rounds merged, so a run of a day met a
 //! day of `main` at landing.
 //!
-//! The clock is the `now` each pass is given: a round is aged by moving its start back, so no
-//! test waits.
+//! The step's only clock is the `now` it is given, so a test walks through hours by passing later
+//! times ([`look`]) and never waits; tokio's own clock is paused.
 
-use super::messages::{cloud_rig, on_cloud_as, steer_rig, SteerCloud};
+use super::messages::{cloud_rig, hook_fires, on_cloud_as, steer_rig, SteerCloud};
 use super::*;
 use crate::hostrun::mainhealth::MainHealth;
 use crate::hostrun::mergebase::{
     merge_base_first, steer_due, steer_text, steers_line, with_merge_base_first,
+    MERGE_STEER_EVERY_MS,
 };
 use crate::hostrun::sys::{CiVerdict, FailingCheck};
 
@@ -18,13 +19,16 @@ const HOUR: u64 = 60 * 60 * 1000;
 /// A commit of the base no clone here has.
 const MOVED: &str = "3333333333333333333333333333333333333333";
 
-fn age_round(r: &Rig, id: &str, hours: u64) {
-    update_run(&r.svc.settings.run_dir(id), |x| {
-        x.round_mut().unwrap().started_at = Some(rfc(now_ms() - hours * HOUR));
-        // Not quiet: only the merge is under test.
-        x.last_event_at = Some(rfc(now_ms()));
-    })
-    .unwrap();
+/// When the run's current round started.
+fn started(r: &Rig, id: &str) -> u64 {
+    let rec = r.svc.get(id).unwrap();
+    ms_opt(&rec.round().unwrap().started_at).unwrap()
+}
+
+/// The watcher's step at `now`, and every check it started, answered.
+async fn look(r: &Rig, now: u64) {
+    r.svc.start_merge_steers(now).await;
+    r.svc.merge_steers_settled().await;
 }
 
 fn set_base(r: &Rig, sha: &str) {
@@ -50,11 +54,6 @@ fn red_main(r: &Rig) {
     );
 }
 
-async fn pass(r: &Rig) {
-    r.svc.pass(now_ms()).await;
-    r.svc.merge_steers_settled().await;
-}
-
 fn steers(r: &Rig, id: &str) -> Vec<RunMessage> {
     r.svc
         .get(id)
@@ -65,9 +64,8 @@ fn steers(r: &Rig, id: &str) -> Vec<RunMessage> {
         .collect()
 }
 
-/// A Studio run on `o/n`, its round running for `hours`, its worktree cut from the base's head,
-/// which it answers.
-async fn studio_run(s: &Scratch, hours: u64) -> (Rig, String, String) {
+/// A running Studio run on `o/n`, its worktree cut from the base's head, which it answers.
+async fn studio_run(s: &Scratch) -> (Rig, String, String) {
     vault_fixture(s);
     remote_fixture(s);
     let r = steer_rig(s);
@@ -80,7 +78,6 @@ async fn studio_run(s: &Scratch, hours: u64) -> (Rig, String, String) {
     .trim()
     .to_string();
     set_base(&r, &head);
-    age_round(&r, &id, hours);
     (r, id, head)
 }
 
@@ -110,7 +107,7 @@ fn the_merge_sentence_goes_first_once_whatever_the_text_already_starts_with() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn every_kind_of_round_starts_with_the_merge_exactly_once() {
     let s = Scratch::new();
     vault_fixture(&s);
@@ -155,7 +152,7 @@ async fn every_kind_of_round_starts_with_the_merge_exactly_once() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_local_repository_has_no_remote_and_its_rounds_no_merge() {
     let s = Scratch::new();
     vault_fixture(&s);
@@ -174,13 +171,13 @@ async fn a_local_repository_has_no_remote_and_its_rounds_no_merge() {
     assert_eq!(rec.round().unwrap().text.as_deref(), Some("Go on."));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_round_that_starts_on_a_red_base_keeps_its_note_after_the_merge() {
     let s = Scratch::new();
-    let (r, id, _) = studio_run(&s, 0).await;
+    let (r, id, _) = studio_run(&s).await;
     red_main(&r);
     finish_round(&r, &id, 0, Some("Done.\n"), "");
-    pass(&r).await;
+    r.svc.pass(now_ms()).await;
     r.svc.reply_and_pump(&id, "Go on.").await.unwrap();
     let rec = r.svc.get(&id).unwrap();
     assert_eq!(rec.status, RunStatus::Running, "{rec:?}");
@@ -195,80 +192,81 @@ async fn a_round_that_starts_on_a_red_base_keeps_its_note_after_the_merge() {
 
 // ---- WHILE A ROUND RUNS ------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_long_studio_round_is_told_once_an_interval_and_only_when_the_base_moved() {
     let s = Scratch::new();
-    let (r, id, head) = studio_run(&s, 4).await;
-    // The branch has the base's head: nothing to merge.
-    pass(&r).await;
-    assert!(steers(&r, &id).is_empty());
-    // It moved.
+    let (r, id, head) = studio_run(&s).await;
+    let t0 = started(&r, &id);
     set_base(&r, MOVED);
-    pass(&r).await;
+    // Just short of three hours, then three: the watcher's own pass tells it.
+    look(&r, t0 + 3 * HOUR - 1).await;
+    assert!(steers(&r, &id).is_empty());
+    let t1 = t0 + 3 * HOUR - 1 + MERGE_STEER_EVERY_MS;
+    r.svc.pass(t1).await;
+    r.svc.merge_steers_settled().await;
     let told = steers(&r, &id);
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].text, steer_text("main", None));
     assert_eq!(told[0].channel, mailbox::CHANNEL_TOOL_CALL);
-    // The agent's next tool call hands it over, as the bridge's message.
+    assert_eq!(told[0].queued_at, rfc(t1));
     let dir = r.svc.settings.run_dir(&id);
-    let mail = mailbox::messages(&dir.join(mailbox::MAILBOX_DIR));
-    assert_eq!(mail.len(), 1);
-    assert!(mail[0].1.from_bridge);
     let log = std::fs::read_to_string(dir.join(RUNNER_LOG)).unwrap();
     assert!(
         log.contains("round 1: told the agent to merge origin/main"),
         "{log}"
     );
-    // Not again while it waits, however long, nor within the interval once read.
-    let set = |delivered: bool, hours: u64| {
-        update_run(&dir, |x| {
-            for m in x.messages.iter_mut() {
-                m.queued_at = rfc(now_ms() - hours * HOUR);
-                m.delivered_at = delivered.then(|| rfc(now_ms()));
-            }
-        })
-        .unwrap();
-    };
-    set(false, 9);
-    pass(&r).await;
+    // Not again while it waits, however long.
+    look(&r, t1 + 9 * HOUR).await;
     assert_eq!(steers(&r, &id).len(), 1);
-    set(true, 2);
-    pass(&r).await;
-    assert_eq!(steers(&r, &id).len(), 1);
-    // The interval passed, but the agent merged: the base's head is in its branch.
-    set(true, 4);
+    // The agent's next tool call hands it over, as the bridge's message. Its hours count from
+    // when it was told.
+    let ctx = hook_fires(&r, &id, &rfc(t1 + 9 * HOUR)).unwrap();
+    assert!(ctx.contains(mailbox::BRIDGE_HEADER), "{ctx}");
+    r.svc.sync_messages(&id).unwrap();
+    // It merged: the base's head is in its branch, so there is nothing to say.
     set_base(&r, &head);
-    pass(&r).await;
+    look(&r, t1 + 10 * HOUR).await;
     assert_eq!(steers(&r, &id).len(), 1);
     // And moved once more.
     set_base(&r, MOVED);
-    pass(&r).await;
+    let t2 = t1 + 11 * HOUR;
+    look(&r, t2).await;
     assert_eq!(steers(&r, &id).len(), 2);
+    hook_fires(&r, &id, &rfc(t2)).unwrap();
+    r.svc.sync_messages(&id).unwrap();
+    look(&r, t2 + 3 * HOUR - 1).await;
+    assert_eq!(steers(&r, &id).len(), 2);
+    look(&r, t2 + 3 * HOUR - 1 + MERGE_STEER_EVERY_MS).await;
+    assert_eq!(steers(&r, &id).len(), 3);
 }
 
-#[tokio::test]
-async fn a_round_younger_than_the_interval_or_with_the_key_at_0_is_not_told() {
+#[tokio::test(start_paused = true)]
+async fn the_watcher_looks_every_ten_minutes_and_never_with_the_key_at_0() {
     let s = Scratch::new();
-    let (r, id, _) = studio_run(&s, 2).await;
-    set_base(&r, MOVED);
-    pass(&r).await;
-    assert!(steers(&r, &id).is_empty(), "2 of 3 hours");
-    age_round(&r, &id, 200);
+    let (r, id, head) = studio_run(&s).await;
+    let t0 = started(&r, &id) + 4 * HOUR;
     r.svc.set_merge_base_every_hours(0);
-    pass(&r).await;
+    set_base(&r, MOVED);
+    look(&r, t0).await;
     assert!(steers(&r, &id).is_empty(), "off");
     r.svc.set_merge_base_every_hours(3);
-    pass(&r).await;
+    set_base(&r, &head);
+    look(&r, t0).await;
+    set_base(&r, MOVED);
+    look(&r, t0 + MERGE_STEER_EVERY_MS - 1).await;
+    assert!(steers(&r, &id).is_empty(), "looked too recently");
+    look(&r, t0 + MERGE_STEER_EVERY_MS).await;
     assert_eq!(steers(&r, &id).len(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_land_round_and_a_local_repository_are_never_told() {
     let s = Scratch::new();
-    let (r, id, _) = studio_run(&s, 9).await;
+    let (r, id, _) = studio_run(&s).await;
     set_base(&r, MOVED);
+    let now = started(&r, &id) + 9 * HOUR;
     let rec = r.svc.get(&id).unwrap();
-    let due = |x: &RunRecord| steer_due(x, 3 * HOUR, now_ms());
+    let due = |x: &RunRecord| steer_due(x, 3 * HOUR, now);
     assert!(due(&rec));
     let mut local = rec.clone();
     local.repo = "local/scratch".into();
@@ -288,31 +286,31 @@ async fn a_land_round_and_a_local_repository_are_never_told() {
         x.round_mut().unwrap().auto = Some(AUTO_LAND.into())
     })
     .unwrap();
-    pass(&r).await;
+    look(&r, now).await;
     assert!(steers(&r, &id).is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_message_sent_while_the_base_is_red_carries_its_note() {
     let s = Scratch::new();
-    let (r, id, _) = studio_run(&s, 4).await;
+    let (r, id, _) = studio_run(&s).await;
     set_base(&r, MOVED);
     red_main(&r);
     let note = r.svc.main_red_note("o/n").unwrap();
-    pass(&r).await;
+    look(&r, started(&r, &id) + 4 * HOUR).await;
     assert_eq!(steers(&r, &id)[0].text, steer_text("main", Some(&note)));
     assert!(steer_text("main", Some(&note)).ends_with(&note));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn one_the_round_never_read_is_in_the_report_and_not_repeated_in_the_next_round() {
     let s = Scratch::new();
-    let (r, id, _) = studio_run(&s, 4).await;
+    let (r, id, _) = studio_run(&s).await;
     set_base(&r, MOVED);
-    pass(&r).await;
+    look(&r, started(&r, &id) + 4 * HOUR).await;
     r.svc.reply_to(&id, "Skip the docs.").unwrap();
     finish_round(&r, &id, 0, Some("Done.\n"), "");
-    pass(&r).await;
+    r.svc.pass(now_ms()).await;
     let report =
         std::fs::read_to_string(s.notes().join(format!("Inbox/{}-run-{id}.md", today()))).unwrap();
     // Jeremy's message is the one named undelivered.
@@ -341,31 +339,68 @@ async fn one_the_round_never_read_is_in_the_report_and_not_repeated_in_the_next_
     assert!(mailbox::messages(&mail).is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_commit_git_cannot_read_is_no_answer_and_sends_nothing() {
+    let s = Scratch::new();
+    let (r, id, head) = studio_run(&s).await;
+    let wt = r.svc.settings.run_dir(&id).join(WORKTREE_DIR);
+    assert_eq!(git::head_contains(&wt, &head), Ok(true));
+    assert_eq!(git::head_contains(&wt, MOVED), Ok(false));
+    // The base's head is in the branch, but a commit on top of it leaves its object unreadable.
+    sh(&wt, &["commit", "-q", "--allow-empty", "-m", "work"]);
+    let common = git::git(
+        &wt,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .unwrap();
+    let objects = Path::new(common.trim()).join("objects");
+    // Every copy of the history this scratch clone has, whether fetched as a pack or loose.
+    let loose = objects.join(&head[..2]).join(&head[2..]);
+    if !loose.exists() {
+        std::fs::create_dir_all(loose.parent().unwrap()).unwrap();
+        for f in std::fs::read_dir(objects.join("pack")).unwrap().flatten() {
+            std::fs::remove_file(f.path()).unwrap();
+        }
+    } else {
+        std::fs::remove_file(&loose).unwrap();
+    }
+    std::fs::write(&loose, "not an object").unwrap();
+    let e = git::head_contains(&wt, &head).unwrap_err();
+    assert!(e.contains(" failed: "), "{e}");
+    set_base(&r, &head);
+    look(&r, started(&r, &id) + 4 * HOUR).await;
+    assert!(steers(&r, &id).is_empty());
+}
+
 // ---- ON THE CLOUD ------------------------------------------------------------------------------
 
-#[tokio::test]
+/// A running cloud run on `o/n`, whose base moved, and when its round started.
+fn cloud_run(s: &Scratch, cloud: &Arc<SteerCloud>) -> (Rig, String, u64) {
+    vault_fixture(s);
+    let r = cloud_rig(s, cloud.clone());
+    let id = on_cloud_as(&r, s, "c", "job-c", None);
+    set_base(&r, MOVED);
+    let t0 = started(&r, &id);
+    (r, id, t0)
+}
+
+fn contains(r: &Rig, branch: &str, has: bool) {
+    lock(&r.forge.contains).insert(format!("o/n {branch}"), has);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_long_cloud_round_is_told_through_its_config_map_when_what_it_pushed_lacks_the_base() {
     let s = Scratch::new();
-    vault_fixture(&s);
     let cloud = Arc::new(SteerCloud::new(crate::devjob::Agent::Claude));
-    let r = cloud_rig(&s, cloud.clone());
-    let id = on_cloud_as(&r, &s, "c", "job-c", None);
-    age_round(&r, &id, 4);
-    set_base(&r, MOVED);
-    let contains = |b: &str, has: bool| {
-        lock(&r.forge.contains).insert(format!("o/n {b}"), has);
-    };
-    // Nothing pushed yet: no work to conflict.
-    pass(&r).await;
-    assert!(lock(&cloud.steered).is_empty());
+    let (r, id, t0) = cloud_run(&s, &cloud);
     // Its branch is behind, but its newest checkpoint has the base.
-    contains("jesse/c", false);
-    contains("jesse/c-wip", true);
-    pass(&r).await;
+    contains(&r, "jesse/c", false);
+    contains(&r, "jesse/c-wip", true);
+    look(&r, t0 + 4 * HOUR).await;
     assert!(lock(&cloud.steered).is_empty());
     // Neither has it.
-    contains("jesse/c-wip", false);
-    pass(&r).await;
+    contains(&r, "jesse/c-wip", false);
+    look(&r, t0 + 5 * HOUR).await;
     let sent = lock(&cloud.steered).clone();
     assert_eq!(sent.len(), 1);
     let m = steers(&r, &id).remove(0);
@@ -392,27 +427,49 @@ async fn a_long_cloud_round_is_told_through_its_config_map_when_what_it_pushed_l
         .unwrap();
     assert!(!rec.messages.iter().any(RunMessage::waiting));
     // Its own hours start with it.
-    pass(&r).await;
+    look(&r, started(&r, &id) + 2 * HOUR).await;
     assert_eq!(steers(&r, &id).len(), 1);
 }
 
-#[tokio::test]
-async fn one_the_cloud_refused_is_taken_back_and_tried_again() {
+#[tokio::test(start_paused = true)]
+async fn a_cloud_round_that_pushed_nothing_is_told_when_the_base_has_a_commit_since() {
     let s = Scratch::new();
-    vault_fixture(&s);
+    let cloud = Arc::new(SteerCloud::new(crate::devjob::Agent::Claude));
+    let (r, id, t0) = cloud_run(&s, &cloud);
+    let newest = |at: u64| {
+        lock(&r.forge.newest).insert("o/n main".into(), rfc(at));
+    };
+    newest(t0 - 1);
+    look(&r, t0 + 4 * HOUR).await;
+    assert!(steers(&r, &id).is_empty(), "nothing since it was cut");
+    newest(t0 + HOUR);
+    let told = t0 + 5 * HOUR;
+    look(&r, told).await;
+    assert_eq!(steers(&r, &id).len(), 1);
+    // Told once for that commit: the next message waits for one after it.
+    let seen = BTreeMap::from([(steers(&r, &id)[0].id.clone(), Some(rfc(told)))]);
+    r.svc.cloud_messages_delivered("job-c", &seen).unwrap();
+    look(&r, told + 4 * HOUR).await;
+    assert_eq!(steers(&r, &id).len(), 1);
+    newest(told + HOUR);
+    look(&r, told + 5 * HOUR).await;
+    assert_eq!(steers(&r, &id).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_the_cloud_refused_is_never_on_the_record_and_is_tried_again() {
+    let s = Scratch::new();
     let cloud = Arc::new(SteerCloud {
         fail: true,
         ..SteerCloud::new(crate::devjob::Agent::Claude)
     });
-    let r = cloud_rig(&s, cloud.clone());
-    let id = on_cloud_as(&r, &s, "c", "job-c", None);
-    age_round(&r, &id, 4);
-    set_base(&r, MOVED);
-    lock(&r.forge.contains).insert("o/n jesse/c-wip".into(), false);
-    for tries in 1..=2 {
-        pass(&r).await;
-        assert_eq!(lock(&cloud.steered).len(), tries);
-        assert!(steers(&r, &id).is_empty(), "not said to have been told");
+    let (r, id, t0) = cloud_run(&s, &cloud);
+    contains(&r, "jesse/c-wip", false);
+    let now = t0 + 4 * HOUR;
+    for tries in 1..=2u64 {
+        look(&r, now + tries * MERGE_STEER_EVERY_MS).await;
+        assert_eq!(lock(&cloud.steered).len() as u64, tries);
+        assert!(r.svc.get(&id).unwrap().messages.is_empty());
     }
 }
 

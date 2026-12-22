@@ -4417,7 +4417,10 @@ impl DevJobs {
                     // A cloud run with a message waiting for the hook: its deliveries, read from
                     // the log since that message was queued.
                     if self.rt.is_some() && self.waits_for_hook(&v.name).await {
-                        if let Err(e) = self.settle_delivered(&v.name, Some(name), None).await {
+                        if let Err(e) = self
+                            .settle_delivered(&v.name, Some(name), None, false)
+                            .await
+                        {
                             eprintln!("jesse-bridge: devjob {}: {e}", v.name);
                         }
                     }
@@ -4647,6 +4650,7 @@ impl DevJobs {
                             &v.name,
                             pod_name,
                             log.as_ref().ok().map(String::as_str),
+                            true,
                         )
                         .await?
                     }

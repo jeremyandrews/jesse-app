@@ -5,7 +5,7 @@
 use super::*;
 
 /// The steer hook, as the agent's CLI would run it after a tool call, in the run's mailbox.
-fn hook_fires(r: &Rig, run_id: &str, at: &str) -> Option<String> {
+pub(super) fn hook_fires(r: &Rig, run_id: &str, at: &str) -> Option<String> {
     let places = mailbox::HookPlaces {
         mailbox: Some(r.svc.settings.run_dir(run_id).join(mailbox::MAILBOX_DIR)),
         ..mailbox::HookPlaces::default()

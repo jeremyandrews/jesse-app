@@ -4691,9 +4691,8 @@ pub struct HostRuns {
     /// `[devjob] merge_base_every_hours` (DJ81): how often a running round is told to merge its
     /// moved base; 0 never.
     merge_base_every_hours: std::sync::atomic::AtomicU64,
-    /// Each run's last check of whether its base moved, and when ([`mergebase`]). Not run state:
-    /// a restart simply checks again.
-    merge_steers: Mutex<HashMap<String, (u64, tokio::task::JoinHandle<()>)>>,
+    /// The checks of whether a running round's base moved ([`mergebase`]).
+    merge_steers: Mutex<mergebase::MergeSteers>,
     /// The merge deny list (`[devjob.cloud] merge_deny`, with its defaults): a repository on it
     /// never merges ([`RunRecord::merges`]).
     merge_deny: Mutex<Vec<String>>,
@@ -4982,7 +4981,7 @@ impl HostRuns {
             merge_base_every_hours: std::sync::atomic::AtomicU64::new(
                 mergebase::DEFAULT_MERGE_BASE_EVERY_HOURS,
             ),
-            merge_steers: Mutex::new(HashMap::new()),
+            merge_steers: Mutex::default(),
             land_round_agent_minutes: std::sync::atomic::AtomicU64::new(
                 land::DEFAULT_LAND_ROUND_AGENT_MINUTES,
             ),
@@ -6858,7 +6857,8 @@ impl HostRuns {
             }
         }
         if let Some(rec) = self.get(run_id).filter(|r| r.status == RunStatus::Running) {
-            if let Some(out) = self.queue_message_locked(&rec, text, false)? {
+            let msg = self.new_message(&rec, text, false, now_ms());
+            if let Some(out) = self.queue_message_locked(&rec, &msg)? {
                 return Ok(out);
             }
         }
@@ -7017,16 +7017,9 @@ impl HostRuns {
         matches!(agent, devjob::Agent::Claude | devjob::Agent::Codex)
     }
 
-    /// Queue `text` as a message to the running run `rec`. The caller holds the gate. `None`
-    /// when the run stopped running meanwhile: the caller queues a round instead. `merge_base`
+    /// A message `text` to the running run `rec`, sent at `now`, on no record yet. `merge_base`
     /// marks the bridge's own message to merge the base ([`RunMessage::merge_base`]).
-    fn queue_message_locked(
-        &self,
-        rec: &RunRecord,
-        text: &str,
-        merge_base: bool,
-    ) -> Result<Option<ReplyOutcome>, Refusal> {
-        let dir = self.settings.run_dir(&rec.run_id);
+    fn new_message(&self, rec: &RunRecord, text: &str, merge_base: bool, now: u64) -> RunMessage {
         // Strictly after the run's last message, so the mailbox's name order (time, then id) is
         // always the order they were sent, even two in one millisecond.
         let last = rec
@@ -7034,13 +7027,13 @@ impl HostRuns {
             .iter()
             .filter_map(|m| ms_of(&m.queued_at))
             .max();
-        let now = last.map_or(now_ms(), |l| now_ms().max(l + 1));
+        let now = last.map_or(now, |l| now.max(l + 1));
         let channel = if self.takes_messages(rec) {
             mailbox::CHANNEL_TOOL_CALL
         } else {
             mailbox::CHANNEL_NEXT_ROUND
         };
-        let msg = RunMessage {
+        RunMessage {
             id: mailbox::new_id(),
             text: text.to_string(),
             queued_at: rfc(now),
@@ -7049,7 +7042,18 @@ impl HostRuns {
             round: rec.round().map(|r| r.n).unwrap_or(1),
             carried_to_round: None,
             merge_base,
-        };
+        }
+    }
+
+    /// Queue `msg` ([`HostRuns::new_message`]) to the running run `rec`. The caller holds the
+    /// gate. `None` when the run stopped running meanwhile: the caller queues a round instead.
+    fn queue_message_locked(
+        &self,
+        rec: &RunRecord,
+        msg: &RunMessage,
+    ) -> Result<Option<ReplyOutcome>, Refusal> {
+        let dir = self.settings.run_dir(&rec.run_id);
+        let channel = msg.channel.as_str();
         // On the Studio the file goes first, so a message on the record is always in the
         // mailbox. The cloud's ConfigMap is patched once the record has it
         // ([`HostRuns::reply_full_and_pump`]).
@@ -7083,7 +7087,7 @@ impl HostRuns {
         );
         Ok(Some(ReplyOutcome {
             record,
-            message: Some(msg),
+            message: Some(msg.clone()),
             cloud_error: None,
             held_for_review: false,
         }))

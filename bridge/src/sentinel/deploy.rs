@@ -1587,8 +1587,14 @@ fn read_health(
 
 /// Bring the bridge up on whatever the symlinks now point at, logged: `launchctl kickstart -k`
 /// for a loaded bridge, and a load from its plist for one that is not (see `launchd.rs`).
+///
+/// Holds `verb_lock` while it does. The verb that started the deploy gave its permit back with
+/// the `202`, and a restart in the middle of an operator's `reload-env` would put back the very
+/// label that verb is waiting to see go. It WAITS, as the watchdog does: a deploy that has
+/// already swapped the binaries has to restart the bridge.
 async fn kickstart_bridge(sen: &Sentinel, log: &DeployLog) -> Result<(), String> {
     let target = sen.cfg.target(ServiceSlot::Bridge);
+    let _permit = sen.verb_lock.lock().await;
     let repair = bridge_repair(sen).await;
     match repair {
         BridgeRepair::Kickstart | BridgeRepair::NoPlist => {

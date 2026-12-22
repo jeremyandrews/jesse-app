@@ -145,9 +145,9 @@ pub async fn push_alert(sen: &Sentinel, kind: AlertKind, window_ms: u64, body: &
 
 /// RULE 1 — the bridge is not answering.
 ///
-/// Three consecutive misses (three minutes) before the first restart, and at most five
+/// Three consecutive misses (three minutes) before the first restart, and at most six
 /// restarts in a rolling hour. Past that the watchdog STOPS and says so: a bridge that has
-/// died five times in an hour is not going to be fixed by a sixth restart, and continuing
+/// died six times in an hour is not going to be fixed by a seventh restart, and continuing
 /// would overwrite the crash it is dying from with a fresh boot every twelve minutes.
 ///
 /// The misses counter resets on every restart, so the next one is three ticks away rather
@@ -198,7 +198,9 @@ async fn check_bridge(sen: &Arc<Sentinel>, now: u64) {
         }
         return;
     }
-    if spent {
+    // What to say means asking launchd, so it is asked only when the alert would be sent.
+    let due = |st: &WatchState| st.push_due(AlertKind::BridgeDown, now_ms(), HOUR_MS);
+    if spent && due(&sen.state.lock_ok()) {
         let body = match bridge_repair(sen).await {
             BridgeRepair::Kickstart => {
                 format!("bridge keeps dying, stopped restarting it; last error {error}")
@@ -247,13 +249,16 @@ async fn restart_bridge(sen: &Arc<Sentinel>, now: u64, error: &str) -> Option<St
                     format!("the bridge was not loaded; loaded it again ({n})"),
                 )
             }
-            Err(e) => (
-                format!("{} {}", e.headline(), e.detail()),
-                format!(
-                    "the bridge was not loaded and the sentinel could not load it {}",
-                    e.detail()
-                ),
-            ),
+            Err(e) => {
+                let result = match e.state {
+                    LoadState::Unknown(_) => "; tried to load it and could not confirm that it is",
+                    _ => " and the sentinel could not load it",
+                };
+                (
+                    format!("{} {}", e.headline(), e.detail()),
+                    format!("the bridge was not loaded{result} {}", e.detail()),
+                )
+            }
         };
         sen.audit("watchdog", "load/bridge", &format!("{outcome} ({why})"));
         Some(alert)

@@ -4038,9 +4038,9 @@ Every mutating verb passes three gates in order — the bearer token
 and **single flight** (one mutating verb at a time across the service, `409`
 otherwise) — and is then **audited** to `<state dir>/sentinel.log`: timestamp,
 caller IP, verb, outcome. Refusals are audited too. Tokens never are. The
-watchdog takes the same single-flight permit for its own actions (it waits rather
-than returning `409`), so an automatic kickstart can never land in the middle of a
-hand-run `reload-env`.
+watchdog takes the same single-flight permit for its own actions, and a deploy for its
+restart (they wait rather than returning `409`), so an automatic kickstart can never land
+in the middle of a hand-run `reload-env`.
 
 An admitted verb **runs to completion whether or not its client is still there**. A
 phone that loses signal gets no answer, but the verb finishes, holds its permit until
@@ -4054,10 +4054,10 @@ worked, not an exit status. The whole answer arrives within 90 s:
 
 - `200 {booted_out, bootstrapped, plist, attempts, healthy, version}` when it is loaded.
 - `502` with *"the bridge is NOT loaded, and the watchdog will keep trying"* and the last
-  error when every attempt failed. It fails within 75 s.
+  error when every attempt failed. It fails within 70 s.
 - `502` with *"the old environment is still loaded"* when the label never went away.
 - `409`, with nothing unloaded, when the label is disabled: launchd would refuse to load
-  it again.
+  it again. `502`, also with nothing unloaded, when `launchctl` does not say whether it is.
 
 ```bash
 S=http://<host>:8766

@@ -69,15 +69,10 @@ impl Drop for Scratch {
 /// Write an executable `/bin/sh` script that records its argv (one line per invocation) into
 /// `record`, then exits with `code`. `sleep_secs` makes it hang, for the timeout test.
 ///
-/// `launchctl print` and `print-disabled` are NOT recorded. They are reads: the sentinel looks
-/// at the label before it restarts the bridge, and the tests that count these lines are
-/// counting the times it changed something. A test about the looking uses [`FakeLaunchd`].
-///
 /// Plain POSIX shell: CI's `/bin/sh` is dash, so nothing bash-only appears here.
 fn shim(path: &Path, record: &Path, code: i32, sleep_secs: u32) -> PathBuf {
     let body = format!(
-        "#!/bin/sh\ncase \"$1\" in print|print-disabled) ;; *) printf '%s\\n' \"$*\" >> '{}' ;; esac\n\
-         {}exit {code}\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{}exit {code}\n",
         record.display(),
         if sleep_secs > 0 {
             format!("sleep {sleep_secs}\n")
@@ -94,6 +89,15 @@ fn recorded(record: &Path) -> Vec<String> {
         .lines()
         .map(str::to_string)
         .collect()
+}
+
+/// The recorded commands that CHANGE something: everything but `launchctl print` and
+/// `print-disabled`. The sentinel looks at the bridge's label before it restarts it, so a test
+/// that counts bridge restarts counts these.
+fn changes(record: &Path) -> Vec<String> {
+    let mut lines = recorded(record);
+    lines.retain(|l| !l.starts_with("print ") && !l.starts_with("print-disabled "));
+    lines
 }
 
 // ---- The fake bridge ------------------------------------------------------------------
@@ -242,16 +246,16 @@ async fn watchdog_kickstarts_after_three_misses_then_gives_up() {
     tick(&sen).await;
     tick(&sen).await;
     assert!(
-        recorded(&record).is_empty(),
+        changes(&record).is_empty(),
         "two missed checks must not restart anything: {:?}",
-        recorded(&record)
+        changes(&record)
     );
     assert_eq!(sen.state.lock().unwrap().bridge_misses, 2);
 
     // The third buys exactly one.
     tick(&sen).await;
-    assert_eq!(recorded(&record).len(), 1);
-    assert_eq!(recorded(&record)[0], expected_target);
+    assert_eq!(changes(&record).len(), 1);
+    assert_eq!(changes(&record)[0], expected_target);
     // …and the counter resets, so the next one is three ticks away rather than immediate.
     assert_eq!(sen.state.lock().unwrap().bridge_misses, 0);
 
@@ -261,7 +265,7 @@ async fn watchdog_kickstarts_after_three_misses_then_gives_up() {
         tick(&sen).await;
     }
     assert_eq!(
-        recorded(&record).len(),
+        changes(&record).len(),
         MAX_KICKSTARTS_PER_HOUR + 1,
         "one kickstart per three misses, up to and including the one that spends the budget"
     );
@@ -275,7 +279,7 @@ async fn watchdog_kickstarts_after_three_misses_then_gives_up() {
         tick(&sen).await;
     }
     assert_eq!(
-        recorded(&record).len(),
+        changes(&record).len(),
         MAX_KICKSTARTS_PER_HOUR + 1,
         "the watchdog must STOP: a bridge that died six times in an hour is not fixed by a \
          seventh restart"
@@ -313,7 +317,7 @@ async fn the_watchdog_waits_for_an_operator_verb_in_flight() {
     // Two misses, so the next tick is the one that would kickstart.
     tick(&sen).await;
     tick(&sen).await;
-    assert!(recorded(&record).is_empty());
+    assert!(changes(&record).is_empty());
 
     // Hold the permit, as a long-running operator verb would.
     let held = sen.verb_lock.lock().await;
@@ -323,15 +327,15 @@ async fn the_watchdog_waits_for_an_operator_verb_in_flight() {
     });
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(
-        recorded(&record).is_empty(),
+        changes(&record).is_empty(),
         "the watchdog must not restart anything while a verb holds the permit: {:?}",
-        recorded(&record)
+        changes(&record)
     );
 
     // Released — and the tick then does exactly the one thing it was waiting to do.
     drop(held);
     bg.await.unwrap();
-    assert_eq!(recorded(&record).len(), 1, "{:?}", recorded(&record));
+    assert_eq!(changes(&record).len(), 1, "{:?}", changes(&record));
 }
 
 /// A healthy bridge is never restarted, and a bridge that RECOVERS clears the give-up.
@@ -877,12 +881,14 @@ case "$1" in
 print)
   [ -e "$d/print-hangs" ] && exec sleep 5
   [ -e "$d/print-errors" ] && {{ echo 'Bad request.' >&2; exit 64; }}
+  [ -e "$d/loaded" ] && [ -e "$d/print-errors-once-loaded" ] && {{ echo 'Bad request.' >&2; exit 64; }}
   if [ -e "$d/loaded" ] || take linger; then
     printf '%s = {{\n\tstate = running\n}}\n' "$2"
     exit 0
   fi
   missing ;;
 print-disabled)
+  [ -e "$d/print-disabled-errors" ] && {{ echo 'Bad request.' >&2; exit 64; }}
   printf '\n\tdisabled services = {{\n\t\t"com.example.other" => disabled\n'
   if [ -e "$d/disabled" ]; then w=disabled; else w=enabled; fi
   printf '\t\t"{label}" => %s\n\t}}\n' "$w" ;;
@@ -1115,6 +1121,35 @@ async fn reload_env_is_bounded_when_the_bootstrap_hangs() {
     assert!(took < Duration::from_secs(4), "{took:?}");
 }
 
+/// The health poll gets what the load left over, not a fresh minute: a bridge that is loaded
+/// late and never answers still gets the phone its answer in time.
+#[tokio::test]
+async fn reload_env_ends_at_its_deadline_when_the_bridge_never_answers() {
+    let sc = Scratch::new("reload-deadline");
+    let ld = FakeLaunchd::new(&sc, true);
+    ld.set("bootstrap-failures", "1");
+    let mut cfg = ld.config(&sc, NO_BRIDGE);
+    // Most of the deadline goes on the pause between the two bootstraps.
+    cfg.load_timing.retry_wait = Duration::from_millis(1500);
+    cfg.load_timing.reload_within = Duration::from_secs(2);
+    let sen = Sentinel::new(cfg, None);
+
+    let started = Instant::now();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(8),
+        post_verb(&sen, "/sentinel/bridge/reload-env"),
+    )
+    .await;
+    let took = started.elapsed();
+    let (status, body) = answer.expect("the health poll ran past the reload's deadline");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["attempts"], json!(2));
+    assert_eq!(body["bootstrapped"], json!(true));
+    assert_eq!(body["healthy"], json!(false));
+    assert!(ld.loaded());
+    assert!(took >= Duration::from_millis(1500), "{took:?}");
+}
+
 /// Booting out a disabled label would leave nothing launchd is willing to load again.
 #[tokio::test]
 async fn reload_env_refuses_a_disabled_label_before_it_unloads_anything() {
@@ -1127,6 +1162,23 @@ async fn reload_env_refuses_a_disabled_label_before_it_unloads_anything() {
     assert_eq!(status, 409, "{body}");
     assert!(body["error"].as_str().unwrap().contains("launchctl enable"));
     assert!(ld.loaded());
+    assert_eq!(ld.count("bootout"), 0);
+}
+
+/// Not knowing whether the label is disabled is not permission to boot it out.
+#[tokio::test]
+async fn reload_env_unloads_nothing_when_it_cannot_tell_whether_the_label_is_disabled() {
+    let sc = Scratch::new("reload-disabled-unknown");
+    let ld = FakeLaunchd::new(&sc, true);
+    ld.set("disabled", "");
+    ld.set("print-disabled-errors", "");
+    let sen = Sentinel::new(ld.config(&sc, NO_BRIDGE), None);
+
+    let (status, body) = post_verb(&sen, "/sentinel/bridge/reload-env").await;
+    assert!(ld.loaded(), "the bridge was unloaded: {status} {body}");
+    assert_eq!(status, 502, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("nothing was unloaded"), "{error}");
     assert_eq!(ld.count("bootout"), 0);
 }
 
@@ -1225,10 +1277,31 @@ async fn a_failed_load_alerts_at_once_and_spends_the_same_budget() {
 
     ticks(&sen, 3 * MAX_KICKSTARTS_PER_HOUR).await;
     let spent = ld.count("bootstrap");
+    let looked = ld.count("print");
     ticks(&sen, 6).await;
     assert_eq!(ld.count("bootstrap"), spent, "the budget must stop it");
+    // Nothing can be restarted and the alert was already sent, so nothing is asked either.
+    assert_eq!(ld.count("print"), looked);
     assert_eq!(audit_log(&sc).matches("load/bridge").count(), 6);
     assert_eq!(pushes.all().len(), 1);
+}
+
+/// The bootstrap worked and only the look afterwards failed: the alert says that it does not
+/// know, not that the load failed.
+#[tokio::test]
+async fn an_unconfirmed_load_is_not_reported_as_a_failed_one() {
+    let sc = Scratch::new("wd-unconfirmed");
+    let ld = FakeLaunchd::new(&sc, false);
+    ld.set("print-errors-once-loaded", "");
+    let pushes = Pushes::default();
+    let sen = pushes.sentinel(ld.config(&sc, NO_BRIDGE));
+
+    ticks(&sen, 3).await;
+    assert!(ld.loaded());
+    let all = pushes.all();
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].1.contains("could not confirm"), "{all:?}");
+    assert!(!all[0].1.contains("could not load"), "{all:?}");
 }
 
 /// Loaded but silent is the ordinary case, and still a kickstart with nothing pushed.
@@ -1619,7 +1692,7 @@ impl Health {
 
 #[derive(Clone)]
 struct Scripted {
-    /// The `launchctl` shim's record. Its LINE COUNT is the restart generation, which is what
+    /// The `launchctl` shim's record. Its count of [`changes`] is the restart generation, which is what
     /// makes "before the deploy", "after the deploy's kickstart" and "after the rollback's
     /// kickstart" three different answers without the test having to time anything.
     record: PathBuf,
@@ -1632,9 +1705,7 @@ async fn scripted_health(
     headers: HeaderMap,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
     check_auth(&headers, BRIDGE_TOKEN)?;
-    let generation = std::fs::read_to_string(&st.record)
-        .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
-        .unwrap_or(0);
+    let generation = changes(&st.record).len();
     let answer = st.states[generation.min(st.states.len() - 1)].clone();
     if !answer.up {
         return Ok((
@@ -2070,8 +2141,8 @@ async fn a_healthy_deploy_repoints_the_symlinks_and_records_the_sha() {
         );
     }
     // The bridge was kickstarted exactly once, and the commit is recorded as running.
-    assert_eq!(recorded(&w.launchctl_record).len(), 1);
-    assert!(recorded(&w.launchctl_record)[0].contains("kickstart -k"));
+    assert_eq!(changes(&w.launchctl_record).len(), 1);
+    assert!(changes(&w.launchctl_record)[0].contains("kickstart -k"));
     assert_eq!(
         sen.state.lock().unwrap().running_sha.as_deref(),
         Some(w.head.as_str())
@@ -2132,6 +2203,41 @@ async fn a_deploy_loads_an_unloaded_bridge() {
     assert!(ld.loaded());
     assert_eq!(ld.count("bootstrap"), 1);
     assert_eq!(ld.count("kickstart"), 0);
+}
+
+/// The deploy's restart waits for a verb in flight. Its own permit went back with the `202`, so
+/// without this it could bootstrap the bridge in the middle of a `reload-env`.
+#[tokio::test]
+async fn a_deploy_restart_waits_for_a_verb_in_flight() {
+    let sc = Scratch::new("deploy-singleflight");
+    let (w, sen) = deploy_world(
+        &sc,
+        vec![Health::up(OLD_VERSION), Health::up(NEW_VERSION)],
+        json!({ "jobs": [] }),
+        Ci::Green,
+    )
+    .await;
+    seed_installed(&w.bin_dir, OLD_VERSION);
+
+    let (status, body) = post_deploy(&sen, json!({ "ref": "main" })).await;
+    assert_eq!(status, 202, "{body}");
+    let held = sen.verb_lock.lock().await;
+    wait_for("the restart phase", || {
+        let st = sen.state.lock().unwrap();
+        st.deploy.as_ref().is_some_and(|d| d.phase == "restart")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Not even a look: what it would see is a label halfway through somebody else's change.
+    assert!(
+        recorded(&w.launchctl_record).is_empty(),
+        "{:?}",
+        recorded(&w.launchctl_record)
+    );
+    drop(held);
+    let rec = await_deploy(&sen).await;
+    assert_eq!(rec.result.as_deref(), Some("ok"), "{:?}", rec.reason);
+    assert_eq!(changes(&w.launchctl_record).len(), 1);
 }
 
 /// A `codesign` that records its argv and exits `sign_code` when asked to sign (`-f`) and
@@ -2478,7 +2584,7 @@ async fn a_version_mismatch_rolls_back_to_the_previous_symlinks() {
         assert_eq!(run_link(&w.bin_dir, name), OLD_VERSION, "{name}");
     }
     // Two kickstarts: the deploy's and the rollback's.
-    assert_eq!(recorded(&w.launchctl_record).len(), 2);
+    assert_eq!(changes(&w.launchctl_record).len(), 2);
     // A rolled-back deploy did NOT change what is running, so `running_sha` stays as it was —
     // which, before any successful deploy, is nothing. Claiming the sha here would make the
     // next deploy of that commit refuse itself as "already running".
@@ -2560,7 +2666,7 @@ async fn a_rollback_that_does_not_come_up_reports_rolled_back_unhealthy() {
     for name in embedded_deploy_bins() {
         assert_eq!(run_link(&w.bin_dir, name), OLD_VERSION, "{name}");
     }
-    assert_eq!(recorded(&w.launchctl_record).len(), 2);
+    assert_eq!(changes(&w.launchctl_record).len(), 2);
 }
 
 /// A lock naming a DEAD pid is reclaimed; one naming a live process is not.

@@ -25,10 +25,13 @@ verb and the deploy only ran `kickstart -k`.
 
 - **`reload-env` waits for the label to go, then retries the bootstrap** until `launchctl print`
   shows it loaded, all within 90 s. The answer gains `attempts`. A `502` says whether the bridge is
-  NOT loaded or the old environment is still loaded. A disabled label is refused before the bootout.
+  NOT loaded or the old environment is still loaded. A disabled label is refused before the bootout,
+  and so is one launchd will not say that about.
 - **The watchdog, `restart/bridge` and a deploy's restart load an unloaded bridge** from
   `JESSE_SENTINEL_BRIDGE_PLIST`. The watchdog's load is audited as `load/bridge`, spends the same
   hourly budget as a kickstart, and is pushed at once, whether or not it worked.
+- **A deploy's restart waits for a verb in flight**, so it cannot bootstrap the bridge in the middle of
+  a `reload-env`.
 - **A plain `launchctl bootout` is now undone after three missed checks.** To keep the bridge down,
   run `launchctl disable` first: the watchdog leaves a disabled label alone and says so.
 - **A verb runs to completion when its client disconnects.** Before, a phone that lost its

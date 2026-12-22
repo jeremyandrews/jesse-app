@@ -139,9 +139,9 @@ pub async fn kickstart(sen: &Sentinel, slot: ServiceSlot) -> CmdOut {
 /// STATE after it. The bootstrap waits until the label is gone, because one that races an
 /// unfinished teardown fails, and then it is retried until the label is loaded again.
 ///
-/// The whole answer arrives inside [`RESTART_TIMEOUT`], whatever launchd does.
+/// The whole answer arrives inside `reload_within` (see [`LoadTiming`]), whatever launchd does.
 pub async fn verb_reload_env(sen: &Sentinel) -> VerbResult {
-    let deadline = Instant::now() + RESTART_TIMEOUT;
+    let deadline = Instant::now() + sen.cfg.load_timing.reload_within;
     let Some(plist) = sen.cfg.bridge_plist.clone() else {
         return Err((
             StatusCode::PRECONDITION_FAILED,
@@ -158,17 +158,32 @@ pub async fn verb_reload_env(sen: &Sentinel) -> VerbResult {
         ));
     }
     // A disabled label that is still loaded keeps running, but once booted out launchd will
-    // not take it back. So this is asked before anything is torn down.
-    if bridge_disabled(sen).await {
-        return Err((
-            StatusCode::CONFLICT,
-            json!({
-                "error": format!(
-                    "refusing to unload the bridge, because it could not be loaded again: {}",
-                    disabled_advice(sen)
-                ),
-            }),
-        ));
+    // not take it back. So this is asked before anything is torn down, and no answer is not
+    // taken for a no.
+    match bridge_disabled(sen).await {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err((
+                StatusCode::CONFLICT,
+                json!({
+                    "error": format!(
+                        "refusing to unload the bridge, because it could not be loaded again: {}",
+                        disabled_advice(sen)
+                    ),
+                }),
+            ))
+        }
+        Err(e) => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                json!({
+                    "error": format!(
+                        "nothing was unloaded: launchctl print-disabled did not say whether \
+                         the bridge could be loaded again ({e})"
+                    ),
+                }),
+            ))
+        }
     }
 
     let (out, after) = unload_bridge(sen).await;

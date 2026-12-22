@@ -5373,7 +5373,7 @@ for the verb table and the watchdog rules.
   against a record that fails this host's gate refuses to start by design, which
   the health poll sees as a failure and rolls back.
 
-- **The watchdog's automatic actions are bounded.** At most five bridge restarts
+- **The watchdog's automatic actions are bounded.** At most six bridge restarts
   (a kickstart, or a load when launchd no longer has the label) in a rolling hour and
   then it stops and says so; it never loads a label disabled with `launchctl disable`,
   which is how to keep the bridge down; `tailscale up` once per outage;

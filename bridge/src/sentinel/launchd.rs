@@ -20,11 +20,10 @@ use tokio::time::Instant;
 /// The waits and bounds around loading the bridge. Constants in production ([`Default`]);
 /// fields so a test can shorten them.
 ///
-/// `reload-env` is the caller they have to add up for. Its whole answer is due inside
-/// [`RESTART_TIMEOUT`] (90 s), itself inside the app's 120 s: at worst the disabled check (one
-/// `print_limit`), `gone_within` plus one last `print`, then `load_within` plus one last
-/// `print`, which is 70 s, or 75 s when it failed and asks again whether the label is
-/// disabled. The health poll gets what is left, and never more than its usual 60 s.
+/// `reload-env` is the caller they have to add up for. At worst it spends the disabled check
+/// (one `print_limit`), `gone_within` plus one last `print`, then `load_within` plus one last
+/// `print`: 70 s, which is how long a failure can take. After a load that worked, the health
+/// poll gets what is left of `reload_within`, and never more than its usual 60 s.
 #[derive(Clone, Debug)]
 pub struct LoadTiming {
     /// The ceiling on one read-only `launchctl` call.
@@ -41,6 +40,8 @@ pub struct LoadTiming {
     pub max_attempts: u32,
     /// …and how long they may take together, whichever ends first.
     pub load_within: Duration,
+    /// How long `reload-env` may take as a whole, health poll included.
+    pub reload_within: Duration,
 }
 
 impl Default for LoadTiming {
@@ -52,6 +53,7 @@ impl Default for LoadTiming {
             retry_wait: Duration::from_secs(2),
             max_attempts: 10,
             load_within: Duration::from_secs(25),
+            reload_within: RESTART_TIMEOUT,
         }
     }
 }
@@ -103,9 +105,12 @@ fn parse_print_disabled(text: &str, label: &str) -> bool {
     })
 }
 
-/// Whether the bridge's label was disabled on purpose. A call that fails answers no: launchd
-/// itself refuses to bootstrap a disabled label, so the worst case is a load that fails.
-pub async fn bridge_disabled(sen: &Sentinel) -> bool {
+/// Whether the bridge's label was disabled on purpose, or why that could not be found out.
+///
+/// What a caller does about an `Err` depends on what it is about to do. LOADING is safe to try:
+/// launchd itself refuses a disabled label, so the worst case is a load that fails. UNLOADING
+/// is not: a disabled label that is booted out cannot be loaded again.
+pub async fn bridge_disabled(sen: &Sentinel) -> Result<bool, String> {
     let out = run_cmd(
         sen.cfg.bins.launchctl.as_ref(),
         &["print-disabled", &format!("gui/{}", sen.cfg.uid)],
@@ -113,7 +118,13 @@ pub async fn bridge_disabled(sen: &Sentinel) -> bool {
         sen.cfg.load_timing.print_limit,
     )
     .await;
-    out.ok() && parse_print_disabled(&out.stdout, sen.cfg.label(ServiceSlot::Bridge))
+    if !out.ok() {
+        return Err(out.summary());
+    }
+    Ok(parse_print_disabled(
+        &out.stdout,
+        sen.cfg.label(ServiceSlot::Bridge),
+    ))
 }
 
 /// What to tell a person whose bridge is disabled.
@@ -141,7 +152,7 @@ pub enum BridgeRepair {
 pub async fn bridge_repair(sen: &Sentinel) -> BridgeRepair {
     if bridge_load_state(sen).await != LoadState::NotLoaded {
         BridgeRepair::Kickstart
-    } else if bridge_disabled(sen).await {
+    } else if bridge_disabled(sen).await == Ok(true) {
         BridgeRepair::Disabled
     } else if sen.cfg.bridge_plist.is_none() {
         BridgeRepair::NoPlist
@@ -237,6 +248,9 @@ pub async fn load_bridge(sen: &Sentinel) -> Result<Loaded, LoadFailure> {
         }
         if attempts >= timing.max_attempts || Instant::now() + timing.retry_wait >= deadline {
             let error = match &state {
+                LoadState::Unknown(e) if bootstrapped => {
+                    format!("launchd accepted a bootstrap, but launchctl print: {e}")
+                }
                 LoadState::Unknown(e) => {
                     format!("launchctl bootstrap: {}; print: {e}", out.summary())
                 }
@@ -332,10 +346,13 @@ mod tests {
     #[test]
     fn a_failed_reload_fits_inside_the_restart_ceiling() {
         let t = LoadTiming::default();
-        let worst =
-            t.print_limit * 2 + t.gone_within + t.print_limit + t.load_within + t.print_limit;
-        assert_eq!(worst, Duration::from_secs(75));
-        assert!(worst < RESTART_TIMEOUT);
+        let disabled_check = t.print_limit;
+        let unload = t.gone_within + t.print_limit;
+        let load = t.load_within + t.print_limit;
+        let worst = disabled_check + unload + load;
+        assert_eq!(worst, Duration::from_secs(70));
+        assert!(worst < t.reload_within);
+        assert_eq!(t.reload_within, RESTART_TIMEOUT);
         assert!(RESTART_TIMEOUT < Duration::from_secs(120));
     }
 }

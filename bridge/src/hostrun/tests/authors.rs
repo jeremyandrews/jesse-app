@@ -1268,7 +1268,7 @@ async fn an_any_run_on_codex_goes_back_to_claude_once_claude_is_free() {
         fresh_round_text(
             &prompt,
             Some("NEEDS YOU: question 1?\n"),
-            "Call it Ada.",
+            &with_merge("Call it Ada."),
             None
         )
     );
@@ -1317,7 +1317,12 @@ async fn an_any_run_on_claude_goes_to_codex_when_claude_is_held_at_its_next_roun
     let prompt = std::fs::read_to_string(r.svc.settings.run_dir("s-a").join(PROMPT_MD)).unwrap();
     assert_eq!(
         text,
-        fresh_round_text(&prompt, Some("NEEDS YOU: question 1?\n"), "Go on.", None)
+        fresh_round_text(
+            &prompt,
+            Some("NEEDS YOU: question 1?\n"),
+            &with_merge("Go on."),
+            None
+        )
     );
     let launch = rec.author_launch.clone().unwrap();
     let args = codex_args(&launch, &[], Path::new("/w"), rec.session_id.as_deref());
@@ -1420,7 +1425,7 @@ async fn a_run_pinned_to_an_agent_never_changes_author() {
     assert_eq!(c.status, RunStatus::Running);
     assert_eq!(c.rounds[1].author, Some(Author::Claude));
     assert!(c.session_id.is_some(), "Claude's session resumed");
-    assert_eq!(runner_start(&r, &c).1, "Go on.");
+    assert_eq!(after_merge(&runner_start(&r, &c).1), "Go on.");
     // And a pinned Codex run while Claude is held stays on Codex too, with nothing to say.
     assert_eq!(
         started_pushes(&r).len(),

@@ -1001,6 +1001,13 @@ own priority. Within a priority the queue puts runs that name a failing test or 
 runs that name the fix first. `devjob_list` has `main_health`. `[devjob] main_red_hold = false`
 turns it off. Details in `docs/devjob-cloud.md`, "A red main holds runs at CI".
 
+**Every round merges the base first (0.266.0).** Every round after a run's first, and every cloud
+continuation, starts with the sentence land rounds always started with: fetch, and merge
+`origin/<base>` into the branch, never rebase, never force push. A round that has run for `[devjob]
+merge_base_every_hours` (default 3, 0 off) on a base that has moved since is told to merge it
+again, through the mailbox below. Neither applies to a `local/` repository. Details in
+`docs/devjob-cloud.md`, "Every round merges the base first".
+
 **`timeout_minutes` has its own, usually higher, cap: `max_timeout_minutes` (default 1275 since
 0.255.0, was 555; not the cluster's 720).** The Job's own deadline is the agent timeout plus a 30 minute finish
 allowance (the entrypoint's rebase, test command, push and pull request after the agent exits)
@@ -1429,7 +1436,9 @@ conflict.` The tool call itself is never interrupted. The run takes messages thi
 `jesse-hook` sits beside the runner; otherwise the answer is "queued for the next round only".
 Two messages sent in the same millisecond keep their order: `queued_at` strictly increases
 within a run. The watcher, and `devjob_status`, read the
-markers into `delivered_at`.
+markers into `delivered_at`. The bridge's own message to merge the base (`merge_base: true` on the
+record, 0.266.0) goes the same way, headed `Automatic message from the bridge while you were
+running:`. One the round never read is not carried on: the next round starts with that merge.
 
 Nothing is lost. A message still undelivered when its round ends (a report, a failure, an
 interruption, a pause, the start of a review) is named in that round's report under

@@ -44,9 +44,13 @@ pub const DELIVERED_LINE: &str = "JESSE_MESSAGE_DELIVERED";
 pub const MARK_SUFFIX: &str = ".delivered";
 /// Where the cloud's Job mounts the ConfigMap.
 pub const CLOUD_MAILBOX_PATH: &str = "/jesse/steer";
-/// The first line of every delivered message.
+/// The first line of every message of Jeremy's.
 pub const HEADER: &str = "Message from Jeremy while you were running:";
-/// The last line of every delivered message.
+/// The first line of a message the bridge sends by itself ([`MailMessage::from_bridge`]).
+pub const BRIDGE_HEADER: &str = "Automatic message from the bridge while you were running:";
+/// The last line of a message the bridge sends by itself.
+pub const BRIDGE_FOOTER: &str = "Do this now, then carry on; the prompt still stands.";
+/// The last line of every message of Jeremy's.
 pub const FOOTER: &str = "Act on this now; it overrides the prompt where they conflict.";
 
 /// [`crate::hostrun::RunMessage::channel`]: the hook hands it over after the current tool call.
@@ -62,6 +66,9 @@ pub struct MailMessage {
     pub text: String,
     /// RFC 3339.
     pub queued_at: String,
+    /// Sent by the bridge itself, not by Jeremy ([`crate::hostrun::mergebase`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_bridge: bool,
 }
 
 /// A new message id: `m` and 12 hex digits, valid as a file name and a ConfigMap key.
@@ -214,7 +221,14 @@ pub fn hook_output(msgs: &[MailMessage]) -> Option<String> {
     if msgs.is_empty() {
         return None;
     }
-    let ctx = render_all(msgs.iter().map(|m| m.text.as_str()));
+    let ctx = msgs
+        .iter()
+        .map(|m| match m.from_bridge {
+            true => format!("{BRIDGE_HEADER}\n\n{}\n\n{BRIDGE_FOOTER}", m.text.trim()),
+            false => render(&m.text),
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
     Some(
         serde_json::json!({
             "hookSpecificOutput": {

@@ -621,7 +621,7 @@ async fn two_reviewers_review_at_once_and_are_answered_in_one_round_and_one_push
             .collect()
     };
     assert_eq!(
-        text,
+        after_merge(&text),
         handoff_reply_cycle(
             &[
                 Block {
@@ -641,7 +641,7 @@ async fn two_reviewers_review_at_once_and_are_answered_in_one_round_and_one_push
             Some(HANDOFF_FINISH_NO_MERGE)
         )
     );
-    assert!(text.starts_with(HANDOFF_INTRO_MANY));
+    assert!(after_merge(&text).starts_with(HANDOFF_INTRO_MANY));
     assert!(text
         .contains("## Block A: Codex (codex-write)\n\n### A.F1 (bug, correctness) src/calc.rs:3"));
     assert!(text.contains("### A.F2 (nit, maintainability)"));
@@ -941,7 +941,7 @@ async fn devjob_review_takes_a_list_runs_one_cycle_and_hands_off_once() {
         .all(|v| v.origin == ORIGIN_REQUEST && v.cycle == Some(1) && v.answer_round == Some(2)));
     assert_eq!(rec.rounds.len(), 2, "one hand off for the cycle");
     let text = rec.round().unwrap().text.clone().unwrap();
-    assert!(text.starts_with(HANDOFF_INTRO_MANY));
+    assert!(after_merge(&text).starts_with(HANDOFF_INTRO_MANY));
     assert!(
         text.ends_with(&format!("{HANDOFF_RULES}\n")),
         "no finish after the fact"

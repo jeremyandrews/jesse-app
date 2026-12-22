@@ -967,6 +967,7 @@ impl CloudSettings {
             workflow_repos: home.workflow_repos.clone(),
             land_round_agent_minutes: home.land_round_agent_minutes,
             main_red_hold: home.main_red_hold,
+            merge_base_every_hours: home.merge_base_every_hours,
         }
     }
 
@@ -1391,15 +1392,22 @@ pub struct ContinuationPromptInput<'a> {
     pub branch: &'a str,
     /// The checkpoint commit's sha.
     pub sha: &'a str,
+    /// The run's base branch, merged first ([`crate::hostrun::mergebase`]).
+    pub base: &'a str,
+    /// What a round is told while its base is red
+    /// ([`crate::hostrun::mainhealth::MainHealth::sentence`]).
+    pub main_red_note: Option<&'a str>,
 }
 
 /// The continuation's prompt: `base_prompt` (the ConfigMap's `prompt.md`, already the full cloud
 /// prompt) with any earlier `### Continuation` section stripped, then this one appended. Exactly
-/// this text (the DJ29 prompt's step 9), so the tests pin it.
+/// this text (the DJ29 prompt's step 9), so the tests pin it. The section starts with the merge
+/// of the base every round starts with, and ends with the red base's note when there is one.
 pub fn continuation_prompt(base_prompt: &str, p: &ContinuationPromptInput) -> String {
     let stripped = strip_continuation_section(base_prompt);
-    format!(
+    let text = format!(
         "{stripped}\n\n{CONTINUATION_HEADER}\n\n\
+         {first} Commit the uncommitted changes in the work tree before that merge.\n\n\
          This is continuation {link} of at most {max} of cloud run {root}. The attempt before \
          this one ({previous}) reached its {minutes} minute time limit before it finished, and \
          its work was saved: your branch {branch} starts from its checkpoint {sha}, with its \
@@ -1417,7 +1425,12 @@ pub fn continuation_prompt(base_prompt: &str, p: &ContinuationPromptInput) -> St
         minutes = p.minutes,
         branch = p.branch,
         sha = p.sha,
-    )
+        first = crate::hostrun::mergebase::merge_base_first(p.base),
+    );
+    match p.main_red_note {
+        Some(note) => crate::hostrun::runner::with_main_red_note(&text, note),
+        None => text,
+    }
 }
 
 // ---- WHAT THE AGENT IS TOLD ---------------------------------------------------------------

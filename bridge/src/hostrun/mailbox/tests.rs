@@ -13,6 +13,7 @@ fn msg(id: &str, text: &str, ms: u64) -> (String, MailMessage) {
             id: id.into(),
             text: text.into(),
             queued_at: crate::hostrun::rfc(ms),
+            from_bridge: false,
         },
     )
 }
@@ -205,4 +206,31 @@ fn a_hook_killed_after_its_claim_leaves_the_message_waiting_for_the_bridge() {
     };
     assert_eq!(hook(&p, "t"), None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_message_the_bridge_sends_by_itself_is_never_said_to_be_from_jeremy() {
+    let (_, mut m) = msg("m1", "Merge the base.", 1);
+    m.from_bridge = true;
+    let (_, jeremy) = msg("m2", "Stop at the parser.", 2);
+    let out: serde_json::Value =
+        serde_json::from_str(&hook_output(&[m.clone(), jeremy]).unwrap()).unwrap();
+    let ctx = out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        ctx,
+        format!(
+            "{BRIDGE_HEADER}\n\nMerge the base.\n\n{BRIDGE_FOOTER}\n\n{}",
+            render("Stop at the parser.")
+        )
+    );
+    // The mark survives the file, and a file from before it reads as Jeremy's.
+    assert_eq!(serde_json::from_str::<MailMessage>(&body(&m)).unwrap(), m);
+    let old = r#"{"id":"m3","text":"x","queued_at":"2026-12-22T10:00:00.000Z"}"#;
+    assert!(
+        !serde_json::from_str::<MailMessage>(old)
+            .unwrap()
+            .from_bridge
+    );
 }

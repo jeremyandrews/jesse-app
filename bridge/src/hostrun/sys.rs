@@ -383,6 +383,15 @@ pub trait Forge: Send + Sync {
         Err(format!("this forge cannot read {repo} {branch}"))
     }
 
+    /// Whether `branch` of `repo` (`owner/name`) has the commit `sha` in its history, for a
+    /// cloud run whose clone the bridge cannot read ([`super::mergebase`]). `Ok(None)` when the
+    /// branch is not there.
+    fn branch_contains(&self, repo: &str, branch: &str, sha: &str) -> Result<Option<bool>, String> {
+        Err(format!(
+            "this forge cannot compare {repo} {branch} to {sha}"
+        ))
+    }
+
     /// The CI of commit `sha` on `repo` (`owner/name`) from its GitHub check runs, for the main
     /// health tracker (DJ77, [`super::mainhealth`]): the verdict, and every failing check run
     /// with the tests and files its output summary or annotations name. `Err` says why it could
@@ -912,6 +921,24 @@ pub fn parse_branch_head(v: &serde_json::Value) -> Result<String, String> {
         .ok_or_else(|| "the ref answer has no object.sha".to_string())
 }
 
+/// Whether `s` (a repository or a branch) is safe to put in a `gh api` path.
+fn names_a_path(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains("..")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+}
+
+/// Whether the head of `gh api repos/<repo>/compare/<commit>...<head>`'s JSON has the commit in
+/// its history: it is `ahead` of it or `identical`, not `behind` or `diverged`.
+pub fn parse_contains(v: &serde_json::Value) -> Result<bool, String> {
+    match v.get("status").and_then(|s| s.as_str()) {
+        Some("ahead" | "identical") => Ok(true),
+        Some("behind" | "diverged") => Ok(false),
+        other => Err(format!("the comparison's status is {other:?}")),
+    }
+}
+
 /// Failing check runs of one commit whose annotations [`GhForge::commit_ci`] reads.
 pub const MAX_ANNOTATED_RUNS: usize = 5;
 
@@ -1057,13 +1084,7 @@ impl Forge for GhForge {
     }
 
     fn branch_head(&self, repo: &str, branch: &str) -> Result<String, String> {
-        let ok = |s: &str| {
-            !s.is_empty()
-                && !s.contains("..")
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
-        };
-        if !ok(repo) || !ok(branch) {
+        if !names_a_path(repo) || !names_a_path(branch) {
             return Err(format!("{repo:?} {branch:?} cannot name a branch to read"));
         }
         parse_branch_head(&gh_read(&[
@@ -1072,14 +1093,27 @@ impl Forge for GhForge {
         ])?)
     }
 
+    fn branch_contains(&self, repo: &str, branch: &str, sha: &str) -> Result<Option<bool>, String> {
+        // The branch first: a comparison answers 404 for a missing branch and a missing commit
+        // alike.
+        match self.branch_head(repo, branch) {
+            Ok(_) => {}
+            Err(e) if e.contains("HTTP 404") => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        if sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("{sha:?} is not a commit id"));
+        }
+        // One commit a page: only the comparison's status is read.
+        parse_contains(&gh_read(&[
+            "api",
+            &format!("repos/{repo}/compare/{sha}...{branch}?per_page=1"),
+        ])?)
+        .map(Some)
+    }
+
     fn commit_ci(&self, repo: &str, sha: &str) -> Result<CommitCi, String> {
-        let ok = |s: &str| {
-            !s.is_empty()
-                && !s.contains("..")
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
-        };
-        if !ok(repo) || !sha.chars().all(|c| c.is_ascii_hexdigit()) || sha.is_empty() {
+        if !names_a_path(repo) || !sha.chars().all(|c| c.is_ascii_hexdigit()) || sha.is_empty() {
             return Err(format!("{repo:?} {sha:?} cannot name a commit to read"));
         }
         let (verdict, runs) = parse_check_runs(&gh_read(&[

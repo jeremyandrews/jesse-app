@@ -351,10 +351,10 @@ pub fn main_green_text(base: &str, checks: &[String]) -> String {
         format!(" on {}", checks.join(", "))
     };
     format!(
-        "`{base}` is green again{on}: the failures this run stopped on were `{base}`'s, and are \
-         fixed there. First run `git fetch origin` and merge `origin/{base}` into this branch \
-         (never rebase, never force push), push so CI runs on the new head, then carry on with \
-         the run's work and land it as the run's own instructions say.\n"
+        "{first}\n\n`{base}` is green again{on}: the failures this run stopped on were `{base}`'s, \
+         and are fixed there. After that merge, push so CI runs on the new head, then carry on \
+         with the run's work and land it as the run's own instructions say.\n",
+        first = super::mergebase::merge_base_first(base),
     )
 }
 

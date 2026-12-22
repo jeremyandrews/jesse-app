@@ -248,7 +248,10 @@ async fn a_reviewed_cloud_run_is_not_merged_before_its_review_is_answered_then_i
         rec.round().unwrap().auto.as_deref(),
         Some(crate::hostrun::review::AUTO_REVIEW)
     );
-    assert_eq!(rec.round().unwrap().text.as_deref(), Some(text.as_str()));
+    assert_eq!(
+        rec.round().unwrap().text.as_deref().map(after_merge),
+        Some(text.as_str())
+    );
     assert_eq!(started(&r), 0);
 
     // 5. Its answer: the next link, on the same branch and pull request, and it may merge.
@@ -543,11 +546,11 @@ async fn a_studio_run_and_a_cloud_run_are_reviewed_and_handed_off_alike() {
     // The same findings and rules; only the finish differs: the Studio run is told its own
     // merge decision, the cloud run keeps the finish it always had.
     assert_eq!(
-        a.round().unwrap().text.as_deref(),
+        a.round().unwrap().text.as_deref().map(after_merge),
         Some(handoff_reply(&findings(), Some(HANDOFF_FINISH_NO_MERGE)).as_str())
     );
     assert_eq!(
-        b.round().unwrap().text.as_deref(),
+        b.round().unwrap().text.as_deref().map(after_merge),
         Some(handoff_reply(&findings(), Some(HANDOFF_FINISH_CLOUD)).as_str())
     );
     // Each goes on where it runs: the Studio's on its runner, the cloud's to the cloud.

@@ -1215,6 +1215,33 @@ pub fn branch_on_origin(root: &Path, repo: &str, branch: &str) -> Option<bool> {
     .map(|s| !s.trim().is_empty())
 }
 
+/// Whether the commit `sha` is in the history of what `worktree` has checked out. One its
+/// repository does not have was never fetched, so it is not. `Err` when git could not say.
+pub fn head_contains(worktree: &Path, sha: &str) -> Result<bool, String> {
+    if sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("{sha:?} is not a commit id"));
+    }
+    git(worktree, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    if git(worktree, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_err() {
+        return Ok(false);
+    }
+    let out = git_command()
+        .arg("-C")
+        .arg(worktree)
+        .args(["merge-base", "--is-ancestor", sha, "HEAD"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "git merge-base failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
 /// The worktree paths a bare clone has registered (`git worktree list --porcelain`), the bare
 /// clone itself excluded.
 pub fn registered_worktrees(bare: &Path) -> Vec<PathBuf> {

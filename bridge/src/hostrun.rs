@@ -58,6 +58,7 @@ pub mod git;
 pub mod land;
 pub mod mailbox;
 pub mod mainhealth;
+pub mod mergebase;
 pub mod pace;
 pub mod review;
 pub mod runner;
@@ -1417,6 +1418,10 @@ pub struct RunMessage {
     /// The round whose text it was put at the head of, when the hook never delivered it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carried_to_round: Option<u32>,
+    /// The bridge's own message to merge the run's base ([`mergebase`]), not one of Jeremy's.
+    /// One the hook never delivered is not repeated: every round starts with the merge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_base: bool,
 }
 
 impl RunMessage {
@@ -1436,6 +1441,7 @@ impl RunMessage {
             id: self.id.clone(),
             text: self.text.clone(),
             queued_at: self.queued_at.clone(),
+            from_bridge: self.merge_base,
         }
     }
 }
@@ -4682,6 +4688,12 @@ pub struct HostRuns {
     /// `[devjob] land_round_agent_minutes` (DJ76): a land round's agent time limit, on the cloud
     /// and on the Studio.
     land_round_agent_minutes: std::sync::atomic::AtomicU64,
+    /// `[devjob] merge_base_every_hours` (DJ81): how often a running round is told to merge its
+    /// moved base; 0 never.
+    merge_base_every_hours: std::sync::atomic::AtomicU64,
+    /// Each run's last check of whether its base moved, and when ([`mergebase`]). Not run state:
+    /// a restart simply checks again.
+    merge_steers: Mutex<HashMap<String, (u64, tokio::task::JoinHandle<()>)>>,
     /// The merge deny list (`[devjob.cloud] merge_deny`, with its defaults): a repository on it
     /// never merges ([`RunRecord::merges`]).
     merge_deny: Mutex<Vec<String>>,
@@ -4837,9 +4849,14 @@ fn apply_marks(r: &mut RunRecord, marks: &BTreeMap<String, String>) {
 }
 
 /// The lines a report carries when messages sent while its round ran never reached the agent;
-/// `None` when every one did.
+/// `None` when every one did. The bridge's own message to merge the base is not one of them: the
+/// next round starts with that merge.
 pub fn undelivered_note(r: &RunRecord) -> Option<String> {
-    let waiting: Vec<&RunMessage> = r.messages.iter().filter(|m| m.waiting()).collect();
+    let waiting: Vec<&RunMessage> = r
+        .messages
+        .iter()
+        .filter(|m| m.waiting() && !m.merge_base)
+        .collect();
     if waiting.is_empty() {
         return None;
     }
@@ -4962,6 +4979,10 @@ impl HostRuns {
             resumed: Mutex::new(Vec::new()),
             authors: OnceLock::new(),
             overflow_agents: Mutex::new(vec![author::Author::Codex, author::Author::Kimi]),
+            merge_base_every_hours: std::sync::atomic::AtomicU64::new(
+                mergebase::DEFAULT_MERGE_BASE_EVERY_HOURS,
+            ),
+            merge_steers: Mutex::new(HashMap::new()),
             land_round_agent_minutes: std::sync::atomic::AtomicU64::new(
                 land::DEFAULT_LAND_ROUND_AGENT_MINUTES,
             ),
@@ -6837,7 +6858,7 @@ impl HostRuns {
             }
         }
         if let Some(rec) = self.get(run_id).filter(|r| r.status == RunStatus::Running) {
-            if let Some(out) = self.queue_message_locked(&rec, text)? {
+            if let Some(out) = self.queue_message_locked(&rec, text, false)? {
                 return Ok(out);
             }
         }
@@ -6997,11 +7018,13 @@ impl HostRuns {
     }
 
     /// Queue `text` as a message to the running run `rec`. The caller holds the gate. `None`
-    /// when the run stopped running meanwhile: the caller queues a round instead.
+    /// when the run stopped running meanwhile: the caller queues a round instead. `merge_base`
+    /// marks the bridge's own message to merge the base ([`RunMessage::merge_base`]).
     fn queue_message_locked(
         &self,
         rec: &RunRecord,
         text: &str,
+        merge_base: bool,
     ) -> Result<Option<ReplyOutcome>, Refusal> {
         let dir = self.settings.run_dir(&rec.run_id);
         // Strictly after the run's last message, so the mailbox's name order (time, then id) is
@@ -7025,6 +7048,7 @@ impl HostRuns {
             channel: channel.to_string(),
             round: rec.round().map(|r| r.n).unwrap_or(1),
             carried_to_round: None,
+            merge_base,
         };
         // On the Studio the file goes first, so a message on the record is always in the
         // mailbox. The cloud's ConfigMap is patched once the record has it
@@ -7257,16 +7281,27 @@ impl HostRuns {
             apply_marks(r, &marks);
             let waiting: Vec<&mut RunMessage> =
                 r.messages.iter_mut().filter(|m| m.waiting()).collect();
-            let text = if waiting.is_empty() {
-                text.to_string()
-            } else {
-                let head = mailbox::render_all(waiting.iter().map(|m| m.text.as_str()));
-                for m in waiting {
-                    m.carried_to_round = Some(n);
-                    m.channel = mailbox::CHANNEL_NEXT_ROUND.to_string();
-                    carried.push(m.file_name());
+            // The bridge's own message to merge the base goes with them but is not repeated: the
+            // round starts with that merge.
+            let head = mailbox::render_all(
+                waiting
+                    .iter()
+                    .filter(|m| !m.merge_base)
+                    .map(|m| m.text.as_str()),
+            );
+            for m in waiting {
+                m.carried_to_round = Some(n);
+                m.channel = mailbox::CHANNEL_NEXT_ROUND.to_string();
+                carried.push(m.file_name());
+            }
+            let head = (!head.is_empty()).then_some(head);
+            // EVERY ROUND MERGES THE BASE FIRST (DJ81), once; a `local/` repository has no remote.
+            let text = match (&head, is_local_repo(&r.repo)) {
+                (_, false) => {
+                    mergebase::with_merge_base_first(text, mergebase::base_of(r), head.as_deref())
                 }
-                format!("{head}\n\n{text}")
+                (Some(h), true) => format!("{h}\n\n{text}"),
+                (None, true) => text.to_string(),
             };
             r.rounds.push(Round {
                 n,
@@ -7604,6 +7639,21 @@ impl HostRuns {
         }
     }
 
+    /// Put the message `m`, already on the record `rec`, into the run's ConfigMap when it is on
+    /// the cloud. A Studio run's is in its mailbox already ([`HostRuns::queue_message_locked`]).
+    async fn steer_cloud(&self, rec: &RunRecord, m: &RunMessage) -> Result<(), String> {
+        if !rec.on_cloud() {
+            return Ok(());
+        }
+        match self.cloud_jobs.get() {
+            Some(c) => {
+                c.steer(&rec.run_id, &m.file_name(), &mailbox::body(&m.mail()))
+                    .await
+            }
+            None => Err("the cloud host is not attached to this bridge".to_string()),
+        }
+    }
+
     /// Reply, then start what the queue allows.
     pub async fn reply_and_pump(
         self: &Arc<Self>,
@@ -7629,19 +7679,8 @@ impl HostRuns {
             .await
             .map_err(|e| Refusal::Internal(format!("the reply task failed: {e}")))??;
         if let Some(m) = out.message.clone() {
-            if out.record.on_cloud() && m.channel == mailbox::CHANNEL_TOOL_CALL {
-                let res = match self.cloud_jobs.get() {
-                    Some(c) => {
-                        c.steer(
-                            &out.record.run_id,
-                            &m.file_name(),
-                            &mailbox::body(&m.mail()),
-                        )
-                        .await
-                    }
-                    None => Err("the cloud host is not attached to this bridge".to_string()),
-                };
-                if let Err(e) = res {
+            if m.channel == mailbox::CHANNEL_TOOL_CALL {
+                if let Err(e) = self.steer_cloud(&out.record, &m).await {
                     eprintln!(
                         "jesse-bridge: hostrun {run_id}: message {} not sent to the cloud: {e}",
                         m.id
@@ -8226,6 +8265,7 @@ impl HostRuns {
         let mut reviewing = false;
         let mut probe_past = false;
         let mut probe_pool = crate::devjob::cloud::MAIN_POOL.to_string();
+        let main_note = self.main_red_note(&owner.repo);
         let rec = update_run(&dir, |x| {
             if x.status != RunStatus::Running
                 || x.cloud.as_ref().and_then(|c| c.job_name.as_deref()) != Some(end.job.as_str())
@@ -8304,8 +8344,18 @@ impl HostRuns {
                         author,
                         pool,
                         kind,
+                        main_red_note: main_note.clone(),
                         ..Round::default()
                     });
+                    // Its prompt starts with the merge, so a message to merge the base still
+                    // waiting is settled rather than handed to the next Job as well.
+                    for m in x
+                        .messages
+                        .iter_mut()
+                        .filter(|m| m.merge_base && m.waiting())
+                    {
+                        m.carried_to_round = Some(n);
+                    }
                     if let Some(c) = x.cloud.as_mut() {
                         c.job_name = Some(next.clone());
                         if !c.jobs.iter().any(|j| j == next) {
@@ -11396,6 +11446,7 @@ impl HostRuns {
                     .flatten();
             saved_lines.extend(line);
         }
+        saved_lines.extend(mergebase::steers_line(&rec));
         // The answering round's note moves to `Inbox/archive/` as its report is written, and
         // the report links it where it now is.
         let notes_now = self.archive_answered_notes(&rec, &answering);
@@ -12061,6 +12112,8 @@ impl HostRuns {
         // The land sweep, beside the merge watch: a run that merges and ended with its pull
         // request open gets its check on its own task ([`land`]).
         self.start_land_checks(now).await;
+        // A round that has run for hours on a base that moved is told to merge it (DJ81).
+        self.start_merge_steers(now).await;
         self.start_attention(now).await;
         let this = self.clone();
         let _ = tokio::task::spawn_blocking(move || this.resume_due(now)).await;

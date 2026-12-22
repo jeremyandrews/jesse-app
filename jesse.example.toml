@@ -369,6 +369,12 @@ Answer the question I asked, not the one you wish I had asked.
 #   outside the land round cap), rounds are told `main` is red and may stop with `Blocked by main
 #   red: <checks>`, and the queue moves runs that name the failing tests within a priority.
 #   Default true. See "A red main holds runs at CI" in docs/devjob-cloud.md.
+# merge_base_every_hours (optional, bridge 0.266.0, DJ81): how many hours a running round goes
+#   before its agent is told to merge its base branch, when that has commits the run's branch does
+#   not, and how many between two such messages; on the Studio and the cloud. Never for a land
+#   round or a local/ repository. Default 3; 0 turns it off. Every round after a run's first
+#   starts with that merge whatever this says. See "Every round merges the base first" in
+#   docs/devjob-cloud.md.
 #
 # [devjob.cloud] image channel (bridge 0.247.0, DJ61): cloud Jobs run the newest dev-agent build
 # that passed a smoke check, with no config edit and no restart; see "The image channel" in
@@ -394,6 +400,7 @@ Answer the question I asked, not the one you wish I had asked.
 # workflow_repos = ["jeremyandrews/trovato", "jeremyandrews/jesse-app"]
 # land_round_agent_minutes = 60
 # main_red_hold = true
+# merge_base_every_hours = 3
 
 # -----------------------------------------------------------------------------
 # [hostrun]: coding agents on the Mac Studio (optional, OFF by default)

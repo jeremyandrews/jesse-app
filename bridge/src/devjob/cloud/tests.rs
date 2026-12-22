@@ -2437,8 +2437,12 @@ fn the_continuation_prompt_is_pinned_and_strips_any_earlier_section() {
         minutes: 315,
         branch: "jesse/gd5-x",
         sha: "deadbeef",
+        base: "main",
+        main_red_note: None,
     };
     let want = "Do the thing.\n\n### Continuation\n\n\
+        First run `git fetch origin` and merge `origin/main` into this branch: never rebase, \
+        never force push. Commit the uncommitted changes in the work tree before that merge.\n\n\
         This is continuation 1 of at most 3 of cloud run B248. The attempt before this one \
         (B248) reached its 315 minute time limit before it finished, and its work was saved: \
         your branch jesse/gd5-x starts from its checkpoint deadbeef, with its commits on the \
@@ -2456,6 +2460,17 @@ fn the_continuation_prompt_is_pinned_and_strips_any_earlier_section() {
     let again = continuation_prompt(already, &input);
     assert_eq!(again, want);
     assert_eq!(again.matches("### Continuation").count(), 1);
+
+    // While the base is red the section says so, once, even when the capped Job's prompt did.
+    let note = "`main` is red.";
+    let red = ContinuationPromptInput {
+        main_red_note: Some(note),
+        ..input
+    };
+    let told = continuation_prompt(base, &red);
+    assert_eq!(told, format!("{}\n\n{note}\n", want.trim_end()));
+    let base = format!("Do the thing.\n\n{note}\n");
+    assert_eq!(continuation_prompt(&base, &red).matches(note).count(), 1);
 }
 
 #[test]
@@ -2987,6 +3002,7 @@ fn the_mailbox_config_map_holds_the_waiting_messages_and_drops_the_settled() {
         channel: channel.into(),
         round: 1,
         carried_to_round: None,
+        merge_base: false,
     };
     let rec = RunRecord {
         run_id: "DJ33".into(),

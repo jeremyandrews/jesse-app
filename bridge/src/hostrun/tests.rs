@@ -197,6 +197,9 @@ struct FakeForge {
     cis: Mutex<BTreeMap<String, Result<sys::CommitCi, String>>>,
     /// Every `<repo> <sha>` `commit_ci` was asked about, in order.
     ci_asks: Mutex<Vec<String>>,
+    /// What `branch_contains` answers for `<repo> <branch>`, whatever the commit; the branch is
+    /// not there when absent.
+    contains: Mutex<BTreeMap<String, bool>>,
 }
 
 impl Forge for FakeForge {
@@ -235,6 +238,12 @@ impl Forge for FakeForge {
             .get(&format!("{repo} {branch}"))
             .cloned()
             .ok_or_else(|| format!("no head for {repo} {branch}"))
+    }
+
+    fn branch_contains(&self, repo: &str, branch: &str, _: &str) -> Result<Option<bool>, String> {
+        Ok(lock(&self.contains)
+            .get(&format!("{repo} {branch}"))
+            .copied())
     }
 
     fn commit_ci(&self, repo: &str, sha: &str) -> Result<sys::CommitCi, String> {
@@ -365,6 +374,17 @@ fn free(slug: &str) -> StartRequest {
         priority: None,
         merge: None,
     }
+}
+
+/// `text` as a round queued on `o/n` is given it: the merge of its base first (DJ81).
+fn with_merge(text: &str) -> String {
+    format!("{}\n\n{text}", mergebase::merge_base_first("main"))
+}
+
+/// What a queued round's text says after the merge of its base, which it must start with.
+fn after_merge(text: &str) -> &str {
+    text.strip_prefix(&with_merge(""))
+        .unwrap_or_else(|| panic!("the round does not merge its base first: {text}"))
 }
 
 /// The runner's part, faked: it spawned the agent and recorded the agent's process group, as
@@ -2207,7 +2227,10 @@ async fn a_round_on_the_usage_limit_pauses_until_the_reset_with_one_push_and_hol
     let rec = r.svc.get("GD5").unwrap();
     assert_eq!(rec.status, RunStatus::Running);
     assert_eq!(rec.rounds.len(), 2);
-    assert_eq!(rec.round().unwrap().text.as_deref(), Some(CONTINUE_TEXT));
+    assert_eq!(
+        rec.round().unwrap().text.as_deref().map(after_merge),
+        Some(CONTINUE_TEXT)
+    );
     assert_eq!(rec.round().unwrap().auto.as_deref(), Some(AUTO_LIMIT));
     assert_eq!(rec.resume_at, None);
     // Later passes queue nothing more (the launch stamped the real clock, so this asks the
@@ -2337,7 +2360,10 @@ async fn an_interrupted_run_gets_one_automatic_round_and_a_second_interruption_w
     assert!(rec.restart_resumed);
     assert_eq!(rec.rounds.len(), 2);
     assert_eq!(rec.rounds[0].outcome, Some(RunStatus::Interrupted));
-    assert_eq!(rec.round().unwrap().text.as_deref(), Some(RESTART_TEXT));
+    assert_eq!(
+        rec.round().unwrap().text.as_deref().map(after_merge),
+        Some(RESTART_TEXT)
+    );
     assert_eq!(rec.round().unwrap().auto.as_deref(), Some(AUTO_RESTART));
     r.svc.pass(now_ms()).await;
     assert_eq!(r.svc.get("GD5").unwrap().status, RunStatus::Running);
@@ -4234,6 +4260,7 @@ mod cloud_review;
 mod disk_cleanup;
 mod fallback;
 mod landing;
+mod merge_base;
 mod messages;
 mod pacing;
 mod priority;

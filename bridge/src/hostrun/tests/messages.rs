@@ -29,7 +29,7 @@ fn place_runner(s: &Scratch) -> PathBuf {
 }
 
 /// A Studio rig whose runner has the steer hook beside it.
-fn steer_rig(s: &Scratch) -> Rig {
+pub(super) fn steer_rig(s: &Scratch) -> Rig {
     let mut st = settings(s);
     st.runner = place_runner(s);
     rig_with(s, st)
@@ -83,7 +83,10 @@ async fn a_reply_to_a_running_studio_run_is_queued_for_after_the_current_tool_ca
     let out = r.svc.reply_full_and_pump(id, "Next.").await.unwrap();
     assert!(out.message.is_none());
     assert_eq!(out.record.rounds.len(), 2);
-    assert_eq!(out.record.round().unwrap().text.as_deref(), Some("Next."));
+    assert_eq!(
+        out.record.round().unwrap().text.as_deref().map(after_merge),
+        Some("Next.")
+    );
 }
 
 #[tokio::test]
@@ -116,7 +119,7 @@ async fn an_undelivered_message_is_named_in_the_report_and_joins_the_next_round(
     let round = out.record.round().unwrap();
     assert_eq!(round.n, 2);
     let t = round.text.as_deref().unwrap();
-    assert!(t.starts_with(mailbox::HEADER), "{t}");
+    assert!(after_merge(t).starts_with(mailbox::HEADER), "{t}");
     let (a, b) = (
         t.find("First correction.").unwrap(),
         t.find("Second correction.").unwrap(),
@@ -160,14 +163,14 @@ async fn an_interrupted_round_carries_its_waiting_message_into_the_automatic_rou
 }
 
 /// The cloud's Jobs, faked: every message put into a run's ConfigMap, and the default agent.
-struct SteerCloud {
-    agent: crate::devjob::Agent,
-    fail: bool,
-    steered: Mutex<Vec<(String, String, String)>>,
+pub(super) struct SteerCloud {
+    pub(super) agent: crate::devjob::Agent,
+    pub(super) fail: bool,
+    pub(super) steered: Mutex<Vec<(String, String, String)>>,
 }
 
 impl SteerCloud {
-    fn new(agent: crate::devjob::Agent) -> SteerCloud {
+    pub(super) fn new(agent: crate::devjob::Agent) -> SteerCloud {
         SteerCloud {
             agent,
             fail: false,
@@ -207,7 +210,13 @@ impl CloudJobs for SteerCloud {
 }
 
 /// A cloud run on `agent` (or the cloud's default), taken and named its Job `job`.
-fn on_cloud_as(r: &Rig, s: &Scratch, slug: &str, job: &str, agent: Option<&str>) -> String {
+pub(super) fn on_cloud_as(
+    r: &Rig,
+    s: &Scratch,
+    slug: &str,
+    job: &str,
+    agent: Option<&str>,
+) -> String {
     let part = CloudPart {
         agent: agent.map(str::to_string),
         ..CloudPart::default()
@@ -222,7 +231,7 @@ fn on_cloud_as(r: &Rig, s: &Scratch, slug: &str, job: &str, agent: Option<&str>)
     id
 }
 
-fn cloud_rig(s: &Scratch, cloud: Arc<SteerCloud>) -> Rig {
+pub(super) fn cloud_rig(s: &Scratch, cloud: Arc<SteerCloud>) -> Rig {
     let mut st = settings(s);
     st.max_concurrent = 10;
     st.max_per_repo = 10;
@@ -329,7 +338,7 @@ async fn an_agent_without_added_context_gets_the_queued_for_next_round_answer() 
     let next = r.svc.reply(&id, "Go on.").unwrap();
     let t = next.round().unwrap().text.clone().unwrap();
     assert!(
-        t.starts_with(mailbox::HEADER) && t.contains("Change course."),
+        after_merge(&t).starts_with(mailbox::HEADER) && t.contains("Change course."),
         "{t}"
     );
 }

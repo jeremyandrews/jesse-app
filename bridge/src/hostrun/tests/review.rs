@@ -796,7 +796,7 @@ async fn a_reviewed_run_implements_is_reviewed_hands_off_and_finishes_once() {
     assert_eq!(round.n, 2);
     assert_eq!(round.auto.as_deref(), Some(AUTO_REVIEW));
     assert_eq!(
-        round.text.as_deref(),
+        round.text.as_deref().map(after_merge),
         Some(handoff_reply(&findings(), Some(HANDOFF_FINISH_NO_MERGE)).as_str())
     );
     assert_eq!(rec.rounds[0].outcome, Some(RunStatus::Reported));
@@ -1262,7 +1262,7 @@ async fn a_review_that_waits_is_noted_then_handed_off_by_review_reply() {
     let rec = r.svc.get("s-late").unwrap();
     assert_eq!(rec.reviews[0].status, ReviewStatus::HandedOff);
     assert_eq!(
-        rec.round().unwrap().text.as_deref(),
+        rec.round().unwrap().text.as_deref().map(after_merge),
         Some(handoff_reply(&findings(), None).as_str())
     );
     let out = dj
@@ -1512,10 +1512,13 @@ fn remote_named(s: &Scratch, repo: &str) {
 
 /// The text of the round `n` (1 based) of `id`.
 fn round_text(r: &Rig, id: &str, n: usize) -> String {
-    r.svc.get(id).unwrap().rounds[n - 1]
-        .text
-        .clone()
-        .unwrap_or_default()
+    after_merge(
+        r.svc.get(id).unwrap().rounds[n - 1]
+            .text
+            .as_deref()
+            .unwrap(),
+    )
+    .to_string()
 }
 
 /// The blocked report of a run whose review could not run: the file its failed start review
@@ -1648,7 +1651,7 @@ async fn findings_that_land_before_the_reply_wait_for_it_and_go_in_its_round() {
     let rec = out.record;
     assert_eq!(rec.rounds.len(), 2);
     assert_eq!(
-        rec.rounds[1].text.as_deref().unwrap(),
+        rec.rounds[1].text.as_deref().map(after_merge).unwrap(),
         format!(
             "main\n\n{}",
             handoff_reply(&findings(), Some(HANDOFF_FINISH_NO_MERGE))
@@ -2621,7 +2624,10 @@ async fn the_review_round_of_a_merging_run_says_merge_now() {
     settle(&r).await;
     let rec = r.svc.get("GD5").unwrap();
     let text = rec.round().unwrap().text.clone().unwrap();
-    assert_eq!(text, handoff_reply(&findings(), Some(HANDOFF_FINISH_MERGE)));
+    assert_eq!(
+        after_merge(&text),
+        handoff_reply(&findings(), Some(HANDOFF_FINISH_MERGE))
+    );
     assert!(text.contains("The hold from your first prompt is lifted now"));
     assert!(text.contains(
         "gh pr merge <n> --squash --delete-branch --admin --subject \"$title (#<n>)\" --body \
@@ -2695,7 +2701,7 @@ async fn a_studio_start_with_merge_false_is_never_told_to_merge() {
         .clone()
         .unwrap();
     assert_eq!(
-        text,
+        after_merge(&text),
         handoff_reply(&findings(), Some(HANDOFF_FINISH_NO_MERGE))
     );
     finish_round(&r, "GD5", 0, Some("Fixed. CI red on a flake.\n"), "");
@@ -2855,7 +2861,10 @@ async fn an_old_record_whose_draft_merges_is_decided_on_load_and_its_review_roun
         .text
         .clone()
         .unwrap();
-    assert_eq!(text, handoff_reply(&findings(), Some(HANDOFF_FINISH_MERGE)));
+    assert_eq!(
+        after_merge(&text),
+        handoff_reply(&findings(), Some(HANDOFF_FINISH_MERGE))
+    );
 }
 
 /// Each old record gets what its repository and prompt call for, decided once and written back;

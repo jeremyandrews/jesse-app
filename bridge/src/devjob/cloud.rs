@@ -967,6 +967,7 @@ impl CloudSettings {
             workflow_repos: home.workflow_repos.clone(),
             land_round_agent_minutes: home.land_round_agent_minutes,
             main_red_hold: home.main_red_hold,
+            merge_base_every_hours: home.merge_base_every_hours,
         }
     }
 
@@ -1391,15 +1392,27 @@ pub struct ContinuationPromptInput<'a> {
     pub branch: &'a str,
     /// The checkpoint commit's sha.
     pub sha: &'a str,
+    /// The run's base branch, merged first ([`crate::hostrun::mergebase`]).
+    pub base: &'a str,
+    /// What a round is told while its base is red
+    /// ([`crate::hostrun::mainhealth::MainHealth::sentence`]).
+    pub main_red_note: Option<&'a str>,
 }
 
 /// The continuation's prompt: `base_prompt` (the ConfigMap's `prompt.md`, already the full cloud
 /// prompt) with any earlier `### Continuation` section stripped, then this one appended. Exactly
-/// this text (the DJ29 prompt's step 9), so the tests pin it.
+/// this text (the DJ29 prompt's step 9), so the tests pin it. The section starts with the merge
+/// of the base every round starts with, said nowhere else in the prompt, and the red base's note
+/// is in it unless the prompt already has it.
 pub fn continuation_prompt(base_prompt: &str, p: &ContinuationPromptInput) -> String {
-    let stripped = strip_continuation_section(base_prompt);
-    format!(
+    // What an earlier round's section said of the merge goes: this section says it.
+    let stripped = crate::hostrun::mergebase::without_merge_base_first(
+        &strip_continuation_section(base_prompt),
+        p.base,
+    );
+    let text = format!(
         "{stripped}\n\n{CONTINUATION_HEADER}\n\n\
+         {first} Commit the uncommitted changes in the work tree before that merge.\n\n\
          This is continuation {link} of at most {max} of cloud run {root}. The attempt before \
          this one ({previous}) reached its {minutes} minute time limit before it finished, and \
          its work was saved: your branch {branch} starts from its checkpoint {sha}, with its \
@@ -1417,7 +1430,12 @@ pub fn continuation_prompt(base_prompt: &str, p: &ContinuationPromptInput) -> St
         minutes = p.minutes,
         branch = p.branch,
         sha = p.sha,
-    )
+        first = crate::hostrun::mergebase::merge_base_first(p.base),
+    );
+    match p.main_red_note {
+        Some(note) => crate::hostrun::runner::with_main_red_note(&text, note),
+        None => text,
+    }
 }
 
 // ---- WHAT THE AGENT IS TOLD ---------------------------------------------------------------
@@ -1465,7 +1483,10 @@ pub fn cloud_paragraph(
          rebases your branch onto a freshly fetched origin/main (other runs may be working on \
          this repository at the same time, and one may have merged since you started), runs its \
          test command, pushes the branch, opens a pull request titled [{run_id}] and the first \
-         line of {PR_TITLE_FILE} if you write one, {merge_sentence}. So run every check the \
+         line of {PR_TITLE_FILE} if you write one, {merge_sentence}. Merging origin/main into your \
+         own branch is not one of these: when you are told to, do it, and commit it. If `git fetch \
+         origin` is refused because you have no credential, merge the origin/main this clone \
+         already has, fetched when the job started. So run every check the \
          prompt names yourself before you exit, and keep everything you create inside this clone \
          or the system temporary directory.\n\n\
          When you finish, or stop early, write your complete report, the same text you would \
@@ -4295,6 +4316,16 @@ pub fn settled_steer(rec: &crate::hostrun::RunRecord) -> Vec<String> {
         .collect()
 }
 
+/// The keys of the bridge's own messages to merge the base that a run's ended Job never read: the
+/// next Job's prompt starts with that merge, so they come out before one is made.
+pub fn unread_merge_steer(rec: &crate::hostrun::RunRecord) -> Vec<String> {
+    rec.messages
+        .iter()
+        .filter(|m| m.merge_base && m.waiting())
+        .map(|m| m.file_name())
+        .collect()
+}
+
 /// How far before the oldest waiting message a delivery read starts: clock skew between the
 /// Studio and the worker, with room to spare.
 pub const STEER_LOG_SKEW_SECS: i64 = 120;
@@ -4421,13 +4452,15 @@ impl DevJobs {
     /// The deliveries of the Job `job`, into its run's record, and the messages that no longer
     /// wait taken out of the run's ConfigMap. The log is read from `pod` since the oldest waiting
     /// message ([`steer_log_params`]); `fallback` is used when there is no pod to read. Answers
-    /// the record after it (`None` when no run owns the Job). An `Err` means the ConfigMap still
-    /// holds a delivered message: the caller must not make a Job that mounts it.
+    /// the record after it (`None` when no run owns the Job). With the Job `ended`, the bridge's
+    /// own messages it never read go too ([`unread_merge_steer`]). An `Err` means the ConfigMap
+    /// still holds one of them: the caller must not make a Job that mounts it.
     pub(super) async fn settle_delivered(
         &self,
         job: &str,
         pod: Option<&str>,
         fallback: Option<&str>,
+        ended: bool,
     ) -> Result<Option<crate::hostrun::RunRecord>, String> {
         let Some(studio) = self.studio.get().cloned() else {
             return Ok(None);
@@ -4453,8 +4486,11 @@ impl DevJobs {
                 .ok()
                 .flatten()
                 .unwrap_or(rec);
-        self.drop_steer_keys(&rec.run_id, &settled_steer(&rec))
-            .await?;
+        let mut keys = settled_steer(&rec);
+        if ended {
+            keys.extend(unread_merge_steer(&rec));
+        }
+        self.drop_steer_keys(&rec.run_id, &keys).await?;
         Ok(Some(rec))
     }
 

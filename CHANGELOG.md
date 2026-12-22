@@ -14,6 +14,28 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.266.0] - 2026-12-22
+
+**Every agent round merges the base branch first, and a long round is told to merge it again
+(DJ81).** The cause: only land rounds merged the base. Every other round started on the branch as it
+was and nothing during a round prompted a merge, so a run of many hours met a day of `main` (15 to 20
+merges) all at once when it landed.
+
+- **Every round after a run's first starts with the land round's sentence**, once: `git fetch
+  origin`, merge `origin/<base>`, never rebase, never force push. Replies, review hand offs, limit
+  and restart resumes, the round after a merge, the normal round after a land round and the round a
+  red `main` held get it where rounds are queued; a cloud continuation gets it in its own section,
+  with the red `main` note when `main` is red. A cloud Job's prompt says that merging `origin/main`
+  into its own branch is the agent's to do, unlike merging the pull request.
+- **New key `[devjob] merge_base_every_hours`** (default 3; 0 turns it off). A round that has run
+  that long since it started, or since it was last told, on a base that has commits its branch does
+  not, gets one message through the mailbox, on the Studio and the cloud, looked for every 10 minutes.
+  Never a land round.
+- **Visible**: the message is in `devjob_status` (`merge_base: true`), in `runner.log` and on a line
+  of the report. It is headed as the bridge's, not Jeremy's; one never read is neither reported as
+  an undelivered message nor carried into the next round, which merges first anyway.
+- `local/` repositories have no remote and get neither.
+
 ## [bridge 0.265.0] - 2026-12-22
 
 **The `opus` and `sonnet` entries describe Claude Opus 5.6 and Claude Sonnet 5.6 (MV2).** Anthropic

@@ -322,11 +322,11 @@ pub fn handoff_text(reason: &str, base: &str, checkpoint: Option<(&str, &str)>) 
         None => String::new(),
     };
     format!(
-        "The last automatic land round stopped unmerged: {reason}. This is a normal round, with \
-         the run's full time: first run `git fetch origin` and merge `origin/{base}` into this \
-         branch (never rebase, never force push), then finish resolving the conflicts and fixing \
-         what the merge broke, build and run the tests, and land the pull request as the run's \
-         own instructions say.{saved}\n"
+        "{first}\n\nThe last automatic land round stopped unmerged: {reason}. This is a normal \
+         round, with the run's full time: after that merge, finish resolving the conflicts and \
+         fixing what the merge broke, build and run the tests, and land the pull request as the \
+         run's own instructions say.{saved}\n",
+        first = super::mergebase::merge_base_first(base),
     )
 }
 
@@ -548,11 +548,11 @@ pub fn land_text_within(
         )
     };
     format!(
-        "First run `git fetch origin` and merge `origin/{base}` into this branch: never rebase, \
-         never force push.\n\n{task}\n\n{rule}\n\n{merge}\n\n{scope}\n\nThis is an automatic \
+        "{first}\n\n{task}\n\n{rule}\n\n{merge}\n\n{scope}\n\nThis is an automatic \
          land round: the run merges its own pull request, {url}, and it is still open. The \
          bridge rounds it again while it stays open, at most {LAND_ROUND_CAP} times in a row \
          before it asks Jeremy.\n",
+        first = super::mergebase::merge_base_first(base),
         scope = land_scope(base, minutes),
     )
 }

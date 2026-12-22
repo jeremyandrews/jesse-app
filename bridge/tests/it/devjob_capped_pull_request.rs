@@ -314,6 +314,8 @@ async fn a_capped_cloud_run_with_a_pull_request_is_continued_on_it_and_not_faile
         settings: &r.settings,
         default_agent: Agent::Claude,
         land_round: false,
+        base: "main",
+        main_red_note: None,
     })
     // kc1 does not have the link yet.
     .listed(Ok(&[]));
@@ -426,6 +428,8 @@ async fn a_capped_chain_with_a_pull_request_that_stops_needs_you_and_a_reply_con
         settings: &at_cap,
         default_agent: Agent::Claude,
         land_round: false,
+        base: "main",
+        main_red_note: None,
     });
     assert!(plan.needs_you, "{plan:?}");
     assert!(
@@ -513,6 +517,8 @@ fn continue_plan(r: &Rig, v: &JobView, prompt_md: Option<&str>) -> CappedPlan {
         settings: &r.settings,
         default_agent: Agent::Claude,
         land_round: false,
+        base: "main",
+        main_red_note: None,
     })
 }
 
@@ -537,6 +543,8 @@ async fn only_a_continuing_plan_asks_for_kc1s_jobs_and_a_listed_link_is_reused()
         settings: &r.settings,
         default_agent: Agent::Claude,
         land_round: false,
+        base: "main",
+        main_red_note: None,
     });
     assert!(!stop.must_list() && stop.needs_you, "{stop:?}");
     // A continuing plan does.
@@ -727,6 +735,8 @@ async fn a_capped_land_round_is_not_continued_and_says_it_hands_off() {
         settings: &r.settings,
         default_agent: Agent::Claude,
         land_round: true,
+        base: "main",
+        main_red_note: None,
     })
     .listed(Ok(&[]));
     assert_eq!(plan.continued_as, None, "{plan:?}");

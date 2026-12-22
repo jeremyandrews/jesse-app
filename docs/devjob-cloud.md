@@ -842,6 +842,43 @@ starting work that would hit the same failure. Now (code: `bridge/src/hostrun/ma
 Never touched: a round already running (the hold applies at a round's end and at landing only),
 priorities, pools, caps, and the land round budget and hand off.
 
+### Every round merges the base first (0.266.0)
+
+Until 0.266.0 only land rounds merged the base branch, so a run that worked for a day met a day of
+`main` in its land round. Now a run's branch takes the base in early (`src/hostrun/mergebase.rs`):
+
+- **At the start of every round.** The text of every round after a run's first starts, once, with
+  ``First run `git fetch origin` and merge `origin/<base>` into this branch: never rebase, never
+  force push.`` That covers a reply, a review's hand off, the usage limit's and an interruption's
+  resume, the round after Jeremy's merge, the normal round after a land round, the round a red
+  `main` held, and a land round. Messages carried into the round follow the sentence. A cloud
+  continuation's section starts with it too, says to commit the restored changes first, and is then
+  the only place in the prompt that says it. A round that starts while `main` is red still gets
+  that note after its text. `<base>` is the repository's default branch. A cloud agent has no
+  GitHub credential: its prompt says that merging `origin/main` into its own branch is its to do,
+  and to use the `origin/main` the clone has when the fetch is refused.
+- **While a round runs.** Once `[devjob] merge_base_every_hours` (default 3; 0 turns this off) have
+  passed since the round started, or since it was last told, and the base has commits the branch
+  does not, the agent gets one message through its mailbox: commit, fetch, merge `origin/<base>`,
+  resolve the conflicts, regenerate generated files rather than merge them by hand, run the tests
+  the change touches, commit, and carry on, without pushing only for that. While `main` is red the
+  message ends with the same note a round gets. The watcher looks every 10 minutes, and no second message
+  goes while one waits to be read.
+- **Whether the base moved.** The base's head is read from GitHub. On the Studio it is looked for in
+  the worktree's history. On the cloud it is looked for in what the Job pushed, its checkpoint
+  (`jesse/<slug>-wip`) and its branch; for a Job that has pushed neither, it moved when it has a
+  commit from after the round started or was last told.
+- **Who is not told.** Land rounds and `local/` repositories, and agents that take no message mid
+  round (Codex on the Studio, Gemini), which merge when their next round starts.
+- **One a cloud Job never read** leaves the run's ConfigMap before a continuation that would mount
+  it is made: the continuation starts with the merge.
+- **Visible.** Each message is in `devjob_status`'s `messages` with `merge_base: true`, `queued_at`
+  and `delivered_at`, in the run's `runner.log`, and on the report's line `Told to merge
+  `origin/<base>` while it ran: …`. One the cloud refused goes on no record and is tried again.
+
+The cloud Job's own rebase onto `origin/main` before it pushes is unchanged, as are the land round's
+budget, cap and sweep.
+
 ## Continuing a capped run
 
 When the agent hits its `AGENT_TIMEOUT_SECONDS` wall, the entrypoint pushes its last checkpoint

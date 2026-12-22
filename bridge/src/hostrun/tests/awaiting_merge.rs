@@ -205,7 +205,7 @@ async fn on_merge_the_run_resumes_in_its_session_with_the_merge_facts() {
     assert_eq!(rec.rounds.len(), 2);
     let round = rec.round().unwrap();
     assert_eq!(
-        round.text.as_deref(),
+        round.text.as_deref().map(after_merge),
         Some(
             "Jeremy merged https://github.com/jeremyandrews/k3s/pull/412 at 2026-11-24T09:12:31Z \
              as 0123456789abcdef0123456789abcdef01234567. Continue from the next step."
@@ -299,7 +299,7 @@ async fn a_reply_to_an_awaiting_run_works_as_on_needs_you_and_stops_the_watch() 
     assert_eq!(rec.status, RunStatus::Running);
     assert_eq!(rec.rounds.len(), 2);
     assert_eq!(
-        rec.round().unwrap().text.as_deref(),
+        rec.round().unwrap().text.as_deref().map(after_merge),
         Some("I will not merge it; do it another way.")
     );
     assert_eq!(rec.round().unwrap().auto, None);
@@ -807,7 +807,7 @@ async fn a_merge_without_its_time_or_commit_is_asked_again_and_resumes_once_comp
     let rec = r.svc.get("GD5").unwrap();
     assert_eq!(rec.status, RunStatus::Running);
     assert_eq!(
-        rec.round().unwrap().text.as_deref(),
+        rec.round().unwrap().text.as_deref().map(after_merge),
         Some(
             "Jeremy merged https://github.com/jeremyandrews/k3s/pull/412 at 2026-11-24T09:12:31Z \
              as 0123456789abcdef0123456789abcdef01234567. Continue from the next step."
@@ -999,7 +999,7 @@ async fn a_merge_the_run_was_already_told_of_is_never_sent_twice() {
     let rec = r.svc.get("GD5").unwrap();
     assert_eq!(rec.rounds.len(), 2);
     assert_eq!(
-        rec.round().unwrap().text.as_deref(),
+        rec.round().unwrap().text.as_deref().map(after_merge),
         Some(&*the_merge_text())
     );
     // Round 2, the resume: it finds nothing to do and restates the wait.
@@ -1020,7 +1020,7 @@ async fn a_merge_the_run_was_already_told_of_is_never_sent_twice() {
     assert_eq!(
         rec.rounds
             .iter()
-            .filter(|x| x.text.as_deref() == Some(&*the_merge_text()))
+            .filter(|x| x.text.as_deref() == Some(&*with_merge(&the_merge_text())))
             .count(),
         1
     );
@@ -1081,7 +1081,7 @@ async fn a_resumed_run_that_waits_on_another_pull_request_is_resumed_when_that_o
     let round = rec.round().unwrap();
     assert_eq!(round.auto.as_deref(), Some(AUTO_MERGE));
     assert_eq!(
-        round.text.as_deref(),
+        round.text.as_deref().map(after_merge),
         Some(&*merged_text(NEXT, NEXT_AT, NEXT_SHA))
     );
     assert_eq!(merge_resumes(&rec), 2);
@@ -1103,6 +1103,7 @@ async fn a_merge_round_that_carried_a_message_still_counts_as_told() {
             channel: mailbox::CHANNEL_TOOL_CALL.to_string(),
             round: 1,
             carried_to_round: None,
+            merge_base: false,
         })
     })
     .unwrap();

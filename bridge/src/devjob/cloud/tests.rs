@@ -928,6 +928,8 @@ fn the_cloud_agent_is_told_it_has_no_credential_and_how_its_run_ends() {
         "branch jesse/gd5-x, cut from a freshly fetched origin/main",
         "You have no GitHub credential. Do not push, open a pull request or merge",
         "rebases your branch onto a freshly fetched origin/main",
+        "Merging origin/main into your own branch is not one of these: when you are told to, do it",
+        "merge the origin/main this clone already has",
         "other runs may be working on this repository at the same time",
         "titled [GD5]",
         "merges it once every CI run on its exact head commit has passed",
@@ -2437,8 +2439,12 @@ fn the_continuation_prompt_is_pinned_and_strips_any_earlier_section() {
         minutes: 315,
         branch: "jesse/gd5-x",
         sha: "deadbeef",
+        base: "main",
+        main_red_note: None,
     };
     let want = "Do the thing.\n\n### Continuation\n\n\
+        First run `git fetch origin` and merge `origin/main` into this branch: never rebase, \
+        never force push. Commit the uncommitted changes in the work tree before that merge.\n\n\
         This is continuation 1 of at most 3 of cloud run B248. The attempt before this one \
         (B248) reached its 315 minute time limit before it finished, and its work was saved: \
         your branch jesse/gd5-x starts from its checkpoint deadbeef, with its commits on the \
@@ -2456,6 +2462,99 @@ fn the_continuation_prompt_is_pinned_and_strips_any_earlier_section() {
     let again = continuation_prompt(already, &input);
     assert_eq!(again, want);
     assert_eq!(again.matches("### Continuation").count(), 1);
+
+    // While the base is red the section says so, once, even when the capped Job's prompt did.
+    let note = "`main` is red.";
+    let red = ContinuationPromptInput {
+        main_red_note: Some(note),
+        ..input
+    };
+    let told = continuation_prompt(base, &red);
+    assert_eq!(told, format!("{}\n\n{note}\n", want.trim_end()));
+    let base = format!("Do the thing.\n\n{note}\n");
+    assert_eq!(continuation_prompt(&base, &red).matches(note).count(), 1);
+}
+
+/// The whole prompt a pod is given, not one section of it: a further round's Job, and the
+/// continuation of each kind of Job, say the merge once, where what comes next begins.
+#[test]
+fn a_pods_whole_prompt_says_the_merge_once_whatever_job_it_continues() {
+    use crate::hostrun::{mergebase, Round, RunRecord};
+    let first = mergebase::merge_base_first("main");
+    let prompt = |text: Option<&str>| {
+        let mut rec = RunRecord {
+            run_id: "GD5".into(),
+            repo: "o/n".into(),
+            branch: "jesse/gd5-x".into(),
+            rounds: vec![Round {
+                n: 1,
+                ..Round::default()
+            }],
+            ..RunRecord::default()
+        };
+        if let Some(t) = text {
+            rec.rounds.push(Round {
+                n: 2,
+                text: Some(mergebase::with_merge_base_first(t, "main", None)),
+                ..Round::default()
+            });
+        }
+        record_job(
+            &rec,
+            "Do it.",
+            MergeDecision::No,
+            Agent::Claude,
+            240,
+            None,
+            &[],
+        )
+        .unwrap()
+        .spec
+        .prompt
+    };
+    let input = ContinuationPromptInput {
+        link: 1,
+        max: 3,
+        root: "GD5",
+        previous: "GD5",
+        minutes: 60,
+        branch: "jesse/gd5-x",
+        sha: "deadbeef",
+        base: "main",
+        main_red_note: None,
+    };
+    let handoff = crate::hostrun::review::handoff_reply(&[], None);
+    for text in [None, Some("Go on."), Some(handoff.as_str())] {
+        let job = prompt(text);
+        assert_eq!(job.matches(&first).count(), usize::from(text.is_some()));
+        if text.is_some() {
+            assert!(
+                job.contains(&format!("What comes next:\n\n{first}\n\n")),
+                "{job}"
+            );
+        }
+        for next in [
+            continuation_prompt(&job, &input),
+            pull_request_continuation_prompt(&job, &input, "https://github.com/o/n/pull/7"),
+        ] {
+            assert_eq!(next.matches(&first).count(), 1, "{next}");
+            assert!(
+                next.contains(&format!("{CONTINUATION_HEADER}\n\n{first} ")),
+                "{next}"
+            );
+            if let Some(t) = text {
+                assert!(
+                    next.contains(t.trim()),
+                    "the round's own text stays: {next}"
+                );
+            }
+            // And a continuation of that continuation.
+            assert_eq!(
+                continuation_prompt(&next, &input).matches(&first).count(),
+                1
+            );
+        }
+    }
 }
 
 #[test]
@@ -2987,6 +3086,7 @@ fn the_mailbox_config_map_holds_the_waiting_messages_and_drops_the_settled() {
         channel: channel.into(),
         round: 1,
         carried_to_round: None,
+        merge_base: false,
     };
     let rec = RunRecord {
         run_id: "DJ33".into(),
@@ -3165,7 +3265,7 @@ async fn a_delivery_line_is_found_however_much_the_agent_printed_after_it() {
         _ => status(500),
     });
     let rec = jobs
-        .settle_delivered("job-a", Some("pod-a"), None)
+        .settle_delivered("job-a", Some("pod-a"), None, false)
         .await
         .unwrap()
         .unwrap();
@@ -3199,11 +3299,43 @@ async fn a_delivered_message_still_in_the_config_map_stops_what_would_mount_it()
         _ => status(500),
     });
     let e = jobs
-        .settle_delivered("job-a", Some("pod-a"), None)
+        .settle_delivered("job-a", Some("pod-a"), None, false)
         .await
         .unwrap_err();
     assert!(e.contains("could not trim steer-dj33"), "{e}");
     let _ = std::fs::remove_dir_all(base);
+}
+
+#[tokio::test]
+async fn an_unread_merge_message_leaves_the_config_map_before_a_continuation_can_mount_it() {
+    for (code, ended) in [(200, false), (200, true), (500, true)] {
+        let answer: fn(&str, &str) -> (u16, String) = match code {
+            200 => |method, path| match (method, path) {
+                ("GET", p) if p.ends_with("/log") => (200, "building\n".into()),
+                ("PATCH", _) => ok_config_map("steer-dj33"),
+                _ => status(500),
+            },
+            _ => |method, path| match (method, path) {
+                ("GET", p) if p.ends_with("/log") => (200, "building\n".into()),
+                _ => status(500),
+            },
+        };
+        let (jobs, seen, base) = steer_rig(answer);
+        let studio = jobs.studio.get().unwrap();
+        crate::hostrun::update_run(&studio.settings.run_dir("DJ33"), |r| {
+            r.messages[0].merge_base = true;
+        })
+        .unwrap();
+        let got = jobs
+            .settle_delivered("job-a", Some("pod-a"), None, ended)
+            .await;
+        let patched = seen.lock().unwrap().iter().any(|c| c.starts_with("PATCH"));
+        // While the Job runs its agent may still read it. Once it ended it comes out, and one
+        // that cannot come out stops what would mount it.
+        assert_eq!(patched, ended);
+        assert_eq!(got.is_err(), code == 500);
+        let _ = std::fs::remove_dir_all(base);
+    }
 }
 
 #[tokio::test]

@@ -247,7 +247,10 @@ async fn a_default_down_at_the_start_is_reviewed_by_kimi_and_the_report_says_so(
         std::slice::from_ref(&want),
         Some(HANDOFF_FINISH_NO_MERGE),
     );
-    assert_eq!(rec.round().unwrap().text.as_deref(), Some(text.as_str()));
+    assert_eq!(
+        rec.round().unwrap().text.as_deref().map(after_merge),
+        Some(text.as_str())
+    );
     assert!(text.contains(&FALLBACK_TEXT.replace("{line}", &want.line())));
 
     // The answering round: the session forgot the line, the bridge puts it first.

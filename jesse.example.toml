@@ -621,7 +621,8 @@ Answer the question I asked, not the one you wish I had asked.
 # Defaults: base_url https://api.fireworks.ai/inference, harness claude-code, read-write
 # (JESSE_MODEL_MINIMAX_READ_ONLY=1 narrows it), 15s probe budget, effort low | high | max
 # (default high), no vision helper. On a borrowed key it offers no transcription, because
-# Fireworks' speech is on another host and the lender already offers it. Measured 2026-12-23:
+# Fireworks' speech is on another host; a lender that offers speech still does. With its own key
+# it offers Fireworks' whisper-v3-turbo, as `muse` does. Measured 2026-12-23:
 #   * slug listed by GET /inference/v1/models (image input, tools, 1,048,576 context);
 #   * /v1/messages answered a plain turn, a one-tool turn returned a well-formed `tool_use`
 #     block, and the turn returning the tool's result completed, so it is a claude-code entry;
@@ -647,6 +648,7 @@ Answer the question I asked, not the one you wish I had asked.
 # price = { in_per_m = 0.80, cached_per_m = 0.05, out_per_m = 3.10 }
 # health = { path = "/v1/messages", timeout_secs = 15 }   # it thinks; 3s is a coin toss
 # effort = { kind = "scale", values = ["low", "high", "max"], default = "high" }
+# transcription = { model = "whisper-v3-turbo", endpoint = "https://audio-turbo.us-virginia-1.direct.fireworks.ai/v1", max_chunk_bytes = 1073741824 }
 #
 # THE SUBSCRIPTION LOGIN CAN RUN MORE THAN ONE CLAUDE MODEL, WITH NO API KEY. Three built-in
 # entries sit on the bridge's OWN login — no base_url, no token, nothing metered, no second

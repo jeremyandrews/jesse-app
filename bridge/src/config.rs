@@ -3449,7 +3449,7 @@ impl ModelRegistry {
     /// checked with [`is_fireworks_api`]: a lender pointed at a gateway or another provider
     /// holds some other key, and a `minimax` pointed elsewhere must not be handed this one. For
     /// the same reason a borrowing entry offers NO transcription: Fireworks' speech is on a
-    /// different host ([`FIREWORKS_AUDIO_BASE_URL`]), and the lender already offers it.
+    /// different host ([`FIREWORKS_AUDIO_BASE_URL`]). A lender that offers speech still does.
     ///
     /// With nothing to borrow the entry stays unconfigured, which hides it from the picker.
     fn lend_fireworks_key_to_minimax(&mut self) {
@@ -9622,6 +9622,10 @@ mod tests {
             "JESSE_MODEL_MINIMAX_TRANSCRIPTION",
             "JESSE_MODEL_MINIMAX_TRANSCRIPTION_MODEL",
             "JESSE_MODEL_MINIMAX_TRANSCRIPTION_BASE_URL",
+            // The borrowing test checks that Kimi keeps its own speech.
+            "JESSE_MODEL_KIMI_TRANSCRIPTION",
+            "JESSE_MODEL_KIMI_TRANSCRIPTION_MODEL",
+            "JESSE_MODEL_KIMI_TRANSCRIPTION_BASE_URL",
             "JESSE_MODEL_MINIMAX_PRICE_IN",
             "JESSE_MODEL_MINIMAX_PRICE_CACHED",
             "JESSE_MODEL_MINIMAX_PRICE_OUT",
@@ -9895,6 +9899,37 @@ model = "accounts/fireworks/models/minimax-m4"
 auth_token_env = "JESSE_MODEL_MINIMAX_AUTH_TOKEN"
 "#;
         assert_eq!(minimax_token(&[kimi], declared), None);
+    }
+
+    /// The explicit `[[models]]` entry `jesse.example.toml` calls equivalent IS the built-in on
+    /// its own key: pasting it changes nothing, speech included.
+    #[test]
+    fn minimax_example_entry_matches_the_built_in() {
+        let _g = ENV_LOCK.lock_ok();
+        let example = include_str!("../../jesse.example.toml");
+        let start = example
+            .find("# [[models]]\n# id = \"minimax\"")
+            .expect("the example shows an explicit minimax entry");
+        let block: String = example[start..]
+            .lines()
+            .take_while(|l| *l != "#")
+            .map(|l| format!("{}\n", l.trim_start_matches("# ")))
+            .collect();
+        let token = [("JESSE_MODEL_MINIMAX_AUTH_TOKEN", "fw-minimax")];
+        let shape = |toml: &str| {
+            let r = minimax_registry(&token, toml);
+            let m = r.get("minimax").expect("minimax");
+            assert!(m.configured);
+            format!(
+                "{:?}",
+                (
+                    (&m.label, &m.version, &m.backend, &m.subagent_model),
+                    (&m.harness, m.wire, m.level, &m.effort, &m.price),
+                    (&m.health, &m.transcription),
+                )
+            )
+        };
+        assert_eq!(shape(&block), shape(""));
     }
 
     /// The deck is populated (an absent one reads as ZERO, which is "free") and overridable.

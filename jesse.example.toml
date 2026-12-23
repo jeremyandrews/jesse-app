@@ -602,6 +602,52 @@ Answer the question I asked, not the one you wish I had asked.
 # health = { path = "/v1/messages", timeout_secs = 15 }   # it thinks; 3s is a coin toss
 # effort = { kind = "scale", values = ["low", "medium", "high"], default = "high" }
 #
+# MINIMAX M4 (`minimax`) is the fifth Fireworks family (2.74T total / 66B active MoE, text +
+# image in, ~1M context), and the one that NEEDS NO VARIABLE OF ITS OWN: it uses the Fireworks
+# key the bridge already has. In order:
+#
+#   1. JESSE_MODEL_MINIMAX_AUTH_TOKEN, when set and not blank (optional, an override);
+#   2. else the key of the first configured entry of kimi, glm, qwen, muse.
+#
+# A key is borrowed only when the lending entry's base URL AND MiniMax's are both on
+# https://api.fireworks.ai, as they really are after this file's [[models]] are merged. An
+# entry pointed at a gateway or another provider never lends, and a MiniMax pointed elsewhere
+# never borrows. The startup log names the lending entry, never the key. With no Fireworks key
+# at all the entry is unconfigured and the apps hide it.
+#
+#     id       model                                  version   deck (in / cached / out)
+#     minimax  accounts/fireworks/models/minimax-m4   M4        0.80 / 0.05 / 3.10
+#
+# Defaults: base_url https://api.fireworks.ai/inference, harness claude-code, read-write
+# (JESSE_MODEL_MINIMAX_READ_ONLY=1 narrows it), 15s probe budget, effort low | high | max
+# (default high), no vision helper. On a borrowed key it offers no transcription, because
+# Fireworks' speech is on another host and the lender already offers it. Measured 2026-12-23:
+#   * slug listed by GET /inference/v1/models (image input, tools, 1,048,576 context);
+#   * /v1/messages answered a plain turn, a one-tool turn returned a well-formed `tool_use`
+#     block, and the turn returning the tool's result completed, so it is a claude-code entry;
+#   * a two-colour PNG was described correctly on 5 of 5 calls, so it reads images itself and
+#     stays UNPAIRED, like `kimi`;
+#   * effort, output tokens on one prompt, two samples each: low 22,140 / 17,081, medium
+#     29,987 / 12,412, high 24,844 / 29,039, xhigh 20,765 / 36,156, max 31,934 / 31,108.
+#     `medium` and `xhigh` overlapped their neighbours, so neither is declared;
+#   * deck from https://docs.fireworks.ai/serverless/pricing (standard tier); the model page
+#     agrees.
+# The equivalent explicit entry, to override any field. A [[models]] entry never borrows: it
+# runs on the variable it names.
+#
+# [[models]]
+# id = "minimax"
+# family = "MiniMax"
+# version = "M4"
+# kind = "hosted"
+# base_url = "https://api.fireworks.ai/inference"
+# model = "accounts/fireworks/models/minimax-m4"
+# auth_token_env = "JESSE_MODEL_MINIMAX_AUTH_TOKEN"
+# harness = "claude-code"
+# price = { in_per_m = 0.80, cached_per_m = 0.05, out_per_m = 3.10 }
+# health = { path = "/v1/messages", timeout_secs = 15 }   # it thinks; 3s is a coin toss
+# effort = { kind = "scale", values = ["low", "high", "max"], default = "high" }
+#
 # THE SUBSCRIPTION LOGIN CAN RUN MORE THAN ONE CLAUDE MODEL, WITH NO API KEY. Three built-in
 # entries sit on the bridge's OWN login — no base_url, no token, nothing metered, no second
 # billing relationship:
@@ -814,6 +860,7 @@ Answer the question I asked, not the one you wish I had asked.
 #                    sonnet ...... medium, max (its CLI default is `medium`)
 #                                  (both on 5.6; a 5.5 pin keeps medium, high, max)
 #                    muse ........ low, medium, high
+#                    minimax ..... low, high, max
 #                    kimi ........ none. On K3 `low` and `max` did not differ measurably on
 #                                  Fireworks; K3.1 Pro (2026-11-05) does move with effort,
 #                                  and JESSE_MODEL_KIMI_EFFORT=low,high,max declares it
@@ -922,7 +969,7 @@ Answer the question I asked, not the one you wish I had asked.
 #                  before its first token even at max_tokens 1, and nothing bounds how long
 #                  that takes. Kimi K3 on Fireworks was measured at 1.2–5.4s (2026-08-04);
 #                  K3.1 Pro, the current `kimi` default, at 0.85–1.26s (2026-11-05).
-#                  The built-in glm, kimi, qwen and muse entries all think, and all set 15.
+#                  The built-in glm, kimi, qwen, muse and minimax entries all think, and all set 15.
 #                  A TIMEOUT is confirmed before it counts: the probe is asked once more
 #                  with at least 45s, and only that answer is recorded. A backend queued
 #                  behind a long generation (the single-request local gateway) is busy, not
@@ -934,7 +981,7 @@ Answer the question I asked, not the one you wish I had asked.
 #   full [[models]] block. Seconds, floored at 5; a zero/unparseable value is ignored with
 #   a startup warning. Priority per model, highest first: an explicit per-model
 #   health.interval_secs (below) > JESSE_HEALTH_INTERVAL_SECS > the built-in 60s default.
-#   Applies to the env-triple models (glm, kimi, qwen, muse, local) and any [[models]] entry
+#   Applies to the env-triple models (glm, kimi, qwen, muse, minimax, local) and any [[models]] entry
 #   that omits its own interval_secs. Does NOT change the per-probe timeout or path.
 #
 # THREE WAYS TO REACH AN OPENAI-SHAPED MODEL, and they are not interchangeable:

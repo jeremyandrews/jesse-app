@@ -2748,6 +2748,7 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
 /// | Kimi K3.1 Pro (11-05)    | 917 / 947     | 1,828 / 1,297  | 1,355 / 1,405* | 4,162 / 3,888  | 3,605 / 4,223    | none (held, below)  |
 /// | Kimi K3 (09-10, superseded)| 6,039 / 3,035 | —            | —              | —              | 3,575 / 10,694   | none                |
 /// | Muse Spark Open (10-15)  | 1,759 / 1,131 | 2,053 / 2,001  | 4,128 / 3,877* | 4,279 / 3,921  | 3,129 / 3,181    | low, medium, high   |
+/// | MiniMax M4 (12-23)       | 22,140 / 17,081 | 29,987 / 12,412 | 24,844 / 29,039* | 20,765 / 36,156 | 31,934 / 31,108 | low, high, max |
 ///
 /// (Output tokens; dates are 2026. GLM's `medium` measured with its `high`, so it is left out.
 /// Opus 5 and Fable were re-run on a second prompt with the same result: `low` indistinguishable
@@ -2780,6 +2781,19 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
 /// `max`, `none` and `adaptive` (its validation error lists them) — wider than the CLI's set,
 /// which is the binding one here. With no `--effort` the pinned CLI (2.1.300) sends `high` for
 /// this slug (captured against a local listener, nothing sent to a provider).
+///
+/// **MiniMax M4 was measured on 2026-12-23** against Fireworks' `/v1/messages` with adaptive
+/// thinking and `output_config.effort` set as the CLI sets them, on two prompts, every sample
+/// finished and correct. The row above is the second (the n up to 1,000 with n and n+1 both
+/// divisible by a prime's square); the first (a digit-sum count to 10,000) read `low` 1,496 /
+/// 1,399, `medium` 1,818 / 1,596, `high` 1,656 / 1,992, `xhigh` 1,736 / 2,797, `max` 3,019 /
+/// 2,414. Both `low` samples sat below both `high` samples, and both `max` above them, on both
+/// prompts, so those three are declared; the steps are modest (`max` averaged 1.2 and 1.5 times
+/// `high`). `medium` and `xhigh` overlapped their neighbours on both, so neither cleared the
+/// bar. A turn naming no effort on the raw surface ran 2,340 / 3,595 and 35,758 / 21,156. The
+/// surface accepts all five CLI values and refuses an unknown one with a 400. With no
+/// `--effort` the CLI (2.1.357) sends `high` for this slug (captured against a local listener,
+/// nothing sent to a provider).
 ///
 /// **Fable 5.2 was measured on 2026-11-17**, on the pinned CLI (2.1.322) with
 /// `ANTHROPIC_MODEL=claude-fable-5-2`, no API-key variables and no tools, on two prompts, every
@@ -3320,11 +3334,14 @@ impl ModelRegistry {
     ///   1. the built-in ambient `opus` (always present, never configurable — a declarative
     ///      or env entry that tries to redefine it is refused);
     ///   2. the `JESSE_MODEL_GLM_*` / `JESSE_MODEL_KIMI_*` / `JESSE_MODEL_QWEN_*` /
-    ///      `JESSE_MODEL_MUSE_*` / `JESSE_MODEL_LOCAL_*` env triples — one entry per model,
-    ///      each on one harness, with every id a model used to answer to kept as an alias so
-    ///      nothing deployed breaks;
+    ///      `JESSE_MODEL_MUSE_*` / `JESSE_MODEL_MINIMAX_*` / `JESSE_MODEL_LOCAL_*` env triples —
+    ///      one entry per model, each on one harness, with every id a model used to answer to
+    ///      kept as an alias so nothing deployed breaks;
     ///   3. the declarative `[[models]]` array from the bridge config file (the same TOML the
     ///      persona loads from — see [`load_local_models`]).
+    ///
+    /// Then, on the MERGED list, a `minimax` entry with no key of its own borrows the Fireworks
+    /// key another entry already runs on ([`ModelRegistry::lend_fireworks_key_to_minimax`]).
     ///
     /// With NO model config (no `JESSE_MODEL_*`, no `[[models]]`) this is exactly the
     /// opus-only registry, so an unconfigured bridge is byte-for-byte today's behavior.
@@ -3351,7 +3368,7 @@ impl ModelRegistry {
 
         // Source 2: the built-in env triples. ONE ENTRY PER MODEL, ON ONE HARNESS: each model
         // is registered once, on the Anthropic surface wherever the provider serves it on
-        // `/v1/messages` (all four Fireworks families do), and on the codex harness only
+        // `/v1/messages` (all five Fireworks families do), and on the codex harness only
         // where it does not. A second entry for the same weights on another harness is two
         // containment postures for one choice, and the picker cannot explain the difference.
         upsert_model(
@@ -3369,6 +3386,10 @@ impl ModelRegistry {
         upsert_model(
             &mut models,
             muse_env_entry(default_health_interval, global_health_timeout),
+        );
+        upsert_model(
+            &mut models,
+            minimax_env_entry(default_health_interval, global_health_timeout),
         );
         // The three Gemini entries. Unlike every built-in entry above them these run on the
         // `direct` harness over the `chat` wire, because Google serves no Messages surface
@@ -3393,23 +3414,74 @@ impl ModelRegistry {
         );
 
         // Source 3: the declarative `[[models]]` entries (later overrides earlier by id).
+        let mut minimax_declared = false;
         for decl in load_local_models(home) {
             if let Some(m) =
                 registry_model_from_toml(&decl, global_health_interval, global_health_timeout)
             {
+                minimax_declared |= m.id == MINIMAX_ID;
                 upsert_model(&mut models, m);
             }
+        }
+        let mut registry = ModelRegistry { models };
+        // AFTER the merge, so a lender the config file repointed is judged by where it really
+        // points. A declared `minimax` names its own key variable and never borrows.
+        if !minimax_declared {
+            registry.lend_fireworks_key_to_minimax();
         }
 
         // An alias that can never fire is a silent no-op, and a persisted selection is
         // exactly what it was supposed to rescue. Log once per dead alias.
-        validate_model_aliases(&models);
+        validate_model_aliases(&registry.models);
 
         // A paired vision helper that doesn't resolve is a config error worth shouting
         // about — never a silent no-op. Log once per broken pairing at startup.
-        validate_vision_pairings(&models);
+        validate_vision_pairings(&registry.models);
 
-        ModelRegistry { models }
+        registry
+    }
+
+    /// Arm the built-in `minimax` entry with the Fireworks key the bridge already holds, when
+    /// `JESSE_MODEL_MINIMAX_AUTH_TOKEN` gave it none. The key is that of the first configured
+    /// entry in [`MINIMAX_KEY_LENDERS`] order.
+    ///
+    /// **A BORROWED KEY GOES TO THE FIREWORKS API HOST AND NOWHERE ELSE.** Both ends are
+    /// checked with [`is_fireworks_api`]: a lender pointed at a gateway or another provider
+    /// holds some other key, and a `minimax` pointed elsewhere must not be handed this one. For
+    /// the same reason a borrowing entry offers NO transcription: Fireworks' speech is on a
+    /// different host ([`FIREWORKS_AUDIO_BASE_URL`]), and the lender already offers it.
+    ///
+    /// With nothing to borrow the entry stays unconfigured, which hides it from the picker.
+    fn lend_fireworks_key_to_minimax(&mut self) {
+        let Some(at) = self
+            .models
+            .iter()
+            .position(|m| m.id == MINIMAX_ID && !m.configured)
+        else {
+            return;
+        };
+        let env_base = env_string("JESSE_MODEL_MINIMAX_BASE_URL");
+        let lent = is_fireworks_api(env_base.as_deref().unwrap_or(FIREWORKS_ANTHROPIC_BASE_URL))
+            .then(|| {
+                MINIMAX_KEY_LENDERS.iter().find_map(|id| {
+                    let lender = self.get(id).filter(|m| m.configured)?;
+                    let (base, token, _) = lender.backend.as_ref()?;
+                    is_fireworks_api(base).then(|| (lender.id.clone(), token.clone()))
+                })
+            })
+            .flatten();
+        if let Some((lender, _)) = &lent {
+            eprintln!(
+                "jesse-bridge: model '{MINIMAX_ID}' uses the Fireworks key of model '{lender}' \
+                 (JESSE_MODEL_MINIMAX_AUTH_TOKEN is not set)."
+            );
+        }
+        let backend = minimax_backend(env_base, lent.map(|(_, token)| token));
+        let entry = &mut self.models[at];
+        entry.subagent_model = backend.as_ref().map(|(_, _, m)| m.clone());
+        entry.configured = backend.is_some();
+        entry.backend = backend;
+        entry.transcription = None;
     }
 
     /// Resolve a vision partner id to its registered entry, but ONLY when that entry is
@@ -3545,6 +3617,16 @@ fn upsert_model(models: &mut Vec<RegistryModel>, mut m: RegistryModel) {
 /// Anthropic-compatible surface, to which Claude Code appends `/v1/messages`. No `/v1` suffix
 /// — that is the OpenAI-style API root, a different surface.
 const FIREWORKS_ANTHROPIC_BASE_URL: &str = "https://api.fireworks.ai/inference";
+
+/// Whether `base_url` is Fireworks' own API: https, the exact host, the default port. The
+/// boundary a borrowed Fireworks key never crosses, so anything unparseable is a no.
+fn is_fireworks_api(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str() == Some(crate::quota::FIREWORKS_HOST)
+            && u.port().is_none()
+    })
+}
 
 /// The `glm` env-triple entry (hosted on Fireworks' Anthropic surface), pointed at GLM 5.3.
 /// base + model DEFAULT; only the token must be supplied, so an operator arms GLM with a
@@ -3840,6 +3922,122 @@ fn muse_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) 
         vision: parse_vision_partners(&env_string("JESSE_MODEL_MUSE_VISION").unwrap_or_default()),
         vision_complementary: env_flag_true("JESSE_MODEL_MUSE_VISION_COMPLEMENTARY"),
         transcription: transcription_from_env("JESSE_MODEL_MUSE", Some(fireworks_transcription())),
+        // A backend triple carries its own slug; nothing for the login to be told.
+        login_model: None,
+    }
+}
+
+/// The `minimax` entry's id.
+const MINIMAX_ID: &str = "minimax";
+/// Whose Fireworks key `minimax` borrows when it has none of its own, first configured wins.
+const MINIMAX_KEY_LENDERS: [&str; 4] = ["kimi", "glm", "qwen", "muse"];
+
+/// `minimax`'s backend triple for `token`, base URL and slug defaulting to the live values.
+fn minimax_backend(
+    env_base: Option<String>,
+    token: Option<String>,
+) -> Option<(String, String, String)> {
+    resolve_model_backend(
+        MINIMAX_ID,
+        env_base,
+        token,
+        env_string("JESSE_MODEL_MINIMAX_MODEL"),
+        Some(FIREWORKS_ANTHROPIC_BASE_URL),
+        Some("accounts/fireworks/models/minimax-m4"),
+    )
+}
+
+/// The `minimax` env-triple entry: MiniMax M4 (2.74T total / 66B active MoE, text and image in,
+/// ~1M context) on Fireworks' Anthropic surface, shaped like [`muse_env_entry`] with one
+/// difference: **IT NEEDS NO KEY OF ITS OWN.** `JESSE_MODEL_MINIMAX_AUTH_TOKEN` wins when set;
+/// without it this returns an unconfigured entry, and [`ModelRegistry::from_env`] then lends it
+/// the key of the first configured Fireworks entry, in the order Kimi, GLM, Qwen, Muse, and
+/// only between two base URLs on the Fireworks API host
+/// ([`ModelRegistry::lend_fireworks_key_to_minimax`]). With no Fireworks key at all it stays
+/// unconfigured and hidden from the picker.
+///
+/// **THE EVIDENCE, all of it measured on 2026-12-23:**
+/// * the slug `accounts/fireworks/models/minimax-m4` is in `GET /inference/v1/models`
+///   (`supports_image_input` and `supports_tools` true, `context_length` 1,048,576);
+/// * `/v1/messages` serves it: a plain turn answered, a turn defining one tool came back with
+///   `stop_reason: tool_use` and a well-formed `tool_use` block (id `chatcmpl-tool-<hash>`, the
+///   GLM id shape), and the turn returning that tool's result completed. One harness,
+///   `claude-code`, so no Responses-surface entry;
+/// * it sees images on that surface: a two-colour PNG was described correctly on five of five
+///   calls;
+/// * effort: `low`, `high`, `max` declared, default `high` — see the table above
+///   [`effort_from_env`];
+/// * the deck is the pricing page's (see [`FW_MINIMAX_M4_IN_PER_M`]).
+///
+/// NO vision pairing by default, for Kimi's reason: the model reads images itself, so an
+/// UNPAIRED entry sends attachments down the scratch-file + Read-tool path where the CLI child
+/// hands it the actual image (see [`crate::vision`]). `JESSE_MODEL_MINIMAX_VISION` remains
+/// available for an operator who wants a helper anyway.
+fn minimax_env_entry(
+    default_interval_secs: u64,
+    global_timeout_secs: Option<u64>,
+) -> RegistryModel {
+    // Resolved only with its own token. Without one the lending step resolves it, and warns
+    // about a partial config there, once it is known that no key can be borrowed either.
+    let backend = env_string("JESSE_MODEL_MINIMAX_AUTH_TOKEN")
+        .and_then(|t| minimax_backend(env_string("JESSE_MODEL_MINIMAX_BASE_URL"), Some(t)));
+    let version = model_version_from_env("JESSE_MODEL_MINIMAX", Some("M4"));
+    RegistryModel {
+        family: Some("MiniMax".to_string()),
+        effort: effort_from_env(
+            "JESSE_MODEL_MINIMAX",
+            MINIMAX_ID,
+            Some(EffortScale::scale(&["low", "high", "max"], "high")),
+        ),
+        codex: CodexTuning::default(),
+        id: MINIMAX_ID.to_string(),
+        label: derive_model_label("MiniMax", version.as_deref(), None),
+        version,
+        // A new family: no id it used to be called.
+        aliases: Vec::new(),
+        kind: ModelKind::Hosted,
+        wire: model_wire_from_env("JESSE_MODEL_MINIMAX", MINIMAX_ID, ModelKind::Hosted),
+        subagent_model: backend.as_ref().map(|(_, _, m)| m.clone()),
+        configured: backend.is_some(),
+        backend,
+        // READ-WRITE unless `JESSE_MODEL_MINIMAX_READ_ONLY` says otherwise — the same default
+        // every model has. See [`DEFAULT_MODEL_LEVEL`].
+        level: access_level(env_flag_true("JESSE_MODEL_MINIMAX_READ_ONLY")),
+        harness: CLAUDE_CODE_ID.to_string(),
+        auth_scheme: None,
+        quirks: DirectQuirks::default(),
+        thinking: None,
+        // The pricing page's deck (0.80 / 0.05 / 3.10), overridable from env via
+        // `JESSE_MODEL_MINIMAX_PRICE_{IN,CACHED,OUT}` if Fireworks reprices.
+        price: model_price_from_env(
+            "JESSE_MODEL_MINIMAX",
+            PriceDeck {
+                in_per_m: FW_MINIMAX_M4_IN_PER_M,
+                cached_per_m: FW_MINIMAX_M4_CACHED_PER_M,
+                cache_write_per_m: None,
+                out_per_m: FW_MINIMAX_M4_OUT_PER_M,
+            },
+        ),
+        health: HealthConfig {
+            interval_secs: default_interval_secs,
+            // It thinks before it answers, so it gets Kimi's budget rather than the 3 s
+            // default. See [`REASONING_HEALTH_TIMEOUT_SECS`].
+            timeout_secs: resolve_health_timeout(
+                None,
+                global_timeout_secs,
+                REASONING_HEALTH_TIMEOUT_SECS,
+            ),
+            ..HealthConfig::default()
+        },
+        vision: parse_vision_partners(
+            &env_string("JESSE_MODEL_MINIMAX_VISION").unwrap_or_default(),
+        ),
+        vision_complementary: env_flag_true("JESSE_MODEL_MINIMAX_VISION_COMPLEMENTARY"),
+        // With its own key only: a borrowed one never goes to the audio host.
+        transcription: transcription_from_env(
+            "JESSE_MODEL_MINIMAX",
+            Some(fireworks_transcription()),
+        ),
         // A backend triple carries its own slug; nothing for the login to be told.
         login_model: None,
     }
@@ -8143,7 +8341,7 @@ mod tests {
     }
 
     /// The `JESSE_MODEL_*` env-triple vars, cleared so a test's registry is deterministic.
-    const MODEL_ENV_VARS: [&str; 27] = [
+    const MODEL_ENV_VARS: [&str; 30] = [
         // The subscription-login slugs: two arm `fable` and `sonnet`, the third pins `opus`.
         "JESSE_MODEL_FABLE_MODEL",
         "JESSE_MODEL_SONNET_MODEL",
@@ -8160,6 +8358,9 @@ mod tests {
         "JESSE_MODEL_MUSE_BASE_URL",
         "JESSE_MODEL_MUSE_AUTH_TOKEN",
         "JESSE_MODEL_MUSE_MODEL",
+        "JESSE_MODEL_MINIMAX_BASE_URL",
+        "JESSE_MODEL_MINIMAX_AUTH_TOKEN",
+        "JESSE_MODEL_MINIMAX_MODEL",
         "JESSE_MODEL_GEMINI_PRO_BASE_URL",
         "JESSE_MODEL_GEMINI_PRO_AUTH_TOKEN",
         "JESSE_MODEL_GEMINI_PRO_MODEL",
@@ -8914,7 +9115,7 @@ mod tests {
     fn from_env_with_no_model_config_is_todays_behavior_opus_only_selectable() {
         // With no JESSE_MODEL_* and no [[models]], the ONLY selectable (configured) model is
         // opus — byte-for-byte today: opus present + configured, and the built-in env-triple
-        // placeholders (glm/kimi/qwen/muse/local) present but UNCONFIGURED (not selectable). No
+        // placeholders (glm/kimi/qwen/muse/minimax/local) present but UNCONFIGURED (not selectable). No
         // declarative entry appears.
         let _g = ENV_LOCK.lock_ok();
         let saved: Vec<(&str, Option<String>)> = MODEL_ENV_VARS
@@ -8941,6 +9142,8 @@ mod tests {
             "kimi-codex",
             "qwen",
             "muse",
+            // Borrows a Fireworks key when there is one; with none, unarmed like the rest.
+            "minimax",
             // The three Gemini entries, present and — with no token set — unarmed, exactly
             // like the Fireworks families above them. Being on a different harness changes
             // nothing about this property.
@@ -8973,6 +9176,7 @@ mod tests {
                 "kimi",
                 "qwen",
                 "muse",
+                "minimax",
                 "gemini-pro",
                 "gemini-flash",
                 "gemini-flash-lite",
@@ -8990,9 +9194,9 @@ mod tests {
     }
 
     /// ONE MODEL, ONE HARNESS. Each built-in model is registered once, and every Fireworks
-    /// family sits on the Anthropic surface because Fireworks serves all four there — GLM, Kimi
+    /// family sits on the Anthropic surface because Fireworks serves all five there — GLM, Kimi
     /// and Qwen were run through a resumed two-turn tool loop on the pinned CLI on 2026-09-10,
-    /// Muse Spark Open through a `tool_use` round trip on 2026-10-15.
+    /// Muse Spark Open through a `tool_use` round trip on 2026-10-15, MiniMax M4 on 2026-12-23.
     ///
     /// What this replaces is a test asserting the opposite: two Kimi entries, one per surface,
     /// told apart by a parenthetical in the label. That was two containment postures behind one
@@ -9007,6 +9211,7 @@ mod tests {
             "JESSE_MODEL_KIMI_VERSION",
             "JESSE_MODEL_QWEN_VERSION",
             "JESSE_MODEL_MUSE_VERSION",
+            "JESSE_MODEL_MINIMAX_VERSION",
         ];
         let saved: Vec<(&str, Option<String>)> = MODEL_ENV_VARS
             .iter()
@@ -9017,11 +9222,12 @@ mod tests {
             std::env::remove_var(k);
         }
         std::env::set_var("JESSE_CONFIG", "/nonexistent/jesse.local.toml");
-        // Each family is armed by ITS OWN variable, and the four are spelled the same way.
+        // Each family is armed by ITS OWN variable, and the five are spelled the same way.
         std::env::set_var("JESSE_MODEL_GLM_AUTH_TOKEN", "fw-glm");
         std::env::set_var("JESSE_MODEL_KIMI_AUTH_TOKEN", "fw-kimi");
         std::env::set_var("JESSE_MODEL_QWEN_AUTH_TOKEN", "fw-qwen");
         std::env::set_var("JESSE_MODEL_MUSE_AUTH_TOKEN", "fw-muse");
+        std::env::set_var("JESSE_MODEL_MINIMAX_AUTH_TOKEN", "fw-minimax");
 
         let r = ModelRegistry::from_env("");
         for (id, token, slug, label) in [
@@ -9048,6 +9254,12 @@ mod tests {
                 "fw-muse",
                 "accounts/fireworks/models/muse-spark-open",
                 "Muse Spark Open",
+            ),
+            (
+                "minimax",
+                "fw-minimax",
+                "accounts/fireworks/models/minimax-m4",
+                "MiniMax M4",
             ),
         ] {
             let m = r.get(id).unwrap_or_else(|| panic!("{id} is registered"));
@@ -9386,6 +9598,346 @@ mod tests {
         let m = r.get("muse").expect("muse");
         assert!(m.configured, "still armed");
         assert_eq!(m.level, Capability::Read);
+    }
+
+    // ---- MiniMax M4 ---------------------------------------------------------------------
+    //
+    // Like the Muse tests: through `ModelRegistry::from_env` and literal values only, so they
+    // compile, and fail, on a bridge with no MiniMax entry.
+
+    /// The registry an operator gets with exactly `set` in the launch environment, every other
+    /// model variable cleared, and `toml` as the config file. The caller holds `ENV_LOCK`.
+    fn minimax_registry(set: &[(&str, &str)], toml: &str) -> ModelRegistry {
+        let extra = [
+            "JESSE_CONFIG",
+            "JESSE_STATE_DIR",
+            "JESSE_HEALTH_TIMEOUT_SECS",
+            "JESSE_HEALTH_INTERVAL_SECS",
+            "JESSE_MODEL_MINIMAX_VERSION",
+            "JESSE_MODEL_MINIMAX_EFFORT",
+            "JESSE_MODEL_MINIMAX_READ_ONLY",
+            "JESSE_MODEL_MINIMAX_WIRE",
+            "JESSE_MODEL_MINIMAX_VISION",
+            "JESSE_MODEL_MINIMAX_VISION_COMPLEMENTARY",
+            "JESSE_MODEL_MINIMAX_TRANSCRIPTION",
+            "JESSE_MODEL_MINIMAX_TRANSCRIPTION_MODEL",
+            "JESSE_MODEL_MINIMAX_TRANSCRIPTION_BASE_URL",
+            "JESSE_MODEL_MINIMAX_PRICE_IN",
+            "JESSE_MODEL_MINIMAX_PRICE_CACHED",
+            "JESSE_MODEL_MINIMAX_PRICE_OUT",
+            "JESSE_MODEL_MINIMAX_PRICE_CACHE_WRITE",
+        ];
+        let saved: Vec<(&str, Option<String>)> = MODEL_ENV_VARS
+            .iter()
+            .chain(extra.iter())
+            .map(|k| (*k, std::env::var(k).ok()))
+            .collect();
+        for (k, _) in &saved {
+            std::env::remove_var(k);
+        }
+        let dir = std::env::temp_dir().join(format!("jesse-minimax-{}", random_hex()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("jesse.local.toml");
+        std::fs::write(&file, toml).expect("write config");
+        std::env::set_var("JESSE_CONFIG", &file);
+        for (k, v) in set {
+            std::env::set_var(k, v);
+        }
+        let r = ModelRegistry::from_env("");
+        let _ = std::fs::remove_dir_all(&dir);
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        r
+    }
+
+    /// The `(base_url, token, slug)` MiniMax would run on, or `None` when it is unarmed.
+    fn minimax_triple(set: &[(&str, &str)], toml: &str) -> Option<(String, String, String)> {
+        let r = minimax_registry(set, toml);
+        let m = r.get("minimax").expect("minimax is registered");
+        assert_eq!(m.configured, m.backend.is_some());
+        m.backend.clone()
+    }
+
+    /// The token half of [`minimax_triple`].
+    fn minimax_token(set: &[(&str, &str)], toml: &str) -> Option<String> {
+        minimax_triple(set, toml).map(|(_, token, _)| token)
+    }
+
+    /// With NO Fireworks key anywhere the entry is registered but unconfigured, which is what
+    /// keeps it out of the picker, and no other entry is armed either. A key for another
+    /// provider, or MiniMax's own slug and base URL without a key, change nothing.
+    #[test]
+    fn minimax_is_hidden_when_the_bridge_has_no_fireworks_key() {
+        let _g = ENV_LOCK.lock_ok();
+        let r = minimax_registry(&[], "");
+        let m = r.get("minimax").expect("minimax is registered with no env");
+        assert!(!m.configured, "unarmed with no key to use or borrow");
+        assert!(m.backend.is_none());
+        let armed: Vec<&str> = r
+            .models
+            .iter()
+            .filter(|m| m.configured)
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(armed, ["opus"], "today's no-config registry");
+        // Registered right after Muse, and nowhere else.
+        let ids: Vec<&str> = r.models.iter().map(|m| m.id.as_str()).collect();
+        let muse = ids.iter().position(|id| *id == "muse").expect("muse");
+        assert_eq!(ids.get(muse + 1), Some(&"minimax"), "{ids:?}");
+
+        assert_eq!(
+            minimax_token(
+                &[
+                    ("JESSE_MODEL_GEMINI_PRO_AUTH_TOKEN", "google"),
+                    (
+                        "JESSE_MODEL_MINIMAX_BASE_URL",
+                        "https://api.fireworks.ai/inference"
+                    ),
+                    (
+                        "JESSE_MODEL_MINIMAX_MODEL",
+                        "accounts/fireworks/models/minimax-m4"
+                    ),
+                ],
+                ""
+            ),
+            None
+        );
+    }
+
+    /// Armed, every default is the measured one: Fireworks' Anthropic surface, the verified
+    /// slug, claude-code, the reasoning probe budget, the measured effort, no vision helper.
+    #[test]
+    fn minimax_arms_on_the_fireworks_anthropic_surface() {
+        let _g = ENV_LOCK.lock_ok();
+        let r = minimax_registry(&[("JESSE_MODEL_MINIMAX_AUTH_TOKEN", "fw-minimax")], "");
+        let m = r.get("minimax").expect("minimax is registered");
+        assert!(m.configured, "armed by its own token alone");
+        assert_eq!(
+            m.backend
+                .as_ref()
+                .map(|(b, t, s)| (b.as_str(), t.as_str(), s.as_str())),
+            Some((
+                "https://api.fireworks.ai/inference",
+                "fw-minimax",
+                "accounts/fireworks/models/minimax-m4"
+            ))
+        );
+        assert_eq!(
+            m.subagent_model.as_deref(),
+            Some("accounts/fireworks/models/minimax-m4"),
+            "its subagents follow the switch"
+        );
+        assert_eq!(m.harness, CLAUDE_CODE_ID, "one harness, claude-code");
+        assert!(matches!(m.kind, ModelKind::Hosted));
+        assert_eq!(m.wire, Wire::Messages, "it speaks /v1/messages");
+        assert_eq!(m.health.path, "/v1/messages");
+        assert_eq!(m.health.timeout_secs, 15, "the reasoning probe budget");
+        assert_eq!(
+            m.health.timeout_secs,
+            r.get("kimi").expect("kimi").health.timeout_secs,
+            "as wide as Kimi's"
+        );
+        assert_eq!(m.family.as_deref(), Some("MiniMax"));
+        assert_eq!(m.version.as_deref(), Some("M4"));
+        assert_eq!(m.label, "MiniMax M4");
+        assert_eq!(m.level, Capability::Write, "read-write, like every model");
+        assert!(m.vision.is_empty(), "it reads images itself: no helper");
+        assert_eq!(
+            m.effort
+                .as_ref()
+                .map(|s| (s.values.clone(), s.default.clone())),
+            Some((
+                vec!["low".to_string(), "high".into(), "max".into()],
+                "high".to_string()
+            )),
+            "the measured scale"
+        );
+    }
+
+    /// Its own token wins over every key it could borrow, and a blank one counts as unset.
+    #[test]
+    fn minimax_prefers_its_own_token_to_a_borrowed_one() {
+        let _g = ENV_LOCK.lock_ok();
+        let kimi = ("JESSE_MODEL_KIMI_AUTH_TOKEN", "fw-kimi");
+        let own = |t| ("JESSE_MODEL_MINIMAX_AUTH_TOKEN", t);
+        assert_eq!(
+            minimax_token(&[kimi, own("fw-minimax")], "").as_deref(),
+            Some("fw-minimax")
+        );
+        assert_eq!(
+            minimax_token(&[kimi, own("  ")], "").as_deref(),
+            Some("fw-kimi")
+        );
+    }
+
+    /// NO CONFIGURATION EDIT: a bridge that already runs Kimi offers MiniMax on the same key,
+    /// and the lender is untouched. The borrowed key arms no transcription, because Fireworks'
+    /// speech is on another host.
+    #[test]
+    fn minimax_borrows_the_kimi_key_when_it_has_none() {
+        let _g = ENV_LOCK.lock_ok();
+        let r = minimax_registry(&[("JESSE_MODEL_KIMI_AUTH_TOKEN", "fw-kimi")], "");
+        let m = r.get("minimax").expect("minimax");
+        assert!(m.configured, "offered with no variable of its own");
+        assert_eq!(
+            m.backend,
+            Some((
+                "https://api.fireworks.ai/inference".to_string(),
+                "fw-kimi".to_string(),
+                "accounts/fireworks/models/minimax-m4".to_string()
+            ))
+        );
+        assert_eq!(
+            m.subagent_model.as_deref(),
+            Some("accounts/fireworks/models/minimax-m4")
+        );
+        assert!(
+            m.transcription.is_none(),
+            "a borrowed key never goes to the audio host"
+        );
+        let kimi = r.get("kimi").expect("kimi");
+        assert_eq!(
+            kimi.backend.as_ref().map(|(_, t, _)| t.as_str()),
+            Some("fw-kimi")
+        );
+        assert!(kimi.transcription.is_some(), "Kimi keeps its own");
+        for id in ["glm", "qwen", "muse"] {
+            assert!(!r.is_configured(id), "{id} borrows nothing");
+        }
+    }
+
+    /// Kimi, then GLM, then Qwen, then Muse: the first of them that is configured lends.
+    #[test]
+    fn minimax_borrows_in_the_order_kimi_glm_qwen_muse() {
+        let _g = ENV_LOCK.lock_ok();
+        let keys = [
+            ("JESSE_MODEL_KIMI_AUTH_TOKEN", "fw-kimi"),
+            ("JESSE_MODEL_GLM_AUTH_TOKEN", "fw-glm"),
+            ("JESSE_MODEL_QWEN_AUTH_TOKEN", "fw-qwen"),
+            ("JESSE_MODEL_MUSE_AUTH_TOKEN", "fw-muse"),
+        ];
+        for first in 0..keys.len() {
+            assert_eq!(
+                minimax_token(&keys[first..], "").as_deref(),
+                Some(keys[first].1)
+            );
+        }
+        assert_eq!(minimax_token(&[], ""), None);
+    }
+
+    /// A KEY IS BORROWED ONLY FROM FIREWORKS AND ONLY FOR FIREWORKS. A lender on any other
+    /// host, by variable or by a `[[models]]` override, is passed over; a MiniMax pointed at
+    /// any other host borrows nothing, though its own token still arms it there.
+    #[test]
+    fn minimax_never_borrows_across_hosts() {
+        let _g = ENV_LOCK.lock_ok();
+        let kimi = ("JESSE_MODEL_KIMI_AUTH_TOKEN", "some-key");
+        for elsewhere in [
+            "http://127.0.0.1:9100",
+            "https://gateway.example.com/inference",
+            "http://api.fireworks.ai/inference",
+            "https://api.fireworks.ai:8443/inference",
+            "https://api.fireworks.ai.example.com/inference",
+            "https://api.fireworks.ai@example.com/inference",
+            "not a url",
+        ] {
+            let lender_at = ("JESSE_MODEL_KIMI_BASE_URL", elsewhere);
+            assert_eq!(minimax_token(&[kimi, lender_at], ""), None, "{elsewhere}");
+            assert_eq!(
+                minimax_token(
+                    &[kimi, lender_at, ("JESSE_MODEL_GLM_AUTH_TOKEN", "fw-glm")],
+                    ""
+                )
+                .as_deref(),
+                Some("fw-glm"),
+                "{elsewhere}: the next lender is asked"
+            );
+            let minimax_at = ("JESSE_MODEL_MINIMAX_BASE_URL", elsewhere);
+            assert_eq!(minimax_token(&[kimi, minimax_at], ""), None, "{elsewhere}");
+            assert_eq!(
+                minimax_triple(
+                    &[
+                        kimi,
+                        minimax_at,
+                        ("JESSE_MODEL_MINIMAX_AUTH_TOKEN", "own-key")
+                    ],
+                    ""
+                )
+                .map(|(base, token, _)| (base, token)),
+                Some((elsewhere.to_string(), "own-key".to_string()))
+            );
+        }
+
+        // The config file moved `kimi` to a gateway under the same variable: that key is the
+        // gateway's now, whatever the variable is called.
+        let moved = r#"
+[[models]]
+id = "kimi"
+label = "Kimi via gateway"
+kind = "hosted"
+base_url = "https://gateway.example.com"
+model = "kimi"
+auth_token_env = "JESSE_MODEL_KIMI_AUTH_TOKEN"
+"#;
+        assert_eq!(minimax_token(&[kimi], moved), None);
+        // A declared `minimax` whose own variable is unset stays unarmed: it named its key.
+        let declared = r#"
+[[models]]
+id = "minimax"
+label = "Mine"
+kind = "hosted"
+base_url = "https://api.fireworks.ai/inference"
+model = "accounts/fireworks/models/minimax-m4"
+auth_token_env = "JESSE_MODEL_MINIMAX_AUTH_TOKEN"
+"#;
+        assert_eq!(minimax_token(&[kimi], declared), None);
+    }
+
+    /// The deck is populated (an absent one reads as ZERO, which is "free") and overridable.
+    #[test]
+    fn minimax_ships_the_pricing_pages_deck_and_env_overrides_it() {
+        let _g = ENV_LOCK.lock_ok();
+        let token = ("JESSE_MODEL_MINIMAX_AUTH_TOKEN", "fw-minimax");
+        let r = minimax_registry(&[token], "");
+        let p = &r.get("minimax").expect("minimax").price;
+        assert_eq!(
+            (p.in_per_m, p.cached_per_m, p.out_per_m, p.cache_write_per_m),
+            (0.80, 0.05, 3.10, None),
+            "Fireworks' pricing page, 2026-12-23"
+        );
+        let r = minimax_registry(
+            &[
+                token,
+                ("JESSE_MODEL_MINIMAX_PRICE_IN", "1.2"),
+                ("JESSE_MODEL_MINIMAX_PRICE_CACHED", "0.075"),
+                ("JESSE_MODEL_MINIMAX_PRICE_OUT", "4.65"),
+            ],
+            "",
+        );
+        let p = &r.get("minimax").expect("minimax").price;
+        assert_eq!(
+            (p.in_per_m, p.cached_per_m, p.out_per_m),
+            (1.2, 0.075, 4.65)
+        );
+    }
+
+    /// `JESSE_MODEL_MINIMAX_READ_ONLY` narrows it to read, on a borrowed key too.
+    #[test]
+    fn minimax_read_only_drops_its_level_to_read() {
+        let _g = ENV_LOCK.lock_ok();
+        for key in [
+            "JESSE_MODEL_MINIMAX_AUTH_TOKEN",
+            "JESSE_MODEL_KIMI_AUTH_TOKEN",
+        ] {
+            let r = minimax_registry(&[(key, "fw"), ("JESSE_MODEL_MINIMAX_READ_ONLY", "1")], "");
+            let m = r.get("minimax").expect("minimax");
+            assert!(m.configured, "still armed");
+            assert_eq!(m.level, Capability::Read);
+        }
     }
 
     #[test]

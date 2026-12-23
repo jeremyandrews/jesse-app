@@ -79,6 +79,15 @@ pub const FW_MUSE_SPARK_OPEN_IN_PER_M: f64 = 1.25;
 pub const FW_MUSE_SPARK_OPEN_CACHED_PER_M: f64 = 0.15;
 pub const FW_MUSE_SPARK_OPEN_OUT_PER_M: f64 = 4.25;
 
+/// MiniMax M4 on Fireworks (`minimax-m4`): $0.80 in / $0.05 cached / $3.10 out, the serverless
+/// standard tier (https://docs.fireworks.ai/serverless/pricing, read 2026-12-23; the model page,
+/// https://fireworks.ai/models/fireworks/minimax-m4, read the same day, agrees). The priority
+/// tier's $1.20 / $0.075 / $4.65 is not what a plain request is billed. The DEFAULT deck for the
+/// `minimax` registry entry, overridable via `JESSE_MODEL_MINIMAX_PRICE_{IN,CACHED,OUT}`.
+pub const FW_MINIMAX_M4_IN_PER_M: f64 = 0.80;
+pub const FW_MINIMAX_M4_CACHED_PER_M: f64 = 0.05;
+pub const FW_MINIMAX_M4_OUT_PER_M: f64 = 3.10;
+
 // ---------------------------------------------------------------------------
 // Google's Gemini API (`generativelanguage.googleapis.com`), NOT Fireworks. Same
 // naming rule as the decks above: named for the MODEL, version dots written `p`.

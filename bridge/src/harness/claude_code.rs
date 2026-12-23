@@ -4118,6 +4118,75 @@ mod tests {
         );
     }
 
+    /// THE MINIMAX SLUG REACHES THE CHILD on a turn, on the key it borrowed when only Kimi's
+    /// token is exported (the deploy that needs no configuration edit), and on its own token
+    /// when that is exported beside Kimi's.
+    #[test]
+    fn the_minimax_slug_reaches_the_claude_code_child_on_its_own_or_the_kimi_key() {
+        let _g = crate::testutil::ENV_LOCK.lock_ok();
+        let vars = [
+            "JESSE_CONFIG",
+            "JESSE_STATE_DIR",
+            "JESSE_MODEL_KIMI_BASE_URL",
+            "JESSE_MODEL_KIMI_AUTH_TOKEN",
+            "JESSE_MODEL_MINIMAX_BASE_URL",
+            "JESSE_MODEL_MINIMAX_AUTH_TOKEN",
+            "JESSE_MODEL_MINIMAX_MODEL",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for k in vars {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("JESSE_CONFIG", "/nonexistent/jesse.local.toml");
+        std::env::set_var("JESSE_MODEL_KIMI_AUTH_TOKEN", "fw-kimi");
+
+        let borrowed = ModelRegistry::from_env("");
+        std::env::set_var("JESSE_MODEL_MINIMAX_AUTH_TOKEN", "fw-minimax");
+        let own = ModelRegistry::from_env("");
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        let cfg = test_config();
+        let Runner::Spawned(harness) = cfg.harnesses.fallback_harness().runner() else {
+            panic!("claude-code is a spawned harness")
+        };
+        for (registry, token) in [(borrowed, "fw-kimi"), (own, "fw-minimax")] {
+            let entry = registry.get("minimax").expect("minimax registered");
+            assert_eq!(entry.harness, CLAUDE_CODE_ID, "a claude-code entry");
+            let active = ActiveModel::from_registry(entry);
+            let req = main_turn_request(
+                &cfg,
+                "PROMPT",
+                None,
+                &active,
+                turn_capability(&active),
+                main_mcp_config(&cfg, &ClaudeCode),
+                BUILDER_TURN_ID,
+            );
+            let cmd = harness
+                .build_turn(&cfg, &req)
+                .expect("claude never refuses");
+            let env = cmd_env_overrides(&cmd);
+            let slug = "accounts/fireworks/models/minimax-m4";
+            for (var, want) in [
+                ("ANTHROPIC_MODEL", slug),
+                ("CLAUDE_CODE_SUBAGENT_MODEL", slug),
+                ("ANTHROPIC_BASE_URL", "https://api.fireworks.ai/inference"),
+                ("ANTHROPIC_AUTH_TOKEN", token),
+            ] {
+                assert_eq!(env.get(var).map(String::as_str), Some(want), "{var}");
+            }
+            assert!(
+                !cmd_argv(&cmd).contains(&token.to_string()),
+                "the key is never on the command line, where `ps` would show it"
+            );
+        }
+    }
+
     /// THE SUBSCRIPTION HALF. An entry on the bridge's own login that names a model reaches
     /// the child as `ANTHROPIC_MODEL` (and the subagent model) with NO base URL and NO token,
     /// so the turn stays on the login's credential and no metered key is involved. The

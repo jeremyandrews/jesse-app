@@ -14,6 +14,28 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.269.0] - 2026-12-23
+
+**The hosted `qwen` entry runs Qwen 4 Max instead of Qwen 3.8 Max (MX2).** Fireworks retires
+Qwen 3.8 Max from serverless on 2027-01-19, after which every turn on it would fail. The id stays
+`qwen`, so conversations and devices already on it carry on.
+
+- **The entry:** slug `accounts/fireworks/models/qwen4-max`, label "Qwen 4 Max". Family, harness,
+  access level, probe budget, transcription and key variable are unchanged.
+- **Deck** `FW_QWEN4_MAX_*` (was `FW_QWEN3P8_MAX_*`): $1.50 in / $0.075 cached / $4.50 out per 1M,
+  from https://docs.fireworks.ai/serverless/pricing (read 2026-12-23). 3.8 Max was $2.00 / $0.25 /
+  $6.00.
+- **No effort control any more.** 3.8 Max declared `low`, `high`, `max`; on 4 Max no level stood
+  clear of the default. The apps drop a stored level and run at the default; a request that
+  names one gets a 400. `JESSE_MODEL_QWEN_EFFORT=high,max` declares a scale.
+- **To stay on 3.8 Max until it is retired**, set `JESSE_MODEL_QWEN_MODEL` to
+  `accounts/fireworks/models/qwen3p8-max`, `JESSE_MODEL_QWEN_VERSION` to `3.8 Max`, and
+  `JESSE_MODEL_QWEN_PRICE_IN`, `_PRICE_CACHED` and `_PRICE_OUT` to 2.00, 0.25 and 6.00. The pin
+  keeps 3.8's effort levels.
+- **Measured 2026-12-23 on `/v1/messages`:** text and a full tool round trip worked, and a two
+  colour test image was described correctly 10 times of 10 (five at 1024 px, five at 128 px). The
+  effort counts are in `config.rs`'s effort table.
+
 ## [bridge 0.268.0] - 2026-12-23
 
 **MiniMax M4 is selectable on Fireworks, as `minimax`, with no configuration edit (MX1).** The entry

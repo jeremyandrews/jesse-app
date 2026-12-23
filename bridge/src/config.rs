@@ -2737,7 +2737,8 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
 /// | model (measured)         | low           | medium         | high           | xhigh          | max              | declared            |
 /// |--------------------------|---------------|----------------|----------------|----------------|------------------|---------------------|
 /// | GLM 5.3 (09-10)          | 1,176 / 2,824 | 5,462 / 3,646  | 6,234 / 5,976* | —              | 16,000+ / 10,531 | low, high, max      |
-/// | Qwen 3.8 Max (09-10)     | 4,197 / 6,286 | —              | 8,365 / 8,953* | —              | 9,580 / 11,803   | low, high, max      |
+/// | Qwen 4 Max (12-23)       | 22,504 / 12,045 | 13,672 / 11,721 | 13,717 / 12,261* | 12,581 / 17,571 | 37,583 / 30,737 | none |
+/// | Qwen 3.8 Max (09-10, superseded)| 4,197 / 6,286 | —       | 8,365 / 8,953* | —              | 9,580 / 11,803   | low, high, max (3.8 pin) |
 /// | Opus 5.6 (12-21)         | 2,133 / 2,048 | 2,217 / 2,192* | 2,600 / 2,827  | 3,078 / 2,925  | 5,267 / 5,318    | medium, xhigh, max  |
 /// | Opus 5.5 (09-24, superseded)| 3,547 / 2,728 | 4,418 / 4,327* | 6,514 / 5,312 | 8,220 / 6,647 | 34,436 / 33,839 | medium, high, max (5.5 pin) |
 /// | Opus 5 (09-10, superseded)| 976 / 1,164  | —              | 682 / 1,774*   | —              | 4,974 / 4,095    | (was high, max)     |
@@ -2794,6 +2795,19 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
 /// surface accepts all five CLI values and refuses an unknown one with a 400. With no
 /// `--effort` the CLI (2.1.357) sends `high` for this slug (captured against a local listener,
 /// nothing sent to a provider).
+///
+/// **Qwen 4 Max was measured on 2026-12-23**, the same way on the same two prompts, every sample
+/// finished and correct. The row above is the second; the first read `low` 2,860 / 1,625,
+/// `medium` 2,031 / 3,356, `high` 3,734 / 2,783, `xhigh` 3,146 / 2,742, `max` 3,120 / 2,668, so
+/// no level stood clear of `high` there. Because `max` ran well above `high` on the second, both
+/// were sampled again: `high` 2,664 / 3,407 / 3,209 and `max` 4,849 / 2,511 / 2,712 on the first
+/// (`low` 3,071 / 1,931 / 2,471), `high` 15,222 / 21,225 and `max` 20,845 / 24,267 on the second.
+/// They overlapped on both prompts, so nothing is declared. A turn naming no effort on the raw
+/// surface ran 2,867 / 2,976 and 15,221 / 24,049. The surface accepts all five CLI values and
+/// refuses an unknown one with a 400 whose list of supported names leaves out `max`. With no
+/// `--effort` the CLI (2.1.357) sends `high` for this slug (captured against a local listener,
+/// nothing sent to a provider). `JESSE_MODEL_QWEN_EFFORT=high,max` declares a scale from the
+/// launch environment.
 ///
 /// **Fable 5.2 was measured on 2026-11-17**, on the pinned CLI (2.1.322) with
 /// `ANTHROPIC_MODEL=claude-fable-5-2`, no API-key variables and no tools, on two prompts, every
@@ -4044,25 +4058,47 @@ fn minimax_env_entry(
     }
 }
 
-/// The `qwen` env-triple entry: Qwen 3.8 Max on Fireworks' Anthropic surface, shaped exactly
-/// like [`glm_env_entry`] — base_url and slug default to the live Fireworks values and only
-/// `JESSE_MODEL_QWEN_AUTH_TOKEN` must be exported to arm it, which is the same
-/// `JESSE_MODEL_<ID>_AUTH_TOKEN` spelling GLM and Kimi are armed by.
+/// The slug the `qwen` entry ran before bridge 0.269.0, and the one its old effort scale was
+/// measured on.
+const QWEN_3P8_MAX_MODEL: &str = "accounts/fireworks/models/qwen3p8-max";
+
+/// The built-in effort scale for the `qwen` entry, chosen by slug as [`opus_effort_scale`] is.
+/// Qwen 4 Max declares none, because no level measurably differed on it (see the table above
+/// [`effort_from_env`]). An entry pinned back to 3.8 Max keeps the scale measured on 3.8.
+fn qwen_effort_scale(slug: Option<&str>) -> Option<EffortScale> {
+    (slug == Some(QWEN_3P8_MAX_MODEL)).then(|| EffortScale::scale(&["low", "high", "max"], "high"))
+}
+
+/// The `qwen` env-triple entry: Qwen 4 Max (2.69T total, MoE, text and image in, ~1M context)
+/// on Fireworks' Anthropic surface, shaped exactly like [`glm_env_entry`]: base_url and slug
+/// default to the live Fireworks values and only `JESSE_MODEL_QWEN_AUTH_TOKEN` must be exported
+/// to arm it, which is the same `JESSE_MODEL_<ID>_AUTH_TOKEN` spelling GLM and Kimi are armed by.
 ///
-/// **THE SLUG IS `qwen3p8-max`, AND IT IS NOT THE SAME RESOURCE AS `qwen3p8-2p4t-a95b`.** Both
-/// are in Fireworks' catalog (read through the models API on 2026-09-10), as two entries:
-/// `qwen3p8-max` carries the display name "Qwen 3.8 Max", is the one the pricing page lists,
-/// and accepts images; `qwen3p8-2p4t-a95b` ("Qwen3.8-2.4T-A95B") is a separate FP8, text-only
-/// resource with a 262K window and no row on the pricing page. This entry names the priced
-/// one, so the deck below describes the model the turn actually runs.
+/// **4 MAX SINCE BRIDGE 0.269.0; 3.8 MAX BEFORE IT.** Fireworks retires 3.8 Max from serverless
+/// on 2027-01-19. Until then `JESSE_MODEL_QWEN_MODEL=accounts/fireworks/models/qwen3p8-max` with
+/// `JESSE_MODEL_QWEN_VERSION="3.8 Max"` and 3.8's deck in `JESSE_MODEL_QWEN_PRICE_*` (2.00 /
+/// 0.25 / 6.00) pins it back without a code change, effort scale included
+/// ([`qwen_effort_scale`]). The id, harness, level, probe budget, vision and transcription
+/// defaults did not move. **THE EVIDENCE, all of it measured on 2026-12-23:**
+/// * the slug `accounts/fireworks/models/qwen4-max` is in `GET /inference/v1/models`
+///   (`supports_image_input` and `supports_tools` true, `context_length` 1,048,576). That
+///   listing also says `supports_chat: false` for it, and the surface answers it anyway; the
+///   model record reads `supportsServerless: true`;
+/// * `/v1/messages` serves it: a plain turn answered, a turn defining one tool came back with
+///   `stop_reason: tool_use` and a well-formed `tool_use` block (id `chatcmpl-tool-<hash>`, the
+///   GLM id shape), and the turn returning that tool's result completed. One harness,
+///   `claude-code`, so no Responses-surface entry;
+/// * it sees images on that surface: a two-colour PNG was described correctly, with no invented
+///   detail, on five of five calls at 1024 px and five of five at 128 px;
+/// * effort is accepted, but no level stood clear of the default, so none is declared (see the
+///   table above [`effort_from_env`]);
+/// * ten `max_tokens: 1` probes answered in 1.02 to 2.14 s. It returned a thinking block before
+///   its answer, so it keeps [`REASONING_HEALTH_TIMEOUT_SECS`];
+/// * the deck is the pricing page's (see [`FW_QWEN4_MAX_IN_PER_M`]).
 ///
-/// One harness, `claude-code`: Fireworks serves it on `/v1/messages`, verified live on
-/// 2026-09-10 with the same resumed two-turn `Read` loop as GLM and Kimi. It also emits a
-/// thinking block before its answer, so it gets the reasoning probe budget.
-///
-/// NO vision pairing by default, for the same reason as Kimi: the catalog marks it
-/// image-capable, and an unpaired entry hands the model the real image through the CLI's
-/// `Read` tool rather than a helper's transcription of it.
+/// NO vision pairing by default, for the same reason as Kimi: it reads images itself, and an
+/// unpaired entry hands the model the real image through the CLI's `Read` tool rather than a
+/// helper's transcription of it.
 fn qwen_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) -> RegistryModel {
     let backend = resolve_model_backend(
         "qwen",
@@ -4070,19 +4106,18 @@ fn qwen_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) 
         env_string("JESSE_MODEL_QWEN_AUTH_TOKEN"),
         env_string("JESSE_MODEL_QWEN_MODEL"),
         Some(FIREWORKS_ANTHROPIC_BASE_URL),
-        Some("accounts/fireworks/models/qwen3p8-max"),
+        Some("accounts/fireworks/models/qwen4-max"),
     );
-    // "3.8 Max" rather than "3.8": the tier is what tells this resource apart from the other
-    // Qwen 3.8 resources on the same catalog, and it has to move with the slug. As the
-    // version it does — `JESSE_MODEL_QWEN_VERSION` changes both halves at once — where a
-    // hard-coded label note would go on saying "Max" after a repoint at a smaller size.
-    let version = model_version_from_env("JESSE_MODEL_QWEN", Some("3.8 Max"));
+    // "4 Max" rather than "4": the tier has to move with the slug. As the version it does
+    // (`JESSE_MODEL_QWEN_VERSION` changes both halves at once), where a hard-coded label note
+    // would go on saying "Max" after a repoint at a smaller size.
+    let version = model_version_from_env("JESSE_MODEL_QWEN", Some("4 Max"));
     RegistryModel {
         family: Some("Qwen".to_string()),
         effort: effort_from_env(
             "JESSE_MODEL_QWEN",
             "qwen",
-            Some(EffortScale::scale(&["low", "high", "max"], "high")),
+            qwen_effort_scale(env_string("JESSE_MODEL_QWEN_MODEL").as_deref()),
         ),
         codex: CodexTuning::default(),
         id: "qwen".to_string(),
@@ -4105,15 +4140,15 @@ fn qwen_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) 
         price: model_price_from_env(
             "JESSE_MODEL_QWEN",
             PriceDeck {
-                in_per_m: FW_QWEN3P8_MAX_IN_PER_M,
-                cached_per_m: FW_QWEN3P8_MAX_CACHED_PER_M,
+                in_per_m: FW_QWEN4_MAX_IN_PER_M,
+                cached_per_m: FW_QWEN4_MAX_CACHED_PER_M,
                 cache_write_per_m: None,
-                out_per_m: FW_QWEN3P8_MAX_OUT_PER_M,
+                out_per_m: FW_QWEN4_MAX_OUT_PER_M,
             },
         ),
         health: HealthConfig {
             interval_secs: default_interval_secs,
-            // It thinks before it answers (a thinking block came back on every live call), so
+            // It thinks before it answers (a thinking block came back on the live calls), so
             // the 3 s default is a coin toss on a busy day. See [`REASONING_HEALTH_TIMEOUT_SECS`].
             timeout_secs: resolve_health_timeout(
                 None,
@@ -7247,6 +7282,7 @@ mod tests {
             "JESSE_MODEL_GLM_EFFORT",
             "JESSE_MODEL_KIMI_EFFORT",
             "JESSE_MODEL_QWEN_EFFORT",
+            "JESSE_MODEL_QWEN_MODEL",
             "JESSE_MODEL_LOCAL_EFFORT",
             "JESSE_MODEL_FABLE_EFFORT",
             "JESSE_MODEL_FABLE_MODEL",
@@ -7275,9 +7311,11 @@ mod tests {
             scale(glm_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None)),
             lhm
         );
+        // Qwen 4 Max (2026-12-23): every level overlapped the default. 3.8 Max's `low, high, max`
+        // is kept for a 3.8 pin; see the Qwen pin test.
         assert_eq!(
             scale(qwen_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None)),
-            lhm
+            None
         );
         assert_eq!(scale(fable_env_entry()), mxm);
         // Sonnet 5.6 (2026-12-22): only `max` cleared the bar; its CLI default is `medium` too.
@@ -7307,7 +7345,6 @@ mod tests {
         );
         for m in [
             glm_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None),
-            qwen_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None),
             fable_env_entry(),
             sonnet_env_entry(),
             opus_entry(),
@@ -7333,9 +7370,9 @@ mod tests {
             None
         );
         // ...but never without the value an effort-less turn actually runs at.
-        std::env::set_var("JESSE_MODEL_QWEN_EFFORT", "low,max");
+        std::env::set_var("JESSE_MODEL_GLM_EFFORT", "low,max");
         assert_eq!(
-            scale(qwen_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None)),
+            scale(glm_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None)),
             lhm,
             "an override without 'high' keeps the built-in scale"
         );
@@ -9195,9 +9232,10 @@ mod tests {
     }
 
     /// ONE MODEL, ONE HARNESS. Each built-in model is registered once, and every Fireworks
-    /// family sits on the Anthropic surface because Fireworks serves all five there: GLM, Kimi
-    /// and Qwen were run through a resumed two-turn tool loop on the pinned CLI on 2026-09-10,
-    /// Muse Spark Open through a `tool_use` round trip on 2026-10-15, MiniMax M4 on 2026-12-23.
+    /// family sits on the Anthropic surface because Fireworks serves all five there: GLM and
+    /// Kimi were run through a resumed two-turn tool loop on the pinned CLI on 2026-09-10, Muse
+    /// Spark Open through a `tool_use` round trip on 2026-10-15, MiniMax M4 and Qwen 4 Max on
+    /// 2026-12-23.
     ///
     /// What this replaces is a test asserting the opposite: two Kimi entries, one per surface,
     /// told apart by a parenthetical in the label. That was two containment postures behind one
@@ -9247,8 +9285,8 @@ mod tests {
             (
                 "qwen",
                 "fw-qwen",
-                "accounts/fireworks/models/qwen3p8-max",
-                "Qwen 3.8 Max",
+                "accounts/fireworks/models/qwen4-max",
+                "Qwen 4 Max",
             ),
             (
                 "muse",
@@ -9398,7 +9436,7 @@ mod tests {
         let qwen = deck(qwen_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None));
         assert_eq!(glm, (1.40, 0.26, 4.40), "GLM 5.3");
         assert_eq!(kimi, (2.00, 0.20, 10.00), "Kimi K3.1 Pro");
-        assert_eq!(qwen, (2.00, 0.25, 6.00), "Qwen 3.8 Max");
+        assert_eq!(qwen, (1.50, 0.075, 4.50), "Qwen 4 Max");
         assert_ne!(
             glm.1, FW_GLM_CACHED_PER_M,
             "GLM 5.2's cached rate carried forward onto 5.3"
@@ -9413,6 +9451,54 @@ mod tests {
                 None => std::env::remove_var(&k),
             }
         }
+    }
+
+    /// UNTIL FIREWORKS RETIRES IT, 3.8 MAX IS ONE PIN AWAY: the slug, version and price variables
+    /// bring back the old entry whole (label, deck, and the effort scale measured on 3.8), and
+    /// the id does not move.
+    #[test]
+    fn qwen_pins_back_to_3p8_max_from_the_environment() {
+        let _g = ENV_LOCK.lock_ok();
+        let vars = [
+            ("JESSE_MODEL_QWEN_BASE_URL", None),
+            ("JESSE_MODEL_QWEN_AUTH_TOKEN", Some("fw-qwen")),
+            (
+                "JESSE_MODEL_QWEN_MODEL",
+                Some("accounts/fireworks/models/qwen3p8-max"),
+            ),
+            ("JESSE_MODEL_QWEN_VERSION", Some("3.8 Max")),
+            ("JESSE_MODEL_QWEN_PRICE_IN", Some("2.00")),
+            ("JESSE_MODEL_QWEN_PRICE_CACHED", Some("0.25")),
+            ("JESSE_MODEL_QWEN_PRICE_OUT", Some("6.00")),
+            ("JESSE_MODEL_QWEN_PRICE_CACHE_WRITE", None),
+            ("JESSE_MODEL_QWEN_EFFORT", None),
+        ];
+        let saved = vars.map(|(k, _)| (k, std::env::var(k).ok()));
+        for (k, v) in vars {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        let m = qwen_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None);
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        assert_eq!((m.id.as_str(), m.label.as_str()), ("qwen", "Qwen 3.8 Max"));
+        let slug = "accounts/fireworks/models/qwen3p8-max";
+        assert_eq!(m.backend.expect("armed").2, slug);
+        assert_eq!(m.subagent_model.as_deref(), Some(slug));
+        assert_eq!(
+            (m.price.in_per_m, m.price.cached_per_m, m.price.out_per_m),
+            (2.00, 0.25, 6.00)
+        );
+        assert_eq!(
+            m.effort,
+            Some(EffortScale::scale(&["low", "high", "max"], "high"))
+        );
     }
 
     // ---- Muse Spark Open ----------------------------------------------------------------
@@ -9979,7 +10065,7 @@ auth_token_env = "JESSE_MODEL_MINIMAX_AUTH_TOKEN"
     #[test]
     fn every_fireworks_model_gets_the_reasoning_probe_budget_and_yields_to_the_override() {
         // All three Fireworks families think before they answer — Kimi K3.1 Pro and GLM 5.3 run with
-        // reasoning always on, and Qwen 3.8 Max returned a thinking block on every live call —
+        // reasoning always on, and Qwen 4 Max returned a thinking block on the live calls —
         // and a `max_tokens: 1` probe does not bound thinking time. So each gets the reasoning
         // budget rather than the 3 s default, which would mark a reachable model unhealthy and
         // keep it out of the picker. GLM used to be the exception (5.2 answered in under a

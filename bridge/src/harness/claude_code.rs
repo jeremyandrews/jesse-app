@@ -3935,7 +3935,7 @@ mod tests {
         for (id, slug) in [
             ("glm", "accounts/fireworks/models/glm-5p3"),
             ("kimi", "accounts/fireworks/models/kimi-k3p1-pro"),
-            ("qwen", "accounts/fireworks/models/qwen3p8-max"),
+            ("qwen", "accounts/fireworks/models/qwen4-max"),
         ] {
             let entry = registry
                 .get(id)

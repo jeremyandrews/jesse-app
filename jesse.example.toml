@@ -499,12 +499,13 @@ Answer the question I asked, not the one you wish I had asked.
 # in bridge/containment.toml) wherever the provider serves the model there, and the codex
 # harness only where it does not. Fireworks serves all three families below on
 # `/v1/messages` — each was run through a resumed two-turn tool loop on the pinned claude
-# CLI on 2026-09-10 — so all three are claude-code entries:
+# CLI on 2026-09-10 (Qwen 4 Max, which replaced 3.8 Max, through a tool round trip on
+# 2026-12-23) — so all three are claude-code entries:
 #
 #     id     model                                   version   deck (in / cached / out)
 #     glm    accounts/fireworks/models/glm-5p3       5.3       1.40 / 0.26 / 4.40
 #     kimi   accounts/fireworks/models/kimi-k3p1-pro K3.1 Pro  2.00 / 0.20 / 10.00
-#     qwen   accounts/fireworks/models/qwen3p8-max   3.8 Max   2.00 / 0.25 / 6.00
+#     qwen   accounts/fireworks/models/qwen4-max     4 Max     1.50 / 0.075 / 4.50
 #
 # Each DEFAULTS its base_url + slug to the live Fireworks values, so each is armed by ONE var
 # holding a Fireworks key, spelled the same way for all three: `JESSE_MODEL_GLM_AUTH_TOKEN`,
@@ -558,9 +559,16 @@ Answer the question I asked, not the one you wish I had asked.
 # surface, which was fixed on Fireworks' side and did not reproduce on 2026-09-10. A leftover
 # `JESSE_MODEL_KIMI_CODEX_*` variable arms nothing and is named by a startup warning.
 #
-# `qwen3p8-max` IS NOT `qwen3p8-2p4t-a95b`. Both are in the Fireworks catalog as separate
-# resources; the first is "Qwen 3.8 Max" and has the published price, the second
-# ("Qwen3.8-2.4T-A95B") is a text-only FP8 resource with no row on the pricing page.
+# QWEN 4 MAX REPLACED QWEN 3.8 MAX (`qwen`) in bridge 0.269.0. Fireworks retires 3.8 Max from
+# serverless on 2027-01-19; until then these lines pin it back, effort scale included:
+#
+#     JESSE_MODEL_QWEN_MODEL=accounts/fireworks/models/qwen3p8-max
+#     JESSE_MODEL_QWEN_VERSION="3.8 Max"
+#     JESSE_MODEL_QWEN_PRICE_IN=2.00
+#     JESSE_MODEL_QWEN_PRICE_CACHED=0.25
+#     JESSE_MODEL_QWEN_PRICE_OUT=6.00
+#
+# It reads images itself (right on 10 of 10 calls, 2026-12-23), so it stays UNPAIRED like `kimi`.
 #
 # MUSE SPARK OPEN (`muse`) is the fourth Fireworks family, Meta's open-weights model (816B
 # total / 42B active MoE, text + image in, ~1M context), and it is armed the same way, by one
@@ -858,12 +866,14 @@ Answer the question I asked, not the one you wish I had asked.
 #                  answer is a control that silently does nothing, which is the one thing the
 #                  picker is not allowed to offer. The built-ins' scales were set from live
 #                  turns, not vendor tables (see `effort_from_env` in bridge/src/config.rs):
-#                    glm, qwen ... low, high, max     fable ......... high, max
+#                    glm ......... low, high, max     fable ......... high, max
 #                    opus ........ medium, xhigh, max (its CLI default is `medium`)
 #                    sonnet ...... medium, max (its CLI default is `medium`)
 #                                  (both on 5.6; a 5.5 pin keeps medium, high, max)
 #                    muse ........ low, medium, high
 #                    minimax ..... low, high, max
+#                    qwen ........ none. No level measurably differed on Qwen 4 Max
+#                                  (2026-12-23); a 3.8 Max pin keeps low, high, max
 #                    kimi ........ none. On K3 `low` and `max` did not differ measurably on
 #                                  Fireworks; K3.1 Pro (2026-11-05) does move with effort,
 #                                  and JESSE_MODEL_KIMI_EFFORT=low,high,max declares it

@@ -3334,7 +3334,7 @@ impl ModelRegistry {
     ///   1. the built-in ambient `opus` (always present, never configurable — a declarative
     ///      or env entry that tries to redefine it is refused);
     ///   2. the `JESSE_MODEL_GLM_*` / `JESSE_MODEL_KIMI_*` / `JESSE_MODEL_QWEN_*` /
-    ///      `JESSE_MODEL_MUSE_*` / `JESSE_MODEL_MINIMAX_*` / `JESSE_MODEL_LOCAL_*` env triples —
+    ///      `JESSE_MODEL_MUSE_*` / `JESSE_MODEL_MINIMAX_*` / `JESSE_MODEL_LOCAL_*` env triples:
     ///      one entry per model, each on one harness, with every id a model used to answer to
     ///      kept as an alias so nothing deployed breaks;
     ///   3. the declarative `[[models]]` array from the bridge config file (the same TOML the
@@ -3965,8 +3965,8 @@ fn minimax_backend(
 ///   `claude-code`, so no Responses-surface entry;
 /// * it sees images on that surface: a two-colour PNG was described correctly on five of five
 ///   calls;
-/// * effort: `low`, `high`, `max` declared, default `high` — see the table above
-///   [`effort_from_env`];
+/// * effort: `low`, `high`, `max` declared, default `high` (see the table above
+///   [`effort_from_env`]);
 /// * the deck is the pricing page's (see [`FW_MINIMAX_M4_IN_PER_M`]).
 ///
 /// NO vision pairing by default, for Kimi's reason: the model reads images itself, so an
@@ -4000,7 +4000,7 @@ fn minimax_env_entry(
         subagent_model: backend.as_ref().map(|(_, _, m)| m.clone()),
         configured: backend.is_some(),
         backend,
-        // READ-WRITE unless `JESSE_MODEL_MINIMAX_READ_ONLY` says otherwise — the same default
+        // READ-WRITE unless `JESSE_MODEL_MINIMAX_READ_ONLY` says otherwise, the same default
         // every model has. See [`DEFAULT_MODEL_LEVEL`].
         level: access_level(env_flag_true("JESSE_MODEL_MINIMAX_READ_ONLY")),
         harness: CLAUDE_CODE_ID.to_string(),
@@ -9194,7 +9194,7 @@ mod tests {
     }
 
     /// ONE MODEL, ONE HARNESS. Each built-in model is registered once, and every Fireworks
-    /// family sits on the Anthropic surface because Fireworks serves all five there — GLM, Kimi
+    /// family sits on the Anthropic surface because Fireworks serves all five there: GLM, Kimi
     /// and Qwen were run through a resumed two-turn tool loop on the pinned CLI on 2026-09-10,
     /// Muse Spark Open through a `tool_use` round trip on 2026-10-15, MiniMax M4 on 2026-12-23.
     ///

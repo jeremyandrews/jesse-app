@@ -10064,8 +10064,8 @@ auth_token_env = "JESSE_MODEL_MINIMAX_AUTH_TOKEN"
 
     #[test]
     fn every_fireworks_model_gets_the_reasoning_probe_budget_and_yields_to_the_override() {
-        // All three Fireworks families think before they answer — Kimi K3.1 Pro and GLM 5.3 run with
-        // reasoning always on, and Qwen 4 Max returned a thinking block on the live calls —
+        // All three Fireworks families think before they answer (Kimi K3.1 Pro and GLM 5.3 run with
+        // reasoning always on, and Qwen 4 Max returned a thinking block on the live calls),
         // and a `max_tokens: 1` probe does not bound thinking time. So each gets the reasoning
         // budget rather than the 3 s default, which would mark a reachable model unhealthy and
         // keep it out of the picker. GLM used to be the exception (5.2 answered in under a

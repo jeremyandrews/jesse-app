@@ -500,7 +500,7 @@ Answer the question I asked, not the one you wish I had asked.
 # harness only where it does not. Fireworks serves all three families below on
 # `/v1/messages` — each was run through a resumed two-turn tool loop on the pinned claude
 # CLI on 2026-09-10 (Qwen 4 Max, which replaced 3.8 Max, through a tool round trip on
-# 2026-12-23) — so all three are claude-code entries:
+# 2026-12-23), so all three are claude-code entries:
 #
 #     id     model                                   version   deck (in / cached / out)
 #     glm    accounts/fireworks/models/glm-5p3       5.3       1.40 / 0.26 / 4.40

@@ -4100,11 +4100,13 @@ fn qwen_effort_scale(slug: Option<&str>) -> Option<EffortScale> {
 /// unpaired entry hands the model the real image through the CLI's `Read` tool rather than a
 /// helper's transcription of it.
 fn qwen_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) -> RegistryModel {
+    let slug = env_string("JESSE_MODEL_QWEN_MODEL");
+    let effort = qwen_effort_scale(slug.as_deref());
     let backend = resolve_model_backend(
         "qwen",
         env_string("JESSE_MODEL_QWEN_BASE_URL"),
         env_string("JESSE_MODEL_QWEN_AUTH_TOKEN"),
-        env_string("JESSE_MODEL_QWEN_MODEL"),
+        slug,
         Some(FIREWORKS_ANTHROPIC_BASE_URL),
         Some("accounts/fireworks/models/qwen4-max"),
     );
@@ -4114,11 +4116,7 @@ fn qwen_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) 
     let version = model_version_from_env("JESSE_MODEL_QWEN", Some("4 Max"));
     RegistryModel {
         family: Some("Qwen".to_string()),
-        effort: effort_from_env(
-            "JESSE_MODEL_QWEN",
-            "qwen",
-            qwen_effort_scale(env_string("JESSE_MODEL_QWEN_MODEL").as_deref()),
-        ),
+        effort: effort_from_env("JESSE_MODEL_QWEN", "qwen", effort),
         codex: CodexTuning::default(),
         id: "qwen".to_string(),
         label: derive_model_label("Qwen", version.as_deref(), None),
@@ -7369,6 +7367,12 @@ mod tests {
             scale(glm_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None)),
             None
         );
+        // ...and Qwen 4 Max, which declares none, takes the scale its docs offer.
+        std::env::set_var("JESSE_MODEL_QWEN_EFFORT", "high,max");
+        assert_eq!(
+            scale(qwen_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None)),
+            Some((vec!["high".to_string(), "max".into()], "high".to_string()))
+        );
         // ...but never without the value an effort-less turn actually runs at.
         std::env::set_var("JESSE_MODEL_GLM_EFFORT", "low,max");
         assert_eq!(
@@ -10064,7 +10068,7 @@ auth_token_env = "JESSE_MODEL_MINIMAX_AUTH_TOKEN"
 
     #[test]
     fn every_fireworks_model_gets_the_reasoning_probe_budget_and_yields_to_the_override() {
-        // All three Fireworks families think before they answer (Kimi K3.1 Pro and GLM 5.3 run with
+        // The three Fireworks families here think before they answer (Kimi K3.1 Pro and GLM 5.3 run with
         // reasoning always on, and Qwen 4 Max returned a thinking block on the live calls),
         // and a `max_tokens: 1` probe does not bound thinking time. So each gets the reasoning
         // budget rather than the 3 s default, which would mark a reachable model unhealthy and

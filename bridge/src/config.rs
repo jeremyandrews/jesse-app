@@ -3963,8 +3963,9 @@ fn minimax_backend(
 ///   `stop_reason: tool_use` and a well-formed `tool_use` block (id `chatcmpl-tool-<hash>`, the
 ///   GLM id shape), and the turn returning that tool's result completed. One harness,
 ///   `claude-code`, so no Responses-surface entry;
-/// * it sees images on that surface: a two-colour PNG was described correctly on five of five
-///   calls;
+/// * it sees images on that surface: the colours and sides of a two-colour PNG were right on
+///   fifteen of fifteen calls. At 128 px it saw a blend at the hard edge on four of ten; at
+///   1024 px it described the edge correctly on five of five;
 /// * effort: `low`, `high`, `max` declared, default `high` (see the table above
 ///   [`effort_from_env`]);
 /// * the deck is the pricing page's (see [`FW_MINIMAX_M4_IN_PER_M`]).

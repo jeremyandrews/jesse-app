@@ -33,8 +33,10 @@ uses the Fireworks key the bridge already has, so a deploy alone puts it in the 
 - **Deck** `FW_MINIMAX_M4_*`: $0.80 in / $0.05 cached / $3.10 out per 1M, from
   https://docs.fireworks.ai/serverless/pricing (read 2026-12-23), overridable via
   `JESSE_MODEL_MINIMAX_PRICE_{IN,CACHED,OUT}`.
-- **Measured 2026-12-23:** text and a full tool round trip worked on `/v1/messages`, an image was
-  described correctly 5 times of 5, and the effort counts are in `config.rs`'s effort table.
+- **Measured 2026-12-23:** text and a full tool round trip worked on `/v1/messages`, the
+  colours and sides of a test image were right 15 times of 15 (on a tiny 128 px image it also saw
+  a blend that is not there 4 times of 10; at 1024 px, never), and the effort counts are in
+  `config.rs`'s effort table.
 - MiniMax is in no default, fallback, reviewer or routed job.
 
 ## [bridge 0.267.0] - 2026-12-22

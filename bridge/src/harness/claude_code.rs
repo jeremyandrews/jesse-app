@@ -4181,7 +4181,7 @@ mod tests {
                 assert_eq!(env.get(var).map(String::as_str), Some(want), "{var}");
             }
             assert!(
-                !cmd_argv(&cmd).iter().any(|a| a == token),
+                !cmd_argv(&cmd).contains(&token.to_string()),
                 "the key is never on the command line, where `ps` would show it"
             );
         }

@@ -63,12 +63,15 @@ pub const FW_GLM_5P3_IN_PER_M: f64 = 1.40;
 pub const FW_GLM_5P3_CACHED_PER_M: f64 = 0.26;
 pub const FW_GLM_5P3_OUT_PER_M: f64 = 4.40;
 
-/// Qwen 3.8 Max on Fireworks (`qwen3p8-max`): $2.00 in / $0.25 cached / $6.00 out (pricing
-/// page and model page, 2026-09-10). The DEFAULT deck for the `qwen` registry entry,
-/// overridable via `JESSE_MODEL_QWEN_PRICE_{IN,CACHED,OUT}`.
-pub const FW_QWEN3P8_MAX_IN_PER_M: f64 = 2.00;
-pub const FW_QWEN3P8_MAX_CACHED_PER_M: f64 = 0.25;
-pub const FW_QWEN3P8_MAX_OUT_PER_M: f64 = 6.00;
+/// Qwen 4 Max on Fireworks (`qwen4-max`): $1.50 in / $0.075 cached / $4.50 out, the serverless
+/// standard tier (https://docs.fireworks.ai/serverless/pricing, read 2026-12-23; the model page,
+/// https://fireworks.ai/models/fireworks/qwen4-max, read the same day, agrees). The priority
+/// tier's $1.875 / $0.09375 / $5.625 is not what a plain request is billed. The DEFAULT deck for
+/// the `qwen` registry entry, overridable via `JESSE_MODEL_QWEN_PRICE_{IN,CACHED,OUT}`. It
+/// replaced Qwen 3.8 Max's $2.00 / $0.25 / $6.00 deck in bridge 0.269.0.
+pub const FW_QWEN4_MAX_IN_PER_M: f64 = 1.50;
+pub const FW_QWEN4_MAX_CACHED_PER_M: f64 = 0.075;
+pub const FW_QWEN4_MAX_OUT_PER_M: f64 = 4.50;
 
 /// Muse Spark Open on Fireworks (`muse-spark-open`): $1.25 in / $0.15 cached / $4.25 out
 /// (model page https://fireworks.ai/models/fireworks/muse-spark-open, 2026-10-15). Neither

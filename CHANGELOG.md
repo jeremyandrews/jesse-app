@@ -31,8 +31,8 @@ round started there could be told that `main` was red before the first new read 
 - **A new default branch is followed.** A record kept while a head's CI runs now names the branch
   that was read, so an idle repository is not read on the branch it had before.
 - **A run that reports `Blocked by main red:`** is held on what `main` fails in a read at most 30
-  minutes old: an older record is read afresh first. It is let go as before: when `main` is read green on its
-  checks, or with the hold off.
+  minutes old: an older record is read afresh first. It is let go as before: when `main` is
+  read green on its checks, or with the hold off.
 
 ## [bridge 0.270.0] - 2026-12-28
 

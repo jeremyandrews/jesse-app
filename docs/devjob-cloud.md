@@ -814,7 +814,8 @@ starting work that would hit the same failure. Now (code: `bridge/src/hostrun/ma
   times the cadence; after a restart, say) puts no sentence in a prompt, moves nothing in the queue
   and starts no CI pause until `main` is read again. A run that reports `Blocked by main red:`
   while the record is that old is held on what a new read finds. Landing uses a read at most 10
-  minutes old, and a merge past the failure reads `main` again. Age alone never lets a held run go: that takes a read of `main`, or the hold turned off.
+  minutes old, and a merge past the failure reads `main` again. Age alone
+  never lets a held run go: that takes a read of `main`, or the hold turned off.
 - **Inherited red waits at landing.** When a pull request's CI is red and every failing check on
   its head is failing on `main`'s newest concluded head too (the same check name; where both sides
   name tests, the pull request's failing tests are among `main`'s), the land step waits with the

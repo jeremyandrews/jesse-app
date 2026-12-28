@@ -569,8 +569,8 @@ impl HostRuns {
                 .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The time, for how long a pause's sweep has taken.
-    fn sweep_clock(&self) -> u64 {
+    /// The time, for how long a pause's sweep or another slow read of GitHub has taken.
+    pub(super) fn sweep_clock(&self) -> u64 {
         #[cfg(test)]
         let skew = self
             .known_red

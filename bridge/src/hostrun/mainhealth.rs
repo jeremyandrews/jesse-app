@@ -108,9 +108,12 @@ impl MainHealth {
     /// red record, or one that does not say when it was read, is no evidence that `main` is red
     /// now. It is not evidence of green either: no held run is let go on it.
     pub fn red_now(&self, now: u64) -> bool {
-        self.red
-            && ms_of(&self.checked_at)
-                .is_some_and(|t| now.saturating_sub(t) <= RED_RECORD_MAX_AGE_MS)
+        self.red && self.read_lately(now)
+    }
+
+    /// Whether it was read at most [`RED_RECORD_MAX_AGE_MS`] before `now`.
+    fn read_lately(&self, now: u64) -> bool {
+        ms_of(&self.checked_at).is_some_and(|t| now.saturating_sub(t) <= RED_RECORD_MAX_AGE_MS)
     }
 
     /// The failing checks' names.
@@ -259,9 +262,10 @@ pub fn next_health(
             head: Some(head.to_string()),
             ..base
         },
-        // Pending, or no check yet: the last known state stands.
+        // Pending, or no check yet: the last known state stands, on the branch just read.
         Ok(_) => match prev {
             Some(p) => MainHealth {
+                branch: branch.to_string(),
                 pending_head: (p.head.as_deref() != Some(head)).then(|| head.to_string()),
                 checked_at: now.to_string(),
                 ..p.clone()
@@ -933,13 +937,18 @@ impl HostRuns {
 
     /// A round of `rec` ended [`BLOCKED_PREFIX`] on `named`: its next round ([`AUTO_MAIN_GREEN`])
     /// is queued now and held (`waiting_for` `main red <repo>`) until `main` is green on the
-    /// checks it waits on ([`hold_checks`]), of a `main` read lately ([`HostRuns::main_health_fresh`],
-    /// DJ85). Not Needs me, no alert. Blocking. The caller does not hold
+    /// checks it waits on ([`hold_checks`]). A record too old to go by is read afresh first (DJ85); any
+    /// other is taken as it is, so the watcher seldom waits for GitHub here. Not Needs me, no
+    /// alert. Blocking. The caller does not hold
     /// the gate: what the round needs from origin is read off it, as a hand off does. Answers
     /// the record as it then stands; one whose round could not be queued stays as it ended.
     pub(crate) fn hold_for_main_red(&self, rec: RunRecord, named: &[String]) -> RunRecord {
         let base = rec.default_branch.clone().unwrap_or_else(|| "main".into());
-        let main = self.main_health_fresh(&rec.repo, &base, now_ms());
+        let now = now_ms();
+        let main = self
+            .main_health_of(&rec.repo)
+            .filter(|h| h.read_lately(now))
+            .or_else(|| self.main_health_fresh(&rec.repo, &base, now));
         let checks = hold_checks(named, main.as_ref());
         let text = main_green_text(&base, &checks);
         let prepared = self.prepare_round(&rec);

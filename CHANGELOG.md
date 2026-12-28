@@ -24,11 +24,14 @@ round started there could be told that `main` was red before the first new read 
 
 - **Read until green.** A repository whose stored record is red or names a `pending_head` is read
   every 10 minutes with no live run too, after a restart as well, until it is green with nothing
-  pending. An idle green repository is still not read, and `local/` never is.
+  pending. An idle repository that is green with nothing pending is still not read, and
+  `local/` never is.
 - **An old red record is no evidence.** One read more than 30 minutes ago puts no red `main`
   sentence in a prompt, moves nothing in the queue and starts no CI pause.
-- **A run that reports `Blocked by main red:`** is held on what `main` fails in a read at most 10
-  minutes old, not on whatever was stored. It is let go as before: when `main` is read green on its
+- **A new default branch is followed.** A record kept while a head's CI runs now names the branch
+  that was read, so an idle repository is not read on the branch it had before.
+- **A run that reports `Blocked by main red:`** is held on what `main` fails in a read at most 30
+  minutes old: an older record is read afresh first. It is let go as before: when `main` is read green on its
   checks, or with the hold off.
 
 ## [bridge 0.270.0] - 2026-12-28

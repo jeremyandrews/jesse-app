@@ -8,7 +8,7 @@
 
 use super::messages::{cloud_rig, hook_fires, on_cloud_as, steer_rig, SteerCloud};
 use super::*;
-use crate::hostrun::mainhealth::MainHealth;
+use crate::hostrun::mainhealth::{MainHealth, RED_RECORD_MAX_AGE_MS};
 use crate::hostrun::mergebase::{
     merge_base_first, steer_due, steer_text, steers_line, with_merge_base_first,
     MERGE_STEER_EVERY_MS,
@@ -303,6 +303,20 @@ async fn a_message_sent_while_the_base_is_red_carries_its_note() {
     look(&r, at).await;
     assert_eq!(steers(&r, &id)[0].text, steer_text("main", Some(&note)));
     assert!(steer_text("main", Some(&note)).ends_with(&note));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_red_record_that_grows_old_while_the_base_is_read_is_not_in_the_message() {
+    let s = Scratch::new();
+    let (r, id, _) = studio_run(&s).await;
+    set_base(&r, MOVED);
+    let at = started(&r, &id) + 4 * HOUR;
+    red_main(&r, at - RED_RECORD_MAX_AGE_MS + 60_000);
+    assert!(r.svc.main_red_note("o/n", at).is_some(), "not old yet");
+    // Reading the base's head takes two minutes.
+    *lock(&r.forge.slow_head) = Some((r.svc.known_red.skew.clone(), 120_000));
+    look(&r, at).await;
+    assert_eq!(steers(&r, &id)[0].text, steer_text("main", None));
 }
 
 #[tokio::test(start_paused = true)]

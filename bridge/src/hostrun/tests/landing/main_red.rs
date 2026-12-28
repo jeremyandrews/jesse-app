@@ -931,6 +931,51 @@ async fn a_pending_head_with_no_live_run_is_read_until_its_ci_ends_and_no_more()
 }
 
 #[tokio::test]
+async fn a_pending_head_of_a_new_default_branch_is_read_on_that_branch_once_idle() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig(&s);
+    // `main` was green; the default branch is now `trunk`, whose head still runs its CI.
+    set_main_ci(&r, M1, Vec::new());
+    r.svc.store_main_health(MainHealth {
+        red: false,
+        ..red_read_ago(MAIN_CHECK_EVERY_MS, &[])
+    });
+    set_main_pending(&r, M2);
+    set_main(&r, M1);
+    lock(&r.forge.heads).insert("o/n trunk".into(), M2.into());
+    let id = r.svc.start(free_in("o/n", "last")).await.unwrap().run_id;
+    update_run(&r.svc.settings.run_dir(&id), |x| {
+        x.default_branch = Some("trunk".into())
+    })
+    .unwrap();
+    let t0 = now_ms();
+    pass_all(&r, t0).await;
+    finish_round(&r, &id, 0, Some("Done.\n"), "");
+    pass_all(&r, t0 + 1000).await;
+    assert_eq!(r.svc.get(&id).unwrap().status, RunStatus::Reported);
+    for k in 1..3 {
+        pass_all(&r, t0 + k * MAIN_CHECK_EVERY_MS).await;
+        let v = r.svc.main_health_json()["o/n"].clone();
+        assert_eq!(
+            (v["branch"].clone(), v["pending_head"].clone()),
+            (json!("trunk"), json!(M2)),
+            "{k}"
+        );
+    }
+    set_main_ci(&r, M2, Vec::new());
+    set_main(&r, M1);
+    pass_all(&r, t0 + 3 * MAIN_CHECK_EVERY_MS).await;
+    let v = r.svc.main_health_json()["o/n"].clone();
+    assert_eq!(
+        (v["head"].clone(), v["pending_head"].clone()),
+        (json!(M2), Value::Null)
+    );
+    assert_eq!(*lock(&r.forge.ci_asks), vec![format!("o/n {M2}"); 4]);
+}
+
+#[tokio::test]
 async fn an_idle_green_main_and_a_local_repository_are_never_read() {
     let s = Scratch::new();
     let (r, t0) = last_run_ended(&s, |r| set_main_ci(r, M1, Vec::new())).await;
@@ -1036,6 +1081,13 @@ async fn an_old_red_record_moves_nothing_in_the_queue() {
     };
     let a = r.svc.create(&names).unwrap().run_id;
     let b = r.svc.create(&free_in("o/n", "clear")).unwrap().run_id;
+    // `names` has waited longest, whatever the clock said as they were created.
+    for (id, ago) in [(&a, 2000), (&b, 1000)] {
+        update_run(&r.svc.settings.run_dir(id), |x| {
+            x.queued_at = Some(rfc(now_ms() - ago))
+        })
+        .unwrap();
+    }
     r.svc.pump(now_ms());
     assert_eq!(r.svc.get(&a).unwrap().status, RunStatus::Running);
     assert_eq!(r.svc.get(&b).unwrap().status, RunStatus::Queued);
@@ -1058,6 +1110,36 @@ async fn a_round_blocked_by_main_red_is_held_on_what_main_fails_now_not_on_an_ol
     let rec = r.svc.get(&id).unwrap();
     assert_eq!(rec.status, RunStatus::Queued, "{rec:?}");
     assert_eq!(rec.main_red.unwrap().checks, vec!["test".to_string()]);
+}
+
+#[tokio::test]
+async fn a_blocked_run_is_held_without_a_read_of_github_unless_the_record_is_old() {
+    for (ago, reads) in [(2 * MAIN_CHECK_EVERY_MS, 0), (OLD, 1)] {
+        let s = Scratch::new();
+        remote_fixture(&s);
+        vault_fixture(&s);
+        let r = rig_wide(&s);
+        set_main_ci(&r, M1, vec![check("test", &[])]);
+        r.svc.store_main_health(red_read_ago(ago, &[]));
+        let id = cloud_run(&r, &s, "o/n", "cheld", true, None);
+        let rec = r.svc.get(&id).unwrap();
+        let after = r.svc.cloud_ended(&CloudEnd {
+            job: rec.cloud.as_ref().unwrap().job_name.clone().unwrap(),
+            status: RunStatus::Reported,
+            report_path: Some(format!("Inbox/2026-12-20-{id}-1.md")),
+            continued_as: None,
+            error: None,
+            leaks: Vec::new(),
+            no_work: false,
+            pull_request: Some(url(9)),
+            wants_normal_round: None,
+            handoff_checkpoint: None,
+            blocked_main_red: Some(Vec::new()),
+        });
+        let held = after.unwrap().main_red.unwrap();
+        assert_eq!(held.checks, vec!["test".to_string()]);
+        assert_eq!(main_reads(&r), reads, "{ago}");
+    }
 }
 
 #[tokio::test]

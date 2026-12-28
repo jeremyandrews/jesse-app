@@ -808,12 +808,13 @@ starting work that would hit the same failure. Now (code: `bridge/src/hostrun/ma
 - **Until it is green (0.271.0).** Reading stopped with a repository's last live run, so a record
   left red then stayed red after `main` had recovered. An idle repository is now read, at the same
   10 minutes, until its record is green with nothing pending; the branch is the one the record
-  names. An idle green repository is not read, nor is a `local/` one.
+  names. An idle repository that is green with nothing pending is not read, and a `local/` one
+  never is.
 - **An old red record is no evidence (0.271.0).** One last read more than 30 minutes ago (three
   times the cadence; after a restart, say) puts no sentence in a prompt, moves nothing in the queue
-  and starts no CI pause until `main` is read again. Landing, a merge past the failure and the
-  hold of a run that reports `Blocked by main red:` use a read at most 10 minutes old. Age alone
-  never lets a held run go: that takes a read of `main`, or the hold turned off.
+  and starts no CI pause until `main` is read again. A run that reports `Blocked by main red:`
+  while the record is that old is held on what a new read finds. Landing uses a read at most 10
+  minutes old, and a merge past the failure reads `main` again. Age alone never lets a held run go: that takes a read of `main`, or the hold turned off.
 - **Inherited red waits at landing.** When a pull request's CI is red and every failing check on
   its head is failing on `main`'s newest concluded head too (the same check name; where both sides
   name tests, the pull request's failing tests are among `main`'s), the land step waits with the

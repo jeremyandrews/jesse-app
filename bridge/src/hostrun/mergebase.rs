@@ -275,6 +275,7 @@ impl HostRuns {
         now: u64,
     ) -> Result<(), String> {
         let this = self.clone();
+        let began = self.sweep_clock();
         let made = tokio::task::spawn_blocking(move || {
             if !this.base_moved(&rec)? {
                 return Ok(None);
@@ -287,7 +288,9 @@ impl HostRuns {
             else {
                 return Ok(None);
             };
-            let text = steer_text(base_of(&cur), this.main_red_note(&cur.repo, now).as_deref());
+            // `now` is when the check began: a red record may have grown old while GitHub answered.
+            let at = now + this.sweep_clock().saturating_sub(began);
+            let text = steer_text(base_of(&cur), this.main_red_note(&cur.repo, at).as_deref());
             let msg = this.new_message(&cur, &text, true, now);
             if !cur.on_cloud() {
                 let queued = this

@@ -8,7 +8,7 @@
 
 use super::messages::{cloud_rig, hook_fires, on_cloud_as, steer_rig, SteerCloud};
 use super::*;
-use crate::hostrun::mainhealth::MainHealth;
+use crate::hostrun::mainhealth::{MainHealth, RED_RECORD_MAX_AGE_MS};
 use crate::hostrun::mergebase::{
     merge_base_first, steer_due, steer_text, steers_line, with_merge_base_first,
     MERGE_STEER_EVERY_MS,
@@ -35,7 +35,8 @@ fn set_base(r: &Rig, sha: &str) {
     lock(&r.forge.heads).insert("o/n main".into(), sha.into());
 }
 
-fn red_main(r: &Rig) {
+/// `main` read red at `at`.
+fn red_main(r: &Rig, at: u64) {
     lock(&r.svc.main_health).insert(
         "o/n".into(),
         MainHealth {
@@ -47,9 +48,9 @@ fn red_main(r: &Rig) {
                 name: "clippy".into(),
                 ..FailingCheck::default()
             }],
-            since: Some(rfc(now_ms())),
+            since: Some(rfc(at)),
             pending_head: None,
-            checked_at: rfc(now_ms()),
+            checked_at: rfc(at),
             ..MainHealth::default()
         },
     );
@@ -176,13 +177,13 @@ async fn a_local_repository_has_no_remote_and_its_rounds_no_merge() {
 async fn a_round_that_starts_on_a_red_base_keeps_its_note_after_the_merge() {
     let s = Scratch::new();
     let (r, id, _) = studio_run(&s).await;
-    red_main(&r);
+    red_main(&r, now_ms());
     finish_round(&r, &id, 0, Some("Done.\n"), "");
     r.svc.pass(now_ms()).await;
     r.svc.reply_and_pump(&id, "Go on.").await.unwrap();
     let rec = r.svc.get(&id).unwrap();
     assert_eq!(rec.status, RunStatus::Running, "{rec:?}");
-    let note = r.svc.main_red_note("o/n").unwrap();
+    let note = r.svc.main_red_note("o/n", now_ms()).unwrap();
     let given =
         runner::round_input(&r.svc.settings.run_dir(&id), &rec, rec.round().unwrap()).unwrap();
     assert_eq!(
@@ -296,11 +297,26 @@ async fn a_message_sent_while_the_base_is_red_carries_its_note() {
     let s = Scratch::new();
     let (r, id, _) = studio_run(&s).await;
     set_base(&r, MOVED);
-    red_main(&r);
-    let note = r.svc.main_red_note("o/n").unwrap();
-    look(&r, started(&r, &id) + 4 * HOUR).await;
+    let at = started(&r, &id) + 4 * HOUR;
+    red_main(&r, at);
+    let note = r.svc.main_red_note("o/n", at).unwrap();
+    look(&r, at).await;
     assert_eq!(steers(&r, &id)[0].text, steer_text("main", Some(&note)));
     assert!(steer_text("main", Some(&note)).ends_with(&note));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_red_record_that_grows_old_while_the_base_is_read_is_not_in_the_message() {
+    let s = Scratch::new();
+    let (r, id, _) = studio_run(&s).await;
+    set_base(&r, MOVED);
+    let at = started(&r, &id) + 4 * HOUR;
+    red_main(&r, at - RED_RECORD_MAX_AGE_MS + 60_000);
+    assert!(r.svc.main_red_note("o/n", at).is_some(), "not old yet");
+    // Reading the base's head takes two minutes.
+    *lock(&r.forge.slow_head) = Some((r.svc.known_red.skew.clone(), 120_000));
+    look(&r, at).await;
+    assert_eq!(steers(&r, &id)[0].text, steer_text("main", None));
 }
 
 #[tokio::test(start_paused = true)]

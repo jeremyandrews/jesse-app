@@ -6,7 +6,8 @@
 //! saw red CI with no word that `main` was red too, and the queue kept starting work that would
 //! hit the same failure.
 //!
-//! 1. **Tracked per repository.** For every repository with a queued, running or landing run, the
+//! 1. **Tracked per repository.** For every repository with a queued, running, reviewing or landing
+//!    run, and every one whose record is red or names a [`MainHealth::pending_head`] (DJ85), the
 //!    watcher reads the check runs of the head of its default branch on the land check's cadence
 //!    ([`MAIN_CHECK_EVERY_MS`], [`super::land::LAND_CHECK_EVERY_MS`]) through
 //!    [`super::sys::Forge::commit_ci`]: green or red, the failing checks, and the tests and files
@@ -23,6 +24,11 @@
 //!    ([`AUTO_MAIN_GREEN`]) ready, which starts by itself once `main` is green on those checks.
 //! 4. **The queue avoids known red.** Within one priority, a queued run whose text names a failing
 //!    test or its file goes behind the others, and one that names the fix goes ahead ([`rank`]).
+//!
+//! AN OLD RED RECORD IS NO EVIDENCE (DJ85). Only a repository with a live run was read, so a record
+//! left red as its last run ended stayed red for good, and the next round there was told so. Now it
+//! is read until it is green with nothing pending, and what acts on a red `main` asks
+//! [`MainHealth::red_now`] or reads it afresh. Age alone never lets a held run go.
 
 use std::collections::BTreeMap;
 
@@ -34,6 +40,8 @@ use super::*;
 
 /// How often the tracker reads one repository's `main`: the land check's cadence.
 pub const MAIN_CHECK_EVERY_MS: u64 = super::land::LAND_CHECK_EVERY_MS;
+/// The oldest a red record may be and still say that `main` is red now ([`MainHealth::red_now`]).
+pub const RED_RECORD_MAX_AGE_MS: u64 = 3 * MAIN_CHECK_EVERY_MS;
 /// The file under the runs root the tracker keeps its state in.
 pub const MAIN_HEALTH_FILE: &str = "main-health.json";
 /// The line a round's report ends with when its only failures are `main`'s.
@@ -96,6 +104,18 @@ pub struct MainHealth {
 }
 
 impl MainHealth {
+    /// THE AGE TEST (DJ85): red, and read at most [`RED_RECORD_MAX_AGE_MS`] before `now`. An older
+    /// red record, or one that does not say when it was read, is no evidence that `main` is red
+    /// now. It is not evidence of green either: no held run is let go on it.
+    pub fn red_now(&self, now: u64) -> bool {
+        self.red && self.read_lately(now)
+    }
+
+    /// Whether it was read at most [`RED_RECORD_MAX_AGE_MS`] before `now`.
+    fn read_lately(&self, now: u64) -> bool {
+        ms_of(&self.checked_at).is_some_and(|t| now.saturating_sub(t) <= RED_RECORD_MAX_AGE_MS)
+    }
+
     /// The failing checks' names.
     pub fn failing_checks(&self) -> Vec<String> {
         if !self.red {
@@ -242,9 +262,10 @@ pub fn next_health(
             head: Some(head.to_string()),
             ..base
         },
-        // Pending, or no check yet: the last known state stands.
+        // Pending, or no check yet: the last known state stands, on the branch just read.
         Ok(_) => match prev {
             Some(p) => MainHealth {
+                branch: branch.to_string(),
                 pending_head: (p.head.as_deref() != Some(head)).then(|| head.to_string()),
                 checked_at: now.to_string(),
                 ..p.clone()
@@ -678,8 +699,9 @@ impl HostRuns {
         h
     }
 
-    /// The repositories the tracker reads: every GitHub repository with a queued, running or
-    /// landing run, each with its default branch, keyed by lower case name.
+    /// The repositories the tracker reads, each with its default branch, keyed by lower case name:
+    /// every GitHub repository with a queued, running, reviewing or landing run, and every one
+    /// whose record is red or names a pending head, until it is green with nothing pending (DJ85).
     fn tracked_repos(&self) -> BTreeMap<String, (String, String)> {
         let mut out = BTreeMap::new();
         for (_, r) in self.runs() {
@@ -696,6 +718,12 @@ impl HostRuns {
                 let branch = r.default_branch.clone().unwrap_or_else(|| "main".into());
                 out.entry(r.repo.to_lowercase())
                     .or_insert((r.repo.clone(), branch));
+            }
+        }
+        for (key, h) in lock(&self.main_health).iter() {
+            if (h.red || h.pending_head.is_some()) && !is_local_repo(&h.repo) {
+                out.entry(key.clone())
+                    .or_insert_with(|| (h.repo.clone(), h.branch.clone()));
             }
         }
         out
@@ -798,9 +826,10 @@ impl HostRuns {
         freed
     }
 
-    /// What a round of `repo` starting now is told of its red `main` ([`MainHealth::sentence`]).
-    pub fn main_red_note(&self, repo: &str) -> Option<String> {
-        let h = self.main_health_of(repo)?;
+    /// What a round of `repo` starting at `now` is told of its red `main`
+    /// ([`MainHealth::sentence`]); nothing on an old record ([`MainHealth::red_now`]).
+    pub fn main_red_note(&self, repo: &str, now: u64) -> Option<String> {
+        let h = self.main_health_of(repo).filter(|h| h.red_now(now))?;
         let mut s = h.sentence()?;
         if let Some(f) = h.fix.as_ref().filter(|_| self.known_red_repo(repo)) {
             s.push_str(&super::knownred::fix_sentence(
@@ -868,26 +897,27 @@ impl HostRuns {
         true
     }
 
-    /// Each queued run's [`Rank`] among `runs`, for the ones whose repository's `main` is red:
-    /// read from its draft (`section.md`) and its queued round's text. Empty while every `main`
-    /// is green.
+    /// Each queued run's [`Rank`] among `runs`, for the ones whose repository's `main` is red at
+    /// `now` ([`MainHealth::red_now`]): read from its draft (`section.md`) and its queued round's
+    /// text. Empty while no `main` is.
     pub fn queue_ranks<'a>(
         &self,
         runs: impl IntoIterator<Item = &'a RunRecord>,
+        now: u64,
     ) -> HashMap<String, Rank> {
         let mut out = HashMap::new();
         if !self.main_red_hold_on() {
             return out;
         }
         let map = lock(&self.main_health).clone();
-        if !map.values().any(|h| h.red) {
+        if !map.values().any(|h| h.red_now(now)) {
             return out;
         }
         for r in runs {
             if r.status != RunStatus::Queued {
                 continue;
             }
-            let Some(h) = map.get(&r.repo.to_lowercase()).filter(|h| h.red) else {
+            let Some(h) = map.get(&r.repo.to_lowercase()).filter(|h| h.red_now(now)) else {
                 continue;
             };
             let mut text =
@@ -907,12 +937,18 @@ impl HostRuns {
 
     /// A round of `rec` ended [`BLOCKED_PREFIX`] on `named`: its next round ([`AUTO_MAIN_GREEN`])
     /// is queued now and held (`waiting_for` `main red <repo>`) until `main` is green on the
-    /// checks it waits on ([`hold_checks`]). Not Needs me, no alert. The caller does not hold
+    /// checks it waits on ([`hold_checks`]). A record too old to go by is read afresh first (DJ85); any
+    /// other is taken as it is, so the watcher seldom waits for GitHub here. Not Needs me, no
+    /// alert. Blocking. The caller does not hold
     /// the gate: what the round needs from origin is read off it, as a hand off does. Answers
     /// the record as it then stands; one whose round could not be queued stays as it ended.
     pub(crate) fn hold_for_main_red(&self, rec: RunRecord, named: &[String]) -> RunRecord {
         let base = rec.default_branch.clone().unwrap_or_else(|| "main".into());
-        let main = self.main_health_of(&rec.repo);
+        let now = now_ms();
+        let main = self
+            .main_health_of(&rec.repo)
+            .filter(|h| h.read_lately(now))
+            .or_else(|| self.main_health_fresh(&rec.repo, &base, now));
         let checks = hold_checks(named, main.as_ref());
         let text = main_green_text(&base, &checks);
         let prepared = self.prepare_round(&rec);

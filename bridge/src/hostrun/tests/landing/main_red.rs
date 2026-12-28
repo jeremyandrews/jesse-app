@@ -416,7 +416,7 @@ async fn a_round_that_starts_while_main_is_red_is_told_so_in_its_prompt() {
     assert!(job.spec.prompt.contains(&note), "{}", job.spec.prompt);
     // With the hold off, nothing is said.
     r.svc.set_main_red_hold(false);
-    assert_eq!(r.svc.main_red_note("o/n"), None);
+    assert_eq!(r.svc.main_red_note("o/n", now_ms()), None);
 }
 
 // ---- THE QUEUE ---------------------------------------------------------------------------------
@@ -813,4 +813,352 @@ fn callers_that_find_main_stale_together_share_one_read() {
         assert!(t.join().unwrap().red);
     }
     assert_eq!(lock(&r.forge.ci_asks).len(), 1, "one read for all of them");
+}
+
+// ---- NO LIVE RUN (DJ85) ------------------------------------------------------------------------
+
+/// The head of `main` at `sha`, its CI still running.
+fn set_main_pending(r: &Rig, sha: &str) {
+    set_main(r, sha);
+    lock(&r.forge.cis).insert(
+        format!("o/n {sha}"),
+        Ok(CommitCi {
+            verdict: CiVerdict::Pending,
+            failing: Vec::new(),
+            unfinished: vec!["test".into()],
+        }),
+    );
+}
+
+fn main_reads(r: &Rig) -> usize {
+    lock(&r.forge.ci_asks).len()
+}
+
+fn main_state(r: &Rig) -> Value {
+    r.svc.main_health_json()["o/n"]["state"].clone()
+}
+
+/// A Studio run on `o/n`, whose `main` is as `set` makes it, that has run and ended: the read of
+/// `main` made while it ran is the last one a live run asks for. Answers when that was.
+async fn last_run_ended(s: &Scratch, set: impl FnOnce(&Rig)) -> (Rig, u64) {
+    vault_fixture(s);
+    remote_fixture(s);
+    let r = rig(s);
+    set(&r);
+    let id = r.svc.start(free_in("o/n", "last")).await.unwrap().run_id;
+    let t0 = now_ms();
+    pass_all(&r, t0).await;
+    finish_round(&r, &id, 0, Some("Done.\n"), "");
+    pass_all(&r, t0 + 1000).await;
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.status, RunStatus::Reported, "{rec:?}");
+    assert!(rec.landing.is_none(), "nothing of it is landing");
+    assert_eq!(main_reads(&r), 1);
+    (r, t0)
+}
+
+/// Red health of `o/n` on `test`, last read `ago` before now.
+fn red_read_ago(ago: u64, tests: &[&str]) -> MainHealth {
+    MainHealth {
+        checked_at: rfc(now_ms() - ago),
+        ..red_health(vec![check("test", tests)])
+    }
+}
+
+#[tokio::test]
+async fn a_red_main_is_read_until_a_newer_commit_is_green_after_the_last_run_ended() {
+    let s = Scratch::new();
+    let (r, t0) = last_run_ended(&s, |r| set_main_ci(r, M1, vec![check("test", &[])])).await;
+    assert_eq!(main_state(&r), "red");
+    // Never more often than with a live run.
+    pass_all(&r, t0 + MAIN_CHECK_EVERY_MS - 1000).await;
+    assert_eq!(main_reads(&r), 1);
+    pass_all(&r, t0 + MAIN_CHECK_EVERY_MS).await;
+    pass_all(&r, t0 + MAIN_CHECK_EVERY_MS + 1000).await;
+    assert_eq!((main_reads(&r), main_state(&r)), (2, json!("red")));
+    set_main_ci(&r, M2, Vec::new());
+    pass_all(&r, t0 + 2 * MAIN_CHECK_EVERY_MS).await;
+    let v = r.svc.main_health_json()["o/n"].clone();
+    assert_eq!(
+        (v["state"].clone(), v["head"].clone()),
+        (json!("green"), json!(M2))
+    );
+    assert_eq!(v["failing_checks"], json!([]));
+    // Green with nothing pending: over.
+    pass_all(&r, t0 + 3 * MAIN_CHECK_EVERY_MS).await;
+    assert_eq!(main_reads(&r), 3);
+}
+
+#[tokio::test]
+async fn a_red_main_turns_green_when_a_rerun_of_its_commit_passes_after_the_last_run_ended() {
+    let s = Scratch::new();
+    let (r, t0) = last_run_ended(&s, |r| set_main_ci(r, M1, vec![check("test", &[])])).await;
+    assert_eq!(main_state(&r), "red");
+    set_main_ci(&r, M1, Vec::new());
+    pass_all(&r, t0 + MAIN_CHECK_EVERY_MS).await;
+    assert_eq!(main_state(&r), "green");
+}
+
+#[tokio::test]
+async fn a_pending_head_with_no_live_run_is_read_until_its_ci_ends_and_no_more() {
+    let s = Scratch::new();
+    let (r, t0) = last_run_ended(&s, |r| {
+        set_main_pending(r, M2);
+        r.svc.store_main_health(MainHealth {
+            red: false,
+            ..red_read_ago(MAIN_CHECK_EVERY_MS, &[])
+        });
+    })
+    .await;
+    let v = r.svc.main_health_json()["o/n"].clone();
+    assert_eq!(
+        (v["state"].clone(), v["pending_head"].clone()),
+        (json!("green"), json!(M2))
+    );
+    pass_all(&r, t0 + MAIN_CHECK_EVERY_MS).await;
+    assert_eq!(main_reads(&r), 2, "still running: read again");
+    set_main_ci(&r, M2, Vec::new());
+    pass_all(&r, t0 + 2 * MAIN_CHECK_EVERY_MS).await;
+    let v = r.svc.main_health_json()["o/n"].clone();
+    assert_eq!(
+        (v["head"].clone(), v["pending_head"].clone()),
+        (json!(M2), Value::Null)
+    );
+    for k in 3..6 {
+        pass_all(&r, t0 + k * MAIN_CHECK_EVERY_MS).await;
+    }
+    assert_eq!(main_reads(&r), 3);
+}
+
+#[tokio::test]
+async fn a_pending_head_of_a_new_default_branch_is_read_on_that_branch_once_idle() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig(&s);
+    // `main` was green; the default branch is now `trunk`, whose head still runs its CI.
+    set_main_ci(&r, M1, Vec::new());
+    r.svc.store_main_health(MainHealth {
+        red: false,
+        ..red_read_ago(MAIN_CHECK_EVERY_MS, &[])
+    });
+    set_main_pending(&r, M2);
+    set_main(&r, M1);
+    lock(&r.forge.heads).insert("o/n trunk".into(), M2.into());
+    let id = r.svc.start(free_in("o/n", "last")).await.unwrap().run_id;
+    update_run(&r.svc.settings.run_dir(&id), |x| {
+        x.default_branch = Some("trunk".into())
+    })
+    .unwrap();
+    let t0 = now_ms();
+    pass_all(&r, t0).await;
+    finish_round(&r, &id, 0, Some("Done.\n"), "");
+    pass_all(&r, t0 + 1000).await;
+    assert_eq!(r.svc.get(&id).unwrap().status, RunStatus::Reported);
+    for k in 1..3 {
+        pass_all(&r, t0 + k * MAIN_CHECK_EVERY_MS).await;
+        let v = r.svc.main_health_json()["o/n"].clone();
+        assert_eq!(
+            (v["branch"].clone(), v["pending_head"].clone()),
+            (json!("trunk"), json!(M2)),
+            "{k}"
+        );
+    }
+    set_main_ci(&r, M2, Vec::new());
+    set_main(&r, M1);
+    pass_all(&r, t0 + 3 * MAIN_CHECK_EVERY_MS).await;
+    let v = r.svc.main_health_json()["o/n"].clone();
+    assert_eq!(
+        (v["head"].clone(), v["pending_head"].clone()),
+        (json!(M2), Value::Null)
+    );
+    assert_eq!(*lock(&r.forge.ci_asks), vec![format!("o/n {M2}"); 4]);
+}
+
+#[tokio::test]
+async fn an_idle_green_main_and_a_local_repository_are_never_read() {
+    let s = Scratch::new();
+    let (r, t0) = last_run_ended(&s, |r| set_main_ci(r, M1, Vec::new())).await;
+    assert_eq!(main_state(&r), "green");
+    r.svc.store_main_health(MainHealth {
+        repo: "local/x".into(),
+        ..red_read_ago(MAIN_CHECK_EVERY_MS, &[])
+    });
+    let at = |r: &Rig| {
+        let v = r.svc.main_health_json();
+        (
+            v["o/n"]["checked_at"].clone(),
+            v["local/x"]["checked_at"].clone(),
+        )
+    };
+    let before = at(&r);
+    for k in 1..4 {
+        pass_all(&r, t0 + k * MAIN_CHECK_EVERY_MS).await;
+    }
+    assert_eq!(main_reads(&r), 1);
+    // A read that fails is stamped too: there was none.
+    assert_eq!(at(&r), before);
+}
+
+#[tokio::test]
+async fn a_restart_reads_a_stored_red_main_with_no_live_run_and_the_hold_off_reads_nothing() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    rig(&s)
+        .svc
+        .store_main_health(red_read_ago(MAIN_CHECK_EVERY_MS, &[]));
+    let r = rig(&s);
+    set_main_ci(&r, M2, Vec::new());
+    assert_eq!(main_state(&r), "red", "as stored");
+    r.svc.set_main_red_hold(false);
+    pass_all(&r, now_ms()).await;
+    assert_eq!((main_reads(&r), main_state(&r)), (0, json!("red")));
+    r.svc.set_main_red_hold(true);
+    pass_all(&r, now_ms()).await;
+    assert_eq!((main_reads(&r), main_state(&r)), (1, json!("green")));
+}
+
+// ---- AN OLD RED RECORD (DJ85) ------------------------------------------------------------------
+
+/// Longer than a red record says anything about `main` now.
+const OLD: u64 = 3 * MAIN_CHECK_EVERY_MS + 60_000;
+
+#[test]
+fn a_red_record_counts_for_three_checks_time_and_no_longer() {
+    let h = red_health(vec![check("test", &[])]);
+    let at = ms_of(&h.checked_at).unwrap();
+    assert!(h.red_now(at));
+    assert!(h.red_now(at + 3 * MAIN_CHECK_EVERY_MS));
+    assert!(!h.red_now(at + 3 * MAIN_CHECK_EVERY_MS + 1));
+    let unread = MainHealth {
+        checked_at: String::new(),
+        ..h.clone()
+    };
+    assert!(!unread.red_now(at), "never read: no evidence");
+    let green = MainHealth { red: false, ..h };
+    assert!(!green.red_now(at));
+}
+
+#[tokio::test]
+async fn a_round_that_starts_on_an_old_red_record_is_not_told_that_main_is_red() {
+    for (ago, told) in [(OLD, false), (MAIN_CHECK_EVERY_MS * 2, true)] {
+        let s = Scratch::new();
+        vault_fixture(&s);
+        remote_fixture(&s);
+        let r = rig_wide(&s);
+        r.svc.store_main_health(red_read_ago(ago, &[]));
+        // It starts at once, before any read of `main`.
+        let id = r.svc.start(free_in("o/n", "studio")).await.unwrap().run_id;
+        let rec = r.svc.get(&id).unwrap();
+        assert_eq!(rec.status, RunStatus::Running);
+        assert_eq!(rec.round().unwrap().main_red_note.is_some(), told, "{ago}");
+        let id = cloud_run(&r, &s, "o/n", "cloud", true, None);
+        let rec = r.svc.get(&id).unwrap();
+        assert_eq!(rec.round().unwrap().main_red_note.is_some(), told, "{ago}");
+        assert_eq!(main_reads(&r), 0);
+    }
+}
+
+#[tokio::test]
+async fn an_old_red_record_moves_nothing_in_the_queue() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let mut st = settings(&s);
+    st.max_concurrent = 1;
+    let r = rig_with(&s, st);
+    r.svc
+        .store_main_health(red_read_ago(OLD, &["it::land::holds_the_run"]));
+    let names = StartRequest {
+        kind: StartKind::Free {
+            repo: "o/n".into(),
+            prompt: "Touch it::land::holds_the_run.".into(),
+            slug: "names".into(),
+            model: None,
+            item: None,
+        },
+        ..free_in("o/n", "names")
+    };
+    let a = r.svc.create(&names).unwrap().run_id;
+    let b = r.svc.create(&free_in("o/n", "clear")).unwrap().run_id;
+    // `names` has waited longest, whatever the clock said as they were created.
+    for (id, ago) in [(&a, 2000), (&b, 1000)] {
+        update_run(&r.svc.settings.run_dir(id), |x| {
+            x.queued_at = Some(rfc(now_ms() - ago))
+        })
+        .unwrap();
+    }
+    r.svc.pump(now_ms());
+    assert_eq!(r.svc.get(&a).unwrap().status, RunStatus::Running);
+    assert_eq!(r.svc.get(&b).unwrap().status, RunStatus::Queued);
+}
+
+#[tokio::test]
+async fn a_round_blocked_by_main_red_is_held_on_what_main_fails_now_not_on_an_old_record() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig(&s);
+    let id = r.svc.start(free_in("o/n", "held")).await.unwrap().run_id;
+    r.svc.store_main_health(MainHealth {
+        failing: vec![check("lint", &[]), check("test", &[])],
+        ..red_read_ago(OLD, &[])
+    });
+    set_main_ci(&r, M2, vec![check("test", &[])]);
+    finish_round(&r, &id, 0, Some("Blocked by main red:\n"), "");
+    pass_all(&r, now_ms()).await;
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.status, RunStatus::Queued, "{rec:?}");
+    assert_eq!(rec.main_red.unwrap().checks, vec!["test".to_string()]);
+}
+
+#[tokio::test]
+async fn a_blocked_run_is_held_without_a_read_of_github_unless_the_record_is_old() {
+    for (ago, reads) in [(2 * MAIN_CHECK_EVERY_MS, 0), (OLD, 1)] {
+        let s = Scratch::new();
+        remote_fixture(&s);
+        vault_fixture(&s);
+        let r = rig_wide(&s);
+        set_main_ci(&r, M1, vec![check("test", &[])]);
+        r.svc.store_main_health(red_read_ago(ago, &[]));
+        let id = cloud_run(&r, &s, "o/n", "cheld", true, None);
+        let rec = r.svc.get(&id).unwrap();
+        let after = r.svc.cloud_ended(&CloudEnd {
+            job: rec.cloud.as_ref().unwrap().job_name.clone().unwrap(),
+            status: RunStatus::Reported,
+            report_path: Some(format!("Inbox/2026-12-20-{id}-1.md")),
+            continued_as: None,
+            error: None,
+            leaks: Vec::new(),
+            no_work: false,
+            pull_request: Some(url(9)),
+            wants_normal_round: None,
+            handoff_checkpoint: None,
+            blocked_main_red: Some(Vec::new()),
+        });
+        let held = after.unwrap().main_red.unwrap();
+        assert_eq!(held.checks, vec!["test".to_string()]);
+        assert_eq!(main_reads(&r), reads, "{ago}");
+    }
+}
+
+#[tokio::test]
+async fn an_old_red_record_lets_no_held_run_go_until_main_is_read_green() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let r = rig(&s);
+    set_main_ci(&r, M1, vec![check("test", &[])]);
+    let id = r.svc.start(free_in("o/n", "held")).await.unwrap().run_id;
+    finish_round(&r, &id, 0, Some("Blocked by main red: test\n"), "");
+    pass_all(&r, now_ms()).await;
+    r.svc.store_main_health(red_read_ago(OLD, &[]));
+    r.svc.pump(now_ms());
+    let rec = r.svc.get(&id).unwrap();
+    assert_eq!(rec.status, RunStatus::Queued, "{rec:?}");
+    assert!(rec.main_red.is_some(), "age alone lets nothing go");
+    set_main_ci(&r, M2, Vec::new());
+    pass_all(&r, now_ms()).await;
+    pass_all(&r, now_ms()).await;
+    assert_eq!(r.svc.get(&id).unwrap().status, RunStatus::Running);
 }

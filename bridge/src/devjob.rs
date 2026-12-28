@@ -4757,7 +4757,7 @@ impl DevJobs {
                             s.record_of_job(&job_name).map(|r| JobRound {
                                 land: crate::hostrun::land::land_budget(&r).is_some(),
                                 base: crate::hostrun::mergebase::base_of(&r).to_string(),
-                                main_red_note: s.main_red_note(&r.repo),
+                                main_red_note: s.main_red_note(&r.repo, crate::hostrun::now_ms()),
                             })
                         })
                         .await
@@ -6388,7 +6388,7 @@ impl crate::gateway::InProcessServer for DevJobs {
                                 .map(|(_, r)| r)
                                 .collect();
                         runs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-                        let ranks = s2.queue_ranks(runs.iter());
+                        let ranks = s2.queue_ranks(runs.iter(), crate::hostrun::now_ms());
                         (runs, ranks)
                     })
                     .await

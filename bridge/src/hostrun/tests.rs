@@ -191,6 +191,8 @@ struct FakeForge {
     landing_asks: Mutex<Vec<String>>,
     /// What `branch_head` answers for `<repo> <branch>`; unanswered when absent.
     heads: Mutex<BTreeMap<String, String>>,
+    /// The bridge's clock and how far each `branch_head` moves it, in ms: a slow GitHub.
+    slow_head: Mutex<Option<(Arc<std::sync::atomic::AtomicU64>, u64)>>,
     /// Each pull request URL's head branch, given to a `pull_landing` answer that names none.
     heads_of: Mutex<BTreeMap<String, String>>,
     /// What `commit_ci` answers for `<repo> <sha>` (DJ77); unanswered when absent.
@@ -281,6 +283,9 @@ impl Forge for FakeForge {
     }
 
     fn branch_head(&self, repo: &str, branch: &str) -> Result<String, String> {
+        if let Some((clock, ms)) = &*lock(&self.slow_head) {
+            clock.fetch_add(*ms, std::sync::atomic::Ordering::Relaxed);
+        }
         lock(&self.heads)
             .get(&format!("{repo} {branch}"))
             .cloned()

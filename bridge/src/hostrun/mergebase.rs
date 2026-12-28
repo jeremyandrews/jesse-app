@@ -287,7 +287,7 @@ impl HostRuns {
             else {
                 return Ok(None);
             };
-            let text = steer_text(base_of(&cur), this.main_red_note(&cur.repo).as_deref());
+            let text = steer_text(base_of(&cur), this.main_red_note(&cur.repo, now).as_deref());
             let msg = this.new_message(&cur, &text, true, now);
             if !cur.on_cloud() {
                 let queued = this

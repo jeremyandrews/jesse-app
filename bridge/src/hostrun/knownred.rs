@@ -1078,7 +1078,8 @@ impl HostRuns {
         if !self.pauses_ci(repo) {
             return None;
         }
-        let h = self.main_health_of(repo).filter(|h| h.red)?;
+        // A record from before a restart says nothing of now (DJ85): its next read weighs again.
+        let h = self.main_health_of(repo).filter(|h| h.red_now(now))?;
         let failure = h.failure.clone()?;
         if h.fix.is_none() || h.pause.is_some() || h.paused_failure.as_ref() == Some(&failure) {
             return None;

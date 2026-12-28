@@ -5994,7 +5994,7 @@ impl HostRuns {
         // is still checked on its own below, so a high run in a full repository leaves the slot
         // to a lower one in an idle repository. Within a priority, a red `main` moves the runs
         // that name its failure (DJ77).
-        let ranks = self.queue_ranks(queued.iter().map(|(_, r)| r));
+        let ranks = self.queue_ranks(queued.iter().map(|(_, r)| r), now);
         queued.sort_by(|a, b| queue_order_ranked(&a.1, &b.1, &ranks));
         // While any run is paused for the usage limit, nothing new starts: only the paused runs'
         // own rounds, which find out whether the limit has passed.
@@ -6272,7 +6272,7 @@ impl HostRuns {
         let label_for_record = self.settings.label(&rec.run_id);
         let draft_env = self.draft_agent_env(rec);
         // What the round is told of a red `main` (DJ77), fixed as it starts.
-        let main_note = self.main_red_note(&rec.repo);
+        let main_note = self.main_red_note(&rec.repo, now);
         let _ = update_run(dir, |r| {
             settle_start_turn(r);
             // The draft's own build and temp folders, unless the record already names them.
@@ -7857,7 +7857,7 @@ impl HostRuns {
             .into_iter()
             .filter(|(_, r)| r.status == RunStatus::Queued)
             .collect();
-        let ranks = self.queue_ranks(queued.iter().map(|(_, r)| r));
+        let ranks = self.queue_ranks(queued.iter().map(|(_, r)| r), now);
         queued.sort_by(|a, b| queue_order_ranked(&a.1, &b.1, &ranks));
         let due = |r: &RunRecord| mine(r) && ms_opt(&r.resume_at).is_none_or(|t| t <= now);
         let released = |r: &RunRecord| mine(r) && r.cloud_limit().is_some_and(|l| l.released);
@@ -7991,7 +7991,7 @@ impl HostRuns {
                 }
             }
             // What the round is told of a red `main` (DJ77), fixed as it is taken.
-            let main_note = self.main_red_note(&r.repo);
+            let main_note = self.main_red_note(&r.repo, now);
             let now = rfc(now);
             let mut took = false;
             let rec = update_run(&dir, |x| {
@@ -8273,7 +8273,7 @@ impl HostRuns {
         let mut reviewing = false;
         let mut probe_past = false;
         let mut probe_pool = crate::devjob::cloud::MAIN_POOL.to_string();
-        let main_note = self.main_red_note(&owner.repo);
+        let main_note = self.main_red_note(&owner.repo, now_ms());
         let rec = update_run(&dir, |x| {
             if x.status != RunStatus::Running
                 || x.cloud.as_ref().and_then(|c| c.job_name.as_deref()) != Some(end.job.as_str())
@@ -11334,7 +11334,7 @@ impl HostRuns {
     }
 
     /// Report one finished round: the Inbox file (once), the record, the push and the turn.
-    async fn finalize(&self, run_id: &str, now: u64) -> Result<(), String> {
+    async fn finalize(self: &Arc<Self>, run_id: &str, now: u64) -> Result<(), String> {
         let Some(sink) = self.sink.get().cloned() else {
             return Ok(());
         };
@@ -11607,7 +11607,11 @@ impl HostRuns {
         // so in place of the round's own. Not Needs me, no alert. One whose round could not be
         // queued is reported as usual.
         if let Some(named) = blocked.filter(|_| status == RunStatus::Reported) {
-            let held = self.hold_for_main_red(rec.clone(), &named);
+            // Off the async worker: it may ask GitHub and origin.
+            let (this, r) = (self.clone(), rec.clone());
+            let held = tokio::task::spawn_blocking(move || this.hold_for_main_red(r, &named))
+                .await
+                .unwrap_or_else(|_| rec.clone());
             if held.status == RunStatus::Queued && held.main_red.is_some() {
                 let _ = update_run(&dir, |r| {
                     if let Some(x) = r.rounds.iter_mut().find(|x| x.n == round.n) {

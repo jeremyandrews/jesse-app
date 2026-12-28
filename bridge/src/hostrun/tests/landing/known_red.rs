@@ -264,7 +264,11 @@ async fn nothing_new(r: &Rig, id: &str) {
     assert!(lock(&r.forge.log_asks).is_empty());
     let h = r.svc.main_health_of("o/n").unwrap();
     assert_eq!((h.fix, h.pause, h.failure), (None, None, None));
-    assert!(!r.svc.main_red_note("o/n").unwrap().contains("Its fix is"));
+    assert!(!r
+        .svc
+        .main_red_note("o/n", now_ms())
+        .unwrap()
+        .contains("Its fix is"));
     let v = r.svc.main_health_json();
     assert!(v["o/n"].get("fix").is_none() && v["o/n"].get("ci_pause").is_none());
     assert!(pushes(r).is_empty());
@@ -386,14 +390,14 @@ async fn the_fix_is_kept_with_the_health_and_cleared_when_it_is_no_longer_open()
     let on_disk = crate::hostrun::mainhealth::load(&s.root().join(MAIN_HEALTH_FILE));
     assert_eq!(on_disk["o/n"].fix.as_ref(), Some(&want));
     assert_eq!(r.svc.main_health_json()["o/n"]["fix"], url(50));
-    let note = r.svc.main_red_note("o/n").unwrap();
+    let note = r.svc.main_red_note("o/n", now_ms()).unwrap();
     assert!(note.contains(&format!("Its fix is {}.", url(50))), "{note}");
     assert!(note.contains("may merge your pull request past this failure"));
     assert!(note.contains("may have cancelled your pull request's CI"));
     assert!(!note.contains('\n'));
     r.svc.set_main_red_merge(false);
     r.svc.set_main_red_ci_pause(false);
-    let note = r.svc.main_red_note("o/n").unwrap();
+    let note = r.svc.main_red_note("o/n", now_ms()).unwrap();
     assert!(note.ends_with(&format!("Its fix is {}.", url(50))));
     set_open(&r, Vec::new());
     assert_eq!(r.svc.read_main_health("o/n", "main", t + 1).fix, None);
@@ -1080,6 +1084,21 @@ async fn no_pause_when_off_or_github_cannot_be_read_or_the_fix_has_no_ci_running
 }
 
 #[tokio::test]
+async fn an_old_red_record_starts_no_pause_until_main_is_read_again() {
+    let s = Scratch::new();
+    let (r, _) = pausing(&s).await;
+    let t = now_ms();
+    r.svc
+        .read_main_health("o/n", "main", t - 3 * MAIN_CHECK_EVERY_MS - 60_000);
+    assert!(r.svc.drive_pause("o/n", t).is_empty());
+    assert!(lock(&r.forge.cancels).is_empty());
+    assert_eq!(health(&r).pause, None);
+    // Read again and still red: the pause starts as before.
+    paused(&r, t).await;
+    assert_eq!(*lock(&r.forge.cancels), vec![700]);
+}
+
+#[tokio::test]
 async fn a_pause_that_cannot_be_saved_cancels_nothing() {
     let s = Scratch::new();
     let (r, _) = pausing(&s).await;
@@ -1605,7 +1624,7 @@ async fn one_repositorys_failure_fix_and_pause_never_touch_another() {
     assert!(other.held.is_empty());
     assert!(!r.svc.land_paused("o/m", &m(7)));
     assert!(!r.svc.ci_held("o/m", &m(70), Some(OTHER_HEAD)));
-    assert_eq!(r.svc.main_red_note("o/m"), None);
+    assert_eq!(r.svc.main_red_note("o/m", now_ms()), None);
     // Red too, on its own failure with no fix: it borrows neither the fix nor the pause.
     set_ci(&r, "o/m", M1, vec![check("test", &[A])], &[]);
     let h = r.svc.read_main_health("o/m", "main", t + 1);

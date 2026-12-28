@@ -990,9 +990,11 @@ but a `land_rounds_only` one), queued at once with one push that says why; a clo
 Job is never continued. The cap of 4 still counts only land rounds. Details
 in `docs/devjob-cloud.md`, "A land round only lands".
 
-**A red main holds runs at CI (0.264.0).** For every repository with a queued, running or landing
-run the watcher reads its default branch's check runs every 10 minutes (`main-health.json` under
-the runs root; pending keeps the last state, unreadable counts as green). A pull request red only
+**A red main holds runs at CI (0.264.0).** For every repository with a queued, running,
+reviewing or landing run, and every one whose record is red or has a `pending_head`, the watcher
+reads its default branch's check runs every 10 minutes (`main-health.json` under the runs root;
+pending keeps the last state, unreadable counts as green). A red record older than 30 minutes is not
+used to say that `main` is red now. A pull request red only
 on checks `main` fails too waits (`main red: <checks>`, outside the land round cap) and gets its
 land round as soon as `main` is green on them. Every round that starts while `main` is red is told
 so; a report ending with the line `Blocked by main red: <checks>` makes the run wait queued (`waiting_for`

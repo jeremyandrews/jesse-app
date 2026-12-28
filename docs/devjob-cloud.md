@@ -788,8 +788,9 @@ failure. With `main` itself red, a land round tried to fix breakage the run did 
 up to the cap; a normal round saw red CI with no word that `main` was red; and the queue kept
 starting work that would hit the same failure. Now (code: `bridge/src/hostrun/mainhealth.rs`):
 
-- **Main health, per repository.** For every GitHub repository with a queued, running or landing
-  run, the watcher reads the check runs of its default branch's head every 10 minutes (the land
+- **Main health, per repository.** For every GitHub repository with a queued, running, reviewing
+  or landing run, and (0.271.0) every one whose record is red or names a `pending_head`, live run or
+  not, the watcher reads the check runs of its default branch's head every 10 minutes (the land
   check's cadence): `gh api repos/<repo>/git/ref/heads/<branch>`, then
   `gh api repos/<repo>/commits/<sha>/check-runs`, and the annotations of up to five failing check
   runs. It records the head, green or red, the failing checks, and the failing tests and files
@@ -804,6 +805,15 @@ starting work that would hit the same failure. Now (code: `bridge/src/hostrun/ma
   overlap: callers that find the state stale together share one read. Check and test names are
   kept as data: backticks and control characters dropped, cut to 120 characters. The state lives
   in `main-health.json` under the runs root, so a restart keeps it.
+- **Until it is green (0.271.0).** Reading stopped with a repository's last live run, so a record
+  left red then stayed red after `main` had recovered. An idle repository is now read, at the same
+  10 minutes, until its record is green with nothing pending; the branch is the one the record
+  names. An idle green repository is not read, nor is a `local/` one.
+- **An old red record is no evidence (0.271.0).** One last read more than 30 minutes ago (three
+  times the cadence; after a restart, say) puts no sentence in a prompt, moves nothing in the queue
+  and starts no CI pause until `main` is read again. Landing, a merge past the failure and the
+  hold of a run that reports `Blocked by main red:` use a read at most 10 minutes old. Age alone
+  never lets a held run go: that takes a read of `main`, or the hold turned off.
 - **Inherited red waits at landing.** When a pull request's CI is red and every failing check on
   its head is failing on `main`'s newest concluded head too (the same check name; where both sides
   name tests, the pull request's failing tests are among `main`'s), the land step waits with the

@@ -55,6 +55,7 @@ pub mod author;
 pub mod cloud;
 pub mod disk;
 pub mod git;
+pub mod knownred;
 pub mod land;
 pub mod mailbox;
 pub mod mainhealth;
@@ -4653,6 +4654,8 @@ pub struct HostRuns {
     main_reads: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// `[devjob] main_red_hold` (DJ77): whether a red `main` holds runs at all.
     main_red_hold: std::sync::atomic::AtomicBool,
+    /// What a listed repository's red `main` adds (DJ87, [`knownred`]): its settings and locks.
+    known_red: knownred::KnownRed,
     /// Who runs the cloud's Jobs ([`HostRuns::attach_cloud`]), when this bridge has a cloud.
     cloud_jobs: OnceLock<Arc<dyn CloudJobs>>,
     /// The run ids the cloud's Jobs carry, as its watcher last listed them
@@ -4967,6 +4970,7 @@ impl HostRuns {
             main_checks: Mutex::new(HashMap::new()),
             main_reads: Mutex::new(HashMap::new()),
             main_red_hold: std::sync::atomic::AtomicBool::new(true),
+            known_red: knownred::KnownRed::default(),
             cloud_jobs: OnceLock::new(),
             cloud_ids: Mutex::new(HashSet::new()),
             image_wait: Mutex::new(None),
@@ -6003,7 +6007,7 @@ impl HostRuns {
         let mut no_overflow = false;
         for (dir, r) in queued {
             // Held for a red `main` (DJ77): it waits, and says so, until `main` is green.
-            if Self::mark_main_red_wait(dir, r) {
+            if Self::mark_main_red_wait(dir, r) || self.mark_ci_pause_wait(dir, r) {
                 continue;
             }
             let probe = r.round().and_then(|x| x.auto.as_deref()) == Some(AUTO_LIMIT);
@@ -7897,7 +7901,7 @@ impl HostRuns {
                 continue;
             }
             // Held for a red `main` (DJ77).
-            if Self::mark_main_red_wait(&dir, &r) {
+            if Self::mark_main_red_wait(&dir, &r) || self.mark_ci_pause_wait(&dir, &r) {
                 continue;
             }
             // What holds Claude in the cloud for this run: the usage limit hold (all but the
@@ -12113,6 +12117,8 @@ impl HostRuns {
         self.start_merge_checks(now);
         // Each tracked repository's `main` (DJ77), read on the land check's cadence.
         self.start_main_checks(now).await;
+        // The CI pause for the fix of a listed repository's red `main` (DJ87).
+        self.start_pause_steps(now).await;
         // The land sweep, beside the merge watch: a run that merges and ended with its pull
         // request open gets its check on its own task ([`land`]).
         self.start_land_checks(now).await;

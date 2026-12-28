@@ -76,6 +76,23 @@ pub struct MainHealth {
     /// When the tracker last read it (RFC 3339).
     #[serde(default)]
     pub checked_at: String,
+    /// The open pull request that fixes it (DJ87, [`super::knownred`]; this and what follows only
+    /// on a listed repository).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<super::knownred::FixPull>,
+    /// Which failure it is red on: when that one was first seen. Kept through a read that failed;
+    /// cleared by a green head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    /// The [`Self::failure`] a CI pause was already started for: one each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_failure: Option<String>,
+    /// The CI pause under way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<super::knownred::CiPause>,
+    /// The workflow runs a pause cancelled, each until its rerun has finished.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<super::knownred::HeldCi>,
 }
 
 impl MainHealth {
@@ -384,7 +401,7 @@ pub enum Rank {
 
 /// Whether `text` names `test`: the whole name, or its last part (after `::`, `.` or `/`) when
 /// that is long enough not to match by chance.
-fn names_test(text: &str, test: &str) -> bool {
+pub(super) fn names_test(text: &str, test: &str) -> bool {
     if test.is_empty() {
         return false;
     }
@@ -397,7 +414,7 @@ fn names_test(text: &str, test: &str) -> bool {
 
 /// Whether `text` names a fix: the word fix (fixes, fixed, fixing), flake (flaky, flakes,
 /// flakiness) or the words root cause, in any case. `prefix` or `fixture` is not a fix.
-fn names_fix(text: &str) -> bool {
+pub(super) fn names_fix(text: &str) -> bool {
     let lower = text.to_lowercase();
     if lower.contains("root cause") || lower.contains("root-cause") {
         return true;
@@ -472,15 +489,25 @@ impl HostRuns {
         let map = lock(&self.main_health).clone();
         let mut out = serde_json::Map::new();
         for h in map.values() {
-            out.insert(h.repo.clone(), h.json());
+            let mut v = h.json();
+            self.known_red_json(h, &mut v);
+            out.insert(h.repo.clone(), v);
         }
         Value::Object(out)
     }
 
     /// Record `h` as its repository's health, on disk too (a failed write is logged; memory
     /// still has it). Answers what it replaced.
-    pub fn store_main_health(&self, h: MainHealth) -> Option<MainHealth> {
+    pub fn store_main_health(&self, mut h: MainHealth) -> Option<MainHealth> {
         let mut map = lock(&self.main_health);
+        // A pause is changed beside the reads (DJ87): a read never takes one back.
+        if let Some(cur) = map.get(&h.repo.to_lowercase()) {
+            h.pause = cur.pause.clone();
+            h.held = cur.held.clone();
+            if h.failure.is_some() && h.failure == cur.paused_failure {
+                h.paused_failure = cur.paused_failure.clone();
+            }
+        }
         let prev = map.insert(h.repo.to_lowercase(), h);
         let path = self.settings.root.join(MAIN_HEALTH_FILE);
         match serde_json::to_vec_pretty(&*map) {
@@ -533,24 +560,51 @@ impl HostRuns {
         let at = rfc(now);
         let h = match self.forge.branch_head(repo, branch) {
             Ok(head) => {
-                let ci = self.forge.commit_ci(repo, &head);
+                let mut ci = self.forge.commit_ci(repo, &head);
+                let listed = self.known_red_repo(repo);
+                let (mut early, mut green) = (false, false);
+                if listed {
+                    ci = ci.map(|c| {
+                        green = c.verdict == CiVerdict::Green;
+                        let mut spotted = super::knownred::spot_early(prev.as_ref(), c.clone());
+                        early = spotted.verdict != c.verdict;
+                        if spotted.verdict == CiVerdict::Red {
+                            self.read_main_logs(repo, prev.as_ref(), &mut spotted.failing);
+                        }
+                        spotted
+                    });
+                }
                 if let Err(e) = &ci {
                     eprintln!(
                         "jesse-bridge: hostrun could not read the checks of {repo} {branch} at {head} (counting it green): {e}"
                     );
                 }
-                next_health(prev.as_ref(), repo, branch, &head, ci, &at)
+                let mut h = next_health(prev.as_ref(), repo, branch, &head, ci, &at);
+                if early {
+                    h.pending_head = Some(head);
+                }
+                if listed {
+                    h.follow(prev.as_ref(), green, &at);
+                    if h.red {
+                        self.look_for_fix(&mut h);
+                    }
+                }
+                h
             }
             Err(e) => {
                 eprintln!(
                     "jesse-bridge: hostrun could not read {repo}'s {branch} head (counting it green): {e}"
                 );
-                MainHealth {
+                let mut h = MainHealth {
                     repo: repo.to_string(),
                     branch: branch.to_string(),
-                    checked_at: at,
+                    checked_at: at.clone(),
                     ..MainHealth::default()
+                };
+                if self.known_red_repo(repo) {
+                    h.follow(prev.as_ref(), false, &at);
                 }
+                h
             }
         };
         let before = self.store_main_health(h.clone());
@@ -595,10 +649,33 @@ impl HostRuns {
         }
         let (before, h) = self.read_main_health_locked(repo, branch, now);
         drop(read);
-        if Self::may_free(before.as_ref(), &h) {
-            self.main_turned_green(repo);
-        }
+        self.after_main_read(before.as_ref(), &h);
         Some(h)
+    }
+
+    /// What a read of `main` lets go ([`HostRuns::may_free`]), and, once its fix is newly known, a
+    /// check now of the landings that wait on it: they may be merged past the failure (DJ87).
+    /// Whether anything may go.
+    fn after_main_read(&self, before: Option<&MainHealth>, after: &MainHealth) -> bool {
+        // Only a change that can let something go is worth a scan of the runs.
+        let freed = Self::may_free(before, after) && self.main_turned_green(&after.repo);
+        let fix = |h: &MainHealth| h.fix.as_ref().map(|f| f.url.clone());
+        let found = after.red
+            && after.fix.is_some()
+            && before.and_then(fix) != fix(after)
+            && self.merges_past_red(&after.repo)
+            && self.landings_due(&after.repo, |l| l.main_red.is_some());
+        freed || found
+    }
+
+    /// `repo`'s `main` read now, however fresh the record is, and what that lets go. Blocking.
+    pub(super) fn reread_main(&self, repo: &str, branch: &str, now: u64) -> MainHealth {
+        let l = self.main_read_lock(repo);
+        let read = lock(&l);
+        let (before, h) = self.read_main_health_locked(repo, branch, now);
+        drop(read);
+        self.after_main_read(before.as_ref(), &h);
+        h
     }
 
     /// The repositories the tracker reads: every GitHub repository with a queued, running or
@@ -657,8 +734,7 @@ impl HostRuns {
                         let read = lock(&l);
                         let (before, after) = t.read_main_health_locked(&repo, &branch, now);
                         drop(read);
-                        // Only a change that can let something go is worth a scan of the runs.
-                        Self::may_free(before.as_ref(), &after) && t.main_turned_green(&repo)
+                        t.after_main_read(before.as_ref(), &after)
                     })
                     .await
                     .unwrap_or(false);
@@ -724,7 +800,16 @@ impl HostRuns {
 
     /// What a round of `repo` starting now is told of its red `main` ([`MainHealth::sentence`]).
     pub fn main_red_note(&self, repo: &str) -> Option<String> {
-        self.main_health_of(repo).and_then(|h| h.sentence())
+        let h = self.main_health_of(repo)?;
+        let mut s = h.sentence()?;
+        if let Some(f) = h.fix.as_ref().filter(|_| self.known_red_repo(repo)) {
+            s.push_str(&super::knownred::fix_sentence(
+                &f.url,
+                self.merges_past_red(repo),
+                self.pauses_ci(repo),
+            ));
+        }
+        Some(s)
     }
 
     /// Let go every queued run a red `main` held whose checks it is no longer red on (or every

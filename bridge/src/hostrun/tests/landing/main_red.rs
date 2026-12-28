@@ -17,7 +17,7 @@ fn check(name: &str, tests: &[&str]) -> FailingCheck {
     FailingCheck {
         name: name.into(),
         tests: tests.iter().map(|t| t.to_string()).collect(),
-        files: Vec::new(),
+        ..FailingCheck::default()
     }
 }
 
@@ -29,7 +29,14 @@ fn set_main_ci(r: &Rig, sha: &str, failing: Vec<FailingCheck>) {
     } else {
         CiVerdict::Red
     };
-    lock(&r.forge.cis).insert(format!("o/n {sha}"), Ok(CommitCi { verdict, failing }));
+    lock(&r.forge.cis).insert(
+        format!("o/n {sha}"),
+        Ok(CommitCi {
+            verdict,
+            failing,
+            unfinished: Vec::new(),
+        }),
+    );
 }
 
 /// The pull request's head, its check runs red on `failing`.
@@ -39,6 +46,7 @@ fn set_head_ci(r: &Rig, failing: Vec<FailingCheck>) {
         Ok(CommitCi {
             verdict: CiVerdict::Red,
             failing,
+            unfinished: Vec::new(),
         }),
     );
 }
@@ -69,6 +77,7 @@ fn red_health(failing: Vec<FailingCheck>) -> MainHealth {
         since: Some("2026-12-20T08:00:00Z".into()),
         pending_head: None,
         checked_at: rfc(now_ms()),
+        ..MainHealth::default()
     }
 }
 
@@ -434,6 +443,7 @@ fn the_queue_moves_runs_that_name_the_failure_within_a_priority_only() {
         name: "test".into(),
         tests: vec!["it::land::holds_the_run".into()],
         files: vec!["bridge/src/hostrun/land.rs".into()],
+        ..FailingCheck::default()
     }]);
     let texts = [
         ("CLEAR", "Add a dark mode toggle."),
@@ -537,6 +547,7 @@ fn the_tracker_keeps_the_last_state_while_main_is_pending_and_counts_unread_as_g
         Ok(CommitCi {
             verdict: CiVerdict::Red,
             failing: vec![check("test", &[])],
+            unfinished: Vec::new(),
         }),
         now,
     );
@@ -550,6 +561,7 @@ fn the_tracker_keeps_the_last_state_while_main_is_pending_and_counts_unread_as_g
         Ok(CommitCi {
             verdict: CiVerdict::Pending,
             failing: Vec::new(),
+            unfinished: Vec::new(),
         }),
         "2026-12-20T10:10:00Z",
     );
@@ -564,6 +576,7 @@ fn the_tracker_keeps_the_last_state_while_main_is_pending_and_counts_unread_as_g
         Ok(CommitCi {
             verdict: CiVerdict::Red,
             failing: vec![check("test", &[])],
+            unfinished: Vec::new(),
         }),
         "2026-12-20T10:20:00Z",
     );
@@ -716,6 +729,7 @@ fn a_head_still_running_keeps_the_last_concluded_state_and_part_of_an_answer_is_
         Ok(CommitCi {
             verdict,
             failing: failing.into_iter().map(|(_, f)| f).collect(),
+            unfinished: Vec::new(),
         }),
         "2026-12-20T11:00:00Z",
     );
@@ -772,7 +786,7 @@ fn names_from_ci_stay_quoted_data_in_the_prompt() {
         .map(|i| FailingCheck {
             name: format!("check{i}"),
             tests: (0..20).map(|j| format!("t{j}")).collect(),
-            files: Vec::new(),
+            ..FailingCheck::default()
         })
         .collect();
     let sentence = red_health(many).sentence().unwrap();

@@ -842,6 +842,67 @@ starting work that would hit the same failure. Now (code: `bridge/src/hostrun/ma
 Never touched: a round already running (the hold applies at a round's end and at landing only),
 priorities, pools, caps, and the land round budget and hand off.
 
+### A known red main (0.270.0)
+
+Three things still went wrong with a broken `main`. A head with any check running kept the last
+known state, so with busy runners a broken `main` stayed listed as green. A pull request red only
+on `main`'s own failure waited even with the fix open and nothing else wrong with it. And the fix's
+CI queued behind the CI of pull requests that would fail on the same thing. Now (code:
+`bridge/src/hostrun/knownred.rs`), **only on the repositories in `[devjob] main_red_repos`**
+(default `jeremyandrews/trovato`, `jeremyandrews/trovato-site`, `jeremyandrews/ritrovo`; compared by
+the full name, so `tag1consulting/tag1-trovato` is not one; `[]` is off). Every other repository
+keeps the section above exactly. Each listed repository has its own failure, fix and pause.
+
+- **Red at the first failed check.** One failed, finished check makes `main` red at the next read,
+  whatever else is running; later failures are added as they come, and one from the head before
+  stays until its check has finished on the new head (`pending_head` names the head still running).
+  Green needs every check finished. A cancelled check is no failure.
+- **Failing tests come from the logs too.** These repositories' check output says only `Process
+  completed with exit code 1`, so the logs of up to five failing jobs are read once each:
+  `test <name> ... FAILED`, nextest's failing statuses, `--- FAIL: <name>`, and the `a::b` names in
+  an `##[error]` line.
+- **The fix.** While `main` is red each read also looks for its fix: an open, non draft pull request
+  against `main` from a branch of the same repository, with the label `main-fix`, or whose title or
+  description names a failing test and a fix. A labelled one wins, then the oldest. It is forgotten
+  when it is no longer open or `main` is green.
+- **Merged past the known failure** (`main_red_merge`, default `true`). Before the `main red` wait,
+  the bridge squash merges the pull request itself when all of this holds, and otherwise it waits as
+  before:
+  - `main` is red, its fix is open, and this is not the fix;
+  - every check on its head has finished, and each failed one fails on `main` too;
+  - for each failed check both sides name failing tests, and the pull request's are among `main`'s.
+    Its logs must name every failure they report: an `##[error]` line, a build that does not
+    compile, or a count of failures that no test name explains means it waits;
+  - GitHub says it merges without a conflict, and it is not a draft;
+  - the run is one that merges (who may is unchanged: never `local/`,
+    Scolta or the deny list, and here never any Goose repository), and has no review or round
+    queued or running. A run that stopped with `Blocked by main red:` has a round queued, so it
+    still waits for `main`.
+
+  `main`, the pull request and the fix are read again just before, one merge at a time per
+  repository, and `--match-head-commit` names the commit that was checked. The run's `landing` gets
+  `past_main_red` (`checks`, `tests`, `fix`, `at`), and one push says what it was merged past.
+- **The fix's CI goes first** (`main_red_ci_pause`, default `true`). When the fix has unfinished CI,
+  one pause starts for that failure. It cancels the workflow runs of the other open pull requests
+  whose branch is one of the bridge's runs', only where fewer than half of the jobs have started
+  (skipped jobs aside); never on `main`, on the fix, on a pull request no run owns, or a workflow
+  whose name or file says deploy, release or publish, or with a deploy job. No land round starts
+  meanwhile but the fix's own; agents at work go on. A queued land round says `waiting_for`
+  `ci pause <repo>`. The pause and each workflow run are in `main-health.json` before the cancel is
+  asked for.
+- **It ends** when the fix merges or closes, when its CI has finished red, when `main` is green
+  again, or after 90 minutes. Each cancelled workflow run whose head is still its pull request's is
+  then run again, once. One GitHub refuses is tried at every pass and reported after an hour; the
+  pull request's next land round then starts its CI. Until the rerun has finished the pull request
+  reads as pending: no land round, nothing toward the cap, no alert. One push goes out when a pause
+  starts and one when it ends.
+- **Visible.** `main_health` of a listed repository gains `fix` (its URL) and `ci_pause` (`since`,
+  `until`, `fix`, `held_runs`; `null` when there is none), and the round prompt's sentence names the
+  fix and says the bridge may merge past the failure or may have cancelled the CI.
+
+A read of GitHub that fails neither merges nor cancels. A pause found with its setting off, or its
+repository off the list, is ended and its CI run again.
+
 ### Every round merges the base first (0.266.0)
 
 Until 0.266.0 only land rounds merged the base branch, so a run that worked for a day met a day of

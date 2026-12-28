@@ -1001,6 +1001,13 @@ own priority. Within a priority the queue puts runs that name a failing test or 
 runs that name the fix first. `devjob_list` has `main_health`. `[devjob] main_red_hold = false`
 turns it off. Details in `docs/devjob-cloud.md`, "A red main holds runs at CI".
 
+**A known red main (0.270.0).** On the repositories in `[devjob] main_red_repos` only (default
+`jeremyandrews/trovato`, `jeremyandrews/trovato-site` and `jeremyandrews/ritrovo`, full names), a
+`main` is red at its first failed check, its open fix is found, the bridge squash merges a finished
+pull request that fails only on what `main` fails (`main_red_merge`), and the fix's CI goes first:
+barely started CI of the runs' other pull requests is cancelled for at most 90 minutes and then run
+again (`main_red_ci_pause`). Details in `docs/devjob-cloud.md`, "A known red main".
+
 **Every round merges the base first (0.266.0).** Every round after a run's first, and every cloud
 continuation, starts with the sentence land rounds always started with: fetch, and merge
 `origin/<base>` into the branch, never rebase, never force push. A round that has run for `[devjob]

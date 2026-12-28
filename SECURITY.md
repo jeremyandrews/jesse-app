@@ -3134,6 +3134,25 @@ the prompt; it never writes, renames or moves anything under `Strands/` or `Proj
   exact head passed, with `--match-head-commit`. The agent and the entrypoint are one user, so
   this stops an agent following a "merge it" sentence, not one that reads the entrypoint's
   memory; the token's own reach is the wall.
+- **The bridge writes to GitHub too (0.270.0).** On the repositories in `[devjob] main_red_repos`
+  (exact `owner/name`, default `jeremyandrews/trovato`, `jeremyandrews/trovato-site` and
+  `jeremyandrews/ritrovo`), and nowhere else, the bridge process itself, with its own `gh` login:
+  - **merges** a pull request of one of its runs with failing CI
+    (`gh pr merge --squash --admin --match-head-commit`), when every failure is one its red `main`
+    has too and the fix is open. The run must be one that merges, and the deny list, Scolta, every
+    Goose repository and `local/` are refused even when listed. `[devjob] main_red_merge = false`
+    turns it off;
+  - **cancels and reruns** workflow runs of its own runs' pull requests
+    (`POST /repos/<repo>/actions/runs/<id>/cancel` and `/rerun`): never on `main`, on the fix, on a
+    pull request no run owns, on one from a fork, or a deploy or release workflow.
+    `[devjob] main_red_ci_pause = false` turns it off.
+
+  What decides is data from GitHub: test names in CI logs, and the label, title and description of
+  open pull requests. Whoever can push a branch to a listed repository, or label and edit pull
+  requests there, can therefore name a "fix" and so allow a merge past a failure `main` really has,
+  or start one pause per failure. A pull request from a fork never counts as the fix. Test names
+  and the fix's URL also go into round prompts, the names stripped of line breaks and backticks. A
+  read that fails neither merges nor cancels.
 - **Cost.** The bridge runs the Studio's `kc-burst` with its own config and credentials, which it
   never reads. Every `up` and `extend` is committed against a hard daily cap before it runs.
 
@@ -3308,7 +3327,7 @@ or paused); worktrees and their local branches go on the same rule for `reported
 `cancelled` runs, and after 30 days (with a push first) for `needs_you` and `interrupted` ones.
 An `awaiting_merge` run (0.218.0) keeps its worktree for as long as it waits: the watcher only
 reads its pull request's state (`gh pr view <url> --json state,mergedAt,mergeCommit,title`, the
-bridge user's `gh` login, read only), never merges it and never pushes for the run; on the merge
+bridge user's `gh` login, read only), never merges it while it waits so, and never pushes for the run; on the merge
 it queues the run's next round as a reply would be.
 A `paused` run is not finished: nothing of it is cleaned up.
 The space pass removes artifacts, then finished worktrees, oldest first, when the runs exceed

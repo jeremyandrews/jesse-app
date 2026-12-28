@@ -14,6 +14,36 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.270.0] - 2026-12-28
+
+**On trovato, trovato-site and ritrovo a broken `main` is spotted at its first failed check,
+finished pull requests are merged past it while its fix is open, and the fix's CI goes first
+(DJ87).** Every other repository keeps what it had.
+
+The causes: a head of `main` with any check still running kept the last known state, so with busy
+runners a broken `main` stayed listed as green; a pull request red only on `main`'s own failure
+waited even with the fix open and nothing else wrong with it; and the fix's CI queued behind the CI
+of pull requests that would fail on the same thing.
+
+- **New key `[devjob] main_red_repos`**: the repositories all of this applies to, by full
+  `owner/name`. Default `["jeremyandrews/trovato", "jeremyandrews/trovato-site",
+  "jeremyandrews/ritrovo"]`; `[]` turns it off, and so does `main_red_hold = false`. Each has its
+  own failure, fix and pause.
+- **Red at the first failed check.** Later failures are added as they come. Green still needs every
+  check finished, and a cancelled check is no failure.
+- **The fix is found**: an open, non draft pull request with the label `main-fix`, or one that names
+  a failing test and says it fixes it. Failing tests are now also read from the job logs, because
+  these repositories' check output names none.
+- **Merged past the known failure** (`main_red_merge`, default `true`): the bridge itself squash
+  merges a finished pull request whose every failed check fails on `main` on the same tests.
+- **A CI pause for the fix** (`main_red_ci_pause`, default `true`): once per failure and for at most
+  90 minutes, barely started CI of the runs' other pull requests is cancelled and no land round
+  starts. Then each cancelled workflow run is run again, once. Until that has finished its pull
+  request reads as pending.
+- **Visible.** For a listed repository `main_health` gains `fix` and `ci_pause`, a merged run's
+  `landing` gains `past_main_red`, and the round prompt names the fix.
+- **Never merged, listed or not**: Scolta, Goose, `local/` and the merge deny list.
+
 ## [bridge 0.269.0] - 2026-12-23
 
 **The hosted `qwen` entry runs Qwen 4 Max instead of Qwen 3.8 Max (MX2).** Fireworks retires

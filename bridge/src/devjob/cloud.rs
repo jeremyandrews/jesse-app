@@ -967,6 +967,9 @@ impl CloudSettings {
             workflow_repos: home.workflow_repos.clone(),
             land_round_agent_minutes: home.land_round_agent_minutes,
             main_red_hold: home.main_red_hold,
+            main_red_repos: home.main_red_repos.clone(),
+            main_red_merge: home.main_red_merge,
+            main_red_ci_pause: home.main_red_ci_pause,
             merge_base_every_hours: home.merge_base_every_hours,
         }
     }

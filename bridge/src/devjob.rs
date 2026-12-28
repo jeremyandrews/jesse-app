@@ -981,6 +981,18 @@ pub struct DevJobToml {
     /// step waits on a failure `main` has too, rounds are told `main` is red and may stop on it,
     /// and the queue moves runs that name the failure. Default on.
     pub main_red_hold: Option<bool>,
+    /// The repositories, each a full `owner/name`, whose red `main` is spotted at its first failed
+    /// check, merged past while its fix is open, and whose fix gets the CI runners first (DJ87,
+    /// [`crate::hostrun::knownred`]). Default
+    /// [`crate::hostrun::knownred::DEFAULT_MAIN_RED_REPOS`]; `[]` turns all of it off, and so does
+    /// `main_red_hold = false`.
+    pub main_red_repos: Option<Vec<String>>,
+    /// Whether the bridge merges a pull request of a [`Self::main_red_repos`] repository whose only
+    /// failures are its red `main`'s while the fix is open. Default on.
+    pub main_red_merge: Option<bool>,
+    /// Whether the bridge cancels, and later reruns, the CI of its runs' other pull requests in a
+    /// [`Self::main_red_repos`] repository while the fix's CI runs. Default on.
+    pub main_red_ci_pause: Option<bool>,
     /// How many hours a running round goes before its agent is told to merge its base branch,
     /// when that moved, and how many between two such messages (DJ81,
     /// [`crate::hostrun::mergebase`]). Default
@@ -1025,6 +1037,13 @@ pub struct DevJobSettings {
     pub land_round_agent_minutes: u64,
     /// `main_red_hold`, resolved (default on). Applies whether or not this table is enabled.
     pub main_red_hold: bool,
+    /// `main_red_repos`, as written; checked by [`DevJobSettings::problems`]. This and the two
+    /// after it apply whether or not this table is enabled.
+    pub main_red_repos: Vec<String>,
+    /// `main_red_merge`, resolved (default on).
+    pub main_red_merge: bool,
+    /// `main_red_ci_pause`, resolved (default on).
+    pub main_red_ci_pause: bool,
     /// `merge_base_every_hours`, resolved. Applies whether or not this table is enabled.
     pub merge_base_every_hours: u64,
 }
@@ -1105,6 +1124,14 @@ impl DevJobSettings {
                 .land_round_agent_minutes
                 .unwrap_or(crate::hostrun::land::DEFAULT_LAND_ROUND_AGENT_MINUTES),
             main_red_hold: t.main_red_hold.unwrap_or(true),
+            main_red_repos: t.main_red_repos.unwrap_or_else(|| {
+                crate::hostrun::knownred::DEFAULT_MAIN_RED_REPOS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            }),
+            main_red_merge: t.main_red_merge.unwrap_or(true),
+            main_red_ci_pause: t.main_red_ci_pause.unwrap_or(true),
             merge_base_every_hours: t
                 .merge_base_every_hours
                 .unwrap_or(crate::hostrun::mergebase::DEFAULT_MERGE_BASE_EVERY_HOURS),
@@ -1137,12 +1164,19 @@ impl DevJobSettings {
         if let Err(e) = crate::hostrun::author::parse_overflow(&self.overflow_agents) {
             out.push(e);
         }
-        for r in &self.workflow_repos {
+        let lists = [
+            ("workflow_repos", &self.workflow_repos),
+            ("main_red_repos", &self.main_red_repos),
+        ];
+        for (key, r) in lists
+            .iter()
+            .flat_map(|(k, l)| l.iter().map(move |r| (k, r)))
+        {
             let ok = r.split_once('/').is_some_and(|(o, n)| {
                 !o.is_empty() && !n.is_empty() && !n.contains('/') && valid_repo_part(o, n)
             });
             if !ok {
-                out.push(format!("[devjob] workflow_repos {r:?} is not owner/name"));
+                out.push(format!("[devjob] {key} {r:?} is not owner/name"));
             }
         }
         if self.land_round_agent_minutes == 0 {

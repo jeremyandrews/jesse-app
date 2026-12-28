@@ -50,6 +50,7 @@ fn red_main(r: &Rig) {
             since: Some(rfc(now_ms())),
             pending_head: None,
             checked_at: rfc(now_ms()),
+            ..MainHealth::default()
         },
     );
 }

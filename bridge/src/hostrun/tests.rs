@@ -377,7 +377,7 @@ impl Forge for FakeForge {
             return Err("the head does not match".into());
         }
         p.state = PrState::Merged;
-        p.merged_at = Some("2026-12-28T20:00:00Z".into());
+        p.merged_at = Some(rfc(now_ms()));
         p.merge_commit = Some("5ca1ab1e".into());
         for (u, p) in lock(&self.after_merge).iter() {
             landings.insert(u.clone(), Ok(p.clone()));

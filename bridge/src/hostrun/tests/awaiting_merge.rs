@@ -835,7 +835,8 @@ async fn a_pull_request_already_closed_gets_only_the_closing_push() {
     let r = rig(&s);
     set_pull(&r, closed());
     r.svc.start(item("GD5")).await.unwrap();
-    finish_before_merge(&r, "GD5", MERGE_REPORT);
+    // Ends now: no merge to come before, and an old fixed date reaches the 30 day worktree notice.
+    finish_round(&r, "GD5", 0, Some(MERGE_REPORT), "");
     step(&r, now_ms()).await;
     assert_eq!(pull_asks(&r), 1);
     assert_eq!(r.svc.get("GD5").unwrap().status, RunStatus::NeedsYou);

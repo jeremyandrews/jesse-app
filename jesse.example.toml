@@ -369,6 +369,19 @@ Answer the question I asked, not the one you wish I had asked.
 #   outside the land round cap), rounds are told `main` is red and may stop with `Blocked by main
 #   red: <checks>`, and the queue moves runs that name the failing tests within a priority.
 #   Default true. See "A red main holds runs at CI" in docs/devjob-cloud.md.
+# main_red_repos (optional, bridge 0.270.0, DJ87): the repositories where the bridge spots a red
+#   `main` at its first failed check, finds the open pull request that fixes it (the label
+#   `main-fix`, or one that names a failing test and says it fixes it), and applies the two keys
+#   below. Full owner/name only, never a pattern. Default ["jeremyandrews/trovato",
+#   "jeremyandrews/trovato-site", "jeremyandrews/ritrovo"]; [] turns all of it off, and so does
+#   main_red_hold = false. Every other repository keeps main_red_hold as described above. See "A
+#   known red main" in docs/devjob-cloud.md.
+# main_red_merge (optional, bridge 0.270.0): whether the bridge itself squash merges a finished
+#   pull request of a listed repository whose only failures are the ones its `main` has, while the
+#   fix is open. Never on the merge deny list. Default true.
+# main_red_ci_pause (optional, bridge 0.270.0): whether the bridge cancels the barely started CI of
+#   its runs' other pull requests in a listed repository while the fix's CI runs, for at most 90
+#   minutes and once per failure, and then runs it again. Default true.
 # merge_base_every_hours (optional, bridge 0.266.0, DJ81): how many hours a running round goes
 #   before its agent is told to merge its base branch, when that has commits the run's branch does
 #   not, and how many between two such messages; on the Studio and the cloud. Never for a land
@@ -400,6 +413,9 @@ Answer the question I asked, not the one you wish I had asked.
 # workflow_repos = ["jeremyandrews/trovato", "jeremyandrews/jesse-app"]
 # land_round_agent_minutes = 60
 # main_red_hold = true
+# main_red_repos = ["jeremyandrews/trovato", "jeremyandrews/trovato-site", "jeremyandrews/ritrovo"]
+# main_red_merge = true
+# main_red_ci_pause = true
 # merge_base_every_hours = 3
 
 # -----------------------------------------------------------------------------

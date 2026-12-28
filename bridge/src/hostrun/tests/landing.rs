@@ -30,6 +30,9 @@ fn pull(state: PrState, ci: CiVerdict, mergeable: Mergeable) -> PullLanding {
         base: "main".into(),
         ci,
         failing_checks: Vec::new(),
+        unfinished: ci == CiVerdict::Pending,
+        title: None,
+        body: None,
         merged_at: (state == PrState::Merged).then(|| "2026-12-09T10:00:00Z".to_string()),
         merge_commit: (state == PrState::Merged).then(|| "c0ffee".to_string()),
     }
@@ -1353,6 +1356,7 @@ fn a_forge_command_past_its_limit_is_stopped() {
 }
 
 mod attention;
+mod known_red;
 mod main_red;
 
 // ---- DJ76: A LAND ROUND ONLY LANDS -------------------------------------------------------------

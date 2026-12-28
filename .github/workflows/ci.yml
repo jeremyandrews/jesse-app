@@ -271,9 +271,9 @@ jobs:
     env:
       JESSE_TEST_PG_URL: postgres://postgres:postgres@localhost:5432/postgres
       # THE WALL CLOCK BUDGET for the `Test` step below (test execution only; the build is its
-      # own step). Measured at 48 to 62 s over four runs (PR #354), the slowest plus 50 percent;
-      # see docs/testing.md before raising it.
-      TEST_BUDGET_SECS: 93
+      # own step). Measured at 67 to 97 s over eight runs (PR #423, 3955 tests), the slowest plus
+      # 50 percent; see docs/testing.md before raising it.
+      TEST_BUDGET_SECS: 146
     steps:
       - uses: actions/checkout@v7
 

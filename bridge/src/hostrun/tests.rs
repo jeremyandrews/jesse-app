@@ -203,6 +203,48 @@ struct FakeForge {
     /// When the newest commit of `<repo> <branch>` was made (RFC 3339), for
     /// `branch_moved_since`; unanswered when absent.
     newest: Mutex<BTreeMap<String, String>>,
+    /// What `open_pulls` answers for each repository (DJ87); unanswered when absent.
+    open: Mutex<BTreeMap<String, Vec<sys::OpenPull>>>,
+    /// What the next `pull_landing` of a URL answers, once each, before `landings`.
+    landing_next: Mutex<BTreeMap<String, Vec<Result<sys::PullLanding, String>>>>,
+    /// What each failing check run's log says; unanswered when absent.
+    logs: Mutex<BTreeMap<u64, sys::LogFailures>>,
+    /// Every check run id `log_failures` was asked about, in order.
+    log_asks: Mutex<Vec<u64>>,
+    /// Every workflow run there is, with its repository and jobs.
+    workflows: Mutex<Vec<(String, sys::WorkflowRun, sys::WorkflowJobs)>>,
+    /// Workflow runs that cannot be read, cancelled or rerun.
+    broken: Mutex<HashSet<u64>>,
+    /// The bridge's clock and how far each `workflow_jobs` moves it, in ms: a slow GitHub.
+    slow: Mutex<Option<(Arc<std::sync::atomic::AtomicU64>, u64)>>,
+    cancels: Mutex<Vec<u64>>,
+    reruns: Mutex<Vec<u64>>,
+    /// Where the bridge keeps its main health: a cancel of a run not in it yet panics.
+    health_file: Mutex<Option<PathBuf>>,
+    merges: Mutex<Vec<sys::SquashMerge>>,
+    /// What each pull request reads as once any merge was made.
+    after_merge: Mutex<BTreeMap<String, sys::PullLanding>>,
+}
+
+impl FakeForge {
+    fn workflow<T>(
+        &self,
+        id: u64,
+        f: impl FnOnce(&mut sys::WorkflowRun, &sys::WorkflowJobs) -> T,
+    ) -> Result<T, String> {
+        lock(&self.workflows)
+            .iter_mut()
+            .find(|(_, w, _)| w.id == id)
+            .map(|(_, w, j)| f(w, j))
+            .ok_or_else(|| format!("no workflow run {id}"))
+    }
+
+    fn refuse(&self, id: u64) -> Result<(), String> {
+        match lock(&self.broken).contains(&id) {
+            true => Err(format!("GitHub refuses {id}")),
+            false => Ok(()),
+        }
+    }
 }
 
 impl Forge for FakeForge {
@@ -224,9 +266,11 @@ impl Forge for FakeForge {
 
     fn pull_landing(&self, url: &str) -> Result<sys::PullLanding, String> {
         lock(&self.landing_asks).push(url.to_string());
-        lock(&self.landings)
-            .get(url)
-            .cloned()
+        let next = lock(&self.landing_next)
+            .get_mut(url)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.remove(0));
+        next.or_else(|| lock(&self.landings).get(url).cloned())
             .unwrap_or_else(|| Err(format!("no answer for {url}")))
             .map(|mut p| {
                 if p.head_ref.is_none() {
@@ -263,6 +307,88 @@ impl Forge for FakeForge {
             .get(&key)
             .cloned()
             .unwrap_or_else(|| Err(format!("no checks for {key}")))
+    }
+
+    fn open_pulls(&self, repo: &str) -> Result<Vec<sys::OpenPull>, String> {
+        lock(&self.open)
+            .get(repo)
+            .cloned()
+            .ok_or_else(|| format!("no pull requests for {repo}"))
+    }
+
+    fn log_failures(&self, _: &str, id: u64) -> Result<sys::LogFailures, String> {
+        lock(&self.log_asks).push(id);
+        lock(&self.logs)
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| format!("no log {id}"))
+    }
+
+    fn workflow_runs(&self, repo: &str, sha: &str) -> Result<Vec<sys::WorkflowRun>, String> {
+        Ok(lock(&self.workflows)
+            .iter()
+            .filter(|(r, w, _)| r == repo && w.head_sha == sha)
+            .map(|(_, w, _)| w.clone())
+            .collect())
+    }
+
+    fn workflow_run(&self, _: &str, id: u64) -> Result<sys::WorkflowRun, String> {
+        self.workflow(id, |w, _| w.clone())
+    }
+
+    fn workflow_jobs(&self, _: &str, id: u64) -> Result<sys::WorkflowJobs, String> {
+        if let Some((clock, ms)) = &*lock(&self.slow) {
+            clock.fetch_add(*ms, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.workflow(id, |_, j| j.clone())
+    }
+
+    fn cancel_workflow_run(&self, _: &str, id: u64) -> Result<(), String> {
+        if let Some(p) = lock(&self.health_file).as_ref() {
+            let v: Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+            let saved = v.as_object().unwrap().values().any(|h| {
+                h["pause"].is_object()
+                    && h["held"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|c| c["id"] == id))
+            });
+            assert!(saved, "{id} is cancelled before it is saved: {v}");
+        }
+        lock(&self.cancels).push(id);
+        self.refuse(id)?;
+        self.workflow(id, |w, _| {
+            w.completed = true;
+            w.conclusion = "cancelled".into();
+        })
+    }
+
+    fn rerun_workflow_run(&self, _: &str, id: u64) -> Result<(), String> {
+        lock(&self.reruns).push(id);
+        self.refuse(id)?;
+        self.workflow(id, |w, _| {
+            w.completed = false;
+            w.conclusion.clear();
+            w.attempt += 1;
+        })
+    }
+
+    fn squash_merge(&self, m: &sys::SquashMerge) -> Result<(), String> {
+        let url = format!("https://github.com/{}/pull/{}", m.repo, m.number);
+        let mut landings = lock(&self.landings);
+        let Some(Ok(p)) = landings.get_mut(&url) else {
+            return Err(format!("no pull request {url}"));
+        };
+        if p.head_sha.as_deref() != Some(m.head.as_str()) {
+            return Err("the head does not match".into());
+        }
+        p.state = PrState::Merged;
+        p.merged_at = Some(rfc(now_ms()));
+        p.merge_commit = Some("5ca1ab1e".into());
+        for (u, p) in lock(&self.after_merge).iter().filter(|(u, _)| **u != url) {
+            landings.insert(u.clone(), Ok(p.clone()));
+        }
+        lock(&self.merges).push(m.clone());
+        Ok(())
     }
 }
 

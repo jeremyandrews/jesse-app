@@ -16,6 +16,8 @@
 //! 4. green and mergeable: a land round to merge.
 //! 5. red only on checks `main` is red on too (DJ77, [`super::mainhealth`]): wait, `main red:
 //!    <checks>`, outside the cap; once `main` is green on them, a land round at once.
+//!    On a listed repository (DJ87, [`super::knownred`]) the bridge first tries to merge it past
+//!    that failure, while the fix of `main` is open.
 //! 6. red or no CI: a land round to fix and re-trigger; but when the last land round started
 //!    from the same `main` and still ended red, only after [`LAND_RED_WAIT_MS`].
 //! 7. [`LAND_ROUND_CAP`] land rounds in a row already: the run goes `needs_you`, with hourly reminders.
@@ -110,6 +112,10 @@ pub struct Landing {
     /// Once `main` is green on them, the next check rounds it at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_red: Option<Vec<String>>,
+    /// The bridge merged it past `main`'s known failure (DJ87, [`super::knownred`]): the checks and
+    /// tests that were red, and the fix that was open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub past_main_red: Option<super::knownred::PastMainRed>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -608,7 +614,7 @@ pub fn landing_json(r: &RunRecord) -> Option<Value> {
     } else {
         ms_opt(&l.checked_at).map(|t| rfc(t + LAND_CHECK_EVERY_MS))
     };
-    Some(json!({
+    let mut v = json!({
         "url": l.url,
         "rounds_used": land_rounds_used(r),
         "round_cap": LAND_ROUND_CAP,
@@ -619,7 +625,11 @@ pub fn landing_json(r: &RunRecord) -> Option<Value> {
         "ended": l.ended,
         "stopped": l.stopped,
         "main_red": l.main_red,
-    }))
+    });
+    if let Some(p) = &l.past_main_red {
+        v["past_main_red"] = json!(p);
+    }
+    Some(v)
 }
 
 /// How one land check came out, under the gate ([`HostRuns::check_land`]).
@@ -897,7 +907,13 @@ impl HostRuns {
         let (u, repo) = (url.clone(), rec.repo.clone());
         let this = self.clone();
         let got = tokio::task::spawn_blocking(move || {
-            let p = forge.pull_landing(&u)?;
+            let mut p = forge.pull_landing(&u)?;
+            // CI a pause cancelled (DJ87) is pending until its rerun has finished.
+            if p.state == PrState::Open && this.ci_held(&repo, &u, p.head_sha.as_deref()) {
+                p.ci = CiVerdict::Pending;
+                p.unfinished = true;
+                p.failing_checks.clear();
+            }
             let base = (p.state == PrState::Open).then(|| forge.branch_head(&repo, &p.base));
             // A red pull request against a red `main` (DJ77): whether its failures are all
             // `main`'s ([`super::mainhealth::inherited`]).
@@ -977,10 +993,38 @@ impl HostRuns {
                 now,
             ),
         };
+        let held_ci =
+            p.state == PrState::Open && self.ci_held(&rec.repo, &url, p.head_sha.as_deref());
+        // No land round while the fix of `main` has the CI runners, nor on CI a pause holds.
+        let step = match step {
+            LandStep::Land(_) if held_ci => LandStep::Wait("pending".into()),
+            LandStep::Land(_) if self.land_paused(&rec.repo, &url) => {
+                LandStep::Wait(super::knownred::PAUSED_VERDICT.into())
+            }
+            step => step,
+        };
         // The checks it waits on `main` for, when that is the step; any other clears them.
         let held_on = inherited
             .clone()
             .filter(|c| step == LandStep::Wait(main_red_verdict(c)));
+        // Red only on what `main` fails too: merged past it when all of [`super::knownred`]'s
+        // conditions hold, else it waits.
+        if held_on.is_some() && self.merges_past_red(&rec.repo) {
+            let (this, r, u, seen) = (self.clone(), rec.clone(), url.clone(), p.clone());
+            let merged = tokio::task::spawn_blocking(move || {
+                this.merge_past_known(&r, &u, &seen, now)
+                    .map(|past| this.note_merged_past(&r, &u, &past, now))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("the merge task failed: {e}")));
+            match merged {
+                Ok(push) => return self.send_effects(vec![push]).await,
+                Err(why) => eprintln!(
+                    "jesse-bridge: hostrun {run_id} LAND: {url} is not merged past main's \
+                     failure: {why}"
+                ),
+            }
+        }
         let verdict = verdict_of(&p);
         let this = self.clone();
         let id = run_id.clone();
@@ -1084,6 +1128,10 @@ impl HostRuns {
                 LandStep::Land(need) => {
                     if Self::lands_in_progress(&runs, &cur.repo, &id) >= LAND_PER_REPO {
                         // Every slot of the repository is taken: due again at the next pass.
+                        return LandOutcome::Done;
+                    }
+                    if this.land_paused(&cur.repo, &url) {
+                        // A pause began since the check: the pull request is due when it ends.
                         return LandOutcome::Done;
                     }
                     let note = match prepared {

@@ -568,6 +568,10 @@ async fn main() {
         h.set_land_round_agent_minutes(state.cfg.devjob.land_round_agent_minutes);
         // Whether a red `main` holds runs at CI rather than burning their rounds (DJ77).
         h.set_main_red_hold(state.cfg.devjob.main_red_hold);
+        // Where a broken main is spotted early, merged past, and its fix goes first (DJ87).
+        h.set_main_red_repos(state.cfg.devjob.main_red_repos.clone());
+        h.set_main_red_merge(state.cfg.devjob.main_red_merge);
+        h.set_main_red_ci_pause(state.cfg.devjob.main_red_ci_pause);
         // How often a running round is told to merge its moved base (DJ81).
         h.set_merge_base_every_hours(state.cfg.devjob.merge_base_every_hours);
         // And which never merge, whatever a run asked: the same deny list as the cloud's.

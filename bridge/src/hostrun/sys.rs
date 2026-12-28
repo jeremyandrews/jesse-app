@@ -408,6 +408,55 @@ pub trait Forge: Send + Sync {
         Err(format!("this forge cannot read the checks of {repo} {sha}"))
     }
 
+    /// Every open pull request of `repo` (`owner/name`), for the known red `main` (DJ87,
+    /// [`super::knownred`]): which one fixes it, and which belong to the bridge's runs.
+    fn open_pulls(&self, repo: &str) -> Result<Vec<OpenPull>, String> {
+        Err(format!(
+            "this forge cannot list the pull requests of {repo}"
+        ))
+    }
+
+    /// What the log of the failing check run `id` of `repo` says failed (DJ87,
+    /// [`failures_in_log`]): most harnesses name the test only there.
+    fn log_failures(&self, repo: &str, id: u64) -> Result<LogFailures, String> {
+        Err(format!("this forge cannot read the log of {repo} {id}"))
+    }
+
+    /// The workflow runs of commit `sha` on `repo` (DJ87).
+    fn workflow_runs(&self, repo: &str, sha: &str) -> Result<Vec<WorkflowRun>, String> {
+        Err(format!(
+            "this forge cannot list the workflow runs of {repo} {sha}"
+        ))
+    }
+
+    /// One workflow run of `repo` as it stands now (DJ87).
+    fn workflow_run(&self, repo: &str, id: u64) -> Result<WorkflowRun, String> {
+        Err(format!(
+            "this forge cannot read workflow run {id} of {repo}"
+        ))
+    }
+
+    /// The jobs of the newest attempt of one workflow run (DJ87).
+    fn workflow_jobs(&self, repo: &str, id: u64) -> Result<WorkflowJobs, String> {
+        Err(format!("this forge cannot read the jobs of {repo} {id}"))
+    }
+
+    /// WRITES: ask GitHub to cancel one workflow run (DJ87).
+    fn cancel_workflow_run(&self, repo: &str, id: u64) -> Result<(), String> {
+        Err(format!("this forge cannot cancel {repo} {id}"))
+    }
+
+    /// WRITES: ask GitHub to run one finished workflow run again (DJ87).
+    fn rerun_workflow_run(&self, repo: &str, id: u64) -> Result<(), String> {
+        Err(format!("this forge cannot rerun {repo} {id}"))
+    }
+
+    /// WRITES: squash merge one pull request, only while its head is still
+    /// [`SquashMerge::head`], and delete its branch (DJ87).
+    fn squash_merge(&self, m: &SquashMerge) -> Result<(), String> {
+        Err(format!("this forge cannot merge {} #{}", m.repo, m.number))
+    }
+
     /// The tip of `jesse/<slug>-wip` on `repo`, for a cloud run to continue from. `Ok(None)`
     /// when the ref does not exist. Whether the tip actually looks like one of the entrypoint's
     /// checkpoints ([`Checkpoint::is_valid_for`]) is for the caller to decide: this answers only
@@ -582,13 +631,18 @@ pub struct PullLanding {
     /// `context`), as [`ci_verdict`] counts a failure: what the main health tracker compares
     /// with `main`'s own failures (DJ77).
     pub failing_checks: Vec<String>,
+    /// Some check on the head has not concluded, whatever else has failed already ([`Self::ci`]
+    /// is red as soon as one has).
+    pub unfinished: bool,
+    pub title: Option<String>,
+    pub body: Option<String>,
     pub merged_at: Option<String>,
     pub merge_commit: Option<String>,
 }
 
 /// The fields [`Forge::pull_landing`] asks `gh pr view` for.
 pub const PULL_LANDING_FIELDS: &str =
-    "state,isDraft,mergeable,headRefOid,headRefName,isCrossRepository,baseRefName,statusCheckRollup,mergedAt,mergeCommit";
+    "state,isDraft,mergeable,headRefOid,headRefName,isCrossRepository,baseRefName,statusCheckRollup,mergedAt,mergeCommit,title,body";
 
 /// The CI verdict of a `statusCheckRollup` array: check runs (`status`, `conclusion`) and
 /// commit statuses (`state`) alike. Any failure is red, whatever else is still running; else
@@ -688,6 +742,7 @@ pub fn merge_by_name(runs: Vec<FailingCheck>) -> Vec<FailingCheck> {
                 for p in &f.files {
                     push_once(&mut o.files, p);
                 }
+                o.runs.extend(&f.runs);
             }
             None => out.push(f),
         }
@@ -704,6 +759,26 @@ pub struct FailingCheck {
     pub tests: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// The ids of the failing check runs behind it, whose logs can be read
+    /// ([`Forge::log_failures`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<u64>,
+    /// The failing tests its logs name (DJ87); `None` when they were not read. Kept apart from
+    /// [`Self::tests`]: only a repository on `[devjob] main_red_repos` has it, and only the
+    /// known red `main` ([`super::knownred`]) decides on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_tests: Option<Vec<String>>,
+}
+
+impl FailingCheck {
+    /// Every failing test named for it, by its output, its annotations or its logs.
+    pub fn named_tests(&self) -> Vec<String> {
+        let mut out = self.tests.clone();
+        for t in self.log_tests.iter().flatten() {
+            push_once(&mut out, t);
+        }
+        out
+    }
 }
 
 /// A commit's CI from its check runs ([`Forge::commit_ci`]).
@@ -711,6 +786,76 @@ pub struct FailingCheck {
 pub struct CommitCi {
     pub verdict: CiVerdict,
     pub failing: Vec<FailingCheck>,
+    /// The names of the check runs that have not concluded.
+    pub unfinished: Vec<String>,
+}
+
+/// One open pull request ([`Forge::open_pulls`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenPull {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub body: String,
+    pub labels: Vec<String>,
+    pub draft: bool,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub base: String,
+    /// The head is in another repository (a fork).
+    pub cross_repository: bool,
+}
+
+/// One GitHub Actions workflow run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkflowRun {
+    pub id: u64,
+    pub name: String,
+    /// The workflow's file (`.github/workflows/ci.yml`).
+    pub path: String,
+    /// What started it (`pull_request`, `push`, `schedule`).
+    pub event: String,
+    pub head_branch: String,
+    pub head_sha: String,
+    pub completed: bool,
+    /// Its conclusion once completed (`success`, `failure`, `cancelled`).
+    pub conclusion: String,
+    /// 1, and one more for each rerun.
+    pub attempt: u64,
+}
+
+/// The jobs of one workflow run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkflowJobs {
+    /// Every job but the skipped ones, which never run.
+    pub total: usize,
+    /// Those that run or have finished.
+    pub started: usize,
+    pub names: Vec<String>,
+}
+
+/// One squash merge ([`Forge::squash_merge`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SquashMerge {
+    pub repo: String,
+    pub number: u64,
+    /// The commit that was checked: GitHub refuses the merge when the head has moved.
+    pub head: String,
+    pub subject: String,
+    pub body: String,
+}
+
+/// What one failing job's log says failed ([`failures_in_log`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogFailures {
+    /// The tests it names as failed.
+    pub tests: Vec<String>,
+    /// Tests a retry may have passed: a failure to count against a pull request, never one to
+    /// count as `main`'s.
+    pub retried: Vec<String>,
+    /// The first failure it reports without naming a test, when there is one: the tests it
+    /// names are then not the whole story.
+    pub unexplained: Option<String>,
 }
 
 /// A check run conclusion the main health tracker counts as a failure. A cancelled or stale run
@@ -777,7 +922,7 @@ pub fn parse_check_runs(
             FailingCheck {
                 name,
                 tests,
-                files: Vec::new(),
+                ..FailingCheck::default()
             },
         ));
     }
@@ -789,6 +934,23 @@ pub fn parse_check_runs(
         CiVerdict::Green
     };
     Ok((verdict, failing))
+}
+
+/// The names of the check runs of the same JSON that have not concluded, each once.
+pub fn unfinished_check_names(v: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for c in v
+        .get("check_runs")
+        .and_then(|x| x.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let s = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("");
+        if s("status") != "completed" {
+            push_once(&mut out, s("name"));
+        }
+    }
+    out
 }
 
 /// The tests and files the failure-level annotations of a check run name
@@ -881,6 +1043,267 @@ pub fn failing_tests_in(text: &str) -> Vec<String> {
     out
 }
 
+/// One log line without its colours and the timestamp GitHub puts first.
+fn plain_log_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        // An escape sequence ends at its first letter.
+        for e in chars.by_ref() {
+            if e.is_ascii_alphabetic() {
+                break;
+            }
+        }
+    }
+    let stamped = out
+        .split_once(' ')
+        .filter(|(t, _)| t.len() > 20 && t.ends_with('Z') && t.as_bytes().get(10) == Some(&b'T'));
+    match stamped {
+        Some((_, rest)) => rest.to_string(),
+        None => out,
+    }
+}
+
+/// The test binary cargo says it runs: `Running tests/x.rs (target/debug/deps/x-0f3a)` and
+/// `Running tests/x.rs (bundle::x)` are `x`, `Doc-tests n` is `n`.
+fn binary_of(l: &str) -> Option<String> {
+    if let Some(n) = l.strip_prefix("Doc-tests ") {
+        return Some(n.trim().to_string());
+    }
+    let (_, at) = l
+        .strip_prefix("Running ")?
+        .strip_suffix(')')?
+        .rsplit_once(" (")?;
+    let name = at.rsplit(['/', ':']).next().unwrap_or(at);
+    // The hash cargo adds changes from build to build.
+    let name = match name.rsplit_once('-') {
+        Some((n, h)) if h.len() >= 8 && h.chars().all(|c| c.is_ascii_hexdigit()) => n,
+        _ => name,
+    };
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// What a failing GitHub Actions job's log says failed: `test <name> ... FAILED` (cargo test, with
+/// or without a time after it), nextest's failing statuses (`FAIL [`, `TIMEOUT [`, `SIGSEGV [`;
+/// after `TRY <n>` the test may have passed later), `--- FAIL: <name>` (go test), and the `a::b`
+/// names in an `##[error]` line. Anything else that failed is [`LogFailures::unexplained`]: an
+/// `##[error]` line that names no test, a build that did not compile, a test process a signal
+/// killed, more failures counted than named, or a step that failed after the last failure named: the
+/// log is a whole job's. A test is named with its binary ([`binary_of`], nextest's own), so two
+/// binaries' tests of one name stay two. A script that goes on after a named failure and fails on
+/// something else without an `##[error]` line cannot be told apart.
+pub fn failures_in_log(text: &str) -> LogFailures {
+    let mut out = LogFailures::default();
+    let (mut named, mut counted) = (0u64, 0u64);
+    // The test binary running, and whether the step running has named a failure.
+    let mut binary = None;
+    let mut step_named = false;
+    let qualified = |binary: &Option<String>, name: &str| match binary {
+        Some(b) => format!("{b}::{name}"),
+        None => name.to_string(),
+    };
+    let unexplained = |out: &mut LogFailures, l: &str| {
+        if out.unexplained.is_none() {
+            out.unexplained = Some(clean_name(l));
+        }
+    };
+    for raw in text.lines() {
+        let line = plain_log_line(raw);
+        let l = line.trim();
+        if let Some((name, _)) = l
+            .strip_prefix("test ")
+            .and_then(|r| r.split_once(" ... FAILED"))
+        {
+            named += 1;
+            step_named = true;
+            push_once(&mut out.tests, &qualified(&binary, name));
+        } else if let Some(b) = binary_of(l) {
+            binary = Some(b);
+        } else if let Some(rest) = l.strip_prefix("test result: FAILED.") {
+            counted += rest
+                .split(';')
+                .find_map(|p| p.trim().strip_suffix(" failed"))
+                .and_then(|n| n.trim().parse::<u64>().ok())
+                .unwrap_or(1);
+        } else if let Some(name) = l
+            .strip_prefix("--- FAIL: ")
+            .and_then(|r| r.split_whitespace().next())
+        {
+            step_named = true;
+            push_once(&mut out.tests, name);
+        } else if let Some(msg) = l.strip_prefix("##[error]") {
+            let names: Vec<&str> = msg
+                .split_whitespace()
+                .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+                .filter(|w| w.contains("::") && test_like(w))
+                .collect();
+            for n in &names {
+                step_named = true;
+                push_once(&mut out.tests, n);
+            }
+            // The end of a failed step.
+            let ends = msg.starts_with("Process completed with exit code");
+            if ends && !std::mem::take(&mut step_named) {
+                unexplained(&mut out, "a step that names no failing test");
+            }
+            // A line that only sums up failures reported above it says nothing new.
+            let sums_up =
+                ends || msg.ends_with("failed (above)") || msg.contains("tests failed (exit ");
+            if names.is_empty() && !sums_up {
+                unexplained(&mut out, msg);
+            }
+        } else if l.contains("could not compile") || l.contains("(signal: ") {
+            unexplained(&mut out, l);
+        } else if let Some((status, after)) = l.split_once('[') {
+            // nextest: `FAIL [   1.2s] (3/9) crate::bin module::test`.
+            let words: Vec<&str> = status.split_whitespace().collect();
+            let (retry, words) = match words.as_slice() {
+                ["TRY", n, rest @ ..] if n.chars().all(|c| c.is_ascii_digit()) => (true, rest),
+                w => (false, w),
+            };
+            let failed = words.first().is_some_and(|w| {
+                matches!(*w, "FAIL" | "TIMEOUT" | "TMT" | "ABORT" | "LEAK-FAIL")
+                    || (w.starts_with("SIG") && w.chars().all(|c| c.is_ascii_uppercase()))
+            }) && words
+                .iter()
+                .all(|w| matches!(*w, "+" | "LEAK") || w == &words[0]);
+            let words: Vec<&str> = after
+                .split_once(']')
+                .map(|(_, a)| a.split_whitespace().collect())
+                .unwrap_or_default();
+            let name = match words.as_slice() {
+                [.., b, n] if !b.ends_with(')') => Some(format!("{b}::{n}")),
+                [.., n] => Some(n.to_string()),
+                [] => None,
+            };
+            if let (true, Some(name)) = (failed, name) {
+                step_named |= !retry;
+                push_once(
+                    if retry {
+                        &mut out.retried
+                    } else {
+                        &mut out.tests
+                    },
+                    &name,
+                );
+            }
+        }
+    }
+    if counted > named {
+        unexplained(
+            &mut out,
+            &format!("{counted} tests failed and {named} are named"),
+        );
+    }
+    out
+}
+
+/// [`OpenPull`]s from `gh pr list`'s JSON ([`OPEN_PULL_FIELDS`]).
+pub fn parse_open_pulls(v: &serde_json::Value) -> Result<Vec<OpenPull>, String> {
+    v.as_array()
+        .ok_or("the pull request list is not a list")?
+        .iter()
+        .map(|p| {
+            let s = |k: &str| p.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let b = |k: &str| {
+                p.get(k)
+                    .and_then(|x| x.as_bool())
+                    .ok_or_else(|| format!("a pull request has no {k}"))
+            };
+            Ok(OpenPull {
+                number: p
+                    .get("number")
+                    .and_then(|x| x.as_u64())
+                    .ok_or("a pull request has no number")?,
+                url: s("url"),
+                title: s("title"),
+                body: s("body"),
+                labels: p
+                    .get("labels")
+                    .and_then(|x| x.as_array())
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|l| l.get("name").and_then(|n| n.as_str()))
+                    .map(str::to_string)
+                    .collect(),
+                draft: b("isDraft")?,
+                head_ref: s("headRefName"),
+                head_sha: s("headRefOid"),
+                base: s("baseRefName"),
+                cross_repository: b("isCrossRepository")?,
+            })
+        })
+        .collect()
+}
+
+/// The fields [`Forge::open_pulls`] asks `gh pr list` for.
+pub const OPEN_PULL_FIELDS: &str =
+    "number,url,title,body,labels,isDraft,headRefName,headRefOid,baseRefName,isCrossRepository";
+
+/// [`WorkflowRun`] from the JSON of `gh api repos/<repo>/actions/runs/<id>`.
+pub fn parse_workflow_run(v: &serde_json::Value) -> Result<WorkflowRun, String> {
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let n = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| format!("a workflow run has no {k}"))
+    };
+    let status = s("status");
+    if status.is_empty() {
+        return Err("a workflow run has no status".into());
+    }
+    Ok(WorkflowRun {
+        id: n("id")?,
+        name: s("name"),
+        path: s("path"),
+        event: s("event"),
+        head_branch: s("head_branch"),
+        head_sha: s("head_sha"),
+        completed: status == "completed",
+        conclusion: s("conclusion"),
+        attempt: n("run_attempt")?,
+    })
+}
+
+/// The array `key` of a GitHub answer, refused when it holds fewer than its `total_count`.
+fn whole_list<'a>(
+    v: &'a serde_json::Value,
+    key: &str,
+) -> Result<&'a Vec<serde_json::Value>, String> {
+    let a = v
+        .get(key)
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| format!("the answer has no {key}"))?;
+    match v.get("total_count").and_then(|x| x.as_u64()) {
+        Some(t) if t > a.len() as u64 => Err(format!("the answer holds {} of {t} {key}", a.len())),
+        _ => Ok(a),
+    }
+}
+
+/// [`WorkflowJobs`] from the JSON of `gh api repos/<repo>/actions/runs/<id>/jobs`.
+pub fn parse_workflow_jobs(v: &serde_json::Value) -> Result<WorkflowJobs, String> {
+    let mut out = WorkflowJobs::default();
+    for j in whole_list(v, "jobs")? {
+        let s = |k: &str| j.get(k).and_then(|x| x.as_str()).unwrap_or("");
+        out.names.push(s("name").to_string());
+        if s("conclusion") == "skipped" {
+            continue;
+        }
+        out.total += 1;
+        // `queued`, `waiting`, `pending` and `requested` have no runner yet; a state this build
+        // does not know counts as started, so it is never cancelled for it.
+        if !matches!(s("status"), "queued" | "waiting" | "pending" | "requested") {
+            out.started += 1;
+        }
+    }
+    Ok(out)
+}
+
 /// [`PullLanding`] from `gh pr view`'s JSON.
 pub fn parse_pull_landing(v: &serde_json::Value) -> Result<PullLanding, String> {
     let merge = parse_pull_merge(v)?;
@@ -914,6 +1337,12 @@ pub fn parse_pull_landing(v: &serde_json::Value) -> Result<PullLanding, String> 
             v.get("statusCheckRollup")
                 .unwrap_or(&serde_json::Value::Null),
         ),
+        unfinished: v
+            .get("statusCheckRollup")
+            .and_then(|x| x.as_array())
+            .is_some_and(|a| a.iter().any(|c| rollup_outcome(c).is_none())),
+        title: merge.title,
+        body: s("body"),
         merged_at: merge.merged_at,
         merge_commit: merge.merge_commit,
     })
@@ -1013,6 +1442,13 @@ pub fn output_within(
 /// `gh` with `args`, stdin closed, its stdout as JSON; `Err` names what failed.
 fn gh_read(args: &[&str]) -> Result<serde_json::Value, String> {
     let what = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    serde_json::from_slice(&gh_run(args)?)
+        .map_err(|e| format!("gh {what} answered something unreadable: {e}"))
+}
+
+/// `gh` with `args`, stdin closed, its stdout as it came; `Err` names what failed.
+fn gh_run(args: &[&str]) -> Result<Vec<u8>, String> {
+    let what = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
     let mut cmd = Command::new("gh");
     cmd.args(args);
     let out = output_within(cmd, GH_READ_TIMEOUT).map_err(|e| format!("gh {what}: {e}"))?;
@@ -1024,8 +1460,21 @@ fn gh_read(args: &[&str]) -> Result<serde_json::Value, String> {
             err.trim().lines().next().unwrap_or("")
         ));
     }
-    serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("gh {what} answered something unreadable: {e}"))
+    Ok(out.stdout)
+}
+
+/// POST one action (`cancel`, `rerun`) of one workflow run.
+fn gh_post(repo: &str, id: u64, action: &str) -> Result<(), String> {
+    if !names_a_path(repo) {
+        return Err(format!("{repo:?} cannot name a repository"));
+    }
+    gh_run(&[
+        "api",
+        "--method",
+        "POST",
+        &format!("repos/{repo}/actions/runs/{id}/{action}"),
+    ])
+    .map(|_| ())
 }
 
 /// `gh pr list`, as the bridge user (its own `gh` login).
@@ -1137,10 +1586,11 @@ impl Forge for GhForge {
         if !names_a_path(repo) || !sha.chars().all(|c| c.is_ascii_hexdigit()) || sha.is_empty() {
             return Err(format!("{repo:?} {sha:?} cannot name a commit to read"));
         }
-        let (verdict, runs) = parse_check_runs(&gh_read(&[
+        let v = gh_read(&[
             "api",
             &format!("repos/{repo}/commits/{sha}/check-runs?per_page=100"),
-        ])?)?;
+        ])?;
+        let (verdict, runs) = parse_check_runs(&v)?;
         let mut failing = Vec::new();
         // The annotations of at most a few failing runs: each is one more request.
         for (i, (id, mut f)) in runs.into_iter().enumerate() {
@@ -1158,12 +1608,106 @@ impl Forge for GhForge {
                     }
                 }
             }
+            f.runs = vec![id];
             failing.push(f);
         }
         Ok(CommitCi {
             verdict,
             failing: merge_by_name(failing),
+            unfinished: unfinished_check_names(&v),
         })
+    }
+
+    fn open_pulls(&self, repo: &str) -> Result<Vec<OpenPull>, String> {
+        parse_open_pulls(&gh_read(&[
+            "pr",
+            "list",
+            "--repo",
+            repo,
+            "--state",
+            "open",
+            "--limit",
+            "1000",
+            "--json",
+            OPEN_PULL_FIELDS,
+        ])?)
+    }
+
+    fn log_failures(&self, repo: &str, id: u64) -> Result<LogFailures, String> {
+        if !names_a_path(repo) {
+            return Err(format!("{repo:?} cannot name a repository to read"));
+        }
+        // A GitHub Actions check run's id is its job's.
+        let path = format!("repos/{repo}/actions/jobs/{id}/logs");
+        let log = match gh_run(&["api", "--allow-escape-sequences", &path]) {
+            // A `gh` from before the flag prints the escapes as they are.
+            Err(e) if e.contains("unknown flag") => gh_run(&["api", &path])?,
+            other => other?,
+        };
+        Ok(failures_in_log(&String::from_utf8_lossy(&log)))
+    }
+
+    fn workflow_runs(&self, repo: &str, sha: &str) -> Result<Vec<WorkflowRun>, String> {
+        if !names_a_path(repo) || sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("{repo:?} {sha:?} cannot name a commit to read"));
+        }
+        whole_list(
+            &gh_read(&[
+                "api",
+                &format!("repos/{repo}/actions/runs?head_sha={sha}&per_page=100"),
+            ])?,
+            "workflow_runs",
+        )?
+        .iter()
+        .map(parse_workflow_run)
+        .collect()
+    }
+
+    fn workflow_run(&self, repo: &str, id: u64) -> Result<WorkflowRun, String> {
+        if !names_a_path(repo) {
+            return Err(format!("{repo:?} cannot name a repository to read"));
+        }
+        parse_workflow_run(&gh_read(&[
+            "api",
+            &format!("repos/{repo}/actions/runs/{id}"),
+        ])?)
+    }
+
+    fn workflow_jobs(&self, repo: &str, id: u64) -> Result<WorkflowJobs, String> {
+        if !names_a_path(repo) {
+            return Err(format!("{repo:?} cannot name a repository to read"));
+        }
+        parse_workflow_jobs(&gh_read(&[
+            "api",
+            &format!("repos/{repo}/actions/runs/{id}/jobs?per_page=100"),
+        ])?)
+    }
+
+    fn cancel_workflow_run(&self, repo: &str, id: u64) -> Result<(), String> {
+        gh_post(repo, id, "cancel")
+    }
+
+    fn rerun_workflow_run(&self, repo: &str, id: u64) -> Result<(), String> {
+        gh_post(repo, id, "rerun")
+    }
+
+    fn squash_merge(&self, m: &SquashMerge) -> Result<(), String> {
+        // Naming the repository keeps `gh` off any local checkout and branch.
+        gh_run(&[
+            "pr",
+            "merge",
+            &m.number.to_string(),
+            "--repo",
+            &m.repo,
+            "--squash",
+            "--delete-branch",
+            "--admin",
+            "--match-head-commit",
+            &m.head,
+            &format!("--subject={}", m.subject),
+            &format!("--body={}", m.body),
+        ])
+        .map(|_| ())
     }
 
     fn checkpoint(&self, repo: &str, slug: &str) -> Result<Option<Checkpoint>, String> {

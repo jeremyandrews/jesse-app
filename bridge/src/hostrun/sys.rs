@@ -1068,15 +1068,44 @@ fn plain_log_line(raw: &str) -> String {
     }
 }
 
+/// The test binary cargo says it runs: `Running tests/x.rs (target/debug/deps/x-0f3a)` and
+/// `Running tests/x.rs (bundle::x)` are `x`, `Doc-tests n` is `n`.
+fn binary_of(l: &str) -> Option<String> {
+    if let Some(n) = l.strip_prefix("Doc-tests ") {
+        return Some(n.trim().to_string());
+    }
+    let (_, at) = l
+        .strip_prefix("Running ")?
+        .strip_suffix(')')?
+        .rsplit_once(" (")?;
+    let name = at.rsplit(['/', ':']).next().unwrap_or(at);
+    // The hash cargo adds changes from build to build.
+    let name = match name.rsplit_once('-') {
+        Some((n, h)) if h.len() >= 8 && h.chars().all(|c| c.is_ascii_hexdigit()) => n,
+        _ => name,
+    };
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// What a failing GitHub Actions job's log says failed: `test <name> ... FAILED` (cargo test, with
 /// or without a time after it), nextest's failing statuses (`FAIL [`, `TIMEOUT [`, `SIGSEGV [`;
 /// after `TRY <n>` the test may have passed later), `--- FAIL: <name>` (go test), and the `a::b`
 /// names in an `##[error]` line. Anything else that failed is [`LogFailures::unexplained`]: an
 /// `##[error]` line that names no test, a build that did not compile, a test process a signal
-/// killed, or more failures counted than named.
+/// killed, more failures counted than named, or a step that failed after the last failure named: the
+/// log is a whole job's. A test is named with its binary ([`binary_of`], nextest's own), so two
+/// binaries' tests of one name stay two. A script that goes on after a named failure and fails on
+/// something else without an `##[error]` line cannot be told apart.
 pub fn failures_in_log(text: &str) -> LogFailures {
     let mut out = LogFailures::default();
     let (mut named, mut counted) = (0u64, 0u64);
+    // The test binary running, and whether the step running has named a failure.
+    let mut binary = None;
+    let mut step_named = false;
+    let qualified = |binary: &Option<String>, name: &str| match binary {
+        Some(b) => format!("{b}::{name}"),
+        None => name.to_string(),
+    };
     let unexplained = |out: &mut LogFailures, l: &str| {
         if out.unexplained.is_none() {
             out.unexplained = Some(clean_name(l));
@@ -1090,7 +1119,10 @@ pub fn failures_in_log(text: &str) -> LogFailures {
             .and_then(|r| r.split_once(" ... FAILED"))
         {
             named += 1;
-            push_once(&mut out.tests, name);
+            step_named = true;
+            push_once(&mut out.tests, &qualified(&binary, name));
+        } else if let Some(b) = binary_of(l) {
+            binary = Some(b);
         } else if let Some(rest) = l.strip_prefix("test result: FAILED.") {
             counted += rest
                 .split(';')
@@ -1101,6 +1133,7 @@ pub fn failures_in_log(text: &str) -> LogFailures {
             .strip_prefix("--- FAIL: ")
             .and_then(|r| r.split_whitespace().next())
         {
+            step_named = true;
             push_once(&mut out.tests, name);
         } else if let Some(msg) = l.strip_prefix("##[error]") {
             let names: Vec<&str> = msg
@@ -1109,12 +1142,17 @@ pub fn failures_in_log(text: &str) -> LogFailures {
                 .filter(|w| w.contains("::") && test_like(w))
                 .collect();
             for n in &names {
+                step_named = true;
                 push_once(&mut out.tests, n);
             }
+            // The end of a failed step.
+            let ends = msg.starts_with("Process completed with exit code");
+            if ends && !std::mem::take(&mut step_named) {
+                unexplained(&mut out, "a step that names no failing test");
+            }
             // A line that only sums up failures reported above it says nothing new.
-            let sums_up = msg.starts_with("Process completed with exit code")
-                || msg.ends_with("failed (above)")
-                || msg.contains("tests failed (exit ");
+            let sums_up =
+                ends || msg.ends_with("failed (above)") || msg.contains("tests failed (exit ");
             if names.is_empty() && !sums_up {
                 unexplained(&mut out, msg);
             }
@@ -1133,17 +1171,24 @@ pub fn failures_in_log(text: &str) -> LogFailures {
             }) && words
                 .iter()
                 .all(|w| matches!(*w, "+" | "LEAK") || w == &words[0]);
-            let name = after
+            let words: Vec<&str> = after
                 .split_once(']')
-                .and_then(|(_, a)| a.split_whitespace().last());
+                .map(|(_, a)| a.split_whitespace().collect())
+                .unwrap_or_default();
+            let name = match words.as_slice() {
+                [.., b, n] if !b.ends_with(')') => Some(format!("{b}::{n}")),
+                [.., n] => Some(n.to_string()),
+                [] => None,
+            };
             if let (true, Some(name)) = (failed, name) {
+                step_named |= !retry;
                 push_once(
                     if retry {
                         &mut out.retried
                     } else {
                         &mut out.tests
                     },
-                    name,
+                    &name,
                 );
             }
         }

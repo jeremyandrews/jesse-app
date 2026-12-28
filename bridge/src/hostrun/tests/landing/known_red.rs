@@ -9,7 +9,7 @@
 use super::*;
 use crate::hostrun::knownred::{
     self, CiPause, FixPull, HeldCi, DEFAULT_MAIN_RED_REPOS, PAUSE_MAX_MS, PAUSE_POLL_MS,
-    RERUN_GIVE_UP_MS,
+    RERUN_REPORT_MS,
 };
 use crate::hostrun::mainhealth::{MainHealth, MAIN_CHECK_EVERY_MS, MAIN_HEALTH_FILE};
 use crate::hostrun::sys::{
@@ -476,14 +476,50 @@ async fn a_failing_test_named_only_in_the_logs_counts_on_both_sides() {
     let t = now_ms();
     pass_all(&r, t).await;
     waits_for_main(&r, &id);
-    lock(&r.forge.logs).insert(2, says(&[A]));
     pass_all(&r, t + LAND_CHECK_EVERY_MS).await;
+    waits_for_main(&r, &id);
+    // Run again, it is another job, and fails on the known test alone.
+    set_ci(&r, "o/n", HEAD, vec![in_job(3)], &[]);
+    lock(&r.forge.logs).insert(3, says(&[A]));
+    pass_all(&r, t + 2 * LAND_CHECK_EVERY_MS).await;
     assert_eq!(merged(&r), vec![7]);
-    // `main`'s log is read once for each of its check runs, not at every read.
-    let asks = lock(&r.forge.log_asks).clone();
-    assert_eq!(asks.iter().filter(|i| **i == 1).count(), 1, "{asks:?}");
+    // Each job's log is read once, on both sides, not at every check.
+    let mut asks = lock(&r.forge.log_asks).clone();
+    asks.sort();
+    assert_eq!(asks, vec![1, 2, 3]);
     let v = r.svc.main_health_json();
     assert_eq!(v["o/n"]["failing_tests"], json!([A, B]));
+}
+
+#[tokio::test]
+async fn the_logs_of_a_few_failed_jobs_are_read_for_a_whole_commit_and_none_past_that() {
+    let s = Scratch::new();
+    let (r, id) = known(&s).await;
+    let jobs = |name: &str, ids: std::ops::Range<u64>| FailingCheck {
+        runs: ids.collect(),
+        ..check(name, &[A])
+    };
+    // Two checks, neither with more jobs than are read, and together with more.
+    main_at(&r, M1, vec![check("test", &[A]), check("docs", &[A])], &[]);
+    set_ci(
+        &r,
+        "o/n",
+        HEAD,
+        vec![jobs("test", 10..13), jobs("docs", 20..23)],
+        &[],
+    );
+    set_pull(
+        &r,
+        7,
+        PullLanding {
+            failing_checks: vec!["test".into(), "docs".into()],
+            ..ready()
+        },
+    );
+    pass_all(&r, now_ms()).await;
+    assert_eq!(merged(&r), Vec::<u64>::new());
+    assert_eq!(rounds(&r, &id), 1);
+    assert!(lock(&r.forge.log_asks).is_empty());
 }
 
 /// [`known`] with one condition broken: it waits as before.
@@ -515,6 +551,60 @@ async fn not_merged_when_the_fix_closed_since_it_was_found() {
         )
     })
     .await;
+}
+
+#[tokio::test]
+async fn not_merged_when_the_fix_lost_its_label_or_cannot_be_looked_for_again() {
+    for k in 0..2 {
+        let s = Scratch::new();
+        let (r, id) = known(&s).await;
+        let t = now_ms();
+        r.svc.read_main_health("o/n", "main", t);
+        assert!(health(&r).fix.is_some());
+        match k {
+            0 => set_open(&r, vec![listed(50, "fix-a", FIX_HEAD)]),
+            _ => {
+                lock(&r.forge.open).clear();
+            }
+        }
+        // Its own page still reads as open.
+        let rec = r.svc.get(&id).unwrap();
+        let got = r.svc.merge_past_known(&rec, &url(7), &ready(), t);
+        assert!(got.is_err(), "{k}: {got:?}");
+        assert_eq!(merged(&r), Vec::<u64>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_failure_mains_newest_head_has_got_past_is_no_longer_known() {
+    // `main` was red on `test`; its newest head has CI running, with `test` passed, not reported
+    // yet, or still to come.
+    for (unfinished, merges) in [
+        (vec!["lint"], false),
+        (vec![], false),
+        (vec!["lint", "test"], true),
+    ] {
+        let s = Scratch::new();
+        let (r, id) = known(&s).await;
+        let t = now_ms();
+        r.svc.read_main_health("o/n", "main", t);
+        main_at(&r, M2, Vec::new(), &unfinished);
+        if unfinished.is_empty() {
+            lock(&r.forge.cis).insert(
+                format!("o/n {M2}"),
+                Ok(CommitCi {
+                    verdict: CiVerdict::None,
+                    failing: Vec::new(),
+                    unfinished: Vec::new(),
+                }),
+            );
+        }
+        let rec = r.svc.get(&id).unwrap();
+        let got = r.svc.merge_past_known(&rec, &url(7), &ready(), t);
+        assert!(health(&r).red, "the last known state stands");
+        assert_eq!(got.is_ok(), merges, "{unfinished:?}: {got:?}");
+        assert_eq!(merged(&r).len(), usize::from(merges));
+    }
 }
 
 #[tokio::test]
@@ -577,6 +667,26 @@ async fn not_merged_in_conflict_unknown_or_as_a_draft() {
         )
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_pull_request_in_conflict_is_never_merged_past() {
+    let s = Scratch::new();
+    let (r, id) = known(&s).await;
+    r.svc.read_main_health("o/n", "main", now_ms());
+    let rec = r.svc.get(&id).unwrap();
+    let p = PullLanding {
+        mergeable: Mergeable::Conflicting,
+        ..ready()
+    };
+    // As the check read it, and as it reads just before the merge.
+    assert!(r.svc.merge_past_known(&rec, &url(7), &p, now_ms()).is_err());
+    set_pull(&r, 7, p);
+    assert!(r
+        .svc
+        .merge_past_known(&rec, &url(7), &ready(), now_ms())
+        .is_err());
+    assert_eq!(merged(&r), Vec::<u64>::new());
 }
 
 #[tokio::test]
@@ -774,18 +884,26 @@ async fn after_one_merge_the_next_pull_request_is_read_again() {
     set_ci(&r, "o/n", OTHER_HEAD, vec![check("test", &[A])], &[]);
     end_job(&r, &second, 8);
     // Merging either puts the other in conflict.
-    let conflicting = |p: PullLanding| PullLanding {
-        mergeable: Mergeable::Conflicting,
-        ..p
-    };
-    lock(&r.forge.after_merge).insert(url(8), conflicting(two));
+    for (n, p) in [(7, ready()), (8, two)] {
+        let branch = lock(&r.forge.heads_of).get(&url(n)).cloned();
+        lock(&r.forge.after_merge).insert(
+            url(n),
+            PullLanding {
+                mergeable: Mergeable::Conflicting,
+                head_ref: branch,
+                ..p
+            },
+        );
+    }
     pass_all(&r, now_ms()).await;
     let merges = merged(&r);
-    assert!(!merges.contains(&8) || merges == vec![8, 7], "{merges:?}");
-    if merges == vec![7] {
-        assert!(landing(&r, &second).ended.is_none());
-    }
-    assert!(landing(&r, &first).ended.is_some());
+    assert_eq!(merges.len(), 1, "{merges:?}");
+    let (gone, left) = match merges[0] {
+        7 => (&first, &second),
+        _ => (&second, &first),
+    };
+    assert!(landing(&r, gone).ended.is_some());
+    assert!(landing(&r, left).ended.is_none());
 }
 
 // ---- THE PAUSE ----------------------------------------------------------------------------------
@@ -824,6 +942,7 @@ fn other_pull(r: &Rig, n: u64) -> String {
             repo: "o/n".into(),
             branch: format!("jesse/other{n}"),
             status: RunStatus::Closed,
+            landing: Some(Landing::after_round(None, url(n))),
             created_at: rfc(1),
             ..RunRecord::default()
         },
@@ -887,6 +1006,7 @@ async fn a_pause_cancels_only_barely_started_ci_of_the_runs_other_pull_requests(
             Box::new(|w, _| w.path = ".github/workflows/release.yml".into()),
         ),
         (705, Box::new(|_, j| j.names.push("deploy (site)".into()))),
+        (708, Box::new(|_, j| j.names.push("Release".into()))),
         (706, Box::new(|w, _| w.completed = true)),
         (707, Box::new(|w, _| w.event = "workflow_dispatch".into())),
     ] {
@@ -1129,14 +1249,29 @@ async fn a_refused_rerun_is_tried_each_pass_and_reported_after_an_hour() {
     pass_all(&r, end + 15_000).await;
     assert_eq!(lock(&r.forge.reruns).len(), 2, "again on the next pass");
     assert_eq!(pushes(&r).len(), 2);
-    pass_all(&r, end + RERUN_GIVE_UP_MS).await;
+    pass_all(&r, end + RERUN_REPORT_MS).await;
     let sent = pushes(&r);
     assert_eq!(sent.len(), 3, "{sent:?}");
     assert!(sent[2].1.contains(&url(70)), "{}", sent[2].1);
     assert_eq!(sent[2].2, "OTHER70");
-    assert!(health(&r).held.is_empty());
-    pass_all(&r, end + 2 * RERUN_GIVE_UP_MS).await;
+    // Reported once, still pending, and still tried: it goes once GitHub takes it.
+    let tried = lock(&r.forge.reruns).len();
+    pass_all(&r, end + 2 * RERUN_REPORT_MS).await;
     assert_eq!(pushes(&r).len(), 3, "reported once");
+    assert_eq!(lock(&r.forge.reruns).len(), tried + 1);
+    assert!(r.svc.ci_held("o/n", &url(70), Some(OTHER_HEAD)));
+    lock(&r.forge.broken).clear();
+    pass_all(&r, end + 2 * RERUN_REPORT_MS + PAUSE_POLL_MS).await;
+    assert_eq!(lock(&r.forge.reruns).len(), tried + 2);
+    r.forge
+        .workflow(700, |w, _| {
+            w.completed = true;
+            w.conclusion = "success".into();
+        })
+        .unwrap();
+    pass_all(&r, end + 2 * RERUN_REPORT_MS + 2 * PAUSE_POLL_MS).await;
+    assert!(health(&r).held.is_empty());
+    assert_eq!(pushes(&r).len(), 3);
     // One GitHub takes in time is not reported.
     let s = Scratch::new();
     let (r, _) = pausing(&s).await;
@@ -1145,9 +1280,155 @@ async fn a_refused_rerun_is_tried_each_pass_and_reported_after_an_hour() {
     pass_all(&r, end).await;
     lock(&r.forge.broken).clear();
     pass_all(&r, end + 15_000).await;
-    pass_all(&r, end + 2 * RERUN_GIVE_UP_MS).await;
+    pass_all(&r, end + 2 * RERUN_REPORT_MS).await;
     assert_eq!(lock(&r.forge.reruns).len(), 2);
     assert_eq!(pushes(&r).len(), 2);
+}
+
+#[tokio::test]
+async fn a_rerun_still_going_after_hours_is_still_held() {
+    let s = Scratch::new();
+    let (r, _) = pausing(&s).await;
+    let t = now_ms();
+    paused(&r, t).await;
+    let end = t + PAUSE_MAX_MS + 1000;
+    pass_all(&r, end).await;
+    assert_eq!(*lock(&r.forge.reruns), vec![700]);
+    pass_all(&r, end + 2 * LAND_RED_WAIT_MS).await;
+    assert!(r.svc.ci_held("o/n", &url(70), Some(OTHER_HEAD)));
+    assert_eq!(*lock(&r.forge.reruns), vec![700]);
+}
+
+#[tokio::test]
+async fn a_pause_is_for_the_fix_as_it_is_when_the_pause_starts() {
+    let new_fix = "6060606060606060606060606060606060606060";
+    for k in 0..2 {
+        let s = Scratch::new();
+        let (r, _) = pausing(&s).await;
+        let t = now_ms();
+        r.svc.read_main_health("o/n", "main", t);
+        let theirs = listed(70, "jesse/other70", OTHER_HEAD);
+        if k == 0 {
+            // The one found is now against another branch: there is no fix.
+            let moved = OpenPull {
+                base: "next".into(),
+                ..fix()
+            };
+            set_open(&r, vec![moved, theirs]);
+            assert!(r.svc.drive_pause("o/n", t).is_empty());
+            assert!(lock(&r.forge.cancels).is_empty());
+            assert_eq!(health(&r).pause, None);
+            continue;
+        }
+        // Another pull request of a run is the fix now: the pause is for it, and spares its CI.
+        other_pull(&r, 60);
+        lock(&r.forge.workflows).last_mut().unwrap().1.head_sha = new_fix.into();
+        let other = OpenPull {
+            labels: vec!["main-fix".into()],
+            ..listed(60, "jesse/other60", new_fix)
+        };
+        set_open(&r, vec![listed(50, "fix-a", FIX_HEAD), other, theirs]);
+        let landing = PullLanding {
+            head_sha: Some(new_fix.into()),
+            head_ref: Some("jesse/other60".into()),
+            ..fix_landing(CiVerdict::Pending, true)
+        };
+        set_pull(&r, 60, landing);
+        assert_eq!(r.svc.drive_pause("o/n", t).len(), 1);
+        assert_eq!(*lock(&r.forge.cancels), vec![700]);
+        assert_eq!(health(&r).pause.unwrap().fix, url(60));
+    }
+}
+
+#[tokio::test]
+async fn a_pull_request_on_a_branch_name_a_run_used_before_is_not_the_runs() {
+    let s = Scratch::new();
+    let (r, _) = pausing(&s).await;
+    let dir = r.svc.settings.run_dir("OTHER70");
+    for recorded in [Some(url(69)), None] {
+        update_run(&dir, |x| {
+            x.landing = recorded.clone().map(|u| Landing::after_round(None, u))
+        })
+        .unwrap();
+        let t = now_ms();
+        r.svc.read_main_health("o/n", "main", t);
+        assert_eq!(r.svc.drive_pause("o/n", t).len(), 1);
+        assert!(lock(&r.forge.cancels).is_empty(), "{recorded:?}");
+        r.svc
+            .change_health("o/n", |h| (h.pause, h.paused_failure) = (None, None))
+            .unwrap();
+    }
+    // A run still at work owns its branch's before it has recorded one.
+    update_run(&dir, |x| x.status = RunStatus::Running).unwrap();
+    r.svc.drive_pause("o/n", now_ms());
+    assert_eq!(*lock(&r.forge.cancels), vec![700]);
+}
+
+#[tokio::test]
+async fn a_slow_sweep_stops_cancelling_when_its_pause_is_over() {
+    // Each workflow run takes `ms` to read, and the fix closes while the first is.
+    for (ms, closes, cancelled) in [
+        (PAUSE_MAX_MS / 2 + 1, false, 1),
+        (PAUSE_POLL_MS + 1, true, 0),
+        (PAUSE_POLL_MS + 1, false, 3),
+    ] {
+        let s = Scratch::new();
+        let (r, _) = pausing(&s).await;
+        for id in [701, 702] {
+            workflow(&r, id, "jesse/other70", OTHER_HEAD, 0);
+        }
+        let t = now_ms();
+        r.svc.read_main_health("o/n", "main", t);
+        *lock(&r.forge.slow) = Some((r.svc.known_red.skew.clone(), ms));
+        if closes {
+            let running = fix_landing(CiVerdict::Pending, true);
+            lock(&r.forge.landing_next).insert(url(50), vec![Ok(running.clone())]);
+            let closed = PullLanding {
+                state: PrState::Closed,
+                ..running
+            };
+            set_pull(&r, 50, closed);
+        }
+        r.svc.drive_pause("o/n", t);
+        assert_eq!(lock(&r.forge.cancels).len(), cancelled, "{ms} {closes}");
+    }
+}
+
+#[tokio::test]
+async fn a_land_round_queued_before_the_pause_waits_for_its_own_cancelled_ci() {
+    let s = Scratch::new();
+    let (r, id) = pausing(&s).await;
+    r.svc.set_main_red_ci_pause(false);
+    let t = now_ms();
+    let conflicting = PullLanding {
+        mergeable: Mergeable::Conflicting,
+        ..ready()
+    };
+    set_pull(&r, 7, conflicting);
+    pass_all(&r, t).await;
+    assert_eq!(last_round(&r, &id).auto.as_deref(), Some(AUTO_LAND));
+    workflow(&r, 77, "jesse/red", HEAD, 0);
+    r.svc.set_main_red_ci_pause(true);
+    r.svc.drive_pause("o/n", t);
+    assert!(lock(&r.forge.cancels).contains(&77));
+    let waits = |r: &Rig| {
+        assert!(r.svc.take_for_cloud(&s.notes()).is_none());
+        let rec = r.svc.get(&id).unwrap();
+        assert_eq!(rec.waiting_for.as_deref(), Some("ci pause o/n"));
+        // The Studio's queue asks the same question.
+        let dir = r.svc.settings.run_dir(&id);
+        assert!(r.svc.mark_ci_pause_wait(&dir, &rec));
+    };
+    waits(&r);
+    // The pause is over and the rerun under way: not yet.
+    let end = t + PAUSE_MAX_MS + 1000;
+    r.svc.drive_pause("o/n", end);
+    assert_eq!(health(&r).pause, None);
+    assert!(lock(&r.forge.reruns).contains(&77));
+    waits(&r);
+    r.forge.workflow(77, |w, _| w.completed = true).unwrap();
+    r.svc.drive_pause("o/n", end + PAUSE_POLL_MS);
+    assert_eq!(r.svc.take_for_cloud(&s.notes()).unwrap().run_id, id);
 }
 
 #[tokio::test]
@@ -1372,8 +1653,15 @@ fn a_jobs_log_names_its_failing_tests_and_any_failure_it_does_not_name() {
         "        PASS [   0.2s] (7/9) jesse-bridge it::e",
         "        SLOW [> 60.0s] (8/9) jesse-bridge it::f",
     ]);
-    assert_eq!(next.tests, vec!["it::a", "it::b", "it::c"]);
-    assert_eq!(next.retried, vec!["it::d"]);
+    assert_eq!(
+        next.tests,
+        vec![
+            "jesse-bridge::it::a",
+            "jesse-bridge::it::b",
+            "jesse-bridge::it::c"
+        ]
+    );
+    assert_eq!(next.retried, vec!["jesse-bridge::it::d"]);
     assert_eq!(next.unexplained, None);
     for own in [
         "##[error]The changelog has no fragment",
@@ -1384,6 +1672,39 @@ fn a_jobs_log_names_its_failing_tests_and_any_failure_it_does_not_name() {
         let l = log(&["test a_known_one ... FAILED", own]);
         assert!(l.unexplained.is_some(), "{own}");
     }
+}
+
+#[test]
+fn a_jobs_log_tells_binaries_and_failed_steps_apart() {
+    use crate::hostrun::sys::failures_in_log;
+    let tests = |lines: &[&str]| failures_in_log(&lines.join("\n")).tests;
+    for (running, name) in [
+        ("     Running tests/x_test.rs (bundle::x_test)", "x_test::a"),
+        (
+            "     Running tests/x_test.rs (target/debug/deps/x_test-0f3a9c1b2d4e5f60)",
+            "x_test::a",
+        ),
+        (
+            "     Running unittests src/lib.rs (target/debug/deps/n-0f3a9c1b2d4e5f60)",
+            "n::a",
+        ),
+        ("   Doc-tests n", "n::a"),
+    ] {
+        assert_eq!(tests(&[running, "test a ... FAILED"]), vec![name]);
+    }
+    assert_eq!(
+        tests(&[
+            "        FAIL [   1.2s] (1/2) n::one same",
+            "        FAIL [   1.2s] (2/2) n::two same",
+        ]),
+        vec!["n::one::same", "n::two::same"]
+    );
+    // One step fails on a test it names; a second one says nothing of why.
+    let exit = "##[error]Process completed with exit code 1.";
+    let known = failures_in_log(&["test a ... FAILED", exit].join("\n"));
+    assert_eq!(known.unexplained, None);
+    let more = failures_in_log(&["test a ... FAILED", exit, "some-check: bad", exit].join("\n"));
+    assert!(more.unexplained.is_some());
 }
 
 #[test]

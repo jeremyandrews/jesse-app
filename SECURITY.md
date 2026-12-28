@@ -3144,7 +3144,8 @@ the prompt; it never writes, renames or moves anything under `Strands/` or `Proj
     turns it off;
   - **cancels and reruns** workflow runs of its own runs' pull requests
     (`POST /repos/<repo>/actions/runs/<id>/cancel` and `/rerun`): never on `main`, on the fix, on a
-    pull request no run owns, on one from a fork, or a deploy or release workflow.
+    pull request no run owns, on one from a fork, or a workflow whose name, file or a job says deploy, release or
+    publish.
     `[devjob] main_red_ci_pause = false` turns it off.
 
   What decides is data from GitHub: test names in CI logs, and the label, title and description of

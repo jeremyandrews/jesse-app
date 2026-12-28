@@ -215,6 +215,8 @@ struct FakeForge {
     workflows: Mutex<Vec<(String, sys::WorkflowRun, sys::WorkflowJobs)>>,
     /// Workflow runs that cannot be read, cancelled or rerun.
     broken: Mutex<HashSet<u64>>,
+    /// The bridge's clock and how far each `workflow_jobs` moves it, in ms: a slow GitHub.
+    slow: Mutex<Option<(Arc<std::sync::atomic::AtomicU64>, u64)>>,
     cancels: Mutex<Vec<u64>>,
     reruns: Mutex<Vec<u64>>,
     /// Where the bridge keeps its main health: a cancel of a run not in it yet panics.
@@ -335,6 +337,9 @@ impl Forge for FakeForge {
     }
 
     fn workflow_jobs(&self, _: &str, id: u64) -> Result<sys::WorkflowJobs, String> {
+        if let Some((clock, ms)) = &*lock(&self.slow) {
+            clock.fetch_add(*ms, std::sync::atomic::Ordering::Relaxed);
+        }
         self.workflow(id, |_, j| j.clone())
     }
 
@@ -379,7 +384,7 @@ impl Forge for FakeForge {
         p.state = PrState::Merged;
         p.merged_at = Some(rfc(now_ms()));
         p.merge_commit = Some("5ca1ab1e".into());
-        for (u, p) in lock(&self.after_merge).iter() {
+        for (u, p) in lock(&self.after_merge).iter().filter(|(u, _)| **u != url) {
             landings.insert(u.clone(), Ok(p.clone()));
         }
         lock(&self.merges).push(m.clone());

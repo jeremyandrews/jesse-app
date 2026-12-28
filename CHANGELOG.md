@@ -39,7 +39,7 @@ of pull requests that would fail on the same thing.
 - **A CI pause for the fix** (`main_red_ci_pause`, default `true`): once per failure and for at most
   90 minutes, barely started CI of the runs' other pull requests is cancelled and no land round
   starts. Then each cancelled workflow run is run again, once. Until that has finished its pull
-  request reads as pending.
+  request reads as pending. A rerun GitHub refuses for an hour is reported, and tried on.
 - **Visible.** For a listed repository `main_health` gains `fix` and `ci_pause`, a merged run's
   `landing` gains `past_main_red`, and the round prompt names the fix.
 - **Never merged, listed or not**: Scolta, Goose, `local/` and the merge deny list.

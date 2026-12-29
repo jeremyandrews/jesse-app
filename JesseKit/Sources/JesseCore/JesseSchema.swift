@@ -59,6 +59,9 @@ import SwiftData
 //     `conversationId` carries no `.unique` attribute either: a unique constraint on an
 //     optional String across two separate stores buys nothing, and uniqueness is enforced
 //     by the sync's merge pass instead.
+//   • `JesseThread.olderHistoryCursor` (String?)  ← a conversation opened from its newest
+//     messages: where the older ones continue. Nil means nothing older is missing, which is
+//     true of every conversation written before it
 //   • the `PendingIntent` entity (the offline capture queue) — one new entity with every
 //     property defaulted and no relationship to anything that already exists
 //   • `JesseThread.draftText` (String?), `draftUpdatedAt` (Date?),

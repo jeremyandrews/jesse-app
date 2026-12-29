@@ -186,6 +186,10 @@ final class RunCoordinator {
     // past the phone's own turns at delivery so a later hydrate never re-imports them.
     // Injectable so a test points it at a scratch UserDefaults suite.
     private let hydrationCursorStore: HydrationCursorStore
+    /// The bridge's sync token, so a refresh asks only for the chats that changed.
+    private let listSyncStore: ConversationSyncStore
+    /// Stars, archives and read marks the bridge has not confirmed.
+    private let unsentFlags: UnsentFlagStore
     // Owns `finish`'s SwiftData append + save + idempotency-on-jobId. Shares the
     // injected `save` seam so a test's save spy counts both the optimistic
     // user-turn save and the completion save.
@@ -355,6 +359,8 @@ final class RunCoordinator {
          mealWriter: MealHealthWriter? = nil,
          sessionDeletionStore: PendingSessionDeletionStore? = nil,
          hydrationCursorStore: HydrationCursorStore? = nil,
+         listSyncStore: ConversationSyncStore? = nil,
+         unsentFlags: UnsentFlagStore? = nil,
          frugal: @escaping @MainActor () -> FrugalPolicy = { FrugalSettings.current() },
          pathIsSatisfied: @escaping @MainActor () -> Bool = { ConnectivityMonitor.shared.path.isSatisfied },
          awaitPath: @escaping @MainActor (TimeInterval) async -> Bool
@@ -405,6 +411,8 @@ final class RunCoordinator {
         // under this module's MainActor default isolation, mirroring the stores above.
         self.sessionDeletionStore = sessionDeletionStore ?? PendingSessionDeletionStore()
         self.hydrationCursorStore = hydrationCursorStore ?? HydrationCursorStore()
+        self.listSyncStore = listSyncStore ?? ConversationSyncStore()
+        self.unsentFlags = unsentFlags ?? UnsentFlagStore()
         self.frugal = frugal
         self.pathIsSatisfied = pathIsSatisfied
         self.awaitPath = awaitPath
@@ -1434,16 +1442,22 @@ final class RunCoordinator {
     /// so the next pass finds nothing to change and must save all the same.
     @ObservationIgnored private var saveOwed = false
 
-    /// Test-only reset of the cached list ETag, so a test can drive a SECOND full refresh
+    /// Test-only reset of what is remembered about the list, so a test can drive a SECOND full refresh
     /// (the "background and reopen the app" case) without the 304 short-circuit hiding it.
     var sessionsETagForTesting: String? {
         get { sessionsETag }
-        set { sessionsETag = newValue }
+        set {
+            sessionsETag = newValue
+            listSyncStore.setToken(nil, for: nil)
+        }
     }
 
     /// The tag of the whole list as of the last pull that was applied and saved to its end, so
     /// an unchanged list costs one small call. In UserDefaults (a tiny string), not the model
     /// store: it is transient sync state, not conversation data.
+    ///
+    /// Only for a bridge that has no sync tokens. With one, `listSyncStore` holds the place and
+    /// this is empty.
     ///
     /// The key is new with paging on purpose. Earlier builds stored the tag before the list
     /// was applied, so a phone can hold one for chats it never saved; a new key makes the
@@ -1468,7 +1482,11 @@ final class RunCoordinator {
     /// conversation the user just deleted here is never re-adopted before its remote delete
     /// drains.
     ///
-    /// The list arrives a page at a time, newest first, and each page is applied and saved
+    /// Once the whole list has been read, a refresh asks only for the chats that changed since
+    /// (`listSyncStore`), whoever asked for it. The bridge answers with the whole list when it
+    /// cannot tell, and so does one too old to know the question.
+    ///
+    /// The whole list arrives a page at a time, newest first, and each page is applied and saved
     /// before the next is asked for, so on a slow link the newest chats are there first and
     /// stay there if the rest fails. A failure is tried again after 2, 5 and 15 seconds, then
     /// shown (`chatsLoadFailed`).
@@ -1488,23 +1506,33 @@ final class RunCoordinator {
     }
 
     private func loadConversations(context: ModelContext) async -> Bool {
-        var pull = ConversationPull()
+        let store = LocalStoreIdentity.of(context.container)
+        // What is remembered is about chats that some other store holds.
+        if listSyncStore.isForeign(to: store) {
+            sessionsETag = nil
+            listSyncStore.setToken(nil, for: store)
+        }
+        var pull = ConversationPull(changesSince: listSyncStore.token(for: store))
         var source = configProvider()
-        var pushes: [FlagPush] = []
         while true {
             let request = listRequests
             let client = makeClient(source)
             do {
-                guard try await readPages(&pull, pushes: &pushes, client: client, context: context) else {
+                guard try await readPages(&pull, store: store, client: client, context: context) else {
                     // It changed under every sweep, so some of it was never seen. The pull has
                     // tried again by itself already.
                     Log.run.notice("conversations load incomplete: the list kept changing")
                     endListLoad(failed: true)
                     return false
                 }
-                if pull.isComplete { sessionsETag = pull.etag }
+                if pull.isComplete {
+                    // One or the other: a token already says everything the tag could.
+                    let hasToken = store != nil && pull.token != nil
+                    sessionsETag = hasToken ? nil : pull.etag
+                    if !hasToken { listSyncStore.setToken(nil, for: store) }
+                }
                 endListLoad(failed: false)
-                send(pushes, client: client)
+                sendUnsentFlags(client: client, context: context)
                 return true
             } catch {
                 Log.run.notice("conversations load failed: \(error.localizedDescription)")
@@ -1518,8 +1546,7 @@ final class RunCoordinator {
                 // moment later. Asked for again, the newest chats come first again.
                 if config != source || request != listRequests {
                     source = config
-                    pull = ConversationPull()
-                    pushes = []
+                    pull = ConversationPull(changesSince: listSyncStore.token(for: store))
                 }
             }
         }
@@ -1532,14 +1559,21 @@ final class RunCoordinator {
     @ObservationIgnored private var flagPushTask: Task<Void, Never>?
     var isPushingFlags: Bool { flagPushTask != nil }
 
-    /// Send flags changed here up to the bridge, on their own time: a star must not hold back
-    /// whoever waits for the chats. Best effort, as every flag push is.
-    private func send(_ pushes: [FlagPush], client: any JesseClientProtocol) {
-        for push in pushes { flagPushes[push.conversationId] = push }
+    /// Send the flags changed here that the bridge has not confirmed, on their own time: a star
+    /// must not hold back whoever waits for the chats. One that fails is left for the next
+    /// refresh.
+    private func sendUnsentFlags(client: any JesseClientProtocol, context: ModelContext) {
+        for cid in unsentFlags.conversationIds {
+            if let push = thread(conversationId: cid, context: context).flatMap(unsentFlags.push) {
+                flagPushes[cid] = push
+            } else {
+                unsentFlags.forget(cid)
+            }
+        }
         guard flagPushTask == nil, !flagPushes.isEmpty else { return }
         flagPushTask = Task {
             while let push = flagPushes.values.first {
-                try? await push.send(to: client)
+                await unsentFlags.send(push, to: client)
                 if flagPushes[push.conversationId] == push { flagPushes[push.conversationId] = nil }
             }
             flagPushTask = nil
@@ -1552,14 +1586,15 @@ final class RunCoordinator {
         if chatsLoadFailed != failed { chatsLoadFailed = failed }
     }
 
-    /// Read, apply and save pages from where `pull` stands to its end. False when the pull ended
-    /// without seeing the whole list.
-    private func readPages(_ pull: inout ConversationPull,
-                           pushes: inout [FlagPush],
+    /// Read, apply and save pages from where `pull` stands to its end, and only then move the
+    /// token past them. False when the pull ended without seeing the whole list.
+    private func readPages(_ pull: inout ConversationPull, store: String?,
                            client: any JesseClientProtocol, context: ModelContext) async throws -> Bool {
         while !pull.isFinished {
             let page: ConversationsPage
-            if pull.isAtStart {
+            if let since = pull.changesSince {
+                page = try await client.conversationChanges(since: since, limit: pull.limit)
+            } else if pull.isAtStart {
                 switch try await client.firstConversationsPage(etag: sessionsETag, limit: pull.limit) {
                 case .notModified: return true
                 case let .page(first): page = first
@@ -1567,9 +1602,11 @@ final class RunCoordinator {
             } else {
                 page = try await client.conversationsPage(limit: pull.limit, offset: pull.offset)
             }
-            pushes += try applySessionSync(page.conversations, deleted: page.deleted,
-                                           context: context)
+            let pushes = try applySessionSync(page.conversations, deleted: page.deleted,
+                                              context: context)
+            pushes.forEach(unsentFlags.add)
             pull.take(page)
+            if let token = pull.token { listSyncStore.setToken(token, for: store) }
             listRetry.reset()
         }
         return pull.isComplete
@@ -1582,6 +1619,14 @@ final class RunCoordinator {
         for id in transcriptLoadStates.keys {
             guard let thread = thread(id: id, context: context) else { continue }
             Task { await hydrateOnOpen(thread: thread, context: context) }
+        }
+        for id in openTranscripts {
+            guard let thread = thread(id: id, context: context) else { continue }
+            if olderLoadStates[id] == .failed {
+                Task { await loadOlder(of: thread, context: context) }
+            } else {
+                followOlder(of: thread, context: context)
+            }
         }
     }
 
@@ -1888,6 +1933,9 @@ final class RunCoordinator {
                     winner.title = loser.title
                 }
                 winner.updatedAt = max(winner.updatedAt, loser.updatedAt)
+                // Where either copy still lacks history. Asking for turns already here is
+                // harmless; not asking for ones that are missing is not.
+                winner.olderHistoryCursor = winner.olderHistoryCursor ?? loser.olderHistoryCursor
                 if winner.registeredAt == nil { winner.registeredAt = loser.registeredAt }
                 context.delete(loser)
                 merges += 1
@@ -1912,8 +1960,8 @@ final class RunCoordinator {
     ///  - cursor ABSENT and the thread already has local turns, it is this device's own
     ///    record, so SEED the cursor to the transcript end and import nothing (unless a turn
     ///    carries the bridge's key: that is an import that was cut short, so import again);
-    ///  - cursor ABSENT and no local turns, it is an adopted stub, so import the FULL
-    ///    history.
+    ///  - cursor ABSENT and no local turns, it is an adopted stub, so import its NEWEST page.
+    ///    The older ones follow by themselves, or when scrolled to (`loadOlder`).
     ///
     /// A failure is tried again after 2, 5 and 15 seconds and then shown
     /// (`transcriptLoadStates`), but only for a conversation the bridge is known to have: a new
@@ -1957,6 +2005,7 @@ final class RunCoordinator {
             }
             transcriptLoads[id] = nil
             transcriptLoadStates[id] = state
+            if thread.modelContext != nil, state == nil { followOlder(of: thread, context: context) }
         }
         transcriptLoads[id] = (retry, task)
         await task.value
@@ -1973,6 +2022,12 @@ final class RunCoordinator {
     /// A conversation left the screen: stop trying to load it, and forget that it failed.
     func transcriptClosed(_ id: UUID) {
         openTranscripts.remove(id)
+        olderWalks.removeValue(forKey: id)?.cancel()
+        if let load = olderLoads[id] {
+            load.retry.restart()
+        } else {
+            olderLoadStates[id] = nil
+        }
         if let load = transcriptLoads[id] {
             // Ends a wait in progress; the load then finds itself closed and stops.
             load.retry.restart()
@@ -1990,11 +2045,49 @@ final class RunCoordinator {
         if saveOwed { try saveLoaded(context) }
         if let cursor = hydrationCursorStore.cursor(cid) {
             try await importTranscript(cid, after: cursor, into: thread, client: client, context: context)
-        } else if thread.turns.isEmpty || thread.turns.contains(where: { $0.sourceKey != nil }) {
-            try await importTranscript(cid, after: nil, into: thread, client: client, context: context)
+        } else if thread.turns.contains(where: { $0.sourceKey != nil }) || !startedHere(thread) {
+            try await importNewestPage(cid, into: thread, client: client, context: context)
         } else {
             try await seedCursorToEnd(cid, from: nil, client: client)
         }
+    }
+
+    /// Whether this device holds the conversation from its first message: it was typed here, and
+    /// the bridge took it on after that. One taken on earlier came from the list, and a message
+    /// typed into it before its history loaded does not make it this device's own.
+    private func startedHere(_ thread: JesseThread) -> Bool {
+        guard let first = thread.orderedTurns.first else { return false }
+        return thread.registeredAt.map { first.createdAt <= $0 } ?? true
+    }
+
+    /// Import the newest page of a conversation this device has no place in yet, and note where
+    /// the older ones continue. Failures as for `importTranscript`.
+    private func importNewestPage(_ conversationId: String, into thread: JesseThread,
+                                  client: any JesseClientProtocol, context: ModelContext) async throws {
+        let wasHeld = thread.modelContext != nil
+        let page: TranscriptPage
+        do {
+            page = try await client.hydratePage(conversationId: conversationId,
+                                                last: TranscriptPage.turns, before: nil)
+        } catch JesseError.badResponse(404, _) {
+            return
+        }
+        if wasHeld, thread.modelContext == nil || thread.isDeleted { return }
+        try apply(page, of: conversationId, to: thread, context: context)
+    }
+
+    private func apply(_ page: TranscriptPage, of conversationId: String,
+                       to thread: JesseThread, context: ModelContext) throws {
+        guard page.isPage else {
+            return try apply(page.turns, next: page.nextCursor, of: conversationId, to: thread,
+                             context: context)
+        }
+        // If the page's first turn is here already, so is what is known about the ones before it.
+        if let first = page.turns.first?.turnKey, !thread.turns.contains(where: { $0.sourceKey == first }) {
+            thread.olderHistoryCursor = page.before
+        }
+        try apply(page.turns, next: page.nextCursor, of: conversationId, to: thread, context: context,
+                  plan: TranscriptMerge.planNewestPage(page.turns, into: thread))
     }
 
     /// Import the transcript delta from `cursor` into `thread` and advance the cursor to the
@@ -2009,7 +2102,7 @@ final class RunCoordinator {
                                   into thread: JesseThread,
                                   client: any JesseClientProtocol, context: ModelContext) async throws {
         let wasHeld = thread.modelContext != nil
-        let turns: [HydratedTurn], next: String
+        var turns: [HydratedTurn], next: String
         do {
             (turns, next) = try await client.hydrate(conversationId: conversationId, after: cursor)
         } catch JesseError.badResponse(404, _) {
@@ -2018,14 +2111,21 @@ final class RunCoordinator {
         }
         // Deleted here while the answer was on its way.
         if wasHeld, thread.modelContext == nil || thread.isDeleted { return }
+        // Some of the bridge's histories come whole with every delta. What is in one before the
+        // first turn held here is older history, and comes with its own page.
+        if cursor != nil, thread.olderHistoryCursor != nil {
+            let held = Set(thread.turns.compactMap(\.sourceKey))
+            turns.removeFirst(turns.firstIndex { held.contains($0.turnKey) } ?? 0)
+        }
         try apply(turns, next: next, of: conversationId, to: thread, context: context)
     }
 
     /// Merge a hydrated delta into `thread`, save it, and only then move the cursor past it.
     private func apply(_ turns: [HydratedTurn], next: String, of conversationId: String,
-                       to thread: JesseThread, context: ModelContext) throws {
+                       to thread: JesseThread, context: ModelContext,
+                       plan: [TranscriptMergeAction]? = nil) throws {
         let existing = thread.orderedTurns
-        let plan = TranscriptMerge.plan(
+        let plan = plan ?? TranscriptMerge.plan(
             existing: existing.map {
                 TranscriptMerge.Existing(role: $0.role, text: $0.text, sourceKey: $0.sourceKey)
             },
@@ -2085,7 +2185,12 @@ final class RunCoordinator {
     private func seedCursorToEnd(_ conversationId: String, from cursor: String?,
                                  client: any JesseClientProtocol) async throws {
         do {
-            let (_, next) = try await client.hydrate(conversationId: conversationId, after: cursor)
+            let next = if let cursor {
+                try await client.hydrate(conversationId: conversationId, after: cursor).nextCursor
+            } else {
+                // One turn is the least there is to ask for; every page says where the end is.
+                try await client.hydratePage(conversationId: conversationId, last: 1, before: nil).nextCursor
+            }
             hydrationCursorStore.setCursor(conversationId, next)
         } catch JesseError.badResponse(404, _) {}
     }
@@ -2115,9 +2220,110 @@ final class RunCoordinator {
                 try? await self.seedCursorToEnd(cid, from: cursor, client: client)
                 return
             }
-            try? await self.importTranscript(cid, after: cursor, into: thread,
-                                             client: client, context: context)
+            if let cursor {
+                try? await self.importTranscript(cid, after: cursor, into: thread,
+                                                 client: client, context: context)
+            } else {
+                try? await self.importNewestPage(cid, into: thread, client: client, context: context)
+            }
         }
+    }
+
+    // MARK: - Older history
+
+    /// Where loading a conversation's older messages stands; nil when nothing is going on.
+    enum OlderLoadState: Equatable { case loading, failed }
+    private(set) var olderLoadStates: [UUID: OlderLoadState] = [:]
+    @ObservationIgnored private var olderLoads: [UUID: (retry: LoadRetry, task: Task<Void, Never>)] = [:]
+    /// The conversations whose older pages are being fetched one after another.
+    @ObservationIgnored private var olderWalks: [UUID: Task<Void, Never>] = [:]
+    /// Between two pages nobody is waiting for. Each is a call against the bridge's rate limit
+    /// (30 a minute by default), which sending a message shares.
+    static let olderPagePause: TimeInterval = 4
+
+    func isLoadingHistoryInBackground(_ id: UUID) -> Bool { olderWalks[id] != nil }
+
+    /// Load the next page of older messages of an open conversation, if there is one. Tried again
+    /// and shown like the transcript itself (`olderLoadStates`), and calling this while a page is
+    /// loading waits for that one and starts its retries over.
+    func loadOlder(of thread: JesseThread, context: ModelContext) async {
+        let id = thread.id
+        guard configProvider().isConfigured, thread.olderHistoryCursor != nil else { return }
+        if let load = olderLoads[id] {
+            load.retry.restart()
+            return await load.task.value
+        }
+        let retry = LoadRetry(sleep: loadSleep)
+        olderLoadStates[id] = .loading
+        let task = Task {
+            var state: OlderLoadState?
+            while true {
+                do {
+                    try await loadOlderPage(of: thread, context: context)
+                    break
+                } catch {
+                    Log.run.notice("older messages did not load: \(error.localizedDescription)")
+                    let again = openTranscripts.contains(id) ? await retry.waitForNextTry() : false
+                    guard thread.modelContext != nil, openTranscripts.contains(id) else { break }
+                    if again { continue }
+                    state = .failed
+                    break
+                }
+            }
+            olderLoads[id] = nil
+            olderLoadStates[id] = state
+            if state == nil, thread.modelContext != nil { followOlder(of: thread, context: context) }
+        }
+        olderLoads[id] = (retry, task)
+        await task.value
+    }
+
+    /// Fetch the rest of an open conversation's history a page at a time, for as long as it stays
+    /// open and data need not be saved. It stops at a failure, which is then on screen.
+    private func followOlder(of thread: JesseThread, context: ModelContext) {
+        let id = thread.id
+        func wanted() -> Bool {
+            openTranscripts.contains(id) && thread.modelContext != nil
+                && thread.olderHistoryCursor != nil && !frugal().isActive
+        }
+        guard olderWalks[id] == nil, wanted() else { return }
+        olderWalks[id] = Task {
+            while !Task.isCancelled, wanted(), olderLoadStates[id] != .failed {
+                await loadSleep(Self.olderPagePause)
+                guard !Task.isCancelled, wanted() else { break }
+                await loadOlder(of: thread, context: context)
+            }
+            // Cancelled means closed, and another opening may have started its own by now.
+            if !Task.isCancelled { olderWalks[id] = nil }
+        }
+    }
+
+    /// One try at the next older page. The turns and the place the next page continues from are
+    /// saved together, so a quit between two pages loses neither.
+    private func loadOlderPage(of thread: JesseThread, context: ModelContext) async throws {
+        let config = configProvider()
+        guard config.isConfigured, let cid = thread.conversationId else { return }
+        let client = makeClient(config)
+        if saveOwed { try saveLoaded(context) }
+        guard let cursor = thread.olderHistoryCursor else { return }
+        let page: TranscriptPage
+        do {
+            page = try await client.hydratePage(conversationId: cid, last: TranscriptPage.turns,
+                                                before: cursor)
+        } catch JesseError.badResponse(400, _) {
+            // The bridge no longer knows this place. The whole history does not need one.
+            let (turns, next) = try await client.hydrate(conversationId: cid, after: nil)
+            page = TranscriptPage(turns: turns, nextCursor: next, before: nil, isPage: false)
+        } catch JesseError.badResponse(404, _) {
+            // Gone from the bridge, and its older messages with it: what is here is all there is.
+            page = TranscriptPage(turns: [], nextCursor: "", before: nil, isPage: true)
+        }
+        guard thread.modelContext != nil, !thread.isDeleted, thread.olderHistoryCursor == cursor
+        else { return }
+        TranscriptMerge.insertOlder(page, into: thread, context: context) {
+            Self.attach($0.artifacts, to: $1)
+        }
+        try saveLoaded(context)
     }
 
     /// Fetch one thread by its local id.
@@ -2130,39 +2336,38 @@ final class RunCoordinator {
     /// Optimistic best-effort push of a just-toggled FAVORITE up to the bridge. The local
     /// write already happened (cache-first, the view saved it); this mirrors it up so the
     /// other device converges on the next sync. No-op for a thread the sync has not bound to
-    /// a conversation yet. A failed push is intentionally swallowed: the local
-    /// `favoriteUpdatedMs` is now newer than the server, so the next `refreshSessions`
-    /// reconcile re-pushes it (the LWW reconcile is self-healing), so no durable retry queue
-    /// is needed and a failure never surfaces to the user.
+    /// a conversation yet. A failed push never surfaces to the user: it is remembered in
+    /// `unsentFlags`, and goes up with the next `refreshSessions`.
     func pushFavoriteChange(for thread: JesseThread) {
         guard let cid = thread.conversationId, !cid.isEmpty else { return }
         let write = FlagWrite(value: thread.isFavorite, updatedMs: thread.favoriteUpdatedMs)
-        let client = makeClient(configProvider())
-        Task { try? await client.setFlags(conversationId: cid, favorite: write, archived: nil, read: nil) }
+        push(FlagPush(conversationId: cid, favorite: write))
     }
 
     /// Optimistic best-effort push of a just-toggled ARCHIVE up to the bridge. Mirror of
-    /// `pushFavoriteChange`; same self-healing best-effort semantics.
+    /// `pushFavoriteChange`.
     func pushArchivedChange(for thread: JesseThread) {
         guard let cid = thread.conversationId, !cid.isEmpty else { return }
         let write = FlagWrite(value: thread.isArchived, updatedMs: thread.archivedUpdatedMs)
-        let client = makeClient(configProvider())
-        Task { try? await client.setFlags(conversationId: cid, favorite: nil, archived: write, read: nil) }
+        push(FlagPush(conversationId: cid, archived: write))
     }
 
     /// Optimistic best-effort push of a just-changed READ MARK up to the bridge, so the
     /// other device's dot clears (or comes back) on its next sync. Mirror of
-    /// `pushFavoriteChange`; same self-healing best-effort semantics — the local
-    /// `readUpdatedMs` stayed newer than the server's, so a failed push is simply
-    /// re-decided as `pushLocal` on the next reconcile.
+    /// `pushFavoriteChange`.
     ///
     /// Call it only when `markRead`/`markUnread` actually returned true: a no-op mark
     /// must not cost a request, and this runs on every appear and every foreground.
     func pushReadChange(for thread: JesseThread) {
         guard let cid = thread.conversationId, !cid.isEmpty else { return }
         let write = ReadWrite(throughMs: thread.readThroughMs, updatedMs: thread.readUpdatedMs)
+        push(FlagPush(conversationId: cid, read: write))
+    }
+
+    private func push(_ push: FlagPush) {
+        unsentFlags.add(push)
         let client = makeClient(configProvider())
-        Task { try? await client.setFlags(conversationId: cid, favorite: nil, archived: nil, read: write) }
+        Task { await unsentFlags.send(push, to: client) }
     }
 
     /// Manually retry a `.failed` outbox message — NEVER automatic. Re-runs the
@@ -3042,11 +3247,14 @@ final class RunCoordinator {
               config.isConfigured,
               !sessionDeletionStore.pendingIds.contains(cid) else { return nil }
         do {
-            let (turns, next) = try await makeClient(config).hydrate(conversationId: cid, after: nil)
-            let thread = tapped(cid, firstMessage: turns.first { $0.role == "user" }?.text,
-                                context: context)
+            let page = try await makeClient(config).hydratePage(
+                conversationId: cid, last: TranscriptPage.turns, before: nil)
+            // The chat is named after its first message, which only a page reaching back to the
+            // start has. Otherwise the list names it.
+            let first = page.before == nil ? page.turns.first { $0.role == "user" }?.text : nil
+            let thread = tapped(cid, firstMessage: first, context: context)
             // A save that fails is tried again when the chat opens: the cursor has not moved.
-            try? apply(turns, next: next, of: cid, to: thread, context: context)
+            try? apply(page, of: cid, to: thread, context: context)
             return thread
         } catch JesseError.badResponse(404, _) {
             Task { await refreshSessions(context: context) }
@@ -3119,6 +3327,8 @@ final class RunCoordinator {
     }
 
     private func ensureTitleNow(for thread: JesseThread, context: ModelContext) {
+        // A title is made from how a conversation began, and that part is not here yet.
+        guard thread.olderHistoryCursor == nil else { return }
         // GUARD FIRST. The key below hashes the full text of every turn, and this runs on
         // every row appearance, scrolling included. A thread already checked this launch,
         // with no save to one of its turns since and the same activity stamp, cannot have

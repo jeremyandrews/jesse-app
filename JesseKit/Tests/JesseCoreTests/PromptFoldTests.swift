@@ -89,6 +89,22 @@ final class PromptFoldTests: XCTestCase {
         XCTAssertNil(answer.promptHint, "a Jesse turn is never a prompt")
     }
 
+    /// A conversation opened from its newest messages does not hold its opening turn yet, so no
+    /// turn takes that label, and the shared text says what is missing.
+    func testWithoutItsStartNoTurnIsTheOpeningOne() throws {
+        let context = try makeContext()
+        let typed = Turn(role: .user, text: "why was the invoice skipped?")
+        let t = thread(context, [typed, Turn(role: .jesse, text: "It had no date.")],
+                       sentFor: "Scheduled: archive box")
+        t.olderHistoryCursor = "s:40"
+        XCTAssertNil(typed.promptHint)
+        guard case .user = TranscriptItem.items(t.orderedTurns).first else { return XCTFail("a bubble") }
+        XCTAssertTrue(t.sharedTranscript.hasPrefix(JesseThread.olderHistoryMissing))
+        t.olderHistoryCursor = nil
+        XCTAssertEqual(typed.promptHint, "Scheduled: archive box")
+        XCTAssertFalse(t.sharedTranscript.contains(JesseThread.olderHistoryMissing))
+    }
+
     /// Turns stored before this change carry no label. An automatic thread's opening turn
     /// still reads as sent for him; a typed thread's does not.
     func testMigratedTurnsResolveFromTheirThread() throws {

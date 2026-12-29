@@ -53,6 +53,11 @@ public protocol BridgeClientProtocol: FlagSyncing, Sendable {
     /// echoed back next time.
     func hydrate(conversationId: String, after cursor: String?) async throws
         -> (turns: [HydratedTurn], nextCursor: String)
+    /// The conversation list a page at a time, and what changed in it since an earlier pull.
+    /// Defaulted to the whole list as the one page there is, as from a bridge without either.
+    func firstConversationsPage(etag: String?, limit: Int) async throws -> FirstConversationsPage
+    func conversationsPage(limit: Int, offset: Int) async throws -> ConversationsPage
+    func conversationChanges(since token: String, limit: Int) async throws -> ConversationsPage
     func title(text: String, conversationId: String?) async -> String?
     func cancelJob(jobId: String) async throws
     func deleteConversation(_ conversationId: String) async throws
@@ -62,6 +67,26 @@ public protocol BridgeClientProtocol: FlagSyncing, Sendable {
 }
 
 public extension BridgeClientProtocol {
+
+    func firstConversationsPage(etag: String?, limit: Int) async throws -> FirstConversationsPage {
+        switch try await listConversations(since: nil, etag: etag) {
+        case .notModified:
+            return .notModified
+        case let .conversations(list, deleted, etag):
+            return .page(ConversationsPage(conversations: list, deleted: deleted, etag: etag))
+        }
+    }
+    func conversationsPage(limit: Int, offset: Int) async throws -> ConversationsPage {
+        ConversationsPage(conversations: [], deleted: [], etag: nil)
+    }
+    func conversationChanges(since token: String, limit: Int) async throws -> ConversationsPage {
+        switch try await listConversations(since: nil, etag: nil) {
+        case .notModified:
+            return ConversationsPage(conversations: [], deleted: [], etag: nil)
+        case let .conversations(list, deleted, etag):
+            return ConversationsPage(conversations: list, deleted: deleted, etag: etag)
+        }
+    }
 
     /// Default "never stored here": a conformer that does not model the artifact channel
     /// behaves exactly like a bridge that has no such id, so an existing fake keeps
@@ -785,18 +810,35 @@ public struct JesseBridgeClient: BridgeClientProtocol {
         let page = try await conversationsPage(limit: limit, offset: 0)
         return .page(ConversationsPage(conversations: page.conversations, deleted: page.deleted,
                                        etag: http.value(forHTTPHeaderField: "Etag"),
-                                       total: page.total, hasMore: page.hasMore))
+                                       total: page.total, hasMore: page.hasMore,
+                                       syncToken: page.syncToken))
     }
 
-    /// One page of the list, newest first: `limit` chats after the `offset` newest.
+    /// The chats that changed since `token`, `limit` at a time, or a page of the ordinary list
+    /// (`isChanges` false) from a bridge that cannot tell.
+    public func conversationChanges(since token: String, limit: Int) async throws
+        -> ConversationsPage {
+        try await conversationsPage([URLQueryItem(name: "changes_since", value: token),
+                                     URLQueryItem(name: "limit", value: String(limit))])
+    }
+
+    /// One page of the list, newest first: `limit` chats after the `offset` newest. The first
+    /// page asks for a sync token too (an empty `changes_since`).
     public func conversationsPage(limit: Int, offset: Int) async throws -> ConversationsPage {
+        try await conversationsPage([URLQueryItem(name: "limit", value: String(limit)),
+                                     URLQueryItem(name: "offset", value: String(offset))]
+                                    + (offset == 0 ? [URLQueryItem(name: "changes_since", value: "")] : []))
+    }
+
+    private func conversationsPage(_ query: [URLQueryItem]) async throws -> ConversationsPage {
         guard var req = authorized("/jesse/conversations", method: "GET"), let url = req.url,
               var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             throw JesseError.notConfigured
         }
-        comps.queryItems = [URLQueryItem(name: "limit", value: String(limit)),
-                            URLQueryItem(name: "offset", value: String(offset))]
+        comps.queryItems = query
         req.url = comps.url
+        // Neither is a cached answer a fresh one, nor is a page worth keeping once applied.
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         let (data, resp) = try await perform(req, on: loadSession)
         guard let http = resp as? HTTPURLResponse else { throw JesseError.decoding }
         guard (200..<300).contains(http.statusCode) else {
@@ -806,7 +848,8 @@ public struct JesseBridgeClient: BridgeClientProtocol {
             throw JesseError.decoding
         }
         return ConversationsPage(conversations: body.conversations, deleted: body.deleted,
-                                 etag: nil, total: body.total, hasMore: body.hasMore)
+                                 etag: nil, total: body.total, hasMore: body.hasMore,
+                                 syncToken: body.syncToken, isChanges: body.full == false)
     }
 
     // MARK: - Hydrate
@@ -818,20 +861,38 @@ public struct JesseBridgeClient: BridgeClientProtocol {
     /// cached copy alone".
     public func hydrate(conversationId: String, after cursor: String? = nil) async throws
         -> (turns: [HydratedTurn], nextCursor: String) {
+        var query: [URLQueryItem] = []
+        if let cursor, !cursor.isEmpty { query = [URLQueryItem(name: "after", value: cursor)] }
+        let body = try await transcript(conversationId, query)
+        return (body.turns, body.nextCursor)
+    }
+
+    /// The newest `last` turns of a conversation, or with `before` the `last` turns that come
+    /// just before that cursor. An older bridge answers with the whole history, `isPage` false.
+    public func hydratePage(conversationId: String, last: Int, before cursor: String?) async throws
+        -> TranscriptPage {
+        var query = [URLQueryItem(name: "last", value: String(last))]
+        if let cursor { query.append(URLQueryItem(name: "before", value: cursor)) }
+        let body = try await transcript(conversationId, query)
+        return TranscriptPage(turns: body.turns, nextCursor: body.nextCursor,
+                              before: body.hasOlder == true ? body.before : nil,
+                              isPage: body.hasOlder != nil)
+    }
+
+    private func transcript(_ conversationId: String, _ query: [URLQueryItem]) async throws
+        -> JesseConversationHydrateBody {
         guard !config.normalizedHost.isEmpty, !config.token.isEmpty,
               let base = config.endpoint("/jesse/conversations/\(conversationId)/transcript") else {
             throw JesseError.notConfigured
         }
-        let url: URL
-        if let cursor, !cursor.isEmpty {
+        var url = base
+        if !query.isEmpty {
             guard var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
                 throw JesseError.notConfigured
             }
-            comps.queryItems = [URLQueryItem(name: "after", value: cursor)]
+            comps.queryItems = query
             guard let u = comps.url else { throw JesseError.notConfigured }
             url = u
-        } else {
-            url = base
         }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
@@ -845,7 +906,7 @@ public struct JesseBridgeClient: BridgeClientProtocol {
         guard let body = try? JSONDecoder().decode(JesseConversationHydrateBody.self, from: data) else {
             throw JesseError.decoding
         }
-        return (body.turns, body.nextCursor)
+        return body
     }
 
     // MARK: - Title

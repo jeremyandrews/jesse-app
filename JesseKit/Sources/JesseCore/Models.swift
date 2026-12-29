@@ -291,6 +291,14 @@ public final class JesseThread {
     // about what it was about. Doubles as the thread's list title for an ask.
     public var askScopeTitle: String?
 
+    // Set while this device does not hold the START of the conversation: it opened on the
+    // newest messages, and this is the bridge's cursor for the turns before the oldest one it
+    // holds. The older pages are asked for with it, and nil means there is nothing older to
+    // fetch, which is every conversation stored before this field. It is saved with the turns
+    // it describes, so the two can never disagree after a quit. Additive optional property,
+    // so SwiftData lightweight-migrates.
+    public var olderHistoryCursor: String?
+
     // ── LEGACY: the composer's unsent draft, as it was stored in V5 ──────────────
     //
     // NOTHING WRITES THESE ANY MORE. The draft moved out of the object graph because

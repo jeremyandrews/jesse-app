@@ -75,6 +75,9 @@ protocol JesseClientProtocol: FlagSyncing, Sendable {
     /// fake that models only the whole list serves it as the one page there is.
     func firstConversationsPage(etag: String?, limit: Int) async throws -> FirstConversationsPage
     func conversationsPage(limit: Int, offset: Int) async throws -> ConversationsPage
+    /// Only the chats that changed since a sync token, or a page of the ordinary list from a
+    /// bridge that cannot tell. Defaulted to the latter.
+    func conversationChanges(since token: String, limit: Int) async throws -> ConversationsPage
     /// Pull a conversation's transcript delta (`GET /jesse/conversations/{id}/transcript`,
     /// `?after=` OPAQUE cursor) so an adopted or opened conversation can hydrate on demand.
     /// Returns the ordered turns appended since `cursor` and the next cursor. Defaulted in
@@ -82,6 +85,10 @@ protocol JesseClientProtocol: FlagSyncing, Sendable {
     /// does not model hydration degrades like a bridge with no such conversation.
     func hydrate(conversationId: String, after cursor: String?) async throws
         -> (turns: [HydratedTurn], nextCursor: String)
+    /// The newest `last` turns, or the `last` turns before a cursor. Defaulted to the whole
+    /// history, which is what a bridge without pages answers.
+    func hydratePage(conversationId: String, last: Int, before cursor: String?) async throws
+        -> TranscriptPage
     /// Fulfill a device-context directive (`JESSE_NEEDS_HEALTH` or
     /// `JESSE_NEEDS_LOCATION`) and re-send the SAME turn on the SAME thread with the
     /// requested data attached (bypassing the classifier), carrying the PER-TURN `model`
@@ -172,11 +179,22 @@ extension JesseClientProtocol {
     func conversationsPage(limit: Int, offset: Int) async throws -> ConversationsPage {
         ConversationsPage(conversations: [], deleted: [], etag: nil)
     }
+    func conversationChanges(since token: String, limit: Int) async throws -> ConversationsPage {
+        switch try await firstConversationsPage(etag: nil, limit: limit) {
+        case .notModified: return ConversationsPage(conversations: [], deleted: [], etag: nil)
+        case let .page(page): return page
+        }
+    }
     // Default "unknown conversation": a fake that doesn't model hydration behaves like a
     // bridge with nothing to serve (404), so an open leaves the cached copy untouched.
     func hydrate(conversationId: String, after cursor: String?) async throws
         -> (turns: [HydratedTurn], nextCursor: String) {
         throw JesseError.badResponse(404, "")
+    }
+    func hydratePage(conversationId: String, last: Int, before cursor: String?) async throws
+        -> TranscriptPage {
+        let (turns, next) = try await hydrate(conversationId: conversationId, after: nil)
+        return TranscriptPage(turns: turns, nextCursor: next, before: nil, isPage: false)
     }
     // Default "never stored here": a fake that doesn't model the artifact channel behaves
     // exactly like a bridge that has no such id. Deliberately `.unknown` and NOT
@@ -482,9 +500,16 @@ struct JesseClient: JesseClientProtocol {
     func conversationsPage(limit: Int, offset: Int) async throws -> ConversationsPage {
         try await bridge.conversationsPage(limit: limit, offset: offset)
     }
+    func conversationChanges(since token: String, limit: Int) async throws -> ConversationsPage {
+        try await bridge.conversationChanges(since: token, limit: limit)
+    }
     func hydrate(conversationId: String, after cursor: String?) async throws
         -> (turns: [HydratedTurn], nextCursor: String) {
         try await bridge.hydrate(conversationId: conversationId, after: cursor)
+    }
+    func hydratePage(conversationId: String, last: Int, before cursor: String?) async throws
+        -> TranscriptPage {
+        try await bridge.hydratePage(conversationId: conversationId, last: last, before: cursor)
     }
     func setFlags(conversationId: String, favorite: FlagWrite?, archived: FlagWrite?,
                   read: ReadWrite?) async throws {

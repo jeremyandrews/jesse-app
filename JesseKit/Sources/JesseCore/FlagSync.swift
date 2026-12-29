@@ -152,11 +152,9 @@ public enum FlagReconciler {
     /// waiting for a reply to land. At most one `setFlags` call is made, carrying ONLY the
     /// flag(s) whose local clock is newer.
     ///
-    /// Best-effort and self-healing: a failed push is swallowed. Because the local clock
-    /// stayed strictly newer than the server's, the NEXT sessions-sync reconcile decides
-    /// `pushLocal` again and retries — so no durable retry queue is needed, and a push
-    /// failure never surfaces as a user error. An unreachable or pre-0.25.0 bridge is the
-    /// same: the local value simply wins locally and re-pushes later.
+    /// Best-effort: a failed push is swallowed. The apps do not send through here: a list of
+    /// only what changed never shows a conversation whose push failed, so they take the push
+    /// from `apply` and keep it in `UnsentFlagStore` until the bridge has it.
     @discardableResult
     public static func reconcile(thread: JesseThread,
                                  serverFavorite: Bool, serverFavoriteUpdatedMs: Int,

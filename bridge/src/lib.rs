@@ -133,6 +133,7 @@ mod housequery;
 mod inbound;
 mod jobstore;
 mod levelgate;
+mod listchanges;
 /// The MCP server table. NOT glob-exported: its item names (`row`, `MCP_SERVERS`) are
 /// addressed through the module, `crate::mcpservers::…`.
 pub mod mcpservers;
@@ -277,6 +278,7 @@ pub use housequery::*;
 pub use inbound::*;
 pub use jobstore::*;
 pub use levelgate::*;
+pub use listchanges::*;
 pub use mealqueue::*;
 pub use metrics::*;
 pub use modelstore::*;

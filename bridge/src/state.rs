@@ -47,6 +47,9 @@ pub struct AppState {
     // removals the same way it converges on favorite/archived flags. Age-based GC never
     // records here. Keyed on the conversation id.
     pub deletions: Arc<DeletionStore>,
+    // Which conversations changed since a client last asked (persisted to
+    // `<state_dir>/list-changes.json`). See `listchanges`.
+    pub list_changes: Arc<ListChanges>,
     // Server-side GLOBAL model selection (the model switch): the active model id and the
     // per-model write overrides, persisted to `<state_dir>/model.json` (in-memory when no
     // state dir). The bridge is the source of truth so iPhone and Mac converge on ONE
@@ -172,6 +175,7 @@ impl AppState {
         let conversations_file = cfg.conversations_file();
         let model_file = cfg.model_file();
         let deletions_file = cfg.deletions_file();
+        let list_changes_file = cfg.list_changes_file();
         let deletion_retention_ms = deletion_retention_ms(cfg.session_ttl_days);
         let context_file = cfg.context_file();
         let context_enabled = cfg.context_carry;
@@ -232,6 +236,7 @@ impl AppState {
             // Empty until a turn reports or `GET /jesse/usage` asks. No task is spawned for it.
             quota: Arc::new(QuotaStore::new()),
             deletions: Arc::new(DeletionStore::new(deletions_file, deletion_retention_ms)),
+            list_changes: Arc::new(ListChanges::new(list_changes_file, deletion_retention_ms)),
             devices: Arc::new(DeviceStore::new(device_file)),
             notify: Arc::new(NotifyFlags::new()),
             apns: None,

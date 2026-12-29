@@ -283,6 +283,9 @@ final class SlowLinkLoadTests: XCTestCase {
         await until("the star is on its way") { self.bridge.flagPushes.count == 1 }
         bridge.tag = "tag-2"
         await coordinator.refreshSessions(context: context)
+        XCTAssertEqual(bridge.offsets, [0, 0], "the list was read again")
+        // Let a second push get as far as it can.
+        for _ in 0..<50 { await Task.yield() }
         gate.open()
         await until("nothing is left to send") { !self.coordinator.isPushingFlags }
         XCTAssertEqual(bridge.flagPushes,

@@ -21,15 +21,19 @@ final class LoadRetryTests: XCTestCase {
     /// whole schedule is available again.
     func testARestartEndsTheWaitAndStartsTheScheduleOver() async {
         var waits: [TimeInterval] = []
+        var wasCutShort = false
         let retry = LoadRetry { seconds in
             waits.append(seconds)
-            if waits.count == 1 { try? await Task.sleep(for: .seconds(600)) }
+            guard waits.count == 1 else { return }
+            try? await Task.sleep(for: .seconds(10))
+            wasCutShort = Task.isCancelled
         }
         let waiting = Task { await retry.waitForNextTry() }
         while waits.isEmpty { await Task.yield() }
         retry.restart()
         let again = await waiting.value
         XCTAssertTrue(again)
+        XCTAssertTrue(wasCutShort, "the wait ended because of the restart, not by itself")
         _ = await retry.waitForNextTry()
         XCTAssertEqual(waits, [2, 2], "and the next failure waits 2 seconds again")
     }

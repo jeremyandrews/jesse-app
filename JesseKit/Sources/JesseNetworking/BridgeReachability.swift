@@ -11,7 +11,7 @@ public enum BridgeReachability: Equatable, Sendable {
 }
 
 /// The pure gate for the list-level offline banner: show it only when the app is
-/// paired AND a probe has actually come back unreachable. Kept pure so the
+/// paired AND the bridge has been found unreachable. Kept pure so the
 /// decision is unit-tested without standing up the view or the network.
 public func shouldShowOfflineBanner(isConfigured: Bool, reachability: BridgeReachability) -> Bool {
     isConfigured && reachability == .unreachable
@@ -19,9 +19,13 @@ public func shouldShowOfflineBanner(isConfigured: Bool, reachability: BridgeReac
 
 /// Probes the bridge's `GET /health` to drive the offline banner, mirroring the
 /// watch's `.queued` signal — so the device tells you the bridge is unreachable
-/// *before* you compose and send, instead of only erroring after. The probe uses
-/// a short-timeout session (not the 30s send session) so the banner appears
-/// promptly; an unconfigured app stays `.unknown` (the pairing CTA covers that).
+/// *before* you compose and send, instead of only erroring after. An unconfigured app
+/// stays `.unknown` (the pairing CTA covers that).
+///
+/// WHAT COUNTS AS UNREACHABLE. No network, or a refused connection: at once. Anything
+/// else (a timeout, a dropped socket, a name that did not resolve) can be one slow call
+/// on a link that works, so it is only a reason to ask: two probes in a row have to fail.
+/// Any answer from the bridge, an error status included, is reachable.
 ///
 /// SHARED, and it did not start that way. This was an iOS-target file, which meant the
 /// Mac had no reachability at all: no probe, no banner, no read-only day, and no way to
@@ -48,6 +52,8 @@ public final class BridgeReachabilityModel {
     public private(set) var state: BridgeReachability = .unknown
 
     @ObservationIgnored private var task: Task<Void, Never>?
+    /// The config the probe in flight is asking about; nil when none is.
+    @ObservationIgnored private var probing: JesseConfig?
     /// When the last probe was STARTED. A probe is skipped if one ran inside
     /// `probeInterval`, which is what stops three tabs' activations (and a scene phase
     /// change, and a settings dismissal) from each costing a `GET /health`.
@@ -66,12 +72,12 @@ public final class BridgeReachabilityModel {
         self.session = session
     }
 
-    /// A dedicated short-timeout session so an unreachable host fails fast (≈5s)
-    /// rather than after the send path's 30s ceiling.
+    /// 15 seconds: a distant or relayed connection can take several to wake up, and that is
+    /// not an outage.
     public static let probeSession: URLSession = {
         let c = URLSessionConfiguration.default
-        c.timeoutIntervalForRequest = 5
-        c.timeoutIntervalForResource = 5
+        c.timeoutIntervalForRequest = 15
+        c.timeoutIntervalForResource = 15
         c.waitsForConnectivity = false
         return URLSession(configuration: c)
     }()
@@ -81,9 +87,9 @@ public final class BridgeReachabilityModel {
     /// `GET /health` calls for one return to the app, all of which answer the same thing.
     public static let probeInterval: TimeInterval = 30
 
-    /// Re-probe reachability for the current config. Unconfigured → `.unknown`
-    /// (no banner). Success → `.reachable`; any transport/HTTP failure →
-    /// `.unreachable`. Supersedes any in-flight probe so the latest config wins.
+    /// Re-probe reachability for the current config. Unconfigured is `.unknown` (no
+    /// banner). A probe already in flight for the same config is left to finish; one for
+    /// another config is superseded, so the latest wins.
     ///
     /// THROTTLED to one probe per `probeInterval`, unless `force` is set. `force` is for
     /// the two events that are real news rather than a repeated question — a re-pairing
@@ -91,27 +97,38 @@ public final class BridgeReachabilityModel {
     /// is known to be about something else.
     public func refresh(config: JesseConfig, force: Bool = false, now: Date = Date()) {
         guard config.isConfigured else {
-            task?.cancel()
+            stopProbing()
             lastProbeAt = nil
             state = .unknown
             return
         }
-        if !force, let last = lastProbeAt, now.timeIntervalSince(last) < Self.probeInterval {
-            return
+        if !force {
+            if probing == config { return }
+            if let last = lastProbeAt, now.timeIntervalSince(last) < Self.probeInterval { return }
         }
-        task?.cancel()
+        startProbing(config, now: now)
+    }
+
+    /// Ask, and ask again right away if the first question went unanswered.
+    private func startProbing(_ config: JesseConfig, now: Date) {
+        stopProbing()
         lastProbeAt = now
-        let probe = session
+        probing = config
+        let client = JesseBridgeClient(config: config, session: session)
         task = Task { [weak self] in
-            do {
-                _ = try await JesseBridgeClient(config: config, session: probe).health()
-                guard !Task.isCancelled else { return }
-                self?.state = .reachable
-            } catch {
-                guard !Task.isCancelled else { return }
-                self?.state = .unreachable
+            var failure = await client.probe()
+            if let first = failure, !Self.isDefinite(first), !Task.isCancelled {
+                failure = await client.probe()
             }
+            guard !Task.isCancelled, let self else { return }
+            self.probing = nil
+            self.state = failure == nil ? .reachable : .unreachable
         }
+    }
+
+    private func stopProbing() {
+        task?.cancel()
+        probing = nil
     }
 
     /// Await the probe currently in flight, if any. A test needs this because `refresh`
@@ -127,27 +144,52 @@ public final class BridgeReachabilityModel {
     /// offline flag on a success. That is now every bridge call, not only a screen's: see
     /// `noteRequestOutcome`.
     public func adopt(_ state: BridgeReachability) {
-        task?.cancel()
+        stopProbing()
         self.state = state
     }
 
-    /// Fold the outcome of ANY real bridge call into the state, and count it as a probe.
+    /// Fold a conclusive outcome of ANY real bridge call into the state, and count it as a
+    /// probe.
     ///
     /// This is the cheap half of the whole feature. A `POST /jesse` that answered is
-    /// better evidence than a `GET /health` will ever be, and one that threw a transport
-    /// error is better evidence of the opposite — so the app largely stops needing to
+    /// better evidence than a `GET /health` will ever be, so the app largely stops needing to
     /// probe at all, and the probe becomes what it should have been: the thing that runs
     /// when nothing else has happened lately.
     ///
     /// `succeeded` must mean "the bridge answered", not "the answer was a 200": a `404`
-    /// for an unknown job id proves reachability just as well as a reply does. Callers
-    /// pass `false` only for a transport-level failure.
+    /// for an unknown job id proves reachability just as well as a reply does. `false` is
+    /// for a failure that settles it; one that does not goes through `noteFailure`.
     public func noteRequestOutcome(succeeded: Bool, now: Date = Date()) {
         lastProbeAt = now
         let resolved: BridgeReachability = succeeded ? .reachable : .unreachable
+        // An answer outranks a probe still waiting for one, even when the state is already
+        // right: that probe could otherwise go on to contradict it.
+        if succeeded || resolved != state { stopProbing() }
         guard resolved != state else { return }
-        task?.cancel()
         state = resolved
+    }
+
+    /// A real bridge call failed in transport. No network, or a refused connection, is the
+    /// answer. Anything else is one slow or dropped call, so ask the bridge instead, at once
+    /// (the throttle is about repeated questions, and this is news), unless a probe is
+    /// already asking. A cancelled call says nothing.
+    public func noteFailure(_ error: Error, config: JesseConfig, now: Date = Date()) {
+        if (error as? URLError)?.code == .cancelled || error is CancellationError { return }
+        if Self.isDefinite(error) {
+            noteRequestOutcome(succeeded: false, now: now)
+        } else if probing == nil, config.isConfigured {
+            startProbing(config, now: now)
+        }
+    }
+
+    private static func isDefinite(_ error: Error) -> Bool {
+        switch (error as? URLError)?.code {
+        case .notConnectedToInternet, .cannotConnectToHost, .dataNotAllowed,
+             .internationalRoamingOff:
+            return true
+        default:
+            return false
+        }
     }
 
     /// Re-probe whenever the network comes back, so the banner clears itself instead of

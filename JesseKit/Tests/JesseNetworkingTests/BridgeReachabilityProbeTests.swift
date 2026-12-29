@@ -14,6 +14,12 @@ final class HealthProbeStubURLProtocol: URLProtocol {
     nonisolated(unsafe) static var isReachable = false
     nonisolated(unsafe) static var probeCount = 0
     nonisolated(unsafe) static var isEnabled = false
+    /// What each probe that does not answer fails with, and how many fail before one answers.
+    nonisolated(unsafe) static var failure = URLError(.cannotConnectToHost)
+    nonisolated(unsafe) static var failuresFirst = 0
+    nonisolated(unsafe) static var status = 200
+    /// Held until `release`, so a test can look while a probe is in flight.
+    nonisolated(unsafe) static var isHeld = false
 
     override class func canInit(with request: URLRequest) -> Bool { isEnabled }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -21,12 +27,13 @@ final class HealthProbeStubURLProtocol: URLProtocol {
 
     override func startLoading() {
         Self.probeCount += 1
-        guard Self.isReachable, let url = request.url else {
-            // What a sleeping Studio actually looks like from a woken laptop.
-            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+        if Self.isHeld { return }
+        guard Self.isReachable, Self.probeCount > Self.failuresFirst, let url = request.url else {
+            // By default, what a sleeping Studio actually looks like from a woken laptop.
+            client?.urlProtocol(self, didFailWithError: Self.failure)
             return
         }
-        let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+        let http = HTTPURLResponse(url: url, statusCode: Self.status, httpVersion: "HTTP/1.1",
                                    headerFields: ["Content-Type": "application/json"])!
         client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(#"{"ok":true,"version":"0.89.0"}"#.utf8))
@@ -37,6 +44,10 @@ final class HealthProbeStubURLProtocol: URLProtocol {
         isReachable = false
         probeCount = 0
         isEnabled = false
+        failure = URLError(.cannotConnectToHost)
+        failuresFirst = 0
+        status = 200
+        isHeld = false
     }
 }
 
@@ -149,6 +160,94 @@ final class BridgeReachabilityProbeTests: XCTestCase {
 
         m.noteRequestOutcome(succeeded: true, now: t0.addingTimeInterval(2))
         XCTAssertEqual(m.state, .reachable)
+    }
+
+    // MARK: - One slow call is not an outage
+
+    /// THE FALSE BANNER. One slow download timed out and the whole bridge was called
+    /// unreachable, with the next check held off for 30 seconds. Now it asks, and a bridge that
+    /// answers keeps the banner away, even one that answered a moment ago.
+    func testOneTimedOutCallWithAHealthyProbeShowsNoBanner() async {
+        let m = model()
+        HealthProbeStubURLProtocol.isReachable = true
+        let t0 = Date(timeIntervalSince1970: 5_000_000)
+        m.noteRequestOutcome(succeeded: true, now: t0)
+
+        m.noteFailure(URLError(.timedOut), config: cfg, now: t0.addingTimeInterval(1))
+        XCTAssertEqual(m.state, .reachable, "a timeout alone says nothing about the bridge")
+        await m.settled()
+        XCTAssertEqual(HealthProbeStubURLProtocol.probeCount, 1, "it started a probe at once")
+        XCTAssertFalse(shouldShowOfflineBanner(isConfigured: true, reachability: m.state))
+    }
+
+    func testTwoFailedProbesInARowShowTheBanner() async {
+        let m = model()
+        HealthProbeStubURLProtocol.failure = URLError(.timedOut)
+        m.refresh(config: cfg)
+        await m.settled()
+        XCTAssertEqual(HealthProbeStubURLProtocol.probeCount, 2, "the second right after the first")
+        XCTAssertTrue(shouldShowOfflineBanner(isConfigured: true, reachability: m.state))
+    }
+
+    /// A relayed connection waking up: the first probe is lost, the second answers.
+    func testOneFailedProbeThenAnAnswerShowsNoBanner() async {
+        let m = model()
+        HealthProbeStubURLProtocol.isReachable = true
+        HealthProbeStubURLProtocol.failure = URLError(.timedOut)
+        HealthProbeStubURLProtocol.failuresFirst = 1
+        m.refresh(config: cfg)
+        await m.settled()
+        XCTAssertEqual(m.state, .reachable)
+    }
+
+    func testNoInternetAndConnectionRefusedShowTheBannerAtOnce() async {
+        for code in [URLError.Code.notConnectedToInternet, .cannotConnectToHost] {
+            let m = model()
+            m.noteFailure(URLError(code), config: cfg)
+            XCTAssertEqual(m.state, .unreachable, "\(code)")
+            XCTAssertEqual(HealthProbeStubURLProtocol.probeCount, 0)
+        }
+    }
+
+    func testACancelledCallSaysNothing() async {
+        let m = model()
+        m.noteFailure(URLError(.cancelled), config: cfg)
+        await m.settled()
+        XCTAssertEqual(m.state, .unknown)
+        XCTAssertEqual(HealthProbeStubURLProtocol.probeCount, 0)
+    }
+
+    func testTimeoutsDuringAProbeDoNotStartAnother() async {
+        let m = model()
+        HealthProbeStubURLProtocol.isHeld = true
+        m.noteFailure(URLError(.timedOut), config: cfg)
+        for _ in 0..<400 where HealthProbeStubURLProtocol.probeCount == 0 {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        m.noteFailure(URLError(.timedOut), config: cfg)
+        m.noteFailure(URLError(.networkConnectionLost), config: cfg)
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(HealthProbeStubURLProtocol.probeCount, 1)
+        // And an answer to any other call settles it, whatever that probe goes on to say.
+        m.noteRequestOutcome(succeeded: true)
+        await m.settled()
+        XCTAssertEqual(m.state, .reachable)
+    }
+
+    /// An error status is still the bridge answering.
+    func testAnyAnswerFromTheBridgeClearsTheBanner() async {
+        let m = model()
+        m.noteRequestOutcome(succeeded: false)
+        HealthProbeStubURLProtocol.isReachable = true
+        HealthProbeStubURLProtocol.status = 503
+        m.refresh(config: cfg, force: true)
+        await m.settled()
+        XCTAssertEqual(m.state, .reachable)
+    }
+
+    func testAProbeHasFifteenSeconds() {
+        XCTAssertEqual(BridgeReachabilityModel.probeSession.configuration.timeoutIntervalForRequest, 15)
+        XCTAssertEqual(BridgeReachabilityModel.probeSession.configuration.timeoutIntervalForResource, 15)
     }
 
     /// The network coming back re-probes by itself, forced past the throttle — which is

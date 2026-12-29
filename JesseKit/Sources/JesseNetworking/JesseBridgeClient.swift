@@ -109,6 +109,9 @@ public struct JesseBridgeClient: BridgeClientProtocol {
     /// one call whose failure LOSES something. See `sendingSession`.
     public let sendSession: URLSession
 
+    /// The URLSession the conversation list and a transcript go through. See `loadingSession`.
+    public let loadSession: URLSession
+
     /// Where a successful read of the two BROWSABLE documents (the day file and the diet
     /// snapshot) leaves its body, so a later launch with no network has something true
     /// to draw. `nil` — the default — means this client caches nothing, which is what
@@ -142,6 +145,9 @@ public struct JesseBridgeClient: BridgeClientProtocol {
         // stub expects every endpoint — sends included — to go through it.
         self.sendSession = session === JesseBridgeClient.boundedSession
             ? JesseBridgeClient.sendingSession
+            : session
+        self.loadSession = session === JesseBridgeClient.boundedSession
+            ? JesseBridgeClient.loadingSession
             : session
         // Only a client on the PRODUCTION sessions is evidence about the real bridge. A
         // test's `URLProtocol` stub answers whatever the test scripted, so letting it
@@ -180,6 +186,18 @@ public struct JesseBridgeClient: BridgeClientProtocol {
         c.timeoutIntervalForRequest = 30
         c.timeoutIntervalForResource = 120
         c.waitsForConnectivity = true
+        return URLSession(configuration: c)
+    }()
+
+    // THE LIST AND A TRANSCRIPT are the two short calls with a large answer, and on a slow or
+    // relayed link the 30 and 60 seconds above cut off a download that was still arriving. The
+    // request timer restarts with every byte, so 60 seconds is 60 seconds of SILENCE; five
+    // minutes bounds the whole answer.
+    public static let loadingSession: URLSession = {
+        let c = URLSessionConfiguration.default
+        c.timeoutIntervalForRequest = 60
+        c.timeoutIntervalForResource = 300
+        c.waitsForConnectivity = false
         return URLSession(configuration: c)
     }()
 
@@ -234,32 +252,46 @@ public struct JesseBridgeClient: BridgeClientProtocol {
         -> (Data, URLResponse) {
         do {
             let out = try await (session ?? self.session).data(for: req)
-            noteReachability(true)
+            noteAnswer()
             return out
         } catch {
-            noteReachability(reachedBridge: false, error: error)
+            noteFailure(error)
             throw JesseError.from(error, host: config.normalizedHost)
         }
     }
 
-    /// Report a completed exchange. `true` means THE BRIDGE ANSWERED — not that it liked
+    /// Report a completed exchange, which means THE BRIDGE ANSWERED, not that it liked
     /// the request. A `404` for an unknown job id is as good a proof of reachability as a
     /// reply, so status codes are deliberately not consulted here.
-    private func noteReachability(_ reachedBridge: Bool) {
+    private func noteAnswer() {
         guard reportsReachability else { return }
         Task { @MainActor in
-            BridgeReachabilityModel.shared.noteRequestOutcome(succeeded: reachedBridge)
+            BridgeReachabilityModel.shared.noteRequestOutcome(succeeded: true)
         }
     }
 
-    /// The failure half, which has one exception: a CANCELLED load says nothing about the
-    /// network. The user tapped Cancel, or a racing sibling task won — treating that as
-    /// "the bridge is unreachable" would put an offline banner on the screen every time
-    /// someone stops a turn.
-    private func noteReachability(reachedBridge: Bool, error: Error) {
-        let ns = error as NSError
-        guard !(ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled) else { return }
-        noteReachability(reachedBridge)
+    /// The failure half. What a failure is evidence OF is the model's to decide: see
+    /// `BridgeReachabilityModel.noteFailure`.
+    private func noteFailure(_ error: Error) {
+        guard reportsReachability else { return }
+        let config = config
+        Task { @MainActor in
+            BridgeReachabilityModel.shared.noteFailure(error, config: config)
+        }
+    }
+
+    /// One health probe for `BridgeReachabilityModel`: nil when the bridge answered, with
+    /// anything at all, else the transport error itself, which `JesseError` would flatten.
+    func probe() async -> Error? {
+        guard let req = authorized("/health", method: "GET", requireToken: false) else {
+            return JesseError.notConfigured
+        }
+        do {
+            _ = try await session.data(for: req)
+            return nil
+        } catch {
+            return error
+        }
     }
 
     // MARK: - Send
@@ -715,7 +747,7 @@ public struct JesseBridgeClient: BridgeClientProtocol {
         req.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
         if let etag { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
 
-        let (data, resp) = try await perform(req)
+        let (data, resp) = try await perform(req, on: loadSession)
         guard let http = resp as? HTTPURLResponse else { throw JesseError.decoding }
         if http.statusCode == 304 { return .notModified }
         guard (200..<300).contains(http.statusCode) else {
@@ -726,6 +758,55 @@ public struct JesseBridgeClient: BridgeClientProtocol {
             throw JesseError.decoding
         }
         return .conversations(body.conversations, deleted: body.deleted, etag: newETag)
+    }
+
+    /// The first page of a pull, or `.notModified` when nothing in the list changed since
+    /// `etag`.
+    ///
+    /// The question and the page are two calls. The tag has to cover the WHOLE list, because a
+    /// star, a title or an archive further down changes no first page; and asking with a `GET`
+    /// would bring the whole list back whenever the answer is yes. A `HEAD` carries the same tag
+    /// and no body, so an unchanged list still costs one small call. The tag is read BEFORE the
+    /// page, so anything that changes after it makes the next pull read again.
+    public func firstConversationsPage(etag: String?, limit: Int) async throws
+        -> FirstConversationsPage {
+        guard var req = authorized("/jesse/conversations", method: "HEAD") else {
+            throw JesseError.notConfigured
+        }
+        if let etag { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+        // Our own tag, checked by the bridge: a cached answer would check nothing.
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let (_, resp) = try await perform(req, on: loadSession)
+        guard let http = resp as? HTTPURLResponse else { throw JesseError.decoding }
+        if http.statusCode == 304 { return .notModified }
+        guard (200..<300).contains(http.statusCode) else {
+            throw JesseError.badResponse(http.statusCode, "")
+        }
+        let page = try await conversationsPage(limit: limit, offset: 0)
+        return .page(ConversationsPage(conversations: page.conversations, deleted: page.deleted,
+                                       etag: http.value(forHTTPHeaderField: "Etag"),
+                                       total: page.total, hasMore: page.hasMore))
+    }
+
+    /// One page of the list, newest first: `limit` chats after the `offset` newest.
+    public func conversationsPage(limit: Int, offset: Int) async throws -> ConversationsPage {
+        guard var req = authorized("/jesse/conversations", method: "GET"), let url = req.url,
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw JesseError.notConfigured
+        }
+        comps.queryItems = [URLQueryItem(name: "limit", value: String(limit)),
+                            URLQueryItem(name: "offset", value: String(offset))]
+        req.url = comps.url
+        let (data, resp) = try await perform(req, on: loadSession)
+        guard let http = resp as? HTTPURLResponse else { throw JesseError.decoding }
+        guard (200..<300).contains(http.statusCode) else {
+            throw JesseError.badResponse(http.statusCode, String(data: data, encoding: .utf8) ?? "")
+        }
+        guard let body = try? JSONDecoder().decode(JesseConversationsBody.self, from: data) else {
+            throw JesseError.decoding
+        }
+        return ConversationsPage(conversations: body.conversations, deleted: body.deleted,
+                                 etag: nil, total: body.total, hasMore: body.hasMore)
     }
 
     // MARK: - Hydrate
@@ -756,7 +837,7 @@ public struct JesseBridgeClient: BridgeClientProtocol {
         req.httpMethod = "GET"
         req.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
 
-        let (data, resp) = try await perform(req)
+        let (data, resp) = try await perform(req, on: loadSession)
         guard let http = resp as? HTTPURLResponse else { throw JesseError.decoding }
         guard (200..<300).contains(http.statusCode) else {
             throw JesseError.badResponse(http.statusCode, String(data: data, encoding: .utf8) ?? "")
@@ -793,9 +874,9 @@ public struct JesseBridgeClient: BridgeClientProtocol {
         var attempt: (Data, URLResponse)?
         do {
             attempt = try await session.data(for: req)
-            noteReachability(true)
+            noteAnswer()
         } catch {
-            noteReachability(reachedBridge: false, error: error)
+            noteFailure(error)
         }
         guard let (data, resp) = attempt,
               let http = resp as? HTTPURLResponse,
@@ -921,11 +1002,11 @@ public struct JesseBridgeClient: BridgeClientProtocol {
         let data: Data, resp: URLResponse
         do {
             (data, resp) = try await session.data(for: req)
-            noteReachability(true)
+            noteAnswer()
         } catch {
             // Its own error taxonomy (the Health tab renders each case differently), but
             // the same reachability report — this is a real round trip like any other.
-            noteReachability(reachedBridge: false, error: error)
+            noteFailure(error)
             let je = JesseError.from(error, host: config.normalizedHost)
             throw DietFetchError.unreachable(je.errorDescription ?? "Couldn't reach Jesse.")
         }

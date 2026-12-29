@@ -2842,6 +2842,24 @@ curl -s http://127.0.0.1:8765/jesse/conversations \
   the list as it is at that moment: a chat that moves to the top between two calls shifts the
   rest down by one, so a client merges pages on `conversation_id`. Each page counts once
   against the rate limit.
+- **`?changes_since=<token>`, only what changed.** An empty value asks for a first token: the
+  answer is the ordinary list plus **`full: true`** and an opaque **`sync_token`**. Send that
+  token back and the answer has `full: false`, only the conversations whose row changed in any
+  way since (a reply, a title, a flag, a read mark), the complete `deleted`, and the next token.
+  With nothing changed that is about 100 bytes. A conversation the answer does not name is
+  unchanged, **not** gone: only a tombstone deletes.
+  - `limit` cuts changes into pages, oldest change first, each with a token that covers exactly
+    what has been sent so far, so a client may store it after every page. Ask again with it
+    while `has_more` is true.
+  - A client reading the whole list in pages (`limit`, `offset`) sends the empty
+    `changes_since` with its first page and keeps that page's token to the end.
+  - A token the bridge cannot use (malformed, from a lost or replaced record, or older than the
+    tombstones it would need) gets the ordinary list with `full: true`, never an error.
+  - `changes_since` together with `since` is a `400`. Without `changes_since` neither key exists
+    and the body is what it always was.
+  - The change numbers live in `<state_dir>/list-changes.json` (`src/listchanges.rs`): one number
+    and a hash of the row per conversation, written before a token that covers them is handed
+    out. Losing the file costs every client one full list.
 - **Compression.** With `Accept-Encoding: gzip` the body is gzipped (see
   [Compressed answers](#compressed-answers)).
 - **ETag / `304`.** The response carries a **strong ETag** (a quoted lowercase-hex
@@ -2916,6 +2934,13 @@ curl -s "http://127.0.0.1:8765/jesse/conversations/<conversation_id>/transcript"
   `session_ids` plus the offset within that segment's file. Its internals are the
   bridge's business: a client only echoes back the `next_cursor` it last saw. Omit
   `after` (or send an empty value) for the whole history.
+- **`?last=<n>`, the newest page.** Only the last `n` turns, with **`has_older`** and
+  **`before`**, the cursor for the page above (`null` when nothing is older).
+  **`?before=<cursor>&last=<n>`** returns the `n` turns just before that cursor. `next_cursor` is
+  the conversation's true end on every page, so `after` works from there while older pages are
+  still being read. A page is a piece of the full read: the same turns, keys, text and files. The
+  cursor names a turn, so it stays good while the conversation grows. Without `last` neither key
+  exists.
 - **Reading across segments.** The starting segment is read from its offset to EOF,
   then each subsequent segment from offset 0, concatenated in segment order. Each
   segment keeps the append-only per-file behavior: the offset is an exact byte
@@ -2935,7 +2960,8 @@ curl -s "http://127.0.0.1:8765/jesse/conversations/<conversation_id>/transcript"
   omitted otherwise.
 - **`404`** for an unknown `conversation_id`.
 - **`400`** for a malformed `conversation_id` (anything but a canonical lowercase
-  UUID) or a malformed cursor. A bad cursor is deliberately an error rather than a
+  UUID), a malformed cursor, a `before` that is not a cursor of this conversation, `last=0`,
+  `before` without `last`, or `after` together with either. A bad cursor is deliberately an error rather than a
   silent reset to zero, which would replay the whole conversation and duplicate every
   turn on the client.
 - **Never `500`s on a bad transcript.** Unparseable, non-UTF-8, or partial lines are

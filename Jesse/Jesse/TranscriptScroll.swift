@@ -45,6 +45,12 @@ enum TranscriptScroll {
         }
     }
 
+    /// Whether the top of the transcript is close enough that older messages should be fetched:
+    /// less than a screen away, so they are usually there before anyone sees the end.
+    static func isNearTop(contentOffsetY: CGFloat, containerHeight: CGFloat) -> Bool {
+        contentOffsetY < containerHeight
+    }
+
     /// Whether the scroll view is parked at (or within `threshold` of) the
     /// bottom, from raw scroll geometry. The threshold tolerates rubber-banding
     /// and the constantly-growing partial reply so a user who hasn't

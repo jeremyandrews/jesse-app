@@ -120,7 +120,13 @@ final class SlowLinkUITests: XCTestCase {
 /// new for each stub, so nothing an earlier run left in the app's defaults matches them.
 final class SlowBridgeStub: @unchecked Sendable {
 
-    enum Call { case firstPage, laterPages, transcripts }
+    enum Call { case firstPage, laterPages, transcripts, olderPages }
+
+    /// With sync tokens and transcript pages. Off, it is a bridge from before both.
+    var isCurrent = false
+    /// How long every answer takes, and what an older page takes on top.
+    var delay: TimeInterval = 1
+    var olderPageDelay: TimeInterval = 0
 
     let port: UInt16
     private let count: Int
@@ -135,6 +141,18 @@ final class SlowBridgeStub: @unchecked Sendable {
         get { lock.withLock { dropped } }
         set { lock.withLock { dropped = newValue } }
     }
+
+    private var asked: [String] = []
+    /// Every list and transcript call, as path and query, oldest first.
+    var calls: [String] { lock.withLock { asked } }
+    /// How many chats, and how many bytes, each list answer carried.
+    private var answers: [(chats: Int, bytes: Int)] = []
+    var listAnswers: [(chats: Int, bytes: Int)] { lock.withLock { answers } }
+
+    private var renamed: [(chat: Int, title: String)] = []
+    /// Something happened to a chat elsewhere: it has a new title, and a reply a moment ago.
+    func rename(_ i: Int, _ title: String) { lock.withLock { renamed.append((i, title)) } }
+    private var token: String { "\(run).\(lock.withLock { renamed.count })" }
 
     /// How many different chats have been sent down.
     var served: Int { lock.withLock { servedRows.count } }
@@ -194,7 +212,8 @@ final class SlowBridgeStub: @unchecked Sendable {
     private func subject(_ i: Int) -> String { Self.subjects[i % Self.subjects.count] }
     func id(_ i: Int) -> String { String(format: "%08x-%04x-4000-8000-000000000000", run, i) }
     func title(_ i: Int) -> String {
-        i < Self.subjects.count ? subject(i) : "\(subject(i)), part \(i / Self.subjects.count + 1)"
+        if let new = lock.withLock({ renamed.last { $0.chat == i }?.title }) { return new }
+        return i < Self.subjects.count ? subject(i) : "\(subject(i)), part \(i / Self.subjects.count + 1)"
     }
     func question(_ i: Int) -> String { "Where did we land on \(subject(i).lowercased())?" }
 
@@ -209,11 +228,26 @@ final class SlowBridgeStub: @unchecked Sendable {
         return formatter.string(from: date(i))
     }
 
-    private func list(offset: Int, limit: Int) -> String {
-        let rows = offset..<min(count, offset + limit)
+    private func list(offset: Int, limit: Int, since: String?) -> String {
+        guard isCurrent, let since else {
+            let rows = Array(offset..<min(count, offset + limit))
+            return list(rows, ["total": count, "has_more": offset + rows.count < count])
+        }
+        let sent = since.split(separator: ".")
+        if sent.count == 2, sent[0] == "\(run)", let seen = Int(sent[1]) {
+            let rows = lock.withLock { Array(Set(renamed.dropFirst(seen).map(\.chat))) }
+            return list(rows, ["total": rows.count, "has_more": false, "full": false, "sync_token": token])
+        }
+        let rows = Array(0..<min(count, limit))
+        return list(rows, ["total": count, "has_more": rows.count < count, "full": true,
+                           "sync_token": token])
+    }
+
+    private func list(_ rows: [Int], _ rest: [String: Any]) -> String {
         lock.withLock { servedRows.formUnion(rows) }
         let chats: [[String: Any]] = rows.map { i in
-            let ms = Int(date(i).timeIntervalSince1970 * 1000)
+            let isNew = lock.withLock { renamed.contains { $0.chat == i } }
+            let ms = Int((isNew ? started : date(i)).timeIntervalSince1970 * 1000)
             return ["conversation_id": id(i), "session_id": "sess-\(run)-\(i)",
                     "session_ids": ["sess-\(run)-\(i)"], "last_modified": ms / 1000,
                     "first_message": question(i), "title": title(i),
@@ -222,8 +256,42 @@ final class SlowBridgeStub: @unchecked Sendable {
                     "last_reply_ms": ms, "read_through_ms": i == 1 ? 0 : ms,
                     "read_updated_ms": i == 1 ? 0 : ms, "registered_ms": ms]
         }
-        return Self.json(["conversations": chats, "deleted": [], "total": count,
-                          "has_more": rows.upperBound < count])
+        let body = Self.json(rest.merging(["conversations": chats, "deleted": []]) { a, _ in a })
+        lock.withLock { answers.append((rows.count, body.utf8.count)) }
+        return body
+    }
+
+    // MARK: - One long chat
+
+    static let longTurns = 120
+    static func longText(_ n: Int) -> String {
+        if n % 2 == 0 {
+            return "Step \(n): " + ["what do I check next?", "the relay clicks but nothing heats.",
+                                    "it reads 20 degrees high.", "done, what is after that?"][n / 2 % 4]
+        }
+        return """
+        Step \(n): that is the expected reading.
+
+        - Leave the breaker off while the cover is open.
+        - Note the value before you move the lead.
+
+        Then go on to the next terminal.
+        """
+    }
+
+    /// A page of chat 0, cut the way the bridge cuts it.
+    private func longTranscript(last: Int, before: String?) -> String {
+        let end = before.flatMap { $0.split(separator: ":").last }.flatMap { Int($0) } ?? Self.longTurns
+        let first = max(0, end - last)
+        let iso = ISO8601DateFormatter()
+        let turns: [[String: Any]] = (first..<end).map { n in
+            ["role": n % 2 == 0 ? "user" : "assistant", "text": Self.longText(n),
+             "turn_key": "sess-\(run)-0:\(n)",
+             "timestamp": iso.string(from: started.addingTimeInterval(Double(n - Self.longTurns) * 60))]
+        }
+        return Self.json(["conversation_id": id(0), "next_cursor": "0:\(Self.longTurns)", "turns": turns,
+                          "has_older": first > 0,
+                          "before": first > 0 ? "sess-\(run)-0:\(first)" as Any : NSNull()])
     }
 
     static let replyEnd = "I would confirm the date first, then order."
@@ -263,26 +331,33 @@ final class SlowBridgeStub: @unchecked Sendable {
         let words = request.prefix { $0 != "\r\n" }.split(separator: " ").map(String.init)
         guard words.count > 1, let url = URLComponents(string: words[1]) else { return }
         let isHead = words[0] == "HEAD"
-        Thread.sleep(forTimeInterval: 1)
+        func text(_ name: String) -> String? { url.queryItems?.first { $0.name == name }?.value }
+        if url.path.hasPrefix("/jesse/conversations") { lock.withLock { asked.append(words[1]) } }
+        Thread.sleep(forTimeInterval: delay + (text("before") == nil ? 0 : olderPageDelay))
 
         var status = "200 OK"
         let body: String
         if url.path == "/jesse/conversations" {
-            func number(_ name: String) -> Int? {
-                url.queryItems?.first { $0.name == name }?.value.flatMap(Int.init)
-            }
-            let offset = number("offset") ?? 0
+            let offset = text("offset").flatMap { Int($0) } ?? 0
             if drop.contains(offset == 0 ? .firstPage : .laterPages) { return }
             if request.contains("\"\(run)\"") {
                 status = "304 Not Modified"
                 body = ""
             } else {
-                body = isHead ? "" : list(offset: offset, limit: number("limit") ?? count)
+                body = isHead ? "" : list(offset: offset, limit: text("limit").flatMap { Int($0) } ?? count,
+                                          since: text("changes_since"))
             }
         } else if url.path.hasSuffix("/transcript") {
             if drop.contains(.transcripts) { return }
             guard let i = (0..<count).first(where: { url.path.contains(id($0)) }) else { return }
-            body = transcript(i)
+            if drop.contains(.olderPages), text("before") != nil { return }
+            if isCurrent, i == 0, let last = text("last").flatMap({ Int($0) }) {
+                body = longTranscript(last: last, before: text("before"))
+            } else {
+                body = isCurrent && i == 0
+                    ? Self.json(["conversation_id": id(0), "next_cursor": "0:\(Self.longTurns)", "turns": []])
+                    : transcript(i)
+            }
         } else if url.path.hasPrefix("/jesse/models") {
             body = #"{"active":"opus","models":[]}"#
         } else {

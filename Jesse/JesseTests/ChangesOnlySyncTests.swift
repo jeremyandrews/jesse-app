@@ -599,6 +599,14 @@ final class ChangesOnlySyncTests: XCTestCase {
         XCTAssertFalse(chat.sharedTranscript.contains(JesseThread.olderHistoryMissing))
     }
 
+    // MARK: - When the top is near
+
+    func testTheTopIsNearWithinOneScreen() {
+        XCTAssertTrue(TranscriptScroll.isNearTop(contentOffsetY: 0, containerHeight: 600))
+        XCTAssertTrue(TranscriptScroll.isNearTop(contentOffsetY: 599, containerHeight: 600))
+        XCTAssertFalse(TranscriptScroll.isNearTop(contentOffsetY: 600, containerHeight: 600))
+    }
+
     // MARK: - Fixtures
 
     private func refresh(line: UInt = #line) async {

@@ -1238,7 +1238,6 @@ final class MacCoordinator {
             // broken at 9.
             lastError = nil
             sessionRefreshFailures = 0
-            await sendUnsentFlags(cli, context: context)
         } catch {
             lastError = Self.friendly(error)
             sessionRefreshFailures += 1
@@ -1265,13 +1264,16 @@ final class MacCoordinator {
                 page = try await cli.conversationChanges(since: since, limit: pull.limit)
             } else if pull.isAtStart {
                 switch try await cli.firstConversationsPage(etag: sessionsETag, limit: pull.limit) {
-                case .notModified: return
+                case .notModified:
+                    await sendUnsentFlags(cli, context: context)
+                    return
                 case let .page(first): page = first
                 }
             } else {
                 page = try await cli.conversationsPage(limit: pull.limit, offset: pull.offset)
             }
             try upsert(page.conversations, deleted: page.deleted, context: context)
+            await sendUnsentFlags(cli, context: context)
             pull.take(page)
             if let token = pull.token { listSyncStore.setToken(token, for: store) }
         }

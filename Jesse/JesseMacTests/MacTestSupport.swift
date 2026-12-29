@@ -135,15 +135,15 @@ final class MacFakeBridgeClient: BridgeClientProtocol, @unchecked Sendable {
     }
     /// Set to play a bridge that has sync tokens: answers the first page of the whole list
     /// (nil) and what changed since a token.
-    private var pages: ((String?) throws -> ConversationsPage)?
+    private var pages: (@Sendable (String?) throws -> ConversationsPage)?
     private var _askedSince: [String?] = []
     var askedSince: [String?] { lock.withLock { _askedSince } }
-    func answerPages(_ handler: @escaping (String?) throws -> ConversationsPage) {
+    func answerPages(_ handler: @escaping @Sendable (String?) throws -> ConversationsPage) {
         lock.withLock { pages = handler }
     }
     nonisolated func firstConversationsPage(etag: String?, limit: Int) async throws
         -> FirstConversationsPage {
-        let handler = lock.withLock { () -> ((String?) throws -> ConversationsPage)? in
+        let handler = lock.withLock { () -> (@Sendable (String?) throws -> ConversationsPage)? in
             _askedSince.append(nil)
             return pages
         }

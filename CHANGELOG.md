@@ -14,6 +14,14 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.273.0] - 2026-12-29
+
+**`GET /jesse/conversations` takes `changes_since` and answers with only the chats that changed, and a transcript can be read from its end with `last` and `before`** ([#427](https://github.com/jeremyandrews/jesse-app/pull/427)).
+
+## [App 1.0 (233)] - 2026-12-29
+
+**After the first full load only changed chats are downloaded, and a long chat opens on its newest messages while older ones load above** ([#427](https://github.com/jeremyandrews/jesse-app/pull/427)).
+
 ## [App 1.0 (232)] - 2026-12-29
 
 **On a slow link the newest chats load first, a failed load says so and can be retried, a tapped notification opens its chat without the list, and a call that times out shows the offline banner only after two failed checks** ([#426](https://github.com/jeremyandrews/jesse-app/pull/426)).

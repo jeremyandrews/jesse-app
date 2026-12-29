@@ -23,7 +23,7 @@ final class MacChangesOnlySyncTests: XCTestCase {
                        sessionDeletionStore: MacTestFixtures.deletionStore())
     }
 
-    private func page(_ ids: [String], deleted: [String] = [], token: String?,
+    private nonisolated static func page(_ ids: [String], deleted: [String] = [], token: String?,
                       changes: Bool = false) -> ConversationsPage {
         ConversationsPage(
             conversations: ids.map {
@@ -40,8 +40,8 @@ final class MacChangesOnlySyncTests: XCTestCase {
 
     func testAfterTheWholeListOnlyChangesAreAskedFor() async throws {
         let context = try MacTestFixtures.context()
-        fake.answerPages { [page] since in
-            since == nil ? page(["a", "b", "c"], [], "r.3", false) : page(["d"], ["c"], "r.4", true)
+        fake.answerPages { since in
+            since == nil ? Self.page(["a", "b", "c"], token: "r.3") : Self.page(["d"], deleted: ["c"], token: "r.4", changes: true)
         }
         await coordinator().refreshSessions(context: context)
         await coordinator().refreshSessions(context: context)
@@ -53,8 +53,8 @@ final class MacChangesOnlySyncTests: XCTestCase {
 
     func testABridgeThatCannotTellIsReadInFull() async throws {
         let context = try MacTestFixtures.context()
-        fake.answerPages { [page] since in
-            since == nil ? page(["a"], [], "r.1", false) : page(["a", "b"], [], nil, false)
+        fake.answerPages { since in
+            since == nil ? Self.page(["a"], token: "r.1") : Self.page(["a", "b"], token: nil)
         }
         await coordinator().refreshSessions(context: context)
         await coordinator().refreshSessions(context: context)
@@ -65,7 +65,9 @@ final class MacChangesOnlySyncTests: XCTestCase {
 
     func testAStarThatDidNotGoUpGoesWithTheNextRefresh() async throws {
         let context = try MacTestFixtures.context()
-        fake.answerPages { [page] since in page(since == nil ? ["a"] : [], [], "r.1", since != nil) }
+        fake.answerPages { since in 
+            Self.page(since == nil ? ["a"] : [], token: "r.1", changes: since != nil)
+        }
         let mac = coordinator()
         await mac.refreshSessions(context: context)
         let thread = try XCTUnwrap(context.fetch(FetchDescriptor<JesseThread>()).first)

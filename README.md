@@ -495,7 +495,8 @@ see the ATS note in [Known installation problems](#known-installation-problems).
   reply. Older ones go in above, 30 at a time, without moving what is on screen: by themselves
   while the chat is open, or only when you scroll up if data is to be saved (cellular, Low Data
   Mode or *Use less data*). A row at the top says *"Loading older messages…"*, or *"Could not
-  load older messages"* with **Try again**. What is still missing is remembered when the app
+  load older messages"* with **Try again**, or offers **Load older messages** when nothing is on
+  its way. What is still missing is remembered when the app
   quits. The Mac app loads a chat whole.
 
   **On a slow or distant link the newest chats come first.** The phone reads the list a page

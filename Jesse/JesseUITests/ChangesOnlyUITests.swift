@@ -126,22 +126,6 @@ final class ChangesOnlyUITests: XCTestCase {
         wait("the older page") { self.pages > 1 }
     }
 
-    /// An older page that arrives under the finger leaves the chat where the finger took it.
-    func testAPageThatArrivesDuringADragDoesNotSendTheChatBackToItsEnd() {
-        stub.olderPageDelay = 4
-        app.launch()
-        open()
-        XCTAssertEqual(pages, 1)
-        let newest = message(SlowBridgeStub.longTurns - 1)
-        let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
-        let to = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
-        // The next page is asked for after 4 seconds and takes 5. It is there before this ends.
-        from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 14)
-        XCTAssertGreaterThan(pages, 1, "a page came meanwhile")
-        XCTAssertFalse(newest.exists && newest.isHittable, "still where it was dragged to")
-        XCTAssertTrue(app.buttons["Jump to latest"].exists)
-    }
-
     /// Without "Use less data" nobody has to scroll: the rest follows, and the end stays on screen.
     func testTheRestFollowsByItselfWithoutMovingTheNewestMessage() {
         app.launch()

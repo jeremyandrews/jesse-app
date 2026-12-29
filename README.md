@@ -486,6 +486,20 @@ see the ATS note in [Known installation problems](#known-installation-problems).
   instead of blaming the laptop, because the turn is still running there regardless.
   **Re-check** is still on the screen — it is just no longer the only way back.
 
+  **On a slow or distant link the newest chats come first.** The phone reads the list a page
+  at a time, the 50 newest and then the rest, and each page is on screen and saved before the
+  next is asked for. A chat goes away only when the bridge says it was deleted, never because a
+  page did not name it. A list or a chat that fails to load is tried again after 2, 5 and 15
+  seconds. After that the list says *"Could not load new chats. Pull to try again."*, and a
+  chat says *"Could not load this chat"* with a **Try again** button, above the messages the
+  phone already holds if there are any. A tapped notification loads its own chat by id, so it
+  opens even when the list does not load.
+
+  **The offline banner means the bridge did not answer.** One call that times out only makes
+  the app check: it asks the bridge's health address, allows 15 seconds, and asks once more. The
+  banner needs both to fail. No network at all, or a connection the Mac refuses, shows it at
+  once, and any answer from the bridge clears it.
+
 - **Frugal mode** — on cellular, and in Low Data Mode, Jesse spends fewer bytes: photos
   go out at 1280px, it checks for the reply less often, it reuses the health summary it
   already has rather than fetching a new one, and Settings stops re-polling the model

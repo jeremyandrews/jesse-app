@@ -348,6 +348,11 @@ struct ThreadDetailView: View {
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
+                // Beside the messages, not one of them: the row the position is held by must be
+                // one that is still at the same place in the chat when older ones are in.
+                if thread.olderHistoryCursor != nil, !turns.isEmpty {
+                    olderMessagesRow.padding(.bottom, 14)
+                }
                 LazyVStack(alignment: .leading, spacing: 14) {
                     let notice = TranscriptNotice.decide(
                         coordinator.transcriptLoadStates[thread.id],
@@ -362,7 +367,6 @@ struct ThreadDetailView: View {
                             .frame(maxWidth: .infinity, alignment: .center)
                             .padding(.top, 40)
                     }
-                    if thread.olderHistoryCursor != nil, !turns.isEmpty { olderMessagesRow }
                     // The transcript as it renders: a prompt the owner did not type folds under a
                     // Prompt row, and narration folds into a Thinking row above its answer. The
                     // grouping is JesseKit's (`TranscriptItem`), shared with the Mac.
@@ -463,6 +467,11 @@ struct ThreadDetailView: View {
             // where the app put it, at the end, and is put there again.
             .onChange(of: thread.olderHistoryCursor) { _, _ in
                 if restsAtEnd { scrollToBottom(proxy, animated: false) }
+            }
+            // Still near the top with the new rows laid out: nothing else would say so again.
+            .task(id: thread.olderHistoryCursor) {
+                try? await Task.sleep(for: .milliseconds(300))
+                if !Task.isCancelled { fetchOlderIfNearTop() }
             }
             // Track whether the user is parked at the bottom straight from the
             // scroll geometry, tolerating rubber-banding and the growing partial.

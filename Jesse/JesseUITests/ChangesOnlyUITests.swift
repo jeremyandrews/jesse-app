@@ -80,7 +80,7 @@ final class ChangesOnlyUITests: XCTestCase {
         shot("3-older-messages-loading")
         let y = kept.frame.minY
         wait("the older page was answered") { self.pages == 2 }
-        wait("the older page came") { self.message(88).exists || !row.exists }
+        wait("the older page came") { !row.isHittable }
         RunLoop.current.run(until: Date().addingTimeInterval(2))
         shot("5-older-messages-above")
         XCTAssertEqual(kept.frame.minY, y, accuracy: 4, "what was on screen stays where it was")
@@ -102,10 +102,13 @@ final class ChangesOnlyUITests: XCTestCase {
         shot("4-older-messages-failed")
 
         stub.drop = []
+        let y = message(90).frame.minY
         app.buttons["Try again"].tap()
         XCTAssertTrue(row.waitForNonExistence(timeout: Self.patience))
         // It arrives above the screen, which stays where it is; then there is more to scroll to.
-        XCTAssertTrue(app.staticTexts[Self.loading].waitForNonExistence(timeout: Self.patience))
+        wait("the page came") { !app.staticTexts[Self.loading].isHittable }
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertEqual(message(90).frame.minY, y, accuracy: 4)
         app.swipeDown(velocity: .slow)
         XCTAssertTrue(message(88).waitForExistence(timeout: Self.patience))
     }

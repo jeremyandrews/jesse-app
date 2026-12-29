@@ -698,13 +698,11 @@ struct ThreadListView: View {
         for index in offsets {
             let thread = sectionThreads[index]
             coordinator.cancel(thread.id)
-            // If the thread had a bridge session, durably enqueue its remote deletion
-            // (DELETE /jesse/session/{id}) BEFORE the local delete reads it — the
+            // If the bridge knows the thread, durably enqueue its remote deletion
+            // (DELETE /jesse/conversation/{id}) BEFORE the local delete reads it — the
             // local SwiftData delete stays instant; the remote reclaim is best-effort
             // and retried on the next foreground if the laptop is asleep now.
-            if let sessionId = thread.sessionId, !sessionId.isEmpty {
-                coordinator.enqueueSessionDeletion(sessionId)
-            }
+            coordinator.enqueueDeletion(of: thread)
             // The draft lives outside the object graph, so it no longer cascades with the
             // row — say so here. `ComposerDraftStore.sweep` at launch is the backstop for
             // any path that forgets.

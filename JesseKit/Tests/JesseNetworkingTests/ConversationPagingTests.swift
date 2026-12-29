@@ -88,6 +88,19 @@ final class ConversationPagingTests: XCTestCase {
         XCTAssertEqual(calls, ConversationPull.maxSweeps)
     }
 
+    /// A chat that is back in the list after it was deleted is there, whatever its old tombstone
+    /// says: it must not leave every pull one short.
+    func testAListedChatWithAnOldTombstoneIsCounted() {
+        let old = [ConversationTombstone(conversationId: "c1", deletedMs: 1)]
+        let rows = (0..<60).map { ConversationSummary(conversationId: "c\($0)") }
+        var pull = ConversationPull()
+        pull.take(ConversationsPage(conversations: Array(rows[..<50]), deleted: old, etag: "e",
+                                    total: 60, hasMore: true))
+        pull.take(ConversationsPage(conversations: Array(rows[50...]), deleted: old, etag: nil,
+                                    total: 60, hasMore: false))
+        XCTAssertTrue(pull.isComplete)
+    }
+
     /// A bridge that predates paging ignores `limit` and answers with everything.
     func testAnOlderBridgeIsReadInOneCall() {
         var pull = ConversationPull()

@@ -215,6 +215,7 @@ struct ThreadDetailView: View {
         .task(id: thread.id) {
             await coordinator.hydrateOnOpen(thread: thread, context: context)
         }
+        .onDisappear { [id = thread.id] in coordinator.transcriptClosed(id) }
         // A staged discussion opens ON the composer, empty and focused: not firing a
         // turn is only an improvement if the user's first move is to type. (A thread
         // opened any other way keeps the keyboard down, as before.)

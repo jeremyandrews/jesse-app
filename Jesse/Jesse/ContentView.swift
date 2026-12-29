@@ -187,8 +187,8 @@ struct ContentView: View {
         .onChange(of: pushRouter.pendingTap) { _, tap in
             guard let tap else { return }
             // NOT cleared here. The other pending values above are consumed before their
-            // work because their work is synchronous; routing a tap now awaits a session
-            // sync in its third branch, and clearing first meant a tap that arrived while
+            // work because their work is synchronous; routing a tap now awaits a transcript
+            // in its third branch, and clearing first meant a tap that arrived while
             // the view was still coming up was thrown away mid-resolve. It is cleared in
             // `openThread`, once routing has resolved or definitively failed.
             Task { await openThread(for: tap) }
@@ -284,12 +284,12 @@ struct ContentView: View {
         // the list now and say so there, rather than leave the tap looking dead.
         if tap.conversationId != nil,
            coordinator.heldThread(forTap: tap, liveThreadID: liveThreadID, context: context) == nil {
-            selectedTab = .chats
+            ThreadLanding.showList(selection: &selectedTab, path: &path)
             isOpeningTap = true
         }
         let thread = await coordinator.thread(forTap: tap, liveThreadID: liveThreadID, context: context)
+        guard pushRouter.finish(tap) else { return }
         isOpeningTap = false
-        if pushRouter.pendingTap == tap { pushRouter.pendingTap = nil }
         guard let thread else {
             // Not silent. Landing on the thread list is the pre-existing behaviour and an
             // acceptable one; landing there with no record of why is what made this
@@ -300,7 +300,7 @@ struct ContentView: View {
             // And actually show it. "Showing the thread list" was only true when Chats
             // already happened to be selected; from any other tab the tap used to do
             // nothing visible at all, which reads as a dead notification.
-            selectedTab = .chats
+            ThreadLanding.showList(selection: &selectedTab, path: &path)
             return
         }
         land(on: thread)

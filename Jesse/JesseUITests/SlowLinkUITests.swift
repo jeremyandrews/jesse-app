@@ -89,8 +89,11 @@ final class SlowLinkUITests: XCTestCase {
         stub.drop = [.firstPage, .laterPages]
         app.launchEnvironment["JESSE_UITEST_TAP"] = stub.id(700)
         app.launch()
-        XCTAssertTrue(message(stub.question(700)).waitForExistence(timeout: Self.patience),
+        // Jesse's reply is on no list row, so seeing it means the chat itself is open.
+        XCTAssertTrue(message(SlowBridgeStub.replyEnd).waitForExistence(timeout: Self.patience),
                       "the tapped chat")
+        XCTAssertTrue(message(stub.question(700)).exists)
+        XCTAssertTrue(app.textViews["composer.input"].exists)
         XCTAssertEqual(stub.served, 0, "with no list at all")
     }
 
@@ -223,6 +226,8 @@ final class SlowBridgeStub: @unchecked Sendable {
                           "has_more": rows.upperBound < count])
     }
 
+    static let replyEnd = "I would confirm the date first, then order."
+
     private func transcript(_ i: Int) -> String {
         let reply = """
         Here is where **\(subject(i).lowercased())** stands:
@@ -231,7 +236,7 @@ final class SlowBridgeStub: @unchecked Sendable {
         - Two quotes are in, and the second one is lower.
         - The only open question is the date.
 
-        I would confirm the date first, then order.
+        \(Self.replyEnd)
         """
         return Self.json(["conversation_id": id(i), "next_cursor": "0:900", "turns": [
             ["role": "user", "text": question(i), "turn_key": "sess-\(run)-\(i):0"],

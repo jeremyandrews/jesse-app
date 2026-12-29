@@ -21,9 +21,15 @@ final class SlowLinkLoadTests: XCTestCase {
         /// Runs before a list page is served; throws to fail it.
         var beforePage: (_ offset: Int) async throws -> Void = { _ in }
         var beforeTranscript: () async throws -> Void = {}
+        /// Chats the list counts and never serves, as if each moved whenever it was about to be.
+        var unseen = 0
+        /// Runs in every flag push.
+        var duringFlagPush: () async -> Void = {}
+        var deletesFail = false
+        private(set) var flagPushes: [FlagPush] = []
+        private(set) var transcriptIds: [String] = []
         private(set) var offsets: [Int] = []
         private(set) var unchanged = 0
-        private(set) var transcriptCalls = 0
 
         func firstConversationsPage(etag: String?, limit: Int) async throws -> FirstConversationsPage {
             if etag == tag {
@@ -41,15 +47,30 @@ final class SlowLinkLoadTests: XCTestCase {
             try await beforePage(offset)
             let rows = Array(chats.dropFirst(offset).prefix(limit))
             return ConversationsPage(conversations: rows, deleted: deleted, etag: nil,
-                                     total: chats.count, hasMore: offset + rows.count < chats.count)
+                                     total: chats.count + unseen, hasMore: offset + rows.count < chats.count)
         }
 
         func hydrate(conversationId: String, after cursor: String?) async throws
             -> (turns: [HydratedTurn], nextCursor: String) {
-            transcriptCalls += 1
+            transcriptIds.append(conversationId)
             try await beforeTranscript()
             guard let turns = transcripts[conversationId] else { throw JesseError.badResponse(404, "") }
-            return (cursor == nil ? turns : [], "end")
+            // The cursor is how many turns it covers.
+            return (Array(turns.dropFirst(cursor.flatMap(Int.init) ?? 0)), String(turns.count))
+        }
+
+        nonisolated func setFlags(conversationId: String, favorite: FlagWrite?, archived: FlagWrite?,
+                                  read: ReadWrite?) async throws {
+            await took(FlagPush(conversationId: conversationId, favorite: favorite,
+                                archived: archived, read: read))
+        }
+        private func took(_ push: FlagPush) async {
+            flagPushes.append(push)
+            await duringFlagPush()
+        }
+
+        func deleteConversation(_ conversationId: String) async throws {
+            if deletesFail { throw LinkDown() }
         }
 
         func send(mode: JesseMode, text: String, sessionId: String?,
@@ -83,6 +104,7 @@ final class SlowLinkLoadTests: XCTestCase {
     private let waits = Waits()
     private var saveFails = false
     private var context: ModelContext!
+    private var suite: UserDefaults!
     private var coordinator: RunCoordinator!
 
     override func setUp() async throws {
@@ -93,9 +115,13 @@ final class SlowLinkLoadTests: XCTestCase {
             configurations: ModelConfiguration(isStoredInMemoryOnly: true))
         context = ModelContext(container)
         context.autosaveEnabled = false
-        let suite = UserDefaults(suiteName: "SlowLinkLoadTests.\(UUID().uuidString)")!
+        suite = UserDefaults(suiteName: "SlowLinkLoadTests.\(UUID().uuidString)")!
+        coordinator = makeCoordinator()
+    }
+
+    private func makeCoordinator() -> RunCoordinator {
         let bridge = bridge, waits = waits
-        coordinator = RunCoordinator(
+        return RunCoordinator(
             config: { JesseConfig(host: "studio", port: 8765, token: "tok") },
             makeClient: { _ in bridge },
             save: { [unowned self] context in
@@ -218,6 +244,52 @@ final class SlowLinkLoadTests: XCTestCase {
         XCTAssertEqual(bridge.offsets, [0], "one load served both")
     }
 
+    func testAListThatNeverHoldsStillIsAFailedLoad() async throws {
+        bridge.chats = Self.chats(120)
+        bridge.unseen = 1
+        let loaded = await coordinator.refreshSessions(context: context)
+        XCTAssertFalse(loaded, "a chat is missing, and the caller is told")
+        XCTAssertTrue(coordinator.chatsLoadFailed)
+        XCTAssertEqual(bridge.offsets, [0, 50, 0, 50, 0, 50], "after reading it three times, and no more")
+        XCTAssertNil(storedTag)
+        XCTAssertEqual(try savedIds().count, 120, "what did come is kept")
+
+        bridge.unseen = 0
+        await coordinator.refreshSessions(context: context)
+        XCTAssertFalse(coordinator.chatsLoadFailed)
+        XCTAssertEqual(storedTag, "tag-1")
+    }
+
+    // MARK: - Flags changed on both sides
+
+    func testFlagsFromTheBridgeAreSavedWithoutWaitingForOnesGoingUp() async throws {
+        let chat = try adoptedChat()
+        chat.setFavorite(true, now: Date(timeIntervalSince1970: 9))
+        try context.save()
+        bridge.chats = [ConversationSummary(conversationId: Self.cid(1), archived: true,
+                                            archivedUpdatedMs: 5_000, registeredMs: 1)]
+        let gate = Gate()
+        bridge.duringFlagPush = { await gate.wait() }
+
+        let loaded = await coordinator.refreshSessions(context: context)
+
+        XCTAssertTrue(loaded, "the list is in, though the star is still on its way up")
+        XCTAssertEqual(storedTag, "tag-1")
+        let saved = try XCTUnwrap(ModelContext(context.container).fetch(FetchDescriptor<JesseThread>()).first)
+        XCTAssertTrue(saved.isArchived, "saved before the tag that says so")
+        XCTAssertTrue(saved.isFavorite)
+
+        // The list again, while that push is out: it finds the same star to send.
+        await until("the star is on its way") { self.bridge.flagPushes.count == 1 }
+        bridge.tag = "tag-2"
+        await coordinator.refreshSessions(context: context)
+        gate.open()
+        await until("nothing is left to send") { !self.coordinator.isPushingFlags }
+        XCTAssertEqual(bridge.flagPushes,
+                       [FlagPush(conversationId: Self.cid(1), favorite: FlagWrite(value: true, updatedMs: 9_000))],
+                       "sent once")
+    }
+
     // MARK: - Failure, said and retried
 
     func testAFailedLoadIsShownAndASuccessClearsIt() async throws {
@@ -296,11 +368,54 @@ final class SlowLinkLoadTests: XCTestCase {
         await coordinator.hydrateOnOpen(thread: chat, context: context)
         XCTAssertEqual(coordinator.transcriptLoadStates[chat.id], .failed)
 
+        // A reply lands before the next try.
+        bridge.transcripts[Self.cid(1)]?.append(Self.turn("assistant", "hello", "s:1"))
         saveFails = false
         await coordinator.hydrateOnOpen(thread: chat, context: context)
         XCTAssertNil(coordinator.transcriptLoadStates[chat.id])
-        XCTAssertFalse(context.hasChanges)
-        XCTAssertEqual(chat.orderedTurns.map(\.text), ["hi"], "once, not twice")
+        XCTAssertEqual(try savedTurns(), ["hi", "hello"], "both, and each once")
+        XCTAssertEqual(HydrationCursorStore(defaults: suite).cursor(Self.cid(1)), "2")
+    }
+
+    func testAnAdoptedChatWithNoSessionOrDateStillSaysItDidNotLoad() async throws {
+        bridge.chats = [ConversationSummary(conversationId: Self.cid(1), firstMessage: "hi")]
+        await coordinator.refreshSessions(context: context)
+        let chat = try XCTUnwrap(context.fetch(FetchDescriptor<JesseThread>()).first)
+        bridge.beforeTranscript = { throw LinkDown() }
+        await coordinator.hydrateOnOpen(thread: chat, context: context)
+        XCTAssertEqual(waits.asked, [2, 5, 15])
+        XCTAssertEqual(notice(chat), .failedEmpty)
+    }
+
+    func testOnlyTheChatOnScreenIsLoadedAgainAfterAnInterruption() async throws {
+        bridge.beforeTranscript = { throw LinkDown() }
+        var chats: [JesseThread] = []
+        for n in 1...5 {
+            let chat = try adoptedChat(n)
+            await coordinator.hydrateOnOpen(thread: chat, context: context)
+            if n < 5 { coordinator.transcriptClosed(chat.id) }
+            chats.append(chat)
+        }
+        let before = bridge.transcriptIds.count
+        XCTAssertEqual(coordinator.transcriptLoadStates.count, 1, "a closed chat is forgotten")
+
+        bridge.beforeTranscript = {}
+        coordinator.reloadAfterInterruption(context: context)
+        await until("the open chat loaded") { self.coordinator.transcriptLoadStates.isEmpty }
+        XCTAssertEqual(Array(bridge.transcriptIds.dropFirst(before)), [Self.cid(5)])
+    }
+
+    func testAChatClosedWhileItLoadsIsNotTriedAgain() async throws {
+        let chat = try adoptedChat()
+        waits.holds = true
+        bridge.beforeTranscript = { throw LinkDown() }
+        let context = context!, coordinator = coordinator!
+        let load = Task { await coordinator.hydrateOnOpen(thread: chat, context: context) }
+        await until("the first wait") { self.waits.asked == [2] }
+        coordinator.transcriptClosed(chat.id)
+        await load.value
+        XCTAssertEqual(bridge.transcriptIds.count, 1)
+        XCTAssertNil(notice(chat))
     }
 
     // MARK: - A tapped notification
@@ -333,13 +448,70 @@ final class SlowLinkLoadTests: XCTestCase {
         let chat = try XCTUnwrap(opened)
         await coordinator.hydrateOnOpen(thread: chat, context: context)
         XCTAssertEqual(notice(chat), .failedEmpty, "it opens on Try again, not on an empty chat")
+
+        // And after the app was quit.
+        let relaunched = makeCoordinator()
+        await relaunched.hydrateOnOpen(thread: chat, context: context)
+        XCTAssertEqual(relaunched.transcriptLoadStates[chat.id], .failed)
     }
 
     func testATapOnAChatTheBridgeDoesNotKnowLandsOnTheList() async throws {
+        // The list is slow, and the answer does not wait for it.
+        let gate = Gate()
+        defer { gate.open() }
+        bridge.beforePage = { _ in await gate.wait() }
         let tap = PushTap(jobId: nil, conversationId: Self.cid(7))
         let opened = await coordinator.thread(forTap: tap, liveThreadID: nil, context: context)
         XCTAssertNil(opened)
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<JesseThread>()), 0, "no stub is left behind")
+    }
+
+    func testATapWithAnIdThatIsNotAUUIDAsksForNothing() async throws {
+        for id in ["../../health", "\(Self.cid(7))/../../today", "7", "\(Self.cid(7))?x=1"] {
+            let tap = PushTap(jobId: nil, conversationId: id)
+            let opened = await coordinator.thread(forTap: tap, liveThreadID: nil, context: context)
+            XCTAssertNil(opened, id)
+        }
+        XCTAssertEqual(bridge.transcriptIds, [])
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<JesseThread>()), 0)
+    }
+
+    func testADeletedChatFromATapDoesNotComeBackWithTheList() async throws {
+        bridge.beforePage = { _ in throw LinkDown() }
+        bridge.transcripts[Self.cid(7)] = [Self.turn("user", "Morning routine", "s:0")]
+        bridge.deletesFail = true
+        let tap = PushTap(jobId: nil, conversationId: Self.cid(7))
+        let opened = await coordinator.thread(forTap: tap, liveThreadID: nil, context: context)
+        let chat = try XCTUnwrap(opened)
+
+        coordinator.enqueueDeletion(of: chat)
+        context.delete(chat)
+        try context.save()
+        XCTAssertEqual(PendingSessionDeletionStore(defaults: suite).pendingIds, [Self.cid(7)])
+
+        bridge.beforePage = { _ in }
+        bridge.chats = [Self.chat(7)]
+        await coordinator.refreshSessions(context: context)
+        XCTAssertEqual(try savedIds(), [])
+    }
+
+    func testAChatOnlyThisPhoneKnowsIsDeletedOnlyHere() {
+        coordinator.enqueueDeletion(of: JesseThread(mode: .ask))
+        XCTAssertEqual(PendingSessionDeletionStore(defaults: suite).pendingIds, [])
+    }
+
+    func testOnlyTheLatestTapDecidesWhatIsOnScreen() {
+        let router = PushRouter.shared
+        defer { router.pendingTap = nil }
+        let older = PushTap(jobId: nil, conversationId: Self.cid(1))
+        let newer = PushTap(jobId: nil, conversationId: Self.cid(2))
+        router.pendingTap = older
+        router.pendingTap = newer
+        XCTAssertFalse(router.finish(older), "it answered first, and is no longer wanted")
+        XCTAssertEqual(router.pendingTap, newer)
+        XCTAssertTrue(router.finish(newer))
+        XCTAssertNil(router.pendingTap)
+        XCTAssertFalse(router.finish(older), "nor when it answers last")
     }
 
     // MARK: - What the empty-chat cleanup may take
@@ -376,9 +548,14 @@ final class SlowLinkLoadTests: XCTestCase {
         return Set(try saved.fetch(FetchDescriptor<JesseThread>()).compactMap(\.conversationId))
     }
 
-    private func adoptedChat() throws -> JesseThread {
+    private func savedTurns() throws -> [String] {
+        try ModelContext(context.container)
+            .fetch(FetchDescriptor<Turn>(sortBy: [SortDescriptor(\.sourceKey)])).map(\.text)
+    }
+
+    private func adoptedChat(_ n: Int = 1) throws -> JesseThread {
         let chat = JesseThread(mode: .ask)
-        chat.conversationId = Self.cid(1)
+        chat.conversationId = Self.cid(n)
         chat.registeredAt = Date()
         context.insert(chat)
         try context.save()

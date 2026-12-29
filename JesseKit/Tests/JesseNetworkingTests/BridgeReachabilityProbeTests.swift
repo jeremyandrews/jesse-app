@@ -11,23 +11,55 @@ import XCTest
 
 /// `GET /health` answers, or refuses to connect, per test.
 final class HealthProbeStubURLProtocol: URLProtocol {
-    nonisolated(unsafe) static var isReachable = false
-    nonisolated(unsafe) static var probeCount = 0
-    nonisolated(unsafe) static var isEnabled = false
+    private struct Knobs {
+        var isReachable = false
+        var probeCount = 0
+        var isEnabled = false
+        var failure = URLError(.cannotConnectToHost)
+        var failuresFirst = 0
+        var status = 200
+        var onHeldProbe: (@Sendable () -> Void)?
+        var held: [HealthProbeStubURLProtocol] = []
+    }
+    /// The tests set these on the main actor and URLSession reads them on a thread of its own.
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var knobs = Knobs()
+    private static func with<T>(_ body: (inout Knobs) -> T) -> T { lock.withLock { body(&knobs) } }
+
+    static var isReachable: Bool { get { with { $0.isReachable } } set { with { $0.isReachable = newValue } } }
+    static var probeCount: Int { get { with { $0.probeCount } } set { with { $0.probeCount = newValue } } }
+    static var isEnabled: Bool { get { with { $0.isEnabled } } set { with { $0.isEnabled = newValue } } }
     /// What each probe that does not answer fails with, and how many fail before one answers.
-    nonisolated(unsafe) static var failure = URLError(.cannotConnectToHost)
-    nonisolated(unsafe) static var failuresFirst = 0
-    nonisolated(unsafe) static var status = 200
-    /// Held until `release`, so a test can look while a probe is in flight.
-    nonisolated(unsafe) static var isHeld = false
+    static var failure: URLError { get { with { $0.failure } } set { with { $0.failure = newValue } } }
+    static var failuresFirst: Int { get { with { $0.failuresFirst } } set { with { $0.failuresFirst = newValue } } }
+    static var status: Int { get { with { $0.status } } set { with { $0.status = newValue } } }
+
+    /// Hold every probe unanswered until `release`, and call `started` as each arrives.
+    static func hold(_ started: @escaping @Sendable () -> Void) { with { $0.onHeldProbe = started } }
+
+    /// Answer the probes held so far, and every later one at once.
+    static func release() {
+        let held = with { knobs in
+            defer { knobs.held = []; knobs.onHeldProbe = nil }
+            return knobs.held
+        }
+        held.forEach { $0.answer() }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { isEnabled }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
 
     override func startLoading() {
-        Self.probeCount += 1
-        if Self.isHeld { return }
+        let started = Self.with { knobs in
+            knobs.probeCount += 1
+            if knobs.onHeldProbe != nil { knobs.held.append(self) }
+            return knobs.onHeldProbe
+        }
+        if let started { started() } else { answer() }
+    }
+
+    private func answer() {
         guard Self.isReachable, Self.probeCount > Self.failuresFirst, let url = request.url else {
             // By default, what a sleeping Studio actually looks like from a woken laptop.
             client?.urlProtocol(self, didFailWithError: Self.failure)
@@ -40,15 +72,7 @@ final class HealthProbeStubURLProtocol: URLProtocol {
         client?.urlProtocolDidFinishLoading(self)
     }
 
-    static func reset() {
-        isReachable = false
-        probeCount = 0
-        isEnabled = false
-        failure = URLError(.cannotConnectToHost)
-        failuresFirst = 0
-        status = 200
-        isHeld = false
-    }
+    static func reset() { with { $0 = Knobs() } }
 }
 
 @MainActor
@@ -218,20 +242,34 @@ final class BridgeReachabilityProbeTests: XCTestCase {
     }
 
     func testTimeoutsDuringAProbeDoNotStartAnother() async {
-        let m = model()
-        HealthProbeStubURLProtocol.isHeld = true
-        m.noteFailure(URLError(.timedOut), config: cfg)
-        for _ in 0..<400 where HealthProbeStubURLProtocol.probeCount == 0 {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+        let m = await modelWithAProbeInFlight()
         m.noteFailure(URLError(.timedOut), config: cfg)
         m.noteFailure(URLError(.networkConnectionLost), config: cfg)
-        try? await Task.sleep(for: .milliseconds(50))
+        // A probe started by either would be the one `settled` waits for, so by then it counts.
+        HealthProbeStubURLProtocol.isReachable = true
+        HealthProbeStubURLProtocol.release()
+        await m.settled()
         XCTAssertEqual(HealthProbeStubURLProtocol.probeCount, 1)
-        // And an answer to any other call settles it, whatever that probe goes on to say.
+        XCTAssertEqual(m.state, .reachable)
+    }
+
+    /// Whatever the probe still waiting goes on to say.
+    func testAnAnswerToAnyCallSettlesItDuringAProbe() async {
+        let m = await modelWithAProbeInFlight()
         m.noteRequestOutcome(succeeded: true)
+        HealthProbeStubURLProtocol.release()
         await m.settled()
         XCTAssertEqual(m.state, .reachable)
+    }
+
+    private func modelWithAProbeInFlight() async -> BridgeReachabilityModel {
+        let started = expectation(description: "the probe is out")
+        started.assertForOverFulfill = false
+        HealthProbeStubURLProtocol.hold { started.fulfill() }
+        let m = model()
+        m.noteFailure(URLError(.timedOut), config: cfg)
+        await fulfillment(of: [started], timeout: 30)
+        return m
     }
 
     /// An error status is still the bridge answering.

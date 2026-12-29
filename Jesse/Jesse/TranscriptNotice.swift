@@ -13,7 +13,8 @@ enum TranscriptNotice: Equatable {
     static let failedText = "Could not load this chat"
     static let retryText = "Try again"
 
-    /// Nothing while a turn is running: its own progress is what the screen is about then.
+    /// While a turn is running its own progress is what an empty screen is about, so a load says
+    /// nothing then and a failure takes only the small line.
     static func decide(_ state: RunCoordinator.TranscriptLoadState?,
                        isEmpty: Bool, running: Bool) -> TranscriptNotice? {
         switch state {

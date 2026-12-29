@@ -64,7 +64,14 @@ final class PushRouter: ObservableObject {
     /// by `ContentView` ONCE ROUTING HAS RESOLVED — not before, or a tap that arrives
     /// during launch is dropped while the fallback chain is still awaiting. Nil at rest.
     @Published var pendingTap: PushTap?
-    private init() {}
+
+    /// A tap has been resolved. False when a newer one has arrived since: that one decides what
+    /// is on screen, whichever of the two the network answers first.
+    func finish(_ tap: PushTap) -> Bool {
+        guard pendingTap == tap else { return false }
+        pendingTap = nil
+        return true
+    }
 }
 
 /// Whether a device-token registration needs to go to the bridge, or is a redundant

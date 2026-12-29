@@ -23,6 +23,9 @@ final class PushTapRoutingTests: XCTestCase {
     @MainActor
     private final class SessionsFakeClient: JesseClientProtocol {
         var remote: [ConversationSummary] = []
+        /// Transcripts by conversation id. The bridge answers 404 for any conversation that is
+        /// not in its records, which are what its list is cut from too.
+        var transcripts: [String: [HydratedTurn]] = [:]
         private(set) var listCalls = 0
 
         func send(mode: JesseMode, text: String, sessionId: String?,
@@ -36,6 +39,11 @@ final class PushTapRoutingTests: XCTestCase {
         func cancelJob(jobId: String) async throws {}
         func stream(jobId: String) -> AsyncThrowingStream<JesseStreamEvent, Error> {
             AsyncThrowingStream { $0.finish() }
+        }
+        func hydrate(conversationId: String, after cursor: String?) async throws
+            -> (turns: [HydratedTurn], nextCursor: String) {
+            guard let turns = transcripts[conversationId] else { throw JesseError.badResponse(404, "") }
+            return (turns, "end")
         }
         func notifyOnComplete(jobId: String) async throws {}
         func listConversations(etag: String?) async throws -> ConversationsResult {
@@ -134,14 +142,16 @@ final class PushTapRoutingTests: XCTestCase {
 
     /// STEP THREE, and the reason it is not optional polish. A scheduled run is a
     /// conversation this phone has never seen — the bridge mints a fresh one per fire and
-    /// the phone was not involved — so there is nothing local to find. The sync adopts it,
-    /// and the retry opens it.
-    func testAScheduledConversationIsAdoptedByTheSyncThenOpens() async throws {
+    /// the phone was not involved — so there is nothing local to find. Its transcript is
+    /// fetched by the id the push named, and it is adopted from that.
+    func testAScheduledConversationIsAdoptedFromItsTranscriptThenOpens() async throws {
         let context = try makeContext()
         let fake = SessionsFakeClient()
         let cid = "99999999-8888-7777-6666-555555555555"
         fake.remote = [ConversationSummary(conversationId: cid, lastModified: 1,
                                            firstMessage: "morning routine")]
+        fake.transcripts[cid] = [HydratedTurn(role: "user", text: "morning routine", timestamp: nil,
+                                              turnKey: "s:0")]
         let coordinator = makeCoordinator(fake)
 
         XCTAssertTrue(try context.fetch(FetchDescriptor<JesseThread>()).isEmpty,
@@ -149,8 +159,9 @@ final class PushTapRoutingTests: XCTestCase {
 
         let tap = PushTap(jobId: "job-scheduled", conversationId: cid)
         let resolved = await coordinator.thread(forTap: tap, liveThreadID: nil, context: context)
-        XCTAssertEqual(fake.listCalls, 1, "the local miss falls through to a sync")
+        XCTAssertEqual(fake.listCalls, 0, "without waiting for the list")
         XCTAssertEqual(resolved?.conversationId, cid)
+        XCTAssertEqual(resolved?.orderedTurns.map(\.text), ["morning routine"])
     }
 
     /// When nothing resolves the caller lands on the thread list — the pre-existing
@@ -167,9 +178,9 @@ final class PushTapRoutingTests: XCTestCase {
         XCTAssertEqual(fake.listCalls, 0, "with no conversation there is nothing a sync could find")
     }
 
-    /// A conversation the bridge does not know either: the sync runs, finds nothing, and
-    /// the resolver gives up rather than hanging or inventing a thread.
-    func testAnUnknownConversationGivesUpAfterTheSync() async throws {
+    /// A conversation the bridge does not know either: the resolver gives up rather than
+    /// hanging or inventing a thread, and the list it lands on is refreshed.
+    func testAnUnknownConversationGivesUpAndRefreshesTheList() async throws {
         let context = try makeContext()
         let fake = SessionsFakeClient() // serves an empty list
         let coordinator = makeCoordinator(fake)
@@ -177,6 +188,8 @@ final class PushTapRoutingTests: XCTestCase {
         let tap = PushTap(jobId: nil, conversationId: "00000000-0000-0000-0000-000000000000")
         let resolved = await coordinator.thread(forTap: tap, liveThreadID: nil, context: context)
         XCTAssertNil(resolved)
-        XCTAssertEqual(fake.listCalls, 1, "it did try")
+        for _ in 0..<400 where fake.listCalls == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(fake.listCalls, 1, "the list is brought up to date")
+        XCTAssertTrue(try context.fetch(FetchDescriptor<JesseThread>()).isEmpty)
     }
 }

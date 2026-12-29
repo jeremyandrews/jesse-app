@@ -57,6 +57,17 @@ final class ThreadLandingTests: XCTestCase {
         XCTAssertIdentical(path.first, thread)
     }
 
+    /// A tap on a conversation the bridge does not know: the list, not whatever was open.
+    func testShowingTheListClosesTheOpenConversationFromEveryTab() throws {
+        for tab in RootTabView.Tab.allCases {
+            var selection = tab
+            var path = [try makeThread()]
+            ThreadLanding.showList(selection: &selection, path: &path)
+            XCTAssertEqual(selection, .chats)
+            XCTAssertTrue(path.isEmpty)
+        }
+    }
+
     /// The seam that drives the UI test is OFF unless its variable is set — this process
     /// has no launch environment, so it reads as nil and `arm` does nothing.
     func testTheUITestSeamIsOffWithoutItsEnvironmentVariable() {

@@ -30,4 +30,10 @@ enum ThreadLanding {
         selection = .chats
         path = [thread]
     }
+
+    /// Land on the list itself: whatever conversation was open is not the one that was asked for.
+    static func showList(selection: inout RootTabView.Tab, path: inout [JesseThread]) {
+        selection = .chats
+        path = []
+    }
 }

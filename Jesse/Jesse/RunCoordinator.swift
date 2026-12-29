@@ -1490,19 +1490,21 @@ final class RunCoordinator {
     private func loadConversations(context: ModelContext) async -> Bool {
         var pull = ConversationPull()
         var source = configProvider()
-        var pushes: [(thread: JesseThread, remote: ConversationSummary)] = []
+        var pushes: [FlagPush] = []
         while true {
             let request = listRequests
             let client = makeClient(source)
             do {
-                try await readPages(&pull, pushes: &pushes, client: client, context: context)
+                guard try await readPages(&pull, pushes: &pushes, client: client, context: context) else {
+                    // It changed under every sweep, so some of it was never seen. The pull has
+                    // tried again by itself already.
+                    Log.run.notice("conversations load incomplete: the list kept changing")
+                    endListLoad(failed: true)
+                    return false
+                }
                 if pull.isComplete { sessionsETag = pull.etag }
                 endListLoad(failed: false)
-                // Last, and after the load has ended: a star made here goes up to the bridge
-                // on its own time, and must not hold back the chats coming down.
-                for push in pushes where push.thread.modelContext != nil {
-                    await reconcileFlags(push.thread, with: push.remote, client: client)
-                }
+                send(pushes, client: client)
                 return true
             } catch {
                 Log.run.notice("conversations load failed: \(error.localizedDescription)")
@@ -1523,35 +1525,58 @@ final class RunCoordinator {
         }
     }
 
+    /// Flag changes on their way to the bridge, by conversation, and the one task sending them.
+    /// An entry stays until its call returns, so a refresh that finds the same change again
+    /// meanwhile does not send it twice.
+    @ObservationIgnored private var flagPushes: [String: FlagPush] = [:]
+    @ObservationIgnored private var flagPushTask: Task<Void, Never>?
+    var isPushingFlags: Bool { flagPushTask != nil }
+
+    /// Send flags changed here up to the bridge, on their own time: a star must not hold back
+    /// whoever waits for the chats. Best effort, as every flag push is.
+    private func send(_ pushes: [FlagPush], client: any JesseClientProtocol) {
+        for push in pushes { flagPushes[push.conversationId] = push }
+        guard flagPushTask == nil, !flagPushes.isEmpty else { return }
+        flagPushTask = Task {
+            while let push = flagPushes.values.first {
+                try? await push.send(to: client)
+                if flagPushes[push.conversationId] == push { flagPushes[push.conversationId] = nil }
+            }
+            flagPushTask = nil
+        }
+    }
+
     private func endListLoad(failed: Bool) {
         listLoad = nil
         isLoadingChats = false
         if chatsLoadFailed != failed { chatsLoadFailed = failed }
     }
 
-    /// Read, apply and save pages from where `pull` stands to its end.
+    /// Read, apply and save pages from where `pull` stands to its end. False when the pull ended
+    /// without seeing the whole list.
     private func readPages(_ pull: inout ConversationPull,
-                           pushes: inout [(thread: JesseThread, remote: ConversationSummary)],
-                           client: any JesseClientProtocol, context: ModelContext) async throws {
+                           pushes: inout [FlagPush],
+                           client: any JesseClientProtocol, context: ModelContext) async throws -> Bool {
         while !pull.isFinished {
             let page: ConversationsPage
             if pull.isAtStart {
                 switch try await client.firstConversationsPage(etag: sessionsETag, limit: pull.limit) {
-                case .notModified: return
+                case .notModified: return true
                 case let .page(first): page = first
                 }
             } else {
                 page = try await client.conversationsPage(limit: pull.limit, offset: pull.offset)
             }
-            pushes += try await applySessionSync(page.conversations, deleted: page.deleted,
-                                                 client: client, context: context)
+            pushes += try applySessionSync(page.conversations, deleted: page.deleted,
+                                           context: context)
             pull.take(page)
             listRetry.reset()
         }
+        return pull.isComplete
     }
 
-    /// Load again whatever an interruption may have failed: the list, and every transcript that
-    /// did not load. For a new foreground and a recovered network.
+    /// Load again whatever an interruption may have failed: the list, and the transcript of the
+    /// chat on screen. For a new foreground and a recovered network.
     func reloadAfterInterruption(context: ModelContext) {
         Task { await refreshSessions(context: context) }
         for id in transcriptLoadStates.keys {
@@ -1590,11 +1615,11 @@ final class RunCoordinator {
     /// 4. **Save once**, if anything changed. A save that fails is thrown, so the pull does not
     ///    go on to call these chats done.
     ///
-    /// Returns the conversations with a flag this device changed later than the bridge did. The
-    /// caller pushes those once the list is in.
+    /// Returns the flags this device changed later than the bridge did. The caller sends those
+    /// once the list is in. Nothing here waits, so a tapped notification adopting the same
+    /// conversation cannot land in the middle and make a second copy.
     private func applySessionSync(_ list: [ConversationSummary], deleted: [ConversationTombstone],
-                                  client: any JesseClientProtocol, context: ModelContext) async throws
-        -> [(thread: JesseThread, remote: ConversationSummary)] {
+                                  context: ModelContext) throws -> [FlagPush] {
         let signpost = NavTrace.begin("applySessionSync")
         defer { NavTrace.end("applySessionSync", signpost) }
         let existing = syncThreads(context)
@@ -1641,20 +1666,15 @@ final class RunCoordinator {
             pendingDeletion: sessionDeletionStore.pendingIds)
 
         // ADOPT: create a stub for a conversation started elsewhere (the Mac, the CLI).
-        // All of them before the first suspension below, so a tapped notification adopting
-        // the same conversation cannot land in between and make a second copy.
-        let adopted = plan.adopt.map { (thread: adopt($0, context: context), remote: $0) }
-        for (thread, remote) in adopted {
-            await reconcileFlags(thread, with: remote, client: client)
-        }
-        if !adopted.isEmpty { changed = true }
+        for c in plan.adopt { applyFlags(adopt(c, context: context), from: c) }
+        if !plan.adopt.isEmpty { changed = true }
 
         // UPDATE: refresh the server title, the CURRENT session (which moves when the CLI
         // forks), the activity stamp, and the flags. Applied identically on iOS and macOS:
         // the two used to diverge here, which was its own source of confusion.
         let updatePass = NavTrace.begin("syncUpdate")
         defer { NavTrace.end("syncUpdate", updatePass) }
-        var pushes: [(thread: JesseThread, remote: ConversationSummary)] = []
+        var pushes: [FlagPush] = []
         for c in plan.update {
             guard let thread = byConversation[c.conversationId] else { continue }
             if thread.title.isEmpty, let first = c.firstMessage {
@@ -1664,8 +1684,8 @@ final class RunCoordinator {
                     changed = true
                 }
             }
-            if thread.registeredAt == nil, c.registeredMs > 0 {
-                thread.registeredAt = Date(timeIntervalSince1970: TimeInterval(c.registeredMs) / 1000)
+            if thread.registeredAt == nil {
+                thread.registeredAt = registration(of: c)
                 changed = true
             }
             if let title = c.title, !title.isEmpty, thread.aiTitle != title {
@@ -1687,15 +1707,11 @@ final class RunCoordinator {
             // never assignment: a list built a moment before a reply the app has already
             // delivered locally must not pull the stamp backwards.
             if thread.noteReply(atUnixMillis: Int(c.lastReplyMs)) { changed = true }
-            // A flag changed here later than there means a call to the bridge, which waits for
-            // the end of the pull. The rest only take the bridge's value.
-            if thread.favoriteUpdatedMs > Int(c.favoriteUpdatedMs)
-                || thread.archivedUpdatedMs > Int(c.archivedUpdatedMs)
-                || thread.readUpdatedMs > Int(c.readUpdatedMs) {
-                pushes.append((thread, c))
-            } else if await reconcileFlags(thread, with: c, client: client) {
-                changed = true
-            }
+            // The bridge's newer flags are saved with the page. One changed here later means a
+            // call to the bridge, which waits for the end of the pull.
+            let flags = applyFlags(thread, from: c)
+            if flags.changed { changed = true }
+            if let push = flags.push { pushes.append(push) }
         }
 
         // DELETE-LOCAL: the bridge tombstoned this conversation (deleted on another device).
@@ -1736,9 +1752,7 @@ final class RunCoordinator {
         // this device would drift back out of convergence.
         thread.conversationId = c.conversationId
         thread.sessionId = c.sessionId
-        if c.registeredMs > 0 {
-            thread.registeredAt = Date(timeIntervalSince1970: TimeInterval(c.registeredMs) / 1000)
-        }
+        thread.registeredAt = registration(of: c)
         thread.aiTitle = c.title
         thread.updatedAt = stamp
         thread.adoptSentFor(from: c)
@@ -1750,17 +1764,22 @@ final class RunCoordinator {
         return thread
     }
 
-    /// Settle one conversation's favorite, archive and read state with the bridge's.
+    /// When the bridge took this conversation on. Never nil: the bridge named it, and that is
+    /// what tells it from a chat that exists only here.
+    private func registration(of c: ConversationSummary) -> Date {
+        c.registeredMs > 0 ? Date(timeIntervalSince1970: TimeInterval(c.registeredMs) / 1000) : now()
+    }
+
+    /// Take the bridge's newer favorite, archive and read state, and return what is newer here.
     @discardableResult
-    private func reconcileFlags(_ thread: JesseThread, with c: ConversationSummary,
-                                client: any JesseClientProtocol) async -> Bool {
-        await FlagReconciler.reconcile(
+    private func applyFlags(_ thread: JesseThread, from c: ConversationSummary)
+        -> (changed: Bool, push: FlagPush?) {
+        FlagReconciler.apply(
             thread: thread,
             serverFavorite: c.favorite, serverFavoriteUpdatedMs: Int(c.favoriteUpdatedMs),
             serverArchived: c.archived, serverArchivedUpdatedMs: Int(c.archivedUpdatedMs),
             serverReadThroughMs: Int(c.readThroughMs),
-            serverReadUpdatedMs: Int(c.readUpdatedMs),
-            client: client)
+            serverReadUpdatedMs: Int(c.readUpdatedMs))
     }
 
     /// Every conversation in `context`, for the sync pass.
@@ -1891,7 +1910,8 @@ final class RunCoordinator {
     /// offline-tolerant:
     ///  - cursor PRESENT, import only the delta past it;
     ///  - cursor ABSENT and the thread already has local turns, it is this device's own
-    ///    record, so SEED the cursor to the transcript end and import nothing;
+    ///    record, so SEED the cursor to the transcript end and import nothing (unless a turn
+    ///    carries the bridge's key: that is an import that was cut short, so import again);
     ///  - cursor ABSENT and no local turns, it is an adopted stub, so import the FULL
     ///    history.
     ///
@@ -1907,12 +1927,12 @@ final class RunCoordinator {
     func hydrateOnOpen(thread: JesseThread, context: ModelContext) async {
         guard configProvider().isConfigured, !(thread.conversationId ?? "").isEmpty else { return }
         let id = thread.id
+        openTranscripts.insert(id)
         if let load = transcriptLoads[id] {
             load.retry.restart()
             return await load.task.value
         }
-        guard thread.registeredAt != nil || !(thread.sessionId ?? "").isEmpty
-                || unconfirmedTaps.contains(id) else {
+        guard thread.registeredAt != nil || !(thread.sessionId ?? "").isEmpty else {
             try? await loadTranscript(of: thread, context: context)
             return
         }
@@ -1926,9 +1946,10 @@ final class RunCoordinator {
                     break
                 } catch {
                     Log.run.notice("transcript load failed: \(error.localizedDescription)")
-                    let again = await retry.waitForNextTry()
+                    let again = openTranscripts.contains(id) ? await retry.waitForNextTry() : false
                     // Deleted while it was loading: nothing to load, and nothing to say.
-                    guard thread.modelContext != nil else { break }
+                    // The same once it is closed: the next opening loads it again.
+                    guard thread.modelContext != nil, openTranscripts.contains(id) else { break }
                     if again { continue }
                     state = .failed
                     break
@@ -1945,9 +1966,20 @@ final class RunCoordinator {
     enum TranscriptLoadState: Equatable { case loading, failed }
     private(set) var transcriptLoadStates: [UUID: TranscriptLoadState] = [:]
     @ObservationIgnored private var transcriptLoads: [UUID: (retry: LoadRetry, task: Task<Void, Never>)] = [:]
-    /// Stubs made for a tapped notification whose transcript has not loaded yet. The bridge
-    /// named them, but nothing else has confirmed them, so an unread one is not kept for ever.
-    @ObservationIgnored private var unconfirmedTaps: Set<UUID> = []
+    /// The conversations on screen. Only these are loaded again after an interruption, so the
+    /// chats that failed earlier do not all spend the bridge's rate limit at once.
+    @ObservationIgnored private var openTranscripts: Set<UUID> = []
+
+    /// A conversation left the screen: stop trying to load it, and forget that it failed.
+    func transcriptClosed(_ id: UUID) {
+        openTranscripts.remove(id)
+        if let load = transcriptLoads[id] {
+            // Ends a wait in progress; the load then finds itself closed and stops.
+            load.retry.restart()
+        } else {
+            transcriptLoadStates[id] = nil
+        }
+    }
 
     /// One try at a conversation's transcript, by the three rules above.
     private func loadTranscript(of thread: JesseThread, context: ModelContext) async throws {
@@ -1958,7 +1990,7 @@ final class RunCoordinator {
         if saveOwed { try saveLoaded(context) }
         if let cursor = hydrationCursorStore.cursor(cid) {
             try await importTranscript(cid, after: cursor, into: thread, client: client, context: context)
-        } else if thread.turns.isEmpty {
+        } else if thread.turns.isEmpty || thread.turns.contains(where: { $0.sourceKey != nil }) {
             try await importTranscript(cid, after: nil, into: thread, client: client, context: context)
         } else {
             try await seedCursorToEnd(cid, from: nil, client: client)
@@ -2334,15 +2366,17 @@ final class RunCoordinator {
         }
     }
 
-    // MARK: - Remote session deletion (durable)
+    // MARK: - Remote conversation deletion (durable)
 
-    /// Enqueue a thread's bridge `sessionId` for durable remote deletion and kick a
-    /// drain. Called from the thread swipe-delete AFTER the instant local SwiftData
-    /// delete: the local delete is unchanged, and the remote transcript is reclaimed
-    /// best-effort (retried on the next foreground if the laptop is asleep now). A
-    /// blank id is a no-op (a thread with no reply has no remote session).
-    func enqueueSessionDeletion(_ sessionId: String) {
-        sessionDeletionStore.enqueue(sessionId)
+    /// Enqueue a thread's conversation for durable remote deletion and kick a drain. Called from
+    /// the thread swipe-delete just before the instant local SwiftData delete; the remote
+    /// transcripts are reclaimed best-effort (retried on the next foreground if the laptop is
+    /// asleep now). While the id is queued no list can bring the conversation back. A thread the
+    /// bridge has never heard of has nothing to delete there.
+    func enqueueDeletion(of thread: JesseThread) {
+        guard let cid = thread.conversationId, !cid.isEmpty,
+              thread.registeredAt != nil || !(thread.sessionId ?? "").isEmpty else { return }
+        sessionDeletionStore.enqueue(cid)
         drainSessionDeletions()
     }
 
@@ -2995,28 +3029,31 @@ final class RunCoordinator {
     ///    own chat without waiting for the whole list, or for the list to load at all.
     ///
     /// When the transcript cannot be loaded the chat opens anyway and says so, with a way to
-    /// try again. `nil`, for the thread list, is left for a push that named no conversation and
-    /// one the bridge does not know (a 404), and only once the list does not have it either.
+    /// try again. `nil`, for the thread list, is left for a push that named no conversation, or
+    /// not a real id, and for one the bridge does not know (a 404). Its list is cut from the same
+    /// records, so waiting for that could not find the chat either.
     func thread(forTap tap: PushTap, liveThreadID: UUID?, context: ModelContext) async -> JesseThread? {
         if let held = heldThread(forTap: tap, liveThreadID: liveThreadID, context: context) {
             return held
         }
         let config = configProvider()
-        guard let cid = tap.conversationId?.lowercased(), config.isConfigured,
+        // The payload is outside input and the id goes into a request path, so only a UUID will do.
+        guard let cid = tap.conversationId.flatMap(UUID.init(uuidString:))?.uuidString.lowercased(),
+              config.isConfigured,
               !sessionDeletionStore.pendingIds.contains(cid) else { return nil }
         do {
             let (turns, next) = try await makeClient(config).hydrate(conversationId: cid, after: nil)
             let thread = tapped(cid, firstMessage: turns.first { $0.role == "user" }?.text,
-                                confirmed: true, context: context)
+                                context: context)
             // A save that fails is tried again when the chat opens: the cursor has not moved.
             try? apply(turns, next: next, of: cid, to: thread, context: context)
             return thread
         } catch JesseError.badResponse(404, _) {
-            await refreshSessions(context: context)
-            return thread(conversationId: cid, context: context)
+            Task { await refreshSessions(context: context) }
+            return nil
         } catch {
             Log.push.notice("tapped chat did not load: \(error.localizedDescription)")
-            return tapped(cid, firstMessage: nil, confirmed: false, context: context)
+            return tapped(cid, firstMessage: nil, context: context)
         }
     }
 
@@ -3030,15 +3067,12 @@ final class RunCoordinator {
 
     /// The thread for a tapped conversation: the one the list adopted while its transcript was
     /// on its way, else a new stub.
-    private func tapped(_ cid: String, firstMessage: String?, confirmed: Bool,
-                        context: ModelContext) -> JesseThread {
+    private func tapped(_ cid: String, firstMessage: String?, context: ModelContext) -> JesseThread {
         if let held = thread(conversationId: cid, context: context) { return held }
         let seconds = UInt64(max(0, now().timeIntervalSince1970))
         let thread = adopt(ConversationSummary(conversationId: cid, lastModified: seconds,
-                                               firstMessage: firstMessage,
-                                               registeredMs: confirmed ? seconds * 1000 : 0),
+                                               firstMessage: firstMessage),
                            context: context)
-        if !confirmed { unconfirmedTaps.insert(thread.id) }
         try? saveLoaded(context)
         return thread
     }

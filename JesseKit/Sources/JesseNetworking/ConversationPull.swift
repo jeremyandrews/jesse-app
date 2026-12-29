@@ -48,10 +48,14 @@ public struct ConversationPull: Sendable {
     public private(set) var offset = 0
     public private(set) var etag: String?
     public private(set) var isFinished = false
-    /// Whether every chat was seen. Only then may `etag` be stored.
+    /// Whether every chat was seen. Only then is the pull a success, and may `etag` be stored.
     public private(set) var isComplete = false
 
+    /// The chats seen, less those deleted since the pull began.
     private var seen: Set<String> = []
+    /// The tombstones the first page carried. A chat listed in spite of one is there, so only a
+    /// later tombstone takes a chat off the count.
+    private var oldTombstones: Set<String>?
     private var sweep = 1
 
     public init() {}
@@ -63,9 +67,11 @@ public struct ConversationPull: Sendable {
     /// Account for a page that has been applied and saved.
     public mutating func take(_ page: ConversationsPage) {
         if isAtStart { etag = page.etag }
+        let deleted = Set(page.deleted.map(\.conversationId))
         seen.formUnion(page.conversations.map(\.conversationId))
-        let alive = seen.subtracting(page.deleted.map(\.conversationId))
-        let sawAll = page.total.map { alive.count >= $0 } ?? true
+        seen.subtract(deleted.subtracting(oldTombstones ?? deleted))
+        oldTombstones = oldTombstones ?? deleted
+        let sawAll = page.total.map { seen.count >= $0 } ?? true
         offset += page.conversations.count
 
         let atEnd = !page.hasMore || page.conversations.isEmpty

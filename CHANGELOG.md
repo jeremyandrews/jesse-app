@@ -14,6 +14,10 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.272.0] - 2026-12-29
+
+**Chat lists and transcripts are gzipped for a client that asks, and `GET /jesse/conversations` takes `limit` and `offset`** ([#425](https://github.com/jeremyandrews/jesse-app/pull/425)).
+
 ## [bridge 0.271.0] - 2026-12-28
 
 **A repository listed as red is read again until it is green (DJ85).** Root cause: the watcher read

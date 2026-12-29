@@ -1,6 +1,6 @@
 [package]
 name = "jesse-bridge"
-version = "0.271.0"
+version = "0.272.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -81,6 +81,10 @@ path = "src/bin/claude-usage.rs"
 [dependencies]
 axum = "0.7"
 tokio = { version = "1", features = ["full"] }
+# gzip for JSON and text answers when the client asks (`handlers::compression`): a phone far
+# from the bridge gets the chat list in a fraction of the bytes. 0.6 is the line that fits
+# axum 0.7 and is already in the lock through reqwest; gzip only, so no brotli or zstd code.
+tower-http = { version = "0.6", default-features = false, features = ["compression-gzip"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # JSON5 parser for the vault's `window.X = <literal>;` diet data files (GET

@@ -1,4 +1,6 @@
 use crate::*;
+use tower_http::compression::predicate::{Predicate, SizeAbove};
+use tower_http::compression::CompressionLayer;
 
 #[derive(Deserialize)]
 pub struct JesseRequest {
@@ -2973,6 +2975,36 @@ pub async fn jesse_set_model(
     }
 }
 
+/// The smallest answer worth compressing. Below this the gzip framing and the extra headers
+/// eat what it saves, and the answer fits one packet either way.
+const COMPRESS_OVER_BYTES: u16 = 1024;
+
+/// Whether an answer's media type is one gzip helps: JSON or text. An event stream is text but
+/// never compressed, here as well as by where its route sits in [`app`]: a compressor holds an
+/// event back until its window fills.
+fn compressible_type(content_type: &str) -> bool {
+    let mime = content_type.split(';').next().unwrap_or_default().trim();
+    let mime = mime.to_ascii_lowercase();
+    mime == "application/json" || (mime.starts_with("text/") && mime != "text/event-stream")
+}
+
+/// gzip for a client whose `Accept-Encoding` allows it; every other client gets the plain
+/// bytes. The layer sits outside the handlers, so an `ETag` stays the hash of the UNCOMPRESSED
+/// body and a tag from a compressed answer matches on the way back in. It adds
+/// `Vary: Accept-Encoding` itself.
+fn compression() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new()
+        .gzip(true)
+        .compress_when(SizeAbove::new(COMPRESS_OVER_BYTES).and(
+            |_: StatusCode, _: axum::http::Version, headers: &HeaderMap, _: &_| {
+                headers
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(compressible_type)
+            },
+        ))
+}
+
 /// Build the axum router with its shared state. Kept separate from `main` so
 /// tests can drive the same routes via `tower::ServiceExt::oneshot` without
 /// binding a socket. The running server uses exactly this router.
@@ -3112,10 +3144,6 @@ pub fn app(state: AppState) -> Router {
         .route("/jesse/title", post(jesse_title))
         .route("/jesse/meal-corrections", post(jesse_meal_corrections))
         .route("/jesse/result/:job_id", get(jesse_result))
-        // The BYTES of one returned file. The reply carries only metadata; this is the
-        // one route content moves on, and it is behind the same bearer auth as the rest.
-        .route("/jesse/artifact/:id", get(jesse_artifact))
-        .route("/jesse/stream/:job_id", get(jesse_stream))
         .route("/jesse/cancel/:job_id", post(jesse_cancel))
         .route("/jesse/device", post(jesse_device))
         .route("/jesse/notify/:job_id", post(jesse_notify))
@@ -3194,6 +3222,14 @@ pub fn app(state: AppState) -> Router {
             "/jesse/transcriptions/:id/cancel",
             post(crate::speech::jesse_transcription_cancel),
         )
+        // COMPRESSION COVERS THE ROUTES ABOVE AND NOT THE TWO BELOW: a layer wraps only what was
+        // added before it. A new route that streams, or that serves a file's own bytes, goes
+        // below this line.
+        .layer(compression())
+        // The BYTES of one returned file. The reply carries only metadata; this is the
+        // one route content moves on, and it is behind the same bearer auth as the rest.
+        .route("/jesse/artifact/:id", get(jesse_artifact))
+        .route("/jesse/stream/:job_id", get(jesse_stream))
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state)
 }

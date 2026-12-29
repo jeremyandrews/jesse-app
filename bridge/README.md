@@ -2833,9 +2833,20 @@ curl -s http://127.0.0.1:8765/jesse/conversations \
 - **`?since=<unix seconds>`.** Returns only conversations whose `last_modified` is
   **strictly greater** than the value: a cheap delta poll (usually small and often
   empty in steady state).
+- **`?limit=<n>&offset=<n>`, one page.** `limit` returns at most that many conversations of
+  the order above, after passing over the `offset` newest (default 0), with `since` applied
+  first. The body then also carries **`total`** (how many conversations there are before the
+  cut) and **`has_more`** (whether any are left after this page). `deleted` is complete on
+  every page. A page past the end is empty with `has_more: false`. Without `limit` the body
+  has neither key and is the whole list, and `offset` alone does nothing. A page is a cut of
+  the list as it is at that moment: a chat that moves to the top between two calls shifts the
+  rest down by one, so a client merges pages on `conversation_id`. Each page counts once
+  against the rate limit.
+- **Compression.** With `Accept-Encoding: gzip` the body is gzipped (see
+  [Compressed answers](#compressed-answers)).
 - **ETag / `304`.** The response carries a **strong ETag** (a quoted lowercase-hex
-  SHA-256 over the exact response body). Send it back as `If-None-Match` and an
-  unchanged list returns **`304 Not Modified`** with an empty body. `*` and a
+  SHA-256 over the exact response body, before any compression). Send it back as
+  `If-None-Match` and an unchanged list returns **`304 Not Modified`** with an empty body. `*` and a
   comma-separated list also match. Ordering is newest `last_modified` first with ties
   broken **ascending** on `conversation_id`, so the body (and the ETag) is stable
   across calls with unchanged inputs.
@@ -2856,6 +2867,24 @@ curl -s http://127.0.0.1:8765/jesse/conversations \
   are skipped; non-`.jsonl` files and subdirectories are ignored; a filename that
   isn't a plain component is skipped defensively (a listing can never reach outside
   the projects dir).
+- **Cost.** Every call looks up the metadata of every bound transcript and of every file in
+  the transcript directories, whatever the page, so it grows with their number. The first
+  message of each file is kept in memory and read again only when the file changes, so a file
+  is not opened on every call. The work runs off the async worker threads.
+- **One log line per answer**, refusals included, for this route and the transcript below:
+  `jesse-bridge: answered GET /jesse/conversations status=200 items=50 bytes=27502 ms=22`.
+  `bytes` is the body before compression (on a `304`, the body that was built and matched),
+  `ms` the time to build it, without compression or the network. Never an id, a title, text or a token.
+
+### Compressed answers
+
+Every JSON or text answer over 1 KB is gzipped for a client whose `Accept-Encoding` allows it,
+with `Content-Encoding: gzip` and `Vary: Accept-Encoding`. A client that does not ask gets the
+plain bytes. Compression never changes an `ETag`: whatever a route derives its tag from, the tag
+is the same for the gzipped and the plain answer, so one taken from a compressed answer matches
+on the next request, and the `304` carries the same `Vary`. Two routes are never compressed: the live stream
+(`GET /jesse/stream/{job_id}`), whose events must leave as they happen, and artifact bytes
+(`GET /jesse/artifact/{id}`).
 
 ## Hydrate a conversation (`GET /jesse/conversations/{conversation_id}/transcript`)
 

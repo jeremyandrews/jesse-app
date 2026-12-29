@@ -447,10 +447,15 @@ pub fn extract_assistant_text(v: &Value) -> Option<String> {
 /// the same first-user text (the mint check must run on the raw text, before any
 /// wrapper stripping).
 pub fn first_user_raw(path: &Path) -> Option<String> {
+    read_first_user(path).ok().flatten()
+}
+
+/// [`first_user_raw`], telling a file that could not be read from one with no user turn.
+fn read_first_user(path: &Path) -> std::io::Result<Option<String>> {
     use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
+    let file = std::fs::File::open(path)?;
     let mut buf = Vec::new();
-    file.take(SESSION_SCAN_BYTES).read_to_end(&mut buf).ok()?;
+    file.take(SESSION_SCAN_BYTES).read_to_end(&mut buf)?;
     let text = String::from_utf8_lossy(&buf);
     for line in text.lines() {
         let line = line.trim();
@@ -463,11 +468,11 @@ pub fn first_user_raw(path: &Path) -> Option<String> {
         if let Some(t) = extract_user_text(&v) {
             let t = t.trim();
             if !t.is_empty() {
-                return Some(t.to_string());
+                return Ok(Some(t.to_string()));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Turn a RAW first-user turn into the list snippet: strip the bridge wrapper (or
@@ -506,6 +511,69 @@ fn find_transcript(dirs: &[PathBuf], session_id: &str) -> Option<PathBuf> {
     dirs.iter()
         .map(|dir| dir.join(format!("{session_id}.jsonl")))
         .find(|path| path.is_file())
+}
+
+/// What identifies one version of a transcript file. An append, a rewrite in place and a
+/// replacement by rename each change it: the change time moves on every write and rename and
+/// cannot be set by hand, unlike the modification time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        FileStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+/// Each transcript's list snippet, so the conversation list reads a file once per version of
+/// it instead of once per call. `None` is an answer too: a transcript with no renderable user
+/// turn is not read again until it changes. A read that FAILED is not an answer, so nothing is
+/// kept and the next call tries again.
+///
+/// A chat that is being written changes its stamp and is read again, which costs one file. An
+/// entry is only ever used with the stamp it was read under, so a removed or replaced file
+/// cannot be answered from here.
+#[derive(Default)]
+pub struct SnippetCache {
+    entries: Mutex<HashMap<PathBuf, (FileStamp, Option<String>)>>,
+}
+
+impl SnippetCache {
+    /// The snippet of `path`, whose metadata the caller has just read as `stamp`. The file is
+    /// read with the lock released.
+    fn get(&self, path: &Path, stamp: FileStamp) -> Option<String> {
+        if let Some((held, snippet)) = self.entries.lock_ok().get(path) {
+            if *held == stamp {
+                return snippet.clone();
+            }
+        }
+        let raw = read_first_user(path).ok()?;
+        let snippet = raw.as_deref().and_then(snippet_from_raw);
+        self.entries
+            .lock_ok()
+            .insert(path.to_path_buf(), (stamp, snippet.clone()));
+        snippet
+    }
+
+    /// Forget files that are gone, so the cache holds the registry's own transcripts only.
+    fn prune(&self, on_disk: &std::collections::HashSet<&Path>) {
+        self.entries
+            .lock_ok()
+            .retain(|path, _| on_disk.contains(path.as_path()));
+    }
 }
 
 /// Whether a transcript filename stem is one the session list has always been willing
@@ -708,62 +776,117 @@ pub fn list_conversations_in(
     titles: &TitleStore,
     flags: &FlagStore,
 ) -> Vec<ConversationSummary> {
-    let mut out = Vec::new();
-    for rec in conversations.all() {
-        let mut last_modified = 0u64;
-        let mut first_message = None;
-        for sid in &rec.session_ids {
-            let Some(path) = find_transcript(dirs, sid) else {
-                continue;
-            };
-            let Ok(meta) = std::fs::metadata(&path) else {
-                continue;
-            };
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            last_modified = last_modified.max(mtime);
-            if first_message.is_none() {
-                // Strip the bridge wrapper so the snippet is the user's words.
-                first_message = first_user_raw(&path).as_deref().and_then(snippet_from_raw);
-            }
-        }
-        if last_modified == 0 {
-            last_modified = rec.registered_ms / 1000;
-        }
-        if let Some(s) = since {
-            if last_modified <= s {
-                continue;
-            }
-        }
-        let f = flags.get(&rec.conversation_id);
-        out.push(ConversationSummary {
-            session_id: rec.current_session().map(str::to_string),
-            session_ids: rec.session_ids.clone(),
-            last_modified,
-            first_message,
-            title: titles.get(&rec.conversation_id),
-            favorite: f.favorite,
-            favorite_updated_ms: f.favorite_updated_ms,
-            archived: f.archived,
-            archived_updated_ms: f.archived_updated_ms,
-            last_reply_ms: rec.last_reply_ms,
-            read_through_ms: f.read_through_ms,
-            read_updated_ms: f.read_updated_ms,
-            registered_ms: rec.registered_ms,
-            sent_for: rec.sent_for.clone(),
-            conversation_id: rec.conversation_id,
-        });
+    list_conversations_page(dirs, conversations, since, titles, flags, None).0
+}
+
+/// One page of the list, cut from the order and the `since` filter of
+/// [`list_conversations_in`].
+#[derive(Clone, Copy, Debug)]
+pub struct Page {
+    pub limit: usize,
+    pub offset: usize,
+}
+
+/// [`list_conversations_in`], cut to `page` when there is one, with how many conversations
+/// there were before the cut.
+///
+/// Dating and ordering the list takes a `stat` per transcript whatever the page; the snippets,
+/// titles and flags are looked up only for the rows that are returned.
+pub fn list_conversations_page(
+    dirs: &[PathBuf],
+    conversations: &ConversationStore,
+    since: Option<u64>,
+    titles: &TitleStore,
+    flags: &FlagStore,
+    page: Option<Page>,
+) -> (Vec<ConversationSummary>, usize) {
+    struct Dated {
+        rec: ConversationRecord,
+        last_modified: u64,
+        // The bound transcripts that exist, oldest first.
+        transcripts: Vec<(PathBuf, FileStamp)>,
     }
-    out.sort_by(|a, b| {
+    let mut dated: Vec<Dated> = conversations
+        .all()
+        .into_iter()
+        .map(|rec| {
+            let mut last_modified = 0u64;
+            let mut transcripts = Vec::new();
+            for sid in &rec.session_ids {
+                let Some(path) = find_transcript(dirs, sid) else {
+                    continue;
+                };
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                last_modified = last_modified.max(mtime);
+                transcripts.push((path, FileStamp::of(&meta)));
+            }
+            if last_modified == 0 {
+                last_modified = rec.registered_ms / 1000;
+            }
+            Dated {
+                rec,
+                last_modified,
+                transcripts,
+            }
+        })
+        .collect();
+    conversations.snippets.prune(
+        &dated
+            .iter()
+            .flat_map(|d| d.transcripts.iter().map(|(path, _)| path.as_path()))
+            .collect(),
+    );
+    if let Some(s) = since {
+        dated.retain(|d| d.last_modified > s);
+    }
+    dated.sort_by(|a, b| {
         b.last_modified
             .cmp(&a.last_modified)
-            .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+            .then_with(|| a.rec.conversation_id.cmp(&b.rec.conversation_id))
     });
-    out
+    let total = dated.len();
+    let Page { limit, offset } = page.unwrap_or(Page {
+        limit: usize::MAX,
+        offset: 0,
+    });
+    let rows = dated
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|d| {
+            let rec = d.rec;
+            let f = flags.get(&rec.conversation_id);
+            ConversationSummary {
+                session_id: rec.current_session().map(str::to_string),
+                last_modified: d.last_modified,
+                first_message: d
+                    .transcripts
+                    .iter()
+                    .find_map(|(path, stamp)| conversations.snippets.get(path, *stamp)),
+                title: titles.get(&rec.conversation_id),
+                favorite: f.favorite,
+                favorite_updated_ms: f.favorite_updated_ms,
+                archived: f.archived,
+                archived_updated_ms: f.archived_updated_ms,
+                last_reply_ms: rec.last_reply_ms,
+                read_through_ms: f.read_through_ms,
+                read_updated_ms: f.read_updated_ms,
+                registered_ms: rec.registered_ms,
+                sent_for: rec.sent_for,
+                session_ids: rec.session_ids,
+                conversation_id: rec.conversation_id,
+            }
+        })
+        .collect();
+    (rows, total)
 }
 
 /// [`list_conversations_in`] over a single transcript directory.
@@ -807,6 +930,89 @@ pub struct ConversationsQuery {
     /// seconds).
     #[serde(default)]
     pub since: Option<u64>,
+    /// Return at most this many conversations, and say in `total` and `has_more` what is
+    /// left. Absent means the whole list, in the body it has always had.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// How many of the newest conversations to pass over first. Read only with `limit`.
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+/// What a list or transcript answer cost, left on the response for [`log_answer`].
+#[derive(Clone, Copy)]
+struct AnswerCost {
+    items: usize,
+    /// The body's size before compression. On a `304` it is the size of the body that was
+    /// built and matched, not of anything sent.
+    bytes: usize,
+}
+
+/// The log line for one list or transcript answer. The route is the PATTERN, never the path a
+/// client sent, and nothing here comes from a conversation: no id, title, text or token.
+fn answer_log_line(
+    route: &str,
+    status: StatusCode,
+    items: usize,
+    bytes: usize,
+    took: Duration,
+) -> String {
+    format!(
+        "jesse-bridge: answered GET {route} status={} items={items} bytes={bytes} ms={}",
+        status.as_u16(),
+        took.as_millis()
+    )
+}
+
+/// One log line for every answer of the route it wraps, refusals included, whichever step
+/// refused. It sits inside the compression layer, so the size of an answer with no
+/// [`AnswerCost`] is the plain one too, and the time leaves out compression and the network.
+pub(crate) async fn log_answer(
+    route: axum::extract::MatchedPath,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::body::HttpBody;
+    let started = Instant::now();
+    let response = next.run(request).await;
+    let cost = response.extensions().get::<AnswerCost>().copied();
+    let cost = cost.unwrap_or(AnswerCost {
+        items: 0,
+        bytes: response.body().size_hint().lower() as usize,
+    });
+    eprintln!(
+        "{}",
+        answer_log_line(
+            route.as_str(),
+            response.status(),
+            cost.items,
+            cost.bytes,
+            started.elapsed()
+        )
+    );
+    response
+}
+
+/// Build an answer that reads transcript files on a blocking thread, so a slow disk or a long
+/// list never holds up a runtime worker (and the live streams on it).
+///
+/// A panic answers a fixed sentence: its message can quote the conversation being read, and
+/// the panic hook has already put it on stderr.
+async fn build_off_runtime(
+    build: impl FnOnce() -> Result<(AnswerCost, Response), ApiError> + Send + 'static,
+) -> Result<Response, ApiError> {
+    let built = tokio::task::spawn_blocking(build)
+        .await
+        .unwrap_or_else(|_| {
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the answer could not be built".to_string(),
+            ))
+        });
+    built.map(|(cost, mut response)| {
+        response.extensions_mut().insert(cost);
+        response
+    })
 }
 
 /// Serve a list body under a strong ETag: a quoted lowercase hex SHA-256 over the
@@ -838,7 +1044,8 @@ fn etag_list_response(headers: &HeaderMap, body: String) -> Response {
 
 /// `GET /jesse/conversations` serves the canonical conversation list, newest first. Same
 /// bearer auth and rate limiter as `/jesse`. `?since=<unix seconds>` returns only
-/// conversations touched after that. Honors `If-None-Match` with a strong ETag over the
+/// conversations touched after that. `?limit=` with an optional `?offset=` returns one page of
+/// what is left, plus `total` and `has_more`. Honors `If-None-Match` with a strong ETag over the
 /// body (`304 Not Modified`, empty body, when it matches). A missing projects dir
 /// yields an empty list, not an error.
 ///
@@ -849,9 +1056,9 @@ fn etag_list_response(headers: &HeaderMap, body: String) -> Response {
 /// and leaves it).
 ///
 /// Deletion tombstones ride in the same body as `deleted`, so the ETag covers them
-/// automatically. Every tombstone is reported, whichever key space it was recorded
-/// under: a client only ever acts on an id it actually holds, so an id it does not
-/// recognize is inert.
+/// automatically. Every page carries all of them. Every tombstone is reported, whichever key
+/// space it was recorded under: a client only ever acts on an id it actually holds, so an id
+/// it does not recognize is inert.
 pub async fn jesse_conversations(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -865,28 +1072,44 @@ pub async fn jesse_conversations(
         ));
     }
 
-    let dirs = st.transcript_dirs();
-    let now_ms = system_time_to_ms(SystemTime::now());
-    for dir in &dirs {
-        report_unowned_transcripts(dir, &st.conversations);
-    }
-    let conversations = list_conversations_in(
-        &dirs,
-        &st.conversations,
-        params.since,
-        &st.titles,
-        &st.flags,
-    );
-    let deleted: Vec<Value> = st
-        .deletions
-        .recent(now_ms)
-        .into_iter()
-        .map(|t| json!({ "conversation_id": t.session_id, "deleted_ms": t.deleted_ms }))
-        .collect();
-    let body =
-        serde_json::to_string(&json!({ "conversations": conversations, "deleted": deleted }))
-            .unwrap_or_else(|_| r#"{"conversations":[],"deleted":[]}"#.to_string());
-    Ok(etag_list_response(&headers, body))
+    build_off_runtime(move || {
+        let dirs = st.transcript_dirs();
+        let now_ms = system_time_to_ms(SystemTime::now());
+        for dir in &dirs {
+            report_unowned_transcripts(dir, &st.conversations);
+        }
+        let page = params.limit.map(|limit| Page {
+            limit,
+            offset: params.offset.unwrap_or(0),
+        });
+        let (conversations, total) = list_conversations_page(
+            &dirs,
+            &st.conversations,
+            params.since,
+            &st.titles,
+            &st.flags,
+            page,
+        );
+        let items = conversations.len();
+        let deleted: Vec<Value> = st
+            .deletions
+            .recent(now_ms)
+            .into_iter()
+            .map(|t| json!({ "conversation_id": t.session_id, "deleted_ms": t.deleted_ms }))
+            .collect();
+        let mut body = json!({ "conversations": conversations, "deleted": deleted });
+        if let Some(page) = page {
+            body["total"] = json!(total);
+            body["has_more"] = json!(page.offset.saturating_add(items) < total);
+        }
+        let body = body.to_string();
+        let cost = AnswerCost {
+            items,
+            bytes: body.len(),
+        };
+        Ok((cost, etag_list_response(&headers, body)))
+    })
+    .await
 }
 
 // ---- Transcript turn shaping -------------------------------------------------
@@ -1298,39 +1521,42 @@ pub async fn jesse_conversation_hydrate(
     if let Err(msg) = validate_conversation_id(&conversation_id) {
         return Err((StatusCode::BAD_REQUEST, msg));
     }
-    let Some(rec) = st.conversations.get(&conversation_id) else {
-        return Err((StatusCode::NOT_FOUND, "unknown conversation".to_string()));
-    };
-    let start = parse_hydrate_cursor(params.after.as_deref())
-        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
-    let dirs = st.transcript_dirs();
-    let (mut turns, next_cursor) =
-        hydrate_conversation_in(&dirs, &rec.session_ids, start, Some(&st.cfg)).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("could not read conversation transcript: {e}"),
-            )
-        })?;
-    // A RELOADED TRANSCRIPT STILL SHOWS ITS ARTIFACTS. Without this, a device that
-    // rebuilt a thread from the bridge would render every older turn's returned file as
-    // if it had never existed — the file would still be in the store, still fetchable,
-    // and completely invisible. See `attach_artifacts` for the binding.
-    attach_artifacts(&mut turns, &st.artifacts.for_conversation(&conversation_id));
-    let body = serde_json::to_string(&json!({
-        "conversation_id": conversation_id,
-        "turns": turns,
-        "next_cursor": next_cursor,
-    }))
-    .unwrap_or_else(|_| r#"{"turns":[]}"#.to_string());
-    Ok((
-        StatusCode::OK,
-        [(
-            axum::http::header::CONTENT_TYPE,
-            "application/json".to_string(),
-        )],
-        body,
-    )
-        .into_response())
+    build_off_runtime(move || {
+        let Some(rec) = st.conversations.get(&conversation_id) else {
+            return Err((StatusCode::NOT_FOUND, "unknown conversation".to_string()));
+        };
+        let start = parse_hydrate_cursor(params.after.as_deref())
+            .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+        let dirs = st.transcript_dirs();
+        let (mut turns, next_cursor) =
+            hydrate_conversation_in(&dirs, &rec.session_ids, start, Some(&st.cfg)).map_err(
+                |e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("could not read conversation transcript: {e}"),
+                    )
+                },
+            )?;
+        // A RELOADED TRANSCRIPT STILL SHOWS ITS ARTIFACTS. Without this, a device that
+        // rebuilt a thread from the bridge would render every older turn's returned file as
+        // if it had never existed — the file would still be in the store, still fetchable,
+        // and completely invisible. See `attach_artifacts` for the binding.
+        attach_artifacts(&mut turns, &st.artifacts.for_conversation(&conversation_id));
+        let body = serde_json::to_string(&json!({
+            "conversation_id": conversation_id,
+            "turns": turns,
+            "next_cursor": next_cursor,
+        }))
+        .unwrap_or_else(|_| r#"{"turns":[]}"#.to_string());
+        let cost = AnswerCost {
+            items: turns.len(),
+            bytes: body.len(),
+        };
+        let json = "application/json".to_string();
+        let headers = [(axum::http::header::CONTENT_TYPE, json)];
+        Ok((cost, (StatusCode::OK, headers, body).into_response()))
+    })
+    .await
 }
 
 // ---- Conversation delete and flags -----------------------------------------
@@ -1862,6 +2088,116 @@ mod tests {
         assert_eq!(ids, ["new"], "since is strictly greater-than");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// One conversation over two transcripts, listed through one store so the snippet cache
+    /// is in play on every call after the first.
+    #[test]
+    fn a_kept_snippet_never_outlives_the_file_it_came_from() {
+        let dir = temp_dir();
+        let user =
+            |text: &str| format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{text}\"}}}}\n");
+        let (titles, flags) = (TitleStore::new(None), FlagStore::new(None));
+        let convs = ConversationStore::new(None);
+        let cid = orphan_conversation_id("first");
+        convs.register(&cid, None, 0);
+        convs.bind_session(&cid, "first");
+        convs.bind_session(&cid, "second");
+        let snippet = || {
+            list_conversations(&dir, &convs, None, &titles, &flags)[0]
+                .first_message
+                .clone()
+        };
+        write(&dir, "first.jsonl", "{\"type\":\"system\"}\n");
+        assert_eq!(snippet(), None);
+        // The first user turn lands in a file already remembered as having none.
+        write(&dir, "first.jsonl", &format!("{{}}\n{}", user("one")));
+        assert_eq!(snippet().as_deref(), Some("one"));
+        write(&dir, "second.jsonl", &user("two"));
+        assert_eq!(snippet().as_deref(), Some("one"), "the oldest wins");
+        // Replaced by rename: the same length and the same modification time.
+        write(&dir, "staged", &format!("{{}}\n{}", user("ONE")));
+        let kept = std::fs::metadata(dir.join("first.jsonl")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("staged"))
+            .unwrap()
+            .set_modified(kept.modified().unwrap())
+            .unwrap();
+        std::fs::rename(dir.join("staged"), dir.join("first.jsonl")).unwrap();
+        assert_eq!(snippet().as_deref(), Some("ONE"));
+        // Removed: the next transcript speaks for the conversation, and the entry goes.
+        std::fs::remove_file(dir.join("first.jsonl")).unwrap();
+        assert_eq!(snippet().as_deref(), Some("two"));
+        assert_eq!(convs.snippets.entries.lock_ok().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An unchanged file is not read again: the same stamp still has its snippet after the
+    /// file itself is gone.
+    #[test]
+    fn an_unchanged_transcript_is_answered_from_the_kept_snippet() {
+        let cache = SnippetCache::default();
+        let dir = temp_dir();
+        let path = dir.join("s.jsonl");
+        write(
+            &dir,
+            "s.jsonl",
+            "{\"type\":\"user\",\"message\":{\"content\":\"hello\"}}\n",
+        );
+        let stamp = FileStamp::of(&std::fs::metadata(&path).unwrap());
+        assert_eq!(cache.get(&path, stamp).as_deref(), Some("hello"));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            cache.get(&path, stamp).as_deref(),
+            Some("hello"),
+            "the same stamp reads no file"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A read that fails says nothing about the file, so it is tried again on the next call
+    /// even though the file's stamp has not moved.
+    #[test]
+    fn a_failed_read_is_not_kept_as_a_transcript_with_no_message() {
+        let cache = SnippetCache::default();
+        let dir = temp_dir();
+        let path = dir.join("s.jsonl");
+        write(
+            &dir,
+            "s.jsonl",
+            "{\"type\":\"user\",\"message\":{\"content\":\"hello\"}}\n",
+        );
+        let stamp = FileStamp::of(&std::fs::metadata(&path).unwrap());
+        std::fs::rename(&path, dir.join("away")).unwrap();
+        assert_eq!(cache.get(&path, stamp), None);
+        std::fs::rename(dir.join("away"), &path).unwrap();
+        assert_eq!(cache.get(&path, stamp).as_deref(), Some("hello"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The builders handle private text, and a panic message can quote it.
+    #[tokio::test]
+    async fn a_panic_while_building_an_answer_is_not_quoted_to_the_client() {
+        let (status, message) = build_off_runtime(|| panic!("a private sentence"))
+            .await
+            .expect_err("the panic becomes an error answer");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!message.contains("private"), "{message}");
+    }
+
+    #[test]
+    fn the_answer_log_line_has_the_cost_and_nothing_else() {
+        assert_eq!(
+            answer_log_line(
+                "/jesse/conversations",
+                StatusCode::OK,
+                50,
+                27_512,
+                Duration::from_micros(41_900),
+            ),
+            "jesse-bridge: answered GET /jesse/conversations status=200 items=50 bytes=27512 ms=41"
+        );
     }
 
     #[test]

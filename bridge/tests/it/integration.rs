@@ -71,7 +71,7 @@ where
 }
 
 /// Wait for `job_id` to reach `status`, and hand back the whole result body.
-async fn wait_for_status(st: &AppState, job_id: &str, status: &str) -> Value {
+pub(crate) async fn wait_for_status(st: &AppState, job_id: &str, status: &str) -> Value {
     wait_for_status_within(WAIT_DEADLINE, st, job_id, status).await
 }
 
@@ -6508,7 +6508,7 @@ async fn vision_transcodes_a_heic_photo_and_sends_it_as_png() {
 
 /// A throwaway HOME + vault whose escaped projects dir exists, plus the dir path.
 /// Nothing global is mutated: the bridge reads HOME from `cfg.home`.
-fn conv_fixture() -> (std::path::PathBuf, String, std::path::PathBuf) {
+pub(crate) fn conv_fixture() -> (std::path::PathBuf, String, std::path::PathBuf) {
     let home = std::env::temp_dir().join(format!("jesse-home-{}", random_hex()));
     // A REAL directory: the tests below spawn a fake claude, and the child's cwd is
     // the vault, so a nonexistent path would fail the spawn rather than the assertion.
@@ -6523,7 +6523,7 @@ fn conv_fixture() -> (std::path::PathBuf, String, std::path::PathBuf) {
     (home, vault, proj)
 }
 
-fn conv_state(home: &std::path::Path, vault: &str) -> AppState {
+pub(crate) fn conv_state(home: &std::path::Path, vault: &str) -> AppState {
     AppState::new(Config {
         home: home.to_string_lossy().into_owned(),
         vault: vault.to_string(),
@@ -6533,7 +6533,7 @@ fn conv_state(home: &std::path::Path, vault: &str) -> AppState {
 }
 
 /// A minimal one-user-turn transcript.
-fn write_transcript(proj: &std::path::Path, stem: &str, question: &str) {
+pub(crate) fn write_transcript(proj: &std::path::Path, stem: &str, question: &str) {
     std::fs::write(
         proj.join(format!("{stem}.jsonl")),
         format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{question}\"}}}}\n"),
@@ -6549,7 +6549,7 @@ fn write_transcript(proj: &std::path::Path, stem: &str, question: &str) {
 /// transcript with no record is deliberately not the bridge's. Tests that want a
 /// pre-existing conversation must say so. The deterministic v5 id keeps these fixtures
 /// readable and matches what the old adoption path minted.
-fn own_transcript(st: &AppState, stem: &str) -> String {
+pub(crate) fn own_transcript(st: &AppState, stem: &str) -> String {
     let cid = orphan_conversation_id(stem);
     st.conversations.register(&cid, None, 0);
     st.conversations.bind_session(&cid, stem);
@@ -6558,7 +6558,7 @@ fn own_transcript(st: &AppState, stem: &str) -> String {
 
 /// Set a file's mtime to exactly `secs` since the unix epoch, so `last_modified`
 /// and the `?since=` filter can be asserted against known values.
-fn set_mtime_secs(path: &std::path::Path, secs: u64) {
+pub(crate) fn set_mtime_secs(path: &std::path::Path, secs: u64) {
     let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
     f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
         .unwrap();
@@ -9585,7 +9585,7 @@ async fn today_a_tap_with_no_turn_running_leaves_the_journal_empty() {
 /// A state whose vault and state dir are both fresh temp dirs, so the channel is armed
 /// (a store exists) and the staging directory has a working directory to live in.
 /// Returns the state plus both paths, which the caller removes.
-fn artifact_state(script: &str) -> (AppState, std::path::PathBuf, std::path::PathBuf) {
+pub(crate) fn artifact_state(script: &str) -> (AppState, std::path::PathBuf, std::path::PathBuf) {
     let n = JOB_COUNTER.fetch_add(1, Ordering::Relaxed);
     let vault = std::env::temp_dir().join(format!("jesse-art-vault-{}-{n}", std::process::id()));
     let state_dir =
@@ -9606,7 +9606,7 @@ fn artifact_state(script: &str) -> (AppState, std::path::PathBuf, std::path::Pat
 /// then answers. It finds the directory by GLOB rather than by parsing the prompt, which
 /// keeps the script trivial and still proves the directory is (a) there, (b) inside the
 /// child's cwd, and (c) writable by the child.
-fn artifact_script(files: &[(&str, &str)]) -> String {
+pub(crate) fn artifact_script(files: &[(&str, &str)]) -> String {
     let mut s = String::from(
         "#!/bin/sh\n\
          dir=$(ls -d .jesse-artifacts/*/ 2>/dev/null | head -1)\n\

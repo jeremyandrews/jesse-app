@@ -226,6 +226,9 @@ pub struct ConversationStore {
     path: Option<PathBuf>,
     // Orders the disk writes, so the file only ever moves forward (see `atomicfile`).
     writer: SnapshotWriter,
+    // The first message of each bound transcript, kept so the list does not read every file
+    // again on every call. In memory only: it is derived from the files.
+    pub(crate) snippets: SnippetCache,
 }
 
 impl ConversationStore {
@@ -249,6 +252,7 @@ impl ConversationStore {
             inner: Mutex::new(inner),
             path,
             writer: SnapshotWriter::new(),
+            snippets: SnippetCache::default(),
         }
     }
 

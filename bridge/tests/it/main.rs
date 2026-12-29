@@ -27,6 +27,7 @@ mod common;
 
 mod argv_split_fixture;
 mod buildsvc_sandbox;
+mod chat_lists;
 mod codex_live_turn;
 mod codex_session_home;
 mod codex_streaming;

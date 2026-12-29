@@ -19,8 +19,11 @@ use std::collections::HashSet;
 //     had.
 //   - A token never stands for a number that is not on disk yet. After a crash the record would
 //     give that number out again, to another row.
-//   - Numbers start at the clock (unix millis) whenever it is ahead of the last one, so a record
-//     put back from an old copy goes on ABOVE every number it had given out before.
+//   - A token is good only if this record gave its number out. Numbers start at the clock (unix
+//     millis) whenever it is ahead of the last one, so a record put back from an old copy goes on
+//     ABOVE every number it had given out before, and the numbers it no longer knows of stay
+//     unknown. A client that holds one of those gets the whole list: a row that has gone back to
+//     what the copy says would not look changed.
 //
 // The file `<state_dir>/list-changes.json` holds ids, hashes and numbers, never a title or any
 // text. Without a state directory the record lives as long as the process, and a restart costs
@@ -38,6 +41,10 @@ struct SyncToken<'a> {
 }
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
+
+/// How many runs of numbers a record remembers giving out. One list build that found a change
+/// adds one run, so this is weeks of use; a token from before them costs one full list.
+const ISSUED_RUNS: usize = 4096;
 
 impl<'a> SyncToken<'a> {
     fn parse(token: &'a str) -> Option<Self> {
@@ -61,6 +68,8 @@ struct Record {
     id: String,
     /// The highest number given out.
     last: u64,
+    /// The runs of numbers given out, first and last of each, oldest first.
+    issued: Vec<(u64, u64)>,
     /// The highest number known to be on disk.
     saved: u64,
     /// Conversation id to its row's change number and hash.
@@ -96,6 +105,7 @@ impl ListChanges {
             .unwrap_or_else(|| Record {
                 id: random_hex(),
                 last: 0,
+                issued: Vec::new(),
                 saved: 0,
                 rows: HashMap::new(),
             });
@@ -170,8 +180,10 @@ impl ListChanges {
     fn usable(&self, record: &Record, token: &str, now_ms: u64) -> Option<u64> {
         let token = SyncToken::parse(token)?;
         let age = now_ms.checked_sub(token.hour.checked_mul(HOUR_MS)?)?;
-        (token.record == record.id && token.seq <= record.last && age <= self.retention_ms)
-            .then_some(token.seq)
+        // Zero is before every number, so it hides nothing.
+        let known = token.seq == 0
+            || (record.issued.iter()).any(|(first, last)| (*first..=*last).contains(&token.seq));
+        (token.record == record.id && known && age <= self.retention_ms).then_some(token.seq)
     }
 
     /// Give every new or different row the next number, and put the record on disk if anything
@@ -185,12 +197,19 @@ impl ListChanges {
                 Some((_, held)) if *held == hash => continue,
                 _ => {}
             }
-            record.last = now_ms.max(record.last + 1);
+            let next = now_ms.max(record.last + 1);
+            match record.issued.last_mut() {
+                Some((_, last)) if *last + 1 == next => *last = next,
+                _ => record.issued.push((next, next)),
+            }
+            record.last = next;
             record
                 .rows
                 .insert(row.conversation_id.clone(), (record.last, hash));
             moved = true;
         }
+        let forgotten = record.issued.len().saturating_sub(ISSUED_RUNS);
+        record.issued.drain(..forgotten);
         if record.rows.len() > rows.len() {
             let listed: HashSet<&str> = rows.iter().map(|r| r.conversation_id.as_str()).collect();
             record.rows.retain(|id, _| listed.contains(id.as_str()));
@@ -202,7 +221,8 @@ impl ListChanges {
         };
         if moved || record.saved < record.last {
             let value = json!({
-                "v": 1, "record": record.id, "last": record.last, "rows": record.rows,
+                "v": 1, "record": record.id, "last": record.last,
+                "issued": record.issued, "rows": record.rows,
             });
             match write_atomic(path, value.to_string().as_bytes()) {
                 Ok(()) => record.saved = record.last,
@@ -228,6 +248,7 @@ fn load_record(path: &Path) -> Option<Record> {
         v: u32,
         record: String,
         last: u64,
+        issued: Vec<(u64, u64)>,
         rows: HashMap<String, (u64, String)>,
     }
     let text = std::fs::read_to_string(path).ok()?;
@@ -235,6 +256,7 @@ fn load_record(path: &Path) -> Option<Record> {
     (stored.v == 1 && !stored.record.is_empty()).then_some(Record {
         id: stored.record,
         last: stored.last,
+        issued: stored.issued,
         saved: stored.last,
         rows: stored.rows,
     })
@@ -300,6 +322,26 @@ mod tests {
         let answer = ask(&restarted, &answer.sync_token, "two", 4_000);
         assert!(!answer.full && answer.rows.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The record does not grow for ever, and forgetting a run costs a full list, not a change.
+    #[test]
+    fn only_so_many_runs_of_numbers_are_remembered() {
+        let changes = ListChanges::new(None, DAY_MS);
+        let ask = |token: &str, i: u64| {
+            changes.answer(token, None, DAY_MS + i * 10, || {
+                vec![row("a", &i.to_string())]
+            })
+        };
+        let first = ask("", 0).sync_token;
+        let mut at = String::new();
+        for i in 1..=ISSUED_RUNS as u64 {
+            at = ask("", i).sync_token;
+        }
+        let i = ISSUED_RUNS as u64;
+        assert_eq!(changes.record.lock_ok().issued.len(), ISSUED_RUNS);
+        assert!(!ask(&at, i).full);
+        assert!(ask(&first, i).full);
     }
 
     #[test]

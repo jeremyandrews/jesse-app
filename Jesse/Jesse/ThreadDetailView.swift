@@ -170,9 +170,10 @@ struct ThreadDetailView: View {
     // "jump to latest" button; the follow decision itself lives in the pure,
     // unit-tested `TranscriptScroll` helper.
     @State private var isAtBottom = true
-    // Older messages are fetched when the top comes near, but not while the chat is still on
-    // its way to its newest message: a chat opens at the top for an instant.
+    // Older messages are fetched when the top comes near, once the reader has scrolled.
     @State private var isNearTop = false
+    @State private var hasScrolled = false
+    // False while the chat is still on its way to its newest message.
     @State private var hasLanded = false
     @State private var fetchingOlder: Task<Void, Never>?
     // Whether the last scroll came to rest at the newest message. Unlike `isAtBottom` it does
@@ -461,7 +462,11 @@ struct ThreadDetailView: View {
             }
             .scrollPosition(id: $topRow, anchor: .top)
             .onScrollPhaseChange { _, phase in
-                if phase == .idle { restsAtEnd = isAtBottom }
+                if let rests = TranscriptScroll.restsAtEnd(phase: phase, isAtBottom: isAtBottom) {
+                    restsAtEnd = rests
+                }
+                if phase == .interacting { hasScrolled = true }
+                fetchOlderIfNearTop()
             }
             // The bound row holds a transcript that was scrolled. One nobody has touched is
             // where the app put it, at the end, and is put there again.
@@ -502,7 +507,6 @@ struct ThreadDetailView: View {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard !Task.isCancelled else { return }
                 hasLanded = true
-                fetchOlderIfNearTop()
             }
             .onChange(of: running) { _, _ in autoScroll(proxy, trigger: .runningChanged) }
             // Keep the newest streamed text in view as it grows — but never
@@ -553,6 +557,12 @@ struct ThreadDetailView: View {
                 Button(TranscriptNotice.retryText) {
                     Task { await coordinator.loadOlder(of: thread, context: context) }
                 }
+            } else if coordinator.olderLoadStates[thread.id] == nil, !hasScrolled,
+                      !coordinator.isLoadingHistoryInBackground(thread.id) {
+                // Also for whoever does not scroll with a finger.
+                Button(TranscriptNotice.olderWaitingText) {
+                    Task { await coordinator.loadOlder(of: thread, context: context) }
+                }
             } else {
                 ProgressView().controlSize(.small)
                 Text(TranscriptNotice.olderLoadingText)
@@ -564,9 +574,11 @@ struct ThreadDetailView: View {
     }
 
     /// Fetch older messages for as long as the top is near. One page usually puts it far away
-    /// again; a page of very short messages may not.
+    /// again; a page of very short messages may not. Never before the reader has scrolled: a chat
+    /// whose newest page is short opens near its top, and with data to be saved that is no reason
+    /// to download more.
     private func fetchOlderIfNearTop() {
-        guard hasLanded, isNearTop, fetchingOlder == nil, thread.olderHistoryCursor != nil,
+        guard hasScrolled, isNearTop, fetchingOlder == nil, thread.olderHistoryCursor != nil,
               coordinator.olderLoadStates[thread.id] != .failed else { return }
         fetchingOlder = Task {
             while !Task.isCancelled, isNearTop, thread.modelContext != nil,

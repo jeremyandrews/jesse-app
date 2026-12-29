@@ -5,8 +5,8 @@ import SwiftData
 /// One page from the end of a conversation's history, or, from a bridge that does not page it,
 /// the whole of it.
 public struct TranscriptPage: Sendable {
-    /// The newest page a chat opens on, and each older page after it.
-    public static let turns = 30
+    /// How many turns to ask for: the newest page a chat opens on, and each older one after it.
+    public static let size = 30
 
     public let turns: [HydratedTurn]
     /// The cursor for what comes AFTER the conversation's true end, on every page.
@@ -21,6 +21,28 @@ public struct TranscriptPage: Sendable {
         self.nextCursor = nextCursor
         self.before = before
         self.isPage = isPage
+    }
+}
+
+extension JesseThread {
+    /// Whether a transcript cursor kept for this conversation can be about THIS copy of it. The
+    /// cursor says "everything up to here is on the device", but it is kept outside the store. A
+    /// conversation taken on from the list into a new store holds none of that, and asking only
+    /// for what comes after the cursor would leave it without its history.
+    ///
+    /// True once it holds a turn the bridge named, or was started here.
+    @MainActor
+    public var canContinueTranscript: Bool {
+        turns.contains { !($0.sourceKey ?? "").isEmpty } || startedHere
+    }
+
+    /// Whether this device holds the conversation from its first message: it was typed here, and
+    /// the bridge took it on after that. One taken on earlier came from the list, and a message
+    /// typed into it before its history loaded does not make it this device's own.
+    @MainActor
+    public var startedHere: Bool {
+        guard let first = orderedTurns.first else { return false }
+        return registeredAt.map { first.createdAt <= $0 } ?? true
     }
 }
 
@@ -79,19 +101,20 @@ extension TranscriptMerge {
     ///
     /// Each turn keeps its own time unless that would put it after the turn it precedes, or it
     /// has none; then it goes one millisecond ahead of that turn.
+    ///
+    /// Returns false, with nothing changed, when it cannot tell what in a whole history is older.
     @MainActor
     public static func insertOlder(_ page: TranscriptPage, into thread: JesseThread,
                                    context: ModelContext,
-                                   attach: (HydratedTurn, Turn) -> Void) {
-        let held = Set(thread.turns.compactMap(\.sourceKey))
-        var incoming = page.turns
-        if !page.isPage {
-            // The whole history: only what comes before the oldest turn already here is older.
-            incoming = Array(incoming.prefix { !held.contains($0.turnKey) })
-            if incoming.count == page.turns.count { incoming = [] }
-        }
+                                   attach: (HydratedTurn, Turn) -> Void) -> Bool {
+        // The turn the missing ones come before.
         let anchor = thread.turns.first { $0.sourceKey == thread.olderHistoryCursor }
             ?? thread.orderedTurns.first { $0.sourceKey != nil }
+        var incoming = page.turns
+        if !page.isPage {
+            guard let older = olderPart(of: incoming, in: thread, before: anchor) else { return false }
+            incoming = older
+        }
         var limit = anchor?.createdAt ?? thread.orderedTurns.first?.createdAt ?? Date()
         let found = matchFromEnd(incoming, in: thread, olderPage: true)
         for (t, existing) in zip(incoming, found).reversed() {
@@ -101,8 +124,8 @@ extension TranscriptMerge {
                 continue
             }
             let turn = newTurn(from: t)
-            let written = timestamp(t.timestamp, fallback: .distantFuture)
-            turn.createdAt = written < limit ? written : limit.addingTimeInterval(-0.001)
+            // One without a time is dated now, which is after `limit` too.
+            if turn.createdAt >= limit { turn.createdAt = limit.addingTimeInterval(-0.001) }
             limit = turn.createdAt
             attach(t, turn)
             turn.thread = thread
@@ -110,6 +133,23 @@ extension TranscriptMerge {
         }
         // A cursor that did not move would ask for the same page for ever.
         thread.olderHistoryCursor = page.before == thread.olderHistoryCursor ? nil : page.before
+        return true
+    }
+
+    /// What in a WHOLE history comes before `anchor`: everything up to the first turn that is
+    /// here at the anchor or after it. A turn held from further up does not end it, since the
+    /// missing ones may be on both sides of that.
+    ///
+    /// With no such turn (the bridge's files were replaced) only the times can tell. Nil when
+    /// they cannot either.
+    @MainActor
+    private static func olderPart(of whole: [HydratedTurn], in thread: JesseThread,
+                                  before anchor: Turn?) -> [HydratedTurn]? {
+        guard let anchor else { return whole }
+        let here = Set(thread.turns.filter { $0.createdAt >= anchor.createdAt }.compactMap(\.sourceKey))
+        if let end = whole.firstIndex(where: { here.contains($0.turnKey) }) { return Array(whole[..<end]) }
+        guard whole.allSatisfy({ $0.timestamp != nil }) else { return nil }
+        return whole.filter { timestamp($0.timestamp) < anchor.createdAt }
     }
 
     /// The same as `plan`, for the newest page of a conversation, as actions on

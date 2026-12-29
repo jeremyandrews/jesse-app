@@ -2853,13 +2853,14 @@ curl -s http://127.0.0.1:8765/jesse/conversations \
     while `has_more` is true.
   - A client reading the whole list in pages (`limit`, `offset`) sends the empty
     `changes_since` with its first page and keeps that page's token to the end.
-  - A token the bridge cannot use (malformed, from a lost or replaced record, or older than the
-    tombstones it would need) gets the ordinary list with `full: true`, never an error.
+  - A token the bridge cannot use (malformed, never given out, from a lost, replaced or
+    restored record, or older than the tombstones it would need) gets the ordinary list with
+    `full: true`, never an error.
   - `changes_since` together with `since` is a `400`. Without `changes_since` neither key exists
     and the body is what it always was.
   - The change numbers live in `<state_dir>/list-changes.json` (`src/listchanges.rs`): one number
-    and a hash of the row per conversation, written before a token that covers them is handed
-    out. Losing the file costs every client one full list.
+    and a hash of the row per conversation, and which numbers have been given out, written
+    before a token that covers them is handed out. Losing the file costs every client one full list.
 - **Compression.** With `Accept-Encoding: gzip` the body is gzipped (see
   [Compressed answers](#compressed-answers)).
 - **ETag / `304`.** The response carries a **strong ETag** (a quoted lowercase-hex

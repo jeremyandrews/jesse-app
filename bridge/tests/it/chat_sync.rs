@@ -353,6 +353,66 @@ async fn an_older_copy_of_the_record_hides_no_change() {
     client.assert_matches(&f.full().await.0);
 }
 
+/// The same, with a row that is back at what the copy says. Nothing about that row looks changed,
+/// but a client that followed the lost numbers holds something else.
+#[tokio::test]
+async fn an_older_copy_of_the_record_hides_no_row_that_went_back() {
+    let mut f = chats(4);
+    f.st.titles.set(&cid(0), "First name");
+    f.full().await;
+    let record_file = f.state_dir.join("list-changes.json");
+    let backup = std::fs::read(&record_file).unwrap();
+    f.st.titles.set(&cid(0), "Second name");
+    let (full, at) = f.full().await;
+    let mut client = Client::default();
+    client.apply(&full);
+
+    std::fs::write(&record_file, backup).unwrap();
+    f.restart();
+    f.st.titles.set(&cid(0), "First name");
+    f.st.titles
+        .set(&cid(3), "Another chat moves the numbers on");
+    f.full().await;
+    let body = f.since(&at).await;
+    assert_eq!(
+        body["full"], true,
+        "the token is from numbers this record never gave out"
+    );
+    client.apply(&body);
+    client.assert_matches(&f.full().await.0);
+}
+
+/// Numbers follow the clock, so there are gaps between them, and no token stands for one.
+#[tokio::test]
+async fn a_number_between_two_that_were_given_out_gets_the_whole_list() {
+    let f = chats(4);
+    let (_, early) = f.full().await;
+    let number = |token: &str| -> u64 { token.split('.').nth(1).unwrap().parse().unwrap() };
+    // Until the clock has passed the last number, the next one follows it without a gap.
+    let clock = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    while clock() <= number(&early) + 5 {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    f.st.titles.set(&cid(1), "Renamed");
+    let (_, late) = f.full().await;
+    assert!(number(&late) > number(&early) + 1);
+    let parts: Vec<&str> = early.split('.').collect();
+    let between = format!("{}.{}.{}", parts[0], number(&early) + 1, parts[2]);
+    let body = f.since(&between).await;
+    assert_eq!(body["full"], true);
+    assert_eq!(ids(&body).len(), 4);
+    assert_eq!(
+        ids(&f.since(&early).await),
+        [cid(1)],
+        "the real one still works"
+    );
+}
+
 /// The client keeps the token of its first page, so a change made while it reads the rest is
 /// sent again rather than lost.
 #[tokio::test]
@@ -640,8 +700,10 @@ async fn a_returned_file_stays_with_its_own_turn() {
     assert_eq!(&joined, full["turns"].as_array().unwrap());
 }
 
-/// A harness that keeps its threads itself, so there is no file to read a history from.
-struct StoredHistory;
+/// A harness that keeps its threads itself, so there is no file to read a history from. Counts
+/// how often it is asked for one.
+#[derive(Default)]
+struct StoredHistory(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
 impl Harness for StoredHistory {
     fn id(&self) -> &'static str {
@@ -670,6 +732,7 @@ impl Harness for StoredHistory {
     }
     /// Nine turns, with a gap in the numbering where a message had nothing to show.
     fn hydrate(&self, _cfg: &Config, session_id: &str) -> Option<Vec<HydratedTurn>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let turn = |i: usize| HydratedTurn {
             role: ["user", "assistant"][i % 2].to_string(),
             text: format!("stored {i}"),
@@ -689,7 +752,9 @@ impl Harness for StoredHistory {
 #[tokio::test]
 async fn a_history_with_no_file_is_paged_too() {
     let mut f = chats(0);
-    f.cfg.harnesses = std::sync::Arc::new(HarnessRegistry::new(vec![Box::new(StoredHistory)]));
+    f.cfg.harnesses = std::sync::Arc::new(HarnessRegistry::new(vec![Box::new(
+        StoredHistory::default(),
+    )]));
     f.restart();
     long_chat(&f, &[Some(3)]);
     f.st.conversations.bind_session(CHAT, "stored-1");
@@ -724,6 +789,27 @@ async fn a_bad_page_request_is_refused() {
             "{query}"
         );
     }
+}
+
+/// The whole history is read for a page, so a cursor that cannot be one is refused before that.
+#[tokio::test]
+async fn a_bad_cursor_is_refused_before_the_history_is_read() {
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut f = chats(0);
+    f.cfg.harnesses = std::sync::Arc::new(HarnessRegistry::new(vec![Box::new(StoredHistory(
+        reads.clone(),
+    ))]));
+    f.restart();
+    f.st.conversations.register(CHAT, None, 1);
+    f.st.conversations.bind_session(CHAT, "stored-1");
+    let read = || reads.load(std::sync::atomic::Ordering::SeqCst);
+    for before in ["nonsense", "elsewhere:5", "stored-1:x"] {
+        let uri = format!("/jesse/conversations/{CHAT}/transcript?last=1&before={before}");
+        assert_eq!(f.raw(&uri, false).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(read(), 0, "{before}");
+    }
+    f.turns("last=1&before=stored-1:5").await;
+    assert_eq!(read(), 1);
 }
 
 #[tokio::test]

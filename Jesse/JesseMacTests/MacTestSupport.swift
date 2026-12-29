@@ -167,6 +167,9 @@ final class MacFakeBridgeClient: BridgeClientProtocol, @unchecked Sendable {
     private var _flagPushes: [FlagPush] = []
     private var _flagsFail = false
     var flagPushes: [FlagPush] { lock.withLock { _flagPushes } }
+    /// Every push tried, failed ones too.
+    private var _flagAttempts = 0
+    var flagAttempts: Int { lock.withLock { _flagAttempts } }
     var flagsFail: Bool {
         get { lock.withLock { _flagsFail } }
         set { lock.withLock { _flagsFail = newValue } }
@@ -174,6 +177,7 @@ final class MacFakeBridgeClient: BridgeClientProtocol, @unchecked Sendable {
     nonisolated func setFlags(conversationId: String, favorite: FlagWrite?, archived: FlagWrite?,
                               read: ReadWrite?) async throws {
         try lock.withLock {
+            _flagAttempts += 1
             if _flagsFail { throw JesseError.connectionLost }
             _flagPushes.append(FlagPush(conversationId: conversationId, favorite: favorite,
                                         archived: archived, read: read))

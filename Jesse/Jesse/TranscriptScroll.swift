@@ -1,7 +1,7 @@
-import Foundation
+import SwiftUI
 
-// Pure, SwiftUI-free follow-logic for the thread transcript's auto-scroll. Kept
-// in its own Foundation-only file so the "stick to bottom" decision is
+// Pure, view-free follow-logic for the thread transcript's auto-scroll. Kept
+// in its own file so the "stick to bottom" decision is
 // unit-testable without a view host, mirroring ThreadSectioning / ThreadFolders
 // / ThreadSearch / ThreadTitle.
 //
@@ -49,6 +49,20 @@ enum TranscriptScroll {
     /// less than a screen away, so they are usually there before anyone sees the end.
     static func isNearTop(contentOffsetY: CGFloat, containerHeight: CGFloat) -> Bool {
         contentOffsetY < containerHeight
+    }
+
+    /// Whether the transcript rests at its newest message, given the phase a
+    /// scroll has reached. Nil while the app itself is scrolling, which changes nothing.
+    ///
+    /// False from the moment a finger moves it: what arrives meanwhile must not pull the reader
+    /// back to the end.
+    static func restsAtEnd(phase: ScrollPhase, isAtBottom: Bool) -> Bool? {
+        switch phase {
+        case .idle: return isAtBottom
+        case .interacting, .decelerating: return false
+        case .tracking, .animating: return nil
+        @unknown default: return nil
+        }
     }
 
     /// Whether the scroll view is parked at (or within `threshold` of) the

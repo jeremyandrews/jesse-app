@@ -1,5 +1,6 @@
 import XCTest
 import SwiftData
+import SwiftUI
 @testable import Jesse
 import JesseCore
 import JesseNetworking
@@ -177,6 +178,7 @@ final class ChangesOnlySyncTests: XCTestCase {
     private var bridge: FakeBridge!
     private var waits: Waits!
     private var saveFails = false
+    private var fetchFails = false
     private var frugal = true
     private var context: ModelContext!
     private var suite: UserDefaults!
@@ -209,6 +211,10 @@ final class ChangesOnlySyncTests: XCTestCase {
             save: { [unowned self] context in
                 if self.saveFails { throw LinkDown() }
                 try context.save()
+            },
+            fetch: { [unowned self] context, chats in
+                if self.fetchFails { throw LinkDown() }
+                return try context.fetch(chats)
             },
             pollSleep: { _ in await Task.yield() },
             loadSleep: { await waits.sleep($0) },
@@ -385,7 +391,62 @@ final class ChangesOnlySyncTests: XCTestCase {
         XCTAssertEqual(bridge.flagPushes.count, 1, "once is enough")
     }
 
+    /// A chat that could not be read just now is not a chat that is gone.
+    func testAStarIsNotForgottenWhenTheStoreCannotBeRead() async throws {
+        bridge.put(Self.chat(1))
+        await refresh()
+        let chat = try XCTUnwrap(held(1))
+        chat.setFavorite(true, now: Date(timeIntervalSince1970: 9))
+        try context.save()
+        bridge.flagsFail = true
+        coordinator.pushFavoriteChange(for: chat)
+        await settle()
+
+        bridge.flagsFail = false
+        fetchFails = true
+        await refresh()
+        await settle()
+        XCTAssertTrue(bridge.flagPushes.isEmpty)
+        fetchFails = false
+        await refresh()
+        await until("the star went up") { !self.bridge.flagPushes.isEmpty }
+    }
+
+    /// Taken for an empty store, it would get a second copy of every chat in the list.
+    func testAStoreThatCannotBeReadGetsNoSecondCopy() async throws {
+        bridge.put(Self.chat(1))
+        await refresh()
+        bridge.put(Self.chat(1, title: "Renamed"))
+        coordinator = makeCoordinator()
+        fetchFails = true
+        let loaded = await coordinator.refreshSessions(context: context)
+        XCTAssertFalse(loaded)
+        fetchFails = false
+        await refresh()
+        XCTAssertEqual(bridge.listCalls.last, "since a.1", "the change is asked for again")
+        let chats = try context.fetch(FetchDescriptor<JesseThread>())
+        XCTAssertEqual(chats.map(\.aiTitle), ["Renamed"])
+    }
+
     // MARK: - A chat opens on its newest messages
+
+    /// The cursor is kept outside the store, and says what an earlier one held.
+    func testAChatInANewStoreLoadsItsHistoryAgain() async throws {
+        bridge.put(Self.chat(1))
+        bridge.transcripts[Self.cid(1)] = Self.turns(100)
+        await refresh()
+        await coordinator.hydrateOnOpen(thread: try XCTUnwrap(held(1)), context: context)
+
+        context = try Self.emptyStore()
+        coordinator = makeCoordinator()
+        await refresh()
+        let chat = try XCTUnwrap(held(1))
+        await coordinator.hydrateOnOpen(thread: chat, context: context)
+        XCTAssertEqual(texts(chat), Self.texts(70..<100))
+        XCTAssertNotNil(chat.olderHistoryCursor)
+        await coordinator.hydrateOnOpen(thread: chat, context: context)
+        XCTAssertEqual(bridge.turnCalls.last, "after 100", "and only what is new after that")
+    }
 
     func testAChatNeverOpenedShowsItsNewestPageWithoutTheRest() async throws {
         let chat = try adopted(turns: 100)
@@ -569,6 +630,42 @@ final class ChangesOnlySyncTests: XCTestCase {
         XCTAssertNil(other.olderHistoryCursor)
     }
 
+    /// The whole history, under other names than the turns here have: the times tell what is older.
+    func testAWholeHistoryUnderOtherKeysStillGoesAbove() async throws {
+        let chat = try adopted(turns: 100)
+        await coordinator.hydrateOnOpen(thread: chat, context: context)
+        bridge.age = .beforeTokens
+        bridge.transcripts[Self.cid(1)] = Self.turns(100).map(Self.renamed)
+        await coordinator.loadOlder(of: chat, context: context)
+        XCTAssertEqual(texts(chat), Self.texts(0..<100))
+        XCTAssertNil(chat.olderHistoryCursor)
+    }
+
+    /// Without times nothing can tell, so nothing is added and nothing is called complete.
+    func testAWholeHistoryThatCannotBePlacedIsNotCalledComplete() async throws {
+        let chat = try adopted(turns: 100, dated: false)
+        await coordinator.hydrateOnOpen(thread: chat, context: context)
+        bridge.age = .beforeTokens
+        bridge.transcripts[Self.cid(1)] = Self.turns(100, dated: false).map(Self.renamed)
+        await coordinator.loadOlder(of: chat, context: context)
+        XCTAssertEqual(coordinator.olderLoadStates[chat.id], .failed)
+        XCTAssertEqual(texts(chat), Self.texts(70..<100))
+        XCTAssertEqual(chat.olderHistoryCursor, "s:70")
+    }
+
+    /// A turn held from further up, as after two copies of a chat were merged.
+    func testAWholeHistoryFillsTheGapsAroundATurnThatIsHere() async throws {
+        let chat = try adopted(turns: 100)
+        await coordinator.hydrateOnOpen(thread: chat, context: context)
+        let early = TranscriptMerge.newTurn(from: Self.turns(100)[5])
+        early.thread = chat
+        context.insert(early)
+        try context.save()
+        bridge.age = .beforeTokens
+        await coordinator.loadOlder(of: chat, context: context)
+        XCTAssertEqual(texts(chat), Self.texts(0..<100))
+    }
+
     func testATappedNotificationOpensOnTheNewestPage() async throws {
         bridge.transcripts[Self.cid(7)] = Self.turns(100)
         let tap = PushTap(jobId: nil, conversationId: Self.cid(7))
@@ -607,7 +704,22 @@ final class ChangesOnlySyncTests: XCTestCase {
         XCTAssertFalse(TranscriptScroll.isNearTop(contentOffsetY: 600, containerHeight: 600))
     }
 
+    /// From the moment a finger moves the chat until it comes to rest, an older page must not
+    /// send it back to the end.
+    func testAChatBeingScrolledDoesNotRestAtItsEnd() {
+        for phase in [ScrollPhase.interacting, .decelerating] {
+            XCTAssertEqual(TranscriptScroll.restsAtEnd(phase: phase, isAtBottom: true), false)
+        }
+        XCTAssertEqual(TranscriptScroll.restsAtEnd(phase: .idle, isAtBottom: true), true)
+        XCTAssertEqual(TranscriptScroll.restsAtEnd(phase: .idle, isAtBottom: false), false)
+        XCTAssertNil(TranscriptScroll.restsAtEnd(phase: .animating, isAtBottom: false), "the app's own scroll")
+    }
+
     // MARK: - Fixtures
+
+    private static func renamed(_ t: HydratedTurn) -> HydratedTurn {
+        HydratedTurn(role: t.role, text: t.text, timestamp: t.timestamp, turnKey: "other-" + t.turnKey)
+    }
 
     private func refresh(line: UInt = #line) async {
         let loaded = await coordinator.refreshSessions(context: context)

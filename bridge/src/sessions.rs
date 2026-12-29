@@ -1472,8 +1472,15 @@ pub struct ConversationHydrateQuery {
     pub before: Option<String>,
 }
 
+/// Where a turn stands in a conversation: its segment, then its place in it. `None` for a key
+/// that names no segment of it.
+fn turn_place(session_ids: &[String], key: &str) -> Option<(usize, u64)> {
+    let (sid, at) = key.rsplit_once(':')?;
+    Some((session_ids.iter().position(|s| s == sid)?, at.parse().ok()?))
+}
+
 /// Cut one page from the end of a whole history: its last `n` turns, or the last `n` above the
-/// cursor `before`. Returns them with the cursor for the page above, `None` when there is none.
+/// place `before`. Returns them with the cursor for the page above, `None` when there is none.
 ///
 /// The cursor is the `turn_key` of the page's first turn, which stays where it is while the
 /// conversation grows. When the turn it names is gone (its file was swept), the page is cut at
@@ -1485,16 +1492,16 @@ fn page_turns(
     mut turns: Vec<HydratedTurn>,
     session_ids: &[String],
     n: usize,
-    before: Option<&str>,
-) -> Result<(Vec<HydratedTurn>, Option<String>), String> {
-    // Where a turn stands: its segment, then its place in it.
-    let place = |key: &str| -> Option<(usize, u64)> {
-        let (sid, at) = key.rsplit_once(':')?;
-        Some((session_ids.iter().position(|s| s == sid)?, at.parse().ok()?))
-    };
-    if let Some(before) = before {
-        let end = place(before).ok_or("before is not a cursor of this conversation")?;
-        let below = |t: &HydratedTurn| t.turn_key.as_deref().and_then(place) >= Some(end);
+    before: Option<(usize, u64)>,
+) -> (Vec<HydratedTurn>, Option<String>) {
+    if before.is_some() {
+        let below = |t: &HydratedTurn| {
+            let place = t
+                .turn_key
+                .as_deref()
+                .and_then(|k| turn_place(session_ids, k));
+            place >= before
+        };
         turns.truncate(turns.iter().position(below).unwrap_or(turns.len()));
     }
     let page = turns.split_off(turns.len().saturating_sub(n));
@@ -1502,7 +1509,7 @@ fn page_turns(
         Some(first) if !turns.is_empty() => first.turn_key.clone(),
         _ => None,
     };
-    Ok((page, above))
+    (page, above)
 }
 
 /// Re-attach a conversation's stored artifacts to the hydrated turns that produced them.
@@ -1609,6 +1616,12 @@ pub async fn jesse_conversation_hydrate(
         if paged && params.last.unwrap_or(0) == 0 {
             return Err(refuse("last must be 1 or more".to_string()));
         }
+        let before = match params.before.as_deref() {
+            None => None,
+            Some(key) => Some(turn_place(&rec.session_ids, key).ok_or_else(|| {
+                refuse("before is not a cursor of this conversation".to_string())
+            })?),
+        };
         let dirs = st.transcript_dirs();
         let (mut turns, next_cursor) =
             hydrate_conversation_in(&dirs, &rec.session_ids, start, Some(&st.cfg)).map_err(
@@ -1628,8 +1641,7 @@ pub async fn jesse_conversation_hydrate(
         if let Some(n) = params.last {
             // After the files are attached: a page alone cannot tell which of two replies with
             // the same words returned one.
-            (turns, older) =
-                page_turns(turns, &rec.session_ids, n, params.before.as_deref()).map_err(refuse)?;
+            (turns, older) = page_turns(turns, &rec.session_ids, n, before);
         }
         let mut body = json!({
             "conversation_id": conversation_id,

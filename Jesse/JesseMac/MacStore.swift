@@ -338,6 +338,9 @@ final class MacCoordinator {
         if thread.registeredAt == nil { thread.registeredAt = Date() }
     }
 
+    /// How the sync reads the conversations held here. Injected so a test can make it fail.
+    private let fetch: @MainActor (ModelContext, FetchDescriptor<JesseThread>) throws -> [JesseThread]
+
     /// The bridge's sync token, so a refresh asks only for the conversations that changed, as on
     /// the phone. The ETag below is for a bridge that has none.
     private let listSyncStore = ConversationSyncStore()
@@ -386,7 +389,9 @@ final class MacCoordinator {
          capture: InboxCaptureService? = nil,
          streamStallWindow: TimeInterval = 60,
          pollSpacing: TimeInterval = 1,
-         save: @escaping @MainActor (ModelContext) throws -> Void = { try $0.save() }) {
+         save: @escaping @MainActor (ModelContext) throws -> Void = { try $0.save() },
+         fetch: @escaping @MainActor (ModelContext, FetchDescriptor<JesseThread>) throws -> [JesseThread]
+            = { try $0.fetch($1) }) {
         // Resolved in the body, not in a default argument: the service's default is
         // main-actor-isolated and a default argument is evaluated off the actor.
         self.offline = offline ?? OfflineAnswerService.shared
@@ -399,6 +404,7 @@ final class MacCoordinator {
         self.streamStallWindow = streamStallWindow
         self.pollSpacing = pollSpacing
         self.save = save
+        self.fetch = fetch
     }
 
     private var client: any BridgeClientProtocol { makeClient(configStore.config) }
@@ -1145,7 +1151,8 @@ final class MacCoordinator {
     /// cannot disagree about what counts as a turn already held.
     func hydrate(thread: JesseThread, context: ModelContext) async {
         guard configStore.isConfigured, let cid = thread.conversationId, !cid.isEmpty else { return }
-        let after = MacCursorStore.cursor(cid)
+        // A cursor from another store would leave this copy without its history.
+        let after = thread.canContinueTranscript ? MacCursorStore.cursor(cid) : nil
         do {
             let (turns, next) = try await client.hydrate(conversationId: cid, after: after)
             guard !turns.isEmpty else {
@@ -1256,6 +1263,7 @@ final class MacCoordinator {
         if listSyncStore.isForeign(to: store) {
             sessionsETag = nil
             listSyncStore.setToken(nil, for: store)
+            appliedTombstones = nil
         }
         var pull = ConversationPull(changesSince: listSyncStore.token(for: store))
         while !pull.isFinished {
@@ -1272,17 +1280,26 @@ final class MacCoordinator {
             } else {
                 page = try await cli.conversationsPage(limit: pull.limit, offset: pull.offset)
             }
-            try upsert(page.conversations, deleted: page.deleted, context: context)
-            await sendUnsentFlags(cli, context: context)
+            let tombstones = Set(page.deleted.map(\.conversationId))
+            // Nothing changed, as most refreshes find: no pass over every conversation for that.
+            if !page.isChanges || !page.conversations.isEmpty || tombstones != appliedTombstones {
+                try upsert(page.conversations, deleted: page.deleted, context: context)
+                appliedTombstones = tombstones
+            }
             pull.take(page)
             if let token = pull.token { listSyncStore.setToken(token, for: store) }
         }
+        // Once, after the last page: each is a call against the rate limit the pages share.
+        await sendUnsentFlags(cli, context: context)
         // It never held still long enough to be seen whole: the next refresh reads it again.
         guard pull.isComplete else { return }
         let hasToken = store != nil && pull.token != nil
         sessionsETag = hasToken ? nil : pull.etag
         if !hasToken { listSyncStore.setToken(nil, for: store) }
     }
+
+    /// The deletions the last applied page carried. Every page carries them all.
+    @ObservationIgnored private var appliedTombstones: Set<String>?
 
     /// Take the bridge's newer flags, and remember what is newer here until it has gone up.
     private func applyFlags(_ thread: JesseThread, from c: ConversationSummary) {
@@ -1299,8 +1316,10 @@ final class MacCoordinator {
     /// the next refresh.
     private func sendUnsentFlags(_ cli: any BridgeClientProtocol, context: ModelContext) async {
         for id in unsentFlags.conversationIds {
-            let thread = try? context.fetch(
-                FetchDescriptor<JesseThread>(predicate: #Predicate { $0.conversationId == id })).first
+            // Not read is not gone: the change waits for the next refresh.
+            guard let found = try? fetch(context, FetchDescriptor<JesseThread>(
+                predicate: #Predicate { $0.conversationId == id })) else { continue }
+            let thread = found.first
             guard let push = thread.flatMap(unsentFlags.push) else {
                 unsentFlags.forget(id)
                 continue
@@ -1327,7 +1346,8 @@ final class MacCoordinator {
     /// plan and apply adopt / update / delete-local, then save.
     private func upsert(_ list: [ConversationSummary], deleted: [ConversationTombstone],
                         context: ModelContext) throws {
-        let existing = (try? context.fetch(FetchDescriptor<JesseThread>())) ?? []
+        // Thrown, not taken for an empty store: that would adopt every chat a second time.
+        let existing = try fetch(context, FetchDescriptor<JesseThread>())
 
         // ── Pass 1: legacy bind ────────────────────────────────────────────────────────
         var conversationForSession: [String: String] = [:]
@@ -1345,7 +1365,7 @@ final class MacCoordinator {
         mergeDuplicateThreads(existing, remote: list, context: context)
 
         // ── Pass 3: plan and apply ────────────────────────────────────────────────────
-        let live = (try? context.fetch(FetchDescriptor<JesseThread>())) ?? []
+        let live = try fetch(context, FetchDescriptor<JesseThread>())
         var byConversation: [String: JesseThread] = [:]
         for t in live {
             guard let cid = t.conversationId, !cid.isEmpty else { continue }

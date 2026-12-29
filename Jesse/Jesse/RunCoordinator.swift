@@ -160,6 +160,8 @@ final class RunCoordinator {
     // injected so a test can force a save failure deterministically. Used by the
     // optimistic user-turn save and by `finish`.
     private let save: @MainActor (ModelContext) throws -> Void
+    // How the sync reads the conversations held here. Injected so a test can make it fail.
+    private let fetch: @MainActor (ModelContext, FetchDescriptor<JesseThread>) throws -> [JesseThread]
     // How the poll loop waits between polls. Defaults to a real `Task.sleep`;
     // injected so a test can drive the backoff sequence deterministically without
     // real waiting.
@@ -349,6 +351,8 @@ final class RunCoordinator {
          floor: @escaping @MainActor (JesseMode) -> String? = { PromptStore.floorOverride(for: $0) },
          speak: @escaping @MainActor (String) -> Void = { Speaker.shared.speak($0) },
          save: @escaping @MainActor (ModelContext) throws -> Void = { try $0.save() },
+         fetch: @escaping @MainActor (ModelContext, FetchDescriptor<JesseThread>) throws -> [JesseThread]
+             = { try $0.fetch($1) },
          backgroundTasker: BackgroundTasking = UIKitBackgroundTasking(),
          pollSleep: @escaping @MainActor (TimeInterval) async -> Void = { try? await Task.sleep(for: .seconds($0)) },
          now: @escaping @MainActor () -> Date = { Date() },
@@ -392,6 +396,7 @@ final class RunCoordinator {
         self.floorProvider = floor
         self.speak = speak
         self.save = save
+        self.fetch = fetch
         self.turnWriter = TurnWriter(save: save)
         // Default meal writer: the real HealthKit writer + UserDefaults pending
         // queue, gated by the persisted toggle. Built on the main actor here (its
@@ -1511,6 +1516,7 @@ final class RunCoordinator {
         if listSyncStore.isForeign(to: store) {
             sessionsETag = nil
             listSyncStore.setToken(nil, for: store)
+            appliedTombstones = nil
         }
         var pull = ConversationPull(changesSince: listSyncStore.token(for: store))
         var source = configProvider()
@@ -1564,10 +1570,15 @@ final class RunCoordinator {
     /// refresh.
     private func sendUnsentFlags(client: any JesseClientProtocol, context: ModelContext) {
         for cid in unsentFlags.conversationIds {
-            if let push = thread(conversationId: cid, context: context).flatMap(unsentFlags.push) {
-                flagPushes[cid] = push
-            } else {
-                unsentFlags.forget(cid)
+            do {
+                if let push = try find(conversationId: cid, context: context).flatMap(unsentFlags.push) {
+                    flagPushes[cid] = push
+                } else {
+                    unsentFlags.forget(cid)
+                }
+            } catch {
+                // Not read is not gone: the change waits for the next refresh.
+                Log.run.error("reading a conversation to send its flags failed: \(error.localizedDescription)")
             }
         }
         guard flagPushTask == nil, !flagPushes.isEmpty else { return }
@@ -1586,6 +1597,9 @@ final class RunCoordinator {
         if chatsLoadFailed != failed { chatsLoadFailed = failed }
     }
 
+    /// The deletions the last applied page carried. Every page carries them all.
+    @ObservationIgnored private var appliedTombstones: Set<String>?
+
     /// Read, apply and save pages from where `pull` stands to its end, and only then move the
     /// token past them. False when the pull ended without seeing the whole list.
     private func readPages(_ pull: inout ConversationPull, store: String?,
@@ -1602,9 +1616,16 @@ final class RunCoordinator {
             } else {
                 page = try await client.conversationsPage(limit: pull.limit, offset: pull.offset)
             }
-            let pushes = try applySessionSync(page.conversations, deleted: page.deleted,
-                                              context: context)
-            pushes.forEach(unsentFlags.add)
+            let tombstones = Set(page.deleted.map(\.conversationId))
+            if page.isChanges, page.conversations.isEmpty, tombstones == appliedTombstones {
+                // Nothing changed, as most refreshes find: no pass over every chat for that.
+                if saveOwed { try saveLoaded(context) }
+            } else {
+                let pushes = try applySessionSync(page.conversations, deleted: page.deleted,
+                                                  context: context)
+                pushes.forEach(unsentFlags.add)
+                appliedTombstones = tombstones
+            }
             pull.take(page)
             if let token = pull.token { listSyncStore.setToken(token, for: store) }
             listRetry.reset()
@@ -1658,7 +1679,8 @@ final class RunCoordinator {
     /// 3. **Plan and apply.** Build the held set from `conversationId`, run the shared
     ///    reconciler, then adopt / update / delete-local and reconcile the flags.
     /// 4. **Save once**, if anything changed. A save that fails is thrown, so the pull does not
-    ///    go on to call these chats done.
+    ///    go on to call these chats done. So is a read that fails: taken for an empty store, it
+    ///    would adopt every chat in the list a second time.
     ///
     /// Returns the flags this device changed later than the bridge did. The caller sends those
     /// once the list is in. Nothing here waits, so a tapped notification adopting the same
@@ -1667,7 +1689,7 @@ final class RunCoordinator {
                                   context: ModelContext) throws -> [FlagPush] {
         let signpost = NavTrace.begin("applySessionSync")
         defer { NavTrace.end("applySessionSync", signpost) }
-        let existing = syncThreads(context)
+        let existing = try syncThreads(context)
         var changed = false
 
         // ── Pass 1: legacy bind ────────────────────────────────────────────────────────
@@ -1695,8 +1717,9 @@ final class RunCoordinator {
         // The set the merge left, without a second fetch of every conversation when it
         // merged nothing, which is every pass on a clean store. A fetch of 1,000
         // conversations is about 20 ms on the main actor, and this used to pay it twice.
-        let live = merged == 0 ? existing : Log.nav.interval("syncFetch") {
-            (try? context.fetch(FetchDescriptor<JesseThread>())) ?? []
+        if changed { saveOwed = true }
+        let live = merged == 0 ? existing : try Log.nav.interval("syncFetch") {
+            try fetch(context, FetchDescriptor<JesseThread>())
         }
         var byConversation: [String: JesseThread] = [:]
         for t in live {
@@ -1836,7 +1859,7 @@ final class RunCoordinator {
     /// a delete it has not saved yet. A fetch of 1,000 conversations is about 24 ms on the
     /// main actor, and every pull after a reply paid it (twice, before the merge pass
     /// learned to skip its refetch).
-    private func syncThreads(_ context: ModelContext) -> [JesseThread] {
+    private func syncThreads(_ context: ModelContext) throws -> [JesseThread] {
         watchSaves(context)
         let pending = context.insertedModelsArray.contains { $0 is JesseThread }
             || context.deletedModelsArray.contains { $0 is JesseThread }
@@ -1844,8 +1867,8 @@ final class RunCoordinator {
            held.context == ObjectIdentifier(context) {
             return held.threads.filter { !$0.isDeleted }
         }
-        let fetched = Log.nav.interval("syncFetch") {
-            (try? context.fetch(FetchDescriptor<JesseThread>())) ?? []
+        let fetched = try Log.nav.interval("syncFetch") {
+            try fetch(context, FetchDescriptor<JesseThread>())
         }
         syncThreadSet = pending ? nil : (threadSetGeneration, ObjectIdentifier(context), fetched)
         return fetched
@@ -1956,7 +1979,8 @@ final class RunCoordinator {
 
     /// Pull a conversation's transcript from the bridge when it is opened, cache-first and
     /// offline-tolerant:
-    ///  - cursor PRESENT, import only the delta past it;
+    ///  - cursor PRESENT, import only the delta past it (unless this copy of the conversation has
+    ///    nothing to continue, see `canContinueTranscript`: then as if there were none);
     ///  - cursor ABSENT and the thread already has local turns, it is this device's own
     ///    record, so SEED the cursor to the transcript end and import nothing (unless a turn
     ///    carries the bridge's key: that is an import that was cut short, so import again);
@@ -2043,21 +2067,19 @@ final class RunCoordinator {
         let client = makeClient(config)
         // Before the cursor can move past turns an earlier try imported and could not save.
         if saveOwed { try saveLoaded(context) }
-        if let cursor = hydrationCursorStore.cursor(cid) {
+        if let cursor = cursor(of: thread) {
             try await importTranscript(cid, after: cursor, into: thread, client: client, context: context)
-        } else if thread.turns.contains(where: { $0.sourceKey != nil }) || !startedHere(thread) {
+        } else if thread.turns.contains(where: { $0.sourceKey != nil }) || !thread.startedHere {
             try await importNewestPage(cid, into: thread, client: client, context: context)
         } else {
             try await seedCursorToEnd(cid, from: nil, client: client)
         }
     }
 
-    /// Whether this device holds the conversation from its first message: it was typed here, and
-    /// the bridge took it on after that. One taken on earlier came from the list, and a message
-    /// typed into it before its history loaded does not make it this device's own.
-    private func startedHere(_ thread: JesseThread) -> Bool {
-        guard let first = thread.orderedTurns.first else { return false }
-        return thread.registeredAt.map { first.createdAt <= $0 } ?? true
+    /// Where to go on reading a conversation's transcript, if this copy of it can.
+    private func cursor(of thread: JesseThread) -> String? {
+        guard let cid = thread.conversationId, thread.canContinueTranscript else { return nil }
+        return hydrationCursorStore.cursor(cid)
     }
 
     /// Import the newest page of a conversation this device has no place in yet, and note where
@@ -2068,7 +2090,7 @@ final class RunCoordinator {
         let page: TranscriptPage
         do {
             page = try await client.hydratePage(conversationId: conversationId,
-                                                last: TranscriptPage.turns, before: nil)
+                                                last: TranscriptPage.size, before: nil)
         } catch JesseError.badResponse(404, _) {
             return
         }
@@ -2211,16 +2233,16 @@ final class RunCoordinator {
         let client = makeClient(configProvider())
         Task { [weak self] in
             guard let self else { return }
-            let cursor = self.hydrationCursorStore.cursor(cid)
             // Re-fetch by id: the task runs after the delivery, and the thread may have been
             // deleted (or merged away) in between.
             guard let thread = self.thread(threadID, context: context) else {
                 // Nothing to merge into: just move the cursor so a later open does not
                 // replay the whole transcript.
-                try? await self.seedCursorToEnd(cid, from: cursor, client: client)
+                try? await self.seedCursorToEnd(cid, from: self.hydrationCursorStore.cursor(cid),
+                                                client: client)
                 return
             }
-            if let cursor {
+            if let cursor = self.cursor(of: thread) {
                 try? await self.importTranscript(cid, after: cursor, into: thread,
                                                  client: client, context: context)
             } else {
@@ -2236,7 +2258,7 @@ final class RunCoordinator {
     private(set) var olderLoadStates: [UUID: OlderLoadState] = [:]
     @ObservationIgnored private var olderLoads: [UUID: (retry: LoadRetry, task: Task<Void, Never>)] = [:]
     /// The conversations whose older pages are being fetched one after another.
-    @ObservationIgnored private var olderWalks: [UUID: Task<Void, Never>] = [:]
+    private var olderWalks: [UUID: Task<Void, Never>] = [:]
     /// Between two pages nobody is waiting for. Each is a call against the bridge's rate limit
     /// (30 a minute by default), which sending a message shares.
     static let olderPagePause: TimeInterval = 4
@@ -2308,7 +2330,7 @@ final class RunCoordinator {
         guard let cursor = thread.olderHistoryCursor else { return }
         let page: TranscriptPage
         do {
-            page = try await client.hydratePage(conversationId: cid, last: TranscriptPage.turns,
+            page = try await client.hydratePage(conversationId: cid, last: TranscriptPage.size,
                                                 before: cursor)
         } catch JesseError.badResponse(400, _) {
             // The bridge no longer knows this place. The whole history does not need one.
@@ -2320,9 +2342,9 @@ final class RunCoordinator {
         }
         guard thread.modelContext != nil, !thread.isDeleted, thread.olderHistoryCursor == cursor
         else { return }
-        TranscriptMerge.insertOlder(page, into: thread, context: context) {
+        guard TranscriptMerge.insertOlder(page, into: thread, context: context, attach: {
             Self.attach($0.artifacts, to: $1)
-        }
+        }) else { throw JesseError.decoding }
         try saveLoaded(context)
     }
 
@@ -3248,7 +3270,7 @@ final class RunCoordinator {
               !sessionDeletionStore.pendingIds.contains(cid) else { return nil }
         do {
             let page = try await makeClient(config).hydratePage(
-                conversationId: cid, last: TranscriptPage.turns, before: nil)
+                conversationId: cid, last: TranscriptPage.size, before: nil)
             // The chat is named after its first message, which only a page reaching back to the
             // start has. Otherwise the list names it.
             let first = page.before == nil ? page.turns.first { $0.role == "user" }?.text : nil
@@ -3299,10 +3321,15 @@ final class RunCoordinator {
     /// comparison here is a plain `==`. So the incoming id is lowercased first: matching is
     /// exact, and the normalisation is what makes it exact rather than accidental.
     private func thread(conversationId: String, context: ModelContext) -> JesseThread? {
+        try? find(conversationId: conversationId, context: context)
+    }
+
+    /// The same for a caller to whom "could not be read" is not "is not there".
+    private func find(conversationId: String, context: ModelContext) throws -> JesseThread? {
         let cid = conversationId.lowercased()
         var d = FetchDescriptor<JesseThread>(predicate: #Predicate { $0.conversationId == cid })
         d.fetchLimit = 1
-        return try? context.fetch(d).first
+        return try fetch(context, d).first
     }
 
     // MARK: - AI titles

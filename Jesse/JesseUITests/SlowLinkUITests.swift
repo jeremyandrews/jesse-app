@@ -127,6 +127,8 @@ final class SlowBridgeStub: @unchecked Sendable {
     /// How long every answer takes, and what an older page takes on top.
     var delay: TimeInterval = 1
     var olderPageDelay: TimeInterval = 0
+    /// The long chat is nearly all narration, which folds: a page of it is a few lines.
+    var isFolded = false
 
     let port: UInt16
     private let count: Int
@@ -285,7 +287,8 @@ final class SlowBridgeStub: @unchecked Sendable {
         let first = max(0, end - last)
         let iso = ISO8601DateFormatter()
         let turns: [[String: Any]] = (first..<end).map { n in
-            ["role": n % 2 == 0 ? "user" : "assistant", "text": Self.longText(n),
+            ["role": n % 2 == 0 && !isFolded ? "user" : "assistant", "text": Self.longText(n),
+             "narration": isFolded && n % 30 != 29,
              "turn_key": "sess-\(run)-0:\(n)",
              "timestamp": iso.string(from: started.addingTimeInterval(Double(n - Self.longTurns) * 60))]
         }

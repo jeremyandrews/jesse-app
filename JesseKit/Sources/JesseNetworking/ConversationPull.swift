@@ -40,9 +40,10 @@ public enum FirstConversationsPage: Sendable, Equatable {
 
 /// Where one pull of the conversation list has got to.
 ///
-/// With a token from an earlier pull it asks only for what changed since (`changesSince`). The
-/// answer is the whole pull, unless the bridge does not know the token: then it is the first page
-/// of an ordinary paged pull, and the rest follows as below.
+/// With a token from an earlier pull it asks only for what changed since (`changesSince`), and
+/// goes on from each answer's own token until nothing more is left. When the bridge does not know
+/// the token its answer is the first page of an ordinary paged pull, and the rest follows as
+/// below.
 ///
 /// The bridge cuts every page from the list as it is at that moment, so a chat can move between
 /// two calls: a reply lifts one from further down to the top, already read, and a deletion

@@ -2991,7 +2991,7 @@ fn compressible_type(content_type: &str) -> bool {
 /// gzip for a client whose `Accept-Encoding` allows it; every other client gets the plain
 /// bytes. The layer sits outside the handlers, so an `ETag` stays the hash of the UNCOMPRESSED
 /// body and a tag from a compressed answer matches on the way back in. It adds
-/// `Vary: Accept-Encoding` itself.
+/// `Vary: Accept-Encoding` itself, except on a `304`: see [`vary_on_not_modified`].
 fn compression() -> CompressionLayer<impl Predicate> {
     CompressionLayer::new()
         .gzip(true)
@@ -3003,6 +3003,19 @@ fn compression() -> CompressionLayer<impl Predicate> {
                     .is_some_and(compressible_type)
             },
         ))
+}
+
+/// A `304` has no body to compress, so the compression layer passes it by, and a cache would
+/// then learn from it that the answer does not depend on `Accept-Encoding`. HTTP asks a `304`
+/// for the `Vary` its `200` would have had.
+async fn vary_on_not_modified(mut response: Response) -> Response {
+    use axum::http::{header, HeaderValue};
+    if response.status() == StatusCode::NOT_MODIFIED {
+        response
+            .headers_mut()
+            .append(header::VARY, HeaderValue::from_static("accept-encoding"));
+    }
+    response
 }
 
 /// Build the axum router with its shared state. Kept separate from `main` so
@@ -3128,10 +3141,13 @@ pub fn app(state: AppState) -> Router {
         )
         // The conversation surface: the bridge's own thread identity, keyed on a stable
         // UUID registered at accept time rather than on a CLI transcript filename.
-        .route("/jesse/conversations", get(jesse_conversations))
+        .route(
+            "/jesse/conversations",
+            get(jesse_conversations).route_layer(axum::middleware::from_fn(log_answer)),
+        )
         .route(
             "/jesse/conversations/:conversation_id/transcript",
-            get(jesse_conversation_hydrate),
+            get(jesse_conversation_hydrate).route_layer(axum::middleware::from_fn(log_answer)),
         )
         .route(
             "/jesse/conversation/:conversation_id",
@@ -3226,6 +3242,7 @@ pub fn app(state: AppState) -> Router {
         // added before it. A new route that streams, or that serves a file's own bytes, goes
         // below this line.
         .layer(compression())
+        .layer(axum::middleware::map_response(vary_on_not_modified))
         // The BYTES of one returned file. The reply carries only metadata; this is the
         // one route content moves on, and it is behind the same bearer auth as the rest.
         .route("/jesse/artifact/:id", get(jesse_artifact))

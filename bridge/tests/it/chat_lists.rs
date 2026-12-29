@@ -203,6 +203,10 @@ async fn a_tag_from_a_compressed_answer_gets_an_empty_304() {
             let (status, headers, body) = get(&f.st, uri, sent).await;
             assert_eq!(status, StatusCode::NOT_MODIFIED);
             assert_eq!(headers["etag"], etag);
+            assert_eq!(
+                headers["vary"], "accept-encoding",
+                "a 304 names what the 200 would have varied on"
+            );
             assert!(!headers.contains_key("content-encoding"));
             assert!(body.is_empty());
         }
@@ -353,6 +357,105 @@ async fn tombstones_are_complete_on_every_page() {
         let page = json(&page);
         assert_eq!(page["deleted"], deleted, "offset {offset}");
         assert_eq!(page["total"], 4);
+    }
+}
+
+/// The requests whose log lines `every_answer_logs_its_cost_once` reads. Its own test because
+/// the lines go to the process's stderr: that test runs this one in a child process.
+#[tokio::test]
+#[ignore = "run by every_answer_logs_its_cost_once, which reads what it prints"]
+async fn answers_for_the_log() {
+    let f = chats(3);
+    let (_, headers, body) = get(&f.st, "/jesse/conversations", &[]).await;
+    println!("LIST BYTES {}", body.len());
+    let etag = headers["etag"].to_str().unwrap();
+    let gzip = ("accept-encoding", "gzip");
+    let same = [("if-none-match", etag), gzip];
+    get(&f.st, "/jesse/conversations", &same).await;
+    let (_, _, body) = get(&f.st, "/jesse/conversations?limit=2", &[]).await;
+    println!("PAGE BYTES {}", body.len());
+    let cid = orphan_conversation_id("chat-0");
+    let transcript = format!("/jesse/conversations/{cid}/transcript");
+    let (_, _, body) = get(&f.st, &transcript, &[]).await;
+    println!("TRANSCRIPT BYTES {}", body.len());
+
+    // Refused before anything is built, each at a different step.
+    let unknown = orphan_conversation_id("nobody");
+    for uri in [
+        "/jesse/conversations?limit=private",
+        "/jesse/conversations/private/transcript",
+        &format!("/jesse/conversations/{unknown}/transcript"),
+    ] {
+        get(&f.st, uri, &[]).await;
+    }
+    let resp = app(f.st.clone())
+        .oneshot(conversations_request(Some("Bearer private"), None, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let busy = AppState::new(Config {
+        rate_per_min: 1,
+        ..test_config()
+    });
+    get(&busy, "/jesse/conversations", &[]).await;
+    get(&busy, "/jesse/conversations", &[]).await;
+}
+
+/// The real log of the real router: one line per answer, refused ones included, with the size
+/// before compression and nothing a client or a conversation supplied.
+#[test]
+fn every_answer_logs_its_cost_once() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["chat_lists::answers_for_the_log", "--exact"])
+        .args(["--ignored", "--nocapture", "--test-threads=1"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let size = |label: &str| {
+        let after = stdout.split(label).nth(1).expect(label);
+        after.split_whitespace().next().unwrap().to_string()
+    };
+    let (list, page) = (size("LIST BYTES "), size("PAGE BYTES "));
+    let transcript = size("TRANSCRIPT BYTES ");
+    let logged: Vec<(&str, &str)> = stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("jesse-bridge: answered GET "))
+        .map(|l| l.rsplit_once(" ms=").expect("a time"))
+        .collect();
+    for (line, ms) in &logged {
+        assert!(ms.parse::<u64>().is_ok(), "{line} ms={ms}");
+    }
+    let lines: Vec<&str> = logged.iter().map(|(line, _)| *line).collect();
+    let one = "/jesse/conversations/:conversation_id/transcript";
+    let built = [
+        format!("/jesse/conversations status=200 items=3 bytes={list}"),
+        format!("/jesse/conversations status=304 items=3 bytes={list}"),
+        format!("/jesse/conversations status=200 items=2 bytes={page}"),
+        format!("{one} status=200 items=1 bytes={transcript}"),
+    ];
+    assert_eq!(lines[..4], built, "{stderr}");
+    let refused: Vec<&str> = lines[4..]
+        .iter()
+        .map(|l| l.split(" bytes=").next().unwrap())
+        .collect();
+    let list_status = |s: u16| format!("/jesse/conversations status={s} items=0");
+    let one_status = |s: u16| format!("{one} status={s} items=0");
+    assert_eq!(
+        refused,
+        [
+            list_status(400),
+            one_status(400),
+            one_status(404),
+            list_status(401),
+            list_status(200),
+            list_status(429),
+        ],
+        "{stderr}"
+    );
+    for private in ["private", "question number", "test-token", "chat-0"] {
+        assert!(!lines.iter().any(|l| l.contains(private)), "{private}");
     }
 }
 

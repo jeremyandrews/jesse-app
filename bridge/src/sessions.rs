@@ -447,10 +447,15 @@ pub fn extract_assistant_text(v: &Value) -> Option<String> {
 /// the same first-user text (the mint check must run on the raw text, before any
 /// wrapper stripping).
 pub fn first_user_raw(path: &Path) -> Option<String> {
+    read_first_user(path).ok().flatten()
+}
+
+/// [`first_user_raw`], telling a file that could not be read from one with no user turn.
+fn read_first_user(path: &Path) -> std::io::Result<Option<String>> {
     use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
+    let file = std::fs::File::open(path)?;
     let mut buf = Vec::new();
-    file.take(SESSION_SCAN_BYTES).read_to_end(&mut buf).ok()?;
+    file.take(SESSION_SCAN_BYTES).read_to_end(&mut buf)?;
     let text = String::from_utf8_lossy(&buf);
     for line in text.lines() {
         let line = line.trim();
@@ -463,11 +468,11 @@ pub fn first_user_raw(path: &Path) -> Option<String> {
         if let Some(t) = extract_user_text(&v) {
             let t = t.trim();
             if !t.is_empty() {
-                return Some(t.to_string());
+                return Ok(Some(t.to_string()));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Turn a RAW first-user turn into the list snippet: strip the bridge wrapper (or
@@ -535,7 +540,8 @@ impl FileStamp {
 
 /// Each transcript's list snippet, so the conversation list reads a file once per version of
 /// it instead of once per call. `None` is an answer too: a transcript with no renderable user
-/// turn is not read again until it changes.
+/// turn is not read again until it changes. A read that FAILED is not an answer, so nothing is
+/// kept and the next call tries again.
 ///
 /// A chat that is being written changes its stamp and is read again, which costs one file. An
 /// entry is only ever used with the stamp it was read under, so a removed or replaced file
@@ -554,7 +560,8 @@ impl SnippetCache {
                 return snippet.clone();
             }
         }
-        let snippet = first_user_message(path);
+        let raw = read_first_user(path).ok()?;
+        let snippet = raw.as_deref().and_then(snippet_from_raw);
         self.entries
             .lock_ok()
             .insert(path.to_path_buf(), (stamp, snippet.clone()));
@@ -932,9 +939,9 @@ pub struct ConversationsQuery {
     pub offset: Option<usize>,
 }
 
-/// An answer, with what its log line says about it.
-struct Built {
-    response: Response,
+/// What a list or transcript answer cost, left on the response for [`log_answer`].
+#[derive(Clone, Copy)]
+struct AnswerCost {
     items: usize,
     /// The body's size before compression. On a `304` it is the size of the body that was
     /// built and matched, not of anything sent.
@@ -957,31 +964,55 @@ fn answer_log_line(
     )
 }
 
-/// Build an answer that reads transcript files on a blocking thread, so a slow disk or a long
-/// list never holds up a runtime worker (and the live streams on it), then log what it cost.
-/// The time covers the wait for the thread and the build, and not compression or the network.
-async fn build_off_runtime(
-    route: &'static str,
-    build: impl FnOnce() -> Result<Built, ApiError> + Send + 'static,
-) -> Result<Response, ApiError> {
+/// One log line for every answer of the route it wraps, refusals included, whichever step
+/// refused. It sits inside the compression layer, so the size of an answer with no
+/// [`AnswerCost`] is the plain one too, and the time leaves out compression and the network.
+pub(crate) async fn log_answer(
+    route: axum::extract::MatchedPath,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::body::HttpBody;
     let started = Instant::now();
-    let built = tokio::task::spawn_blocking(build)
-        .await
-        .unwrap_or_else(|e| {
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("could not build the answer: {e}"),
-            ))
-        });
-    let (status, items, bytes) = match &built {
-        Ok(b) => (b.response.status(), b.items, b.bytes),
-        Err((status, message)) => (*status, 0, message.len()),
-    };
+    let response = next.run(request).await;
+    let cost = response.extensions().get::<AnswerCost>().copied();
+    let cost = cost.unwrap_or(AnswerCost {
+        items: 0,
+        bytes: response.body().size_hint().lower() as usize,
+    });
     eprintln!(
         "{}",
-        answer_log_line(route, status, items, bytes, started.elapsed())
+        answer_log_line(
+            route.as_str(),
+            response.status(),
+            cost.items,
+            cost.bytes,
+            started.elapsed()
+        )
     );
-    built.map(|b| b.response)
+    response
+}
+
+/// Build an answer that reads transcript files on a blocking thread, so a slow disk or a long
+/// list never holds up a runtime worker (and the live streams on it).
+///
+/// A panic answers a fixed sentence: its message can quote the conversation being read, and
+/// the panic hook has already put it on stderr.
+async fn build_off_runtime(
+    build: impl FnOnce() -> Result<(AnswerCost, Response), ApiError> + Send + 'static,
+) -> Result<Response, ApiError> {
+    let built = tokio::task::spawn_blocking(build)
+        .await
+        .unwrap_or_else(|_| {
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the answer could not be built".to_string(),
+            ))
+        });
+    built.map(|(cost, mut response)| {
+        response.extensions_mut().insert(cost);
+        response
+    })
 }
 
 /// Serve a list body under a strong ETag: a quoted lowercase hex SHA-256 over the
@@ -1025,9 +1056,9 @@ fn etag_list_response(headers: &HeaderMap, body: String) -> Response {
 /// and leaves it).
 ///
 /// Deletion tombstones ride in the same body as `deleted`, so the ETag covers them
-/// automatically. Every page carries all of them. Every tombstone is reported, whichever key space it was recorded
-/// under: a client only ever acts on an id it actually holds, so an id it does not
-/// recognize is inert.
+/// automatically. Every page carries all of them. Every tombstone is reported, whichever key
+/// space it was recorded under: a client only ever acts on an id it actually holds, so an id
+/// it does not recognize is inert.
 pub async fn jesse_conversations(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1041,7 +1072,7 @@ pub async fn jesse_conversations(
         ));
     }
 
-    build_off_runtime("/jesse/conversations", move || {
+    build_off_runtime(move || {
         let dirs = st.transcript_dirs();
         let now_ms = system_time_to_ms(SystemTime::now());
         for dir in &dirs {
@@ -1072,11 +1103,11 @@ pub async fn jesse_conversations(
             body["has_more"] = json!(page.offset.saturating_add(items) < total);
         }
         let body = body.to_string();
-        Ok(Built {
+        let cost = AnswerCost {
             items,
             bytes: body.len(),
-            response: etag_list_response(&headers, body),
-        })
+        };
+        Ok((cost, etag_list_response(&headers, body)))
     })
     .await
 }
@@ -1490,50 +1521,41 @@ pub async fn jesse_conversation_hydrate(
     if let Err(msg) = validate_conversation_id(&conversation_id) {
         return Err((StatusCode::BAD_REQUEST, msg));
     }
-    build_off_runtime(
-        "/jesse/conversations/:conversation_id/transcript",
-        move || {
-            let Some(rec) = st.conversations.get(&conversation_id) else {
-                return Err((StatusCode::NOT_FOUND, "unknown conversation".to_string()));
-            };
-            let start = parse_hydrate_cursor(params.after.as_deref())
-                .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
-            let dirs = st.transcript_dirs();
-            let (mut turns, next_cursor) =
-                hydrate_conversation_in(&dirs, &rec.session_ids, start, Some(&st.cfg)).map_err(
-                    |e| {
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("could not read conversation transcript: {e}"),
-                        )
-                    },
-                )?;
-            // A RELOADED TRANSCRIPT STILL SHOWS ITS ARTIFACTS. Without this, a device that
-            // rebuilt a thread from the bridge would render every older turn's returned file as
-            // if it had never existed — the file would still be in the store, still fetchable,
-            // and completely invisible. See `attach_artifacts` for the binding.
-            attach_artifacts(&mut turns, &st.artifacts.for_conversation(&conversation_id));
-            let body = serde_json::to_string(&json!({
-                "conversation_id": conversation_id,
-                "turns": turns,
-                "next_cursor": next_cursor,
-            }))
-            .unwrap_or_else(|_| r#"{"turns":[]}"#.to_string());
-            Ok(Built {
-                items: turns.len(),
-                bytes: body.len(),
-                response: (
-                    StatusCode::OK,
-                    [(
-                        axum::http::header::CONTENT_TYPE,
-                        "application/json".to_string(),
-                    )],
-                    body,
-                )
-                    .into_response(),
-            })
-        },
-    )
+    build_off_runtime(move || {
+        let Some(rec) = st.conversations.get(&conversation_id) else {
+            return Err((StatusCode::NOT_FOUND, "unknown conversation".to_string()));
+        };
+        let start = parse_hydrate_cursor(params.after.as_deref())
+            .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+        let dirs = st.transcript_dirs();
+        let (mut turns, next_cursor) =
+            hydrate_conversation_in(&dirs, &rec.session_ids, start, Some(&st.cfg)).map_err(
+                |e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("could not read conversation transcript: {e}"),
+                    )
+                },
+            )?;
+        // A RELOADED TRANSCRIPT STILL SHOWS ITS ARTIFACTS. Without this, a device that
+        // rebuilt a thread from the bridge would render every older turn's returned file as
+        // if it had never existed — the file would still be in the store, still fetchable,
+        // and completely invisible. See `attach_artifacts` for the binding.
+        attach_artifacts(&mut turns, &st.artifacts.for_conversation(&conversation_id));
+        let body = serde_json::to_string(&json!({
+            "conversation_id": conversation_id,
+            "turns": turns,
+            "next_cursor": next_cursor,
+        }))
+        .unwrap_or_else(|_| r#"{"turns":[]}"#.to_string());
+        let cost = AnswerCost {
+            items: turns.len(),
+            bytes: body.len(),
+        };
+        let json = "application/json".to_string();
+        let headers = [(axum::http::header::CONTENT_TYPE, json)];
+        Ok((cost, (StatusCode::OK, headers, body).into_response()))
+    })
     .await
 }
 
@@ -2132,6 +2154,36 @@ mod tests {
             "the same stamp reads no file"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A read that fails says nothing about the file, so it is tried again on the next call
+    /// even though the file's stamp has not moved.
+    #[test]
+    fn a_failed_read_is_not_kept_as_a_transcript_with_no_message() {
+        let cache = SnippetCache::default();
+        let dir = temp_dir();
+        let path = dir.join("s.jsonl");
+        write(
+            &dir,
+            "s.jsonl",
+            "{\"type\":\"user\",\"message\":{\"content\":\"hello\"}}\n",
+        );
+        let stamp = FileStamp::of(&std::fs::metadata(&path).unwrap());
+        std::fs::rename(&path, dir.join("away")).unwrap();
+        assert_eq!(cache.get(&path, stamp), None);
+        std::fs::rename(dir.join("away"), &path).unwrap();
+        assert_eq!(cache.get(&path, stamp).as_deref(), Some("hello"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The builders handle private text, and a panic message can quote it.
+    #[tokio::test]
+    async fn a_panic_while_building_an_answer_is_not_quoted_to_the_client() {
+        let (status, message) = build_off_runtime(|| panic!("a private sentence"))
+            .await
+            .expect_err("the panic becomes an error answer");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!message.contains("private"), "{message}");
     }
 
     #[test]

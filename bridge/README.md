@@ -2867,20 +2867,22 @@ curl -s http://127.0.0.1:8765/jesse/conversations \
   are skipped; non-`.jsonl` files and subdirectories are ignored; a filename that
   isn't a plain component is skipped defensively (a listing can never reach outside
   the projects dir).
-- **Cost.** Every call takes one `stat` per bound transcript. The first message of each file
-  is kept in memory and read again only when the file changes, so a file is not opened on
-  every call. The work runs off the async worker threads.
-- **One log line per answer**, for this route and the transcript below:
+- **Cost.** Every call looks up the metadata of every bound transcript and of every file in
+  the transcript directories, whatever the page, so it grows with their number. The first
+  message of each file is kept in memory and read again only when the file changes, so a file
+  is not opened on every call. The work runs off the async worker threads.
+- **One log line per answer**, refusals included, for this route and the transcript below:
   `jesse-bridge: answered GET /jesse/conversations status=200 items=50 bytes=27502 ms=22`.
   `bytes` is the body before compression (on a `304`, the body that was built and matched),
-  `ms` the time to build it. Never an id, a title, text or a token.
+  `ms` the time to build it, without compression or the network. Never an id, a title, text or a token.
 
 ### Compressed answers
 
 Every JSON or text answer over 1 KB is gzipped for a client whose `Accept-Encoding` allows it,
 with `Content-Encoding: gzip` and `Vary: Accept-Encoding`. A client that does not ask gets the
-plain bytes. An `ETag` is always the hash of the uncompressed body, so a tag taken from a
-compressed answer matches on the next request. Two routes are never compressed: the live stream
+plain bytes. Compression never changes an `ETag`: whatever a route derives its tag from, the tag
+is the same for the gzipped and the plain answer, so one taken from a compressed answer matches
+on the next request, and the `304` carries the same `Vary`. Two routes are never compressed: the live stream
 (`GET /jesse/stream/{job_id}`), whose events must leave as they happen, and artifact bytes
 (`GET /jesse/artifact/{id}`).
 

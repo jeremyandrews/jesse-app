@@ -501,7 +501,7 @@ final class SessionSyncTests: XCTestCase {
                                           deletion: scratchDeletionStore())
 
         // Two GENUINELY overlapping refreshes: the fake's list call suspends, so the second
-        // call lands while the first is still in progress and must observe its flag. Started as
+        // call lands while the first is still in progress and must share it. Started as
         // MainActor-isolated child tasks so the non-Sendable `ModelContext` never crosses an
         // isolation boundary, which is also how the app fires them (both from MainActor view
         // lifecycle hooks).
@@ -510,9 +510,13 @@ final class SessionSyncTests: XCTestCase {
         // Let the first reach its suspended list call.
         await waitUntil("the first refresh to be in flight") { fake.listCalls == 1 }
         let second = Task { @MainActor in await coordinator.refreshSessions(context: context) }
-        await second.value
+        // The second waits for the first one's result, so the list has to answer before either
+        // returns.
+        for _ in 0..<20 { await Task.yield() }
         XCTAssertEqual(fake.listCalls, 1, "the overlapping refresh never issued its own fetch")
         fake.releaseList()
+        await second.value
+        XCTAssertEqual(threadCount(context), 1, "the second caller returns to the finished list")
         await first.value
 
         XCTAssertEqual(threadCount(context), 1, "the overlapping pass did not adopt a second copy")

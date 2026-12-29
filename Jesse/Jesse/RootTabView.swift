@@ -290,6 +290,8 @@ struct RootTabView: View {
             ArtifactViewerUITestSeam.arm(context: context)
             // The same, for the navigation cost measurement (see `ScaleSeedUITestSeam`).
             ScaleSeedUITestSeam.arm(context: context)
+            // The same, for a tap on a chat this phone does not hold (see `EmptyStoreUITestSeam`).
+            EmptyStoreUITestSeam.arm()
             buildTheReplayer()
             todayModel.refreshPending()
             healthModel.refreshPending()

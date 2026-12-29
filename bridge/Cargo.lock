@@ -1335,6 +1335,7 @@ dependencies = [
  "chrono-tz",
  "csv",
  "diffy",
+ "flate2",
  "futures-core",
  "humantime",
  "iana-time-zone",

@@ -29,6 +29,8 @@ struct ContentView: View {
     @State private var path: [JesseThread] = []
     /// Whether the launch startup work has run (see `appeared`).
     @State private var startedUp = false
+    /// Whether a tapped notification's chat is being fetched, which the list says meanwhile.
+    @State private var isOpeningTap = false
     /// The note a citation link in an offline answer asked for, presented as a sheet.
     @State private var citedNote: VaultNoteRoute?
     /// A `[[wiki link]]` tapped in a reply. Held as its own object rather than folded
@@ -52,7 +54,7 @@ struct ContentView: View {
     // just fetched. See `BridgeReachabilityModel.shared`.
     private let reachability = BridgeReachabilityModel.shared
 
-    /// The list-level offline banner shows only when paired AND a probe came back
+    /// The list-level offline banner shows only when paired AND the bridge was found
     /// unreachable (pure `shouldShowOfflineBanner`).
     private var offlineBannerVisible: Bool {
         shouldShowOfflineBanner(isConfigured: config.isConfigured, reachability: reachability.state)
@@ -66,7 +68,8 @@ struct ContentView: View {
                 NavigationStack(path: $path) {
                     ThreadListView(path: $path, config: $config, showSettings: $showSettings,
                                    pairViaScanner: $pairViaScanner,
-                                   showOfflineBanner: offlineBannerVisible)
+                                   showOfflineBanner: offlineBannerVisible,
+                                   isOpeningTap: isOpeningTap)
                         .navigationDestination(for: JesseThread.self) { thread in
                             ThreadDetailView(thread: thread)
                         }
@@ -76,7 +79,8 @@ struct ContentView: View {
                 NavigationSplitView(columnVisibility: $columnVisibility) {
                     ThreadListView(path: $path, config: $config, showSettings: $showSettings,
                                    pairViaScanner: $pairViaScanner,
-                                   showOfflineBanner: offlineBannerVisible)
+                                   showOfflineBanner: offlineBannerVisible,
+                                   isOpeningTap: isOpeningTap)
                         .navigationSplitViewColumnWidth(min: 320, ideal: 360)
                 } detail: {
                     if let thread = path.last {
@@ -111,7 +115,7 @@ struct ContentView: View {
             switch phase {
             case .active:
                 coordinator.resume(context: context)
-                Task { await coordinator.refreshSessions(context: context) }
+                coordinator.reloadAfterInterruption(context: context)
                 inbox.drain()
                 // A recording shared while the app was away. Draining on foreground —
                 // and not only on the URL open the extension attempts — is what makes
@@ -183,8 +187,8 @@ struct ContentView: View {
         .onChange(of: pushRouter.pendingTap) { _, tap in
             guard let tap else { return }
             // NOT cleared here. The other pending values above are consumed before their
-            // work because their work is synchronous; routing a tap now awaits a session
-            // sync in its third branch, and clearing first meant a tap that arrived while
+            // work because their work is synchronous; routing a tap now awaits a transcript
+            // in its third branch, and clearing first meant a tap that arrived while
             // the view was still coming up was thrown away mid-resolve. It is cleared in
             // `openThread`, once routing has resolved or definitively failed.
             Task { await openThread(for: tap) }
@@ -276,8 +280,16 @@ struct ContentView: View {
     private func openThread(for tap: PushTap) async {
         let liveThreadID = tap.jobId.flatMap { coordinator.threadID(forJobId: $0) }
         coordinator.resume(context: context)
+        // A chat this phone does not hold comes over the network, which can take a while. Go to
+        // the list now and say so there, rather than leave the tap looking dead.
+        if tap.conversationId != nil,
+           coordinator.heldThread(forTap: tap, liveThreadID: liveThreadID, context: context) == nil {
+            ThreadLanding.showList(selection: &selectedTab, path: &path)
+            isOpeningTap = true
+        }
         let thread = await coordinator.thread(forTap: tap, liveThreadID: liveThreadID, context: context)
-        if pushRouter.pendingTap == tap { pushRouter.pendingTap = nil }
+        guard pushRouter.finish(tap) else { return }
+        isOpeningTap = false
         guard let thread else {
             // Not silent. Landing on the thread list is the pre-existing behaviour and an
             // acceptable one; landing there with no record of why is what made this
@@ -288,7 +300,7 @@ struct ContentView: View {
             // And actually show it. "Showing the thread list" was only true when Chats
             // already happened to be selected; from any other tab the tap used to do
             // nothing visible at all, which reads as a dead notification.
-            selectedTab = .chats
+            ThreadLanding.showList(selection: &selectedTab, path: &path)
             return
         }
         land(on: thread)

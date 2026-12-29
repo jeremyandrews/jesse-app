@@ -139,6 +139,8 @@ final class SessionFlagSyncTests: XCTestCase {
         await coordinator.refreshSessions(context: context)
 
         XCTAssertTrue(thread.isFavorite, "local wins → not overwritten")
+        // The refresh returns with the list; the star goes up on its own time.
+        await waitUntil("the favorite push to fire") { !fake.recorder.calls.isEmpty }
         XCTAssertEqual(fake.recorder.calls.count, 1, "the newer local value is pushed up")
         XCTAssertEqual(fake.recorder.calls.first?.favorite, FlagWrite(value: true, updatedMs: 300))
     }

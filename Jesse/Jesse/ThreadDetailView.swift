@@ -215,6 +215,7 @@ struct ThreadDetailView: View {
         .task(id: thread.id) {
             await coordinator.hydrateOnOpen(thread: thread, context: context)
         }
+        .onDisappear { [id = thread.id] in coordinator.transcriptClosed(id) }
         // A staged discussion opens ON the composer, empty and focused: not firing a
         // turn is only an improvement if the user's first move is to type. (A thread
         // opened any other way keeps the keyboard down, as before.)
@@ -329,7 +330,12 @@ struct ThreadDetailView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    if turns.isEmpty && !running {
+                    let notice = TranscriptNotice.decide(
+                        coordinator.transcriptLoadStates[thread.id],
+                        isEmpty: turns.isEmpty, running: running)
+                    if let notice {
+                        transcriptNotice(notice)
+                    } else if turns.isEmpty && !running {
                         Text(thread.modeValue == .ask
                              ? "Ask Jesse anything about the vault."
                              : "Tell Jesse something to capture.")
@@ -453,6 +459,35 @@ struct ThreadDetailView: View {
             // after) a reply. Hidden while following, so it's out of the way.
             .overlay(alignment: .bottomTrailing) { jumpToLatestButton(proxy) }
         }
+    }
+
+    @ViewBuilder
+    private func transcriptNotice(_ notice: TranscriptNotice) -> some View {
+        switch notice {
+        case .loading:
+            ProgressView(TranscriptNotice.loadingText)
+                .frame(maxWidth: .infinity)
+                .padding(.top, 40)
+        case .failedEmpty:
+            ContentUnavailableView {
+                Label(TranscriptNotice.failedText, systemImage: "exclamationmark.bubble")
+            } actions: {
+                Button(TranscriptNotice.retryText, action: reloadTranscript)
+                    .buttonStyle(.borderedProminent)
+            }
+        case .failedLine:
+            HStack(spacing: 8) {
+                Text(TranscriptNotice.failedText)
+                    .foregroundStyle(.secondary)
+                Button(TranscriptNotice.retryText, action: reloadTranscript)
+            }
+            .font(.caption)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func reloadTranscript() {
+        Task { await coordinator.hydrateOnOpen(thread: thread, context: context) }
     }
 
     /// One rendered transcript row. A user turn keeps its per-message failure line (Retry /

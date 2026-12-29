@@ -639,13 +639,19 @@ public enum ConversationsResult: Sendable, Equatable {
 struct JesseConversationsBody: Decodable {
     let conversations: [ConversationSummary]
     let deleted: [ConversationTombstone]
+    /// Both only on a page (`?limit=`).
+    let total: Int?
+    let hasMore: Bool
     enum CodingKeys: String, CodingKey {
-        case conversations, deleted
+        case conversations, deleted, total
+        case hasMore = "has_more"
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         conversations = try c.decodeIfPresent([ConversationSummary].self, forKey: .conversations) ?? []
         deleted = try c.decodeIfPresent([ConversationTombstone].self, forKey: .deleted) ?? []
+        total = try c.decodeIfPresent(Int.self, forKey: .total)
+        hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
     }
 }
 

@@ -70,6 +70,11 @@ protocol JesseClientProtocol: FlagSyncing, Sendable {
     /// adopt, update and delete-local against the bridge's own thread records. Defaulted to
     /// `.notModified` so a fake need not model the list.
     func listConversations(etag: String?) async throws -> ConversationsResult
+    /// The same list a page at a time, which is how the app reads it: the first page, or
+    /// `.notModified` when nothing in the WHOLE list changed since `etag`, then the rest. A
+    /// fake that models only the whole list serves it as the one page there is.
+    func firstConversationsPage(etag: String?, limit: Int) async throws -> FirstConversationsPage
+    func conversationsPage(limit: Int, offset: Int) async throws -> ConversationsPage
     /// Pull a conversation's transcript delta (`GET /jesse/conversations/{id}/transcript`,
     /// `?after=` OPAQUE cursor) so an adopted or opened conversation can hydrate on demand.
     /// Returns the ordered turns appended since `cursor` and the next cursor. Defaulted in
@@ -156,6 +161,17 @@ extension JesseClientProtocol {
     // Default "nothing to sync": a fake that doesn't model the conversation list behaves
     // like an unchanged (304) list, so the sync pass is a no-op for it.
     func listConversations(etag: String?) async throws -> ConversationsResult { .notModified }
+    func firstConversationsPage(etag: String?, limit: Int) async throws -> FirstConversationsPage {
+        switch try await listConversations(etag: etag) {
+        case .notModified:
+            return .notModified
+        case let .conversations(list, deleted, etag):
+            return .page(ConversationsPage(conversations: list, deleted: deleted, etag: etag))
+        }
+    }
+    func conversationsPage(limit: Int, offset: Int) async throws -> ConversationsPage {
+        ConversationsPage(conversations: [], deleted: [], etag: nil)
+    }
     // Default "unknown conversation": a fake that doesn't model hydration behaves like a
     // bridge with nothing to serve (404), so an open leaves the cached copy untouched.
     func hydrate(conversationId: String, after cursor: String?) async throws
@@ -459,6 +475,12 @@ struct JesseClient: JesseClientProtocol {
     }
     func listConversations(etag: String?) async throws -> ConversationsResult {
         try await bridge.listConversations(etag: etag)
+    }
+    func firstConversationsPage(etag: String?, limit: Int) async throws -> FirstConversationsPage {
+        try await bridge.firstConversationsPage(etag: etag, limit: limit)
+    }
+    func conversationsPage(limit: Int, offset: Int) async throws -> ConversationsPage {
+        try await bridge.conversationsPage(limit: limit, offset: offset)
     }
     func hydrate(conversationId: String, after cursor: String?) async throws
         -> (turns: [HydratedTurn], nextCursor: String) {

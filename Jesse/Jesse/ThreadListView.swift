@@ -43,6 +43,8 @@ struct ThreadListView: View {
     // state. The reachability probe lives in `ContentView`; the decision is the
     // pure `shouldShowOfflineBanner`.
     var showOfflineBanner = false
+    /// A tapped notification's chat is on its way from the bridge.
+    var isOpeningTap = false
 
     // Which scope the list is showing, remembered across launches. All is the
     // default; Favorites narrows to starred threads; Watch narrows to threads
@@ -170,6 +172,12 @@ struct ThreadListView: View {
             if showOfflineBanner {
                 offlineBanner
             }
+            if isOpeningTap {
+                quietLine(Self.openingChatText)
+            }
+            if coordinator.chatsLoadFailed {
+                quietLine(Self.loadFailedText)
+            }
             // Only meaningful once there's at least one conversation to filter.
             if !threads.isEmpty {
                 Picker("Filter", selection: $scopeRaw) {
@@ -188,6 +196,7 @@ struct ThreadListView: View {
                 .padding(.horizontal)
                 .padding(.bottom, searchActive ? 6 : 0)
             content
+                .refreshable { await coordinator.refreshSessions(context: context) }
         }
         .modifier(searchDriving)
         .navigationTitle("Jesse")
@@ -284,6 +293,28 @@ struct ThreadListView: View {
     /// answer from the vault is answered at once, and only the rest wait for Jesse.
     static let offlineBannerText = "Can't reach Jesse. Check that your Mac is on and connected."
 
+    static let loadFailedText = "Could not load new chats. Pull to try again."
+    static let openingChatText = "Opening the chat…"
+
+    /// One line of status above the list, quieter than the offline banner: the chats that are
+    /// here still work.
+    private func quietLine(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal)
+            .padding(.vertical, 6)
+    }
+
+    /// An empty state that can still be pulled to refresh, which needs something that scrolls.
+    private func pullable<Content: View>(@ViewBuilder _ empty: () -> Content) -> some View {
+        ScrollView {
+            empty().containerRelativeFrame([.horizontal, .vertical])
+        }
+    }
+
     /// "Can't reach the bridge" bar atop the list — the phone's echo of the watch's
     /// `.queued` state, warning offline before the user composes. Warning-orange to
     /// match the recoverable-error styling in the transcript.
@@ -324,39 +355,51 @@ struct ThreadListView: View {
                     .buttonStyle(.borderedProminent)
                 }
             case .noConversations:
-                ContentUnavailableView {
-                    Label("No conversations yet", systemImage: "bubble.left.and.bubble.right")
-                } description: {
-                    Text("Tap + to start one.")
+                pullable {
+                    // "None yet" is a claim about the bridge, so only a list that loaded makes it.
+                    if coordinator.isLoadingChats {
+                        ProgressView("Loading chats…")
+                    } else if coordinator.chatsLoadFailed {
+                        ContentUnavailableView("Chats not loaded",
+                                               systemImage: "bubble.left.and.bubble.right")
+                    } else {
+                        ContentUnavailableView {
+                            Label("No conversations yet", systemImage: "bubble.left.and.bubble.right")
+                        } description: {
+                            Text("Tap + to start one.")
+                        }
+                    }
                 }
             }
         } else if visible.isEmpty {
             // A scope filter is on but nothing matches it yet. The picker above
             // stays visible so you can switch back to All.
-            switch scope {
-            case .watch:
-                ContentUnavailableView {
-                    Label("No watch conversations yet", systemImage: "applewatch")
-                } description: {
-                    Text("Messages you send from your Apple Watch appear here.")
-                }
-            case .auto:
-                ContentUnavailableView {
-                    Label("No automatic conversations yet", systemImage: "bolt.heart")
-                } description: {
-                    Text("When a new weigh-in or workout reaches Apple Health, the conversation that logs it appears here.")
-                }
-            case .archived:
-                ContentUnavailableView {
-                    Label("No archived conversations", systemImage: "archivebox")
-                } description: {
-                    Text("Swipe a conversation and tap Archive to hide it from your list. It stays here until you restore it.")
-                }
-            default:
-                ContentUnavailableView {
-                    Label("No favorites yet", systemImage: "star")
-                } description: {
-                    Text("Swipe a conversation and tap Favorite to star it.")
+            pullable {
+                switch scope {
+                case .watch:
+                    ContentUnavailableView {
+                        Label("No watch conversations yet", systemImage: "applewatch")
+                    } description: {
+                        Text("Messages you send from your Apple Watch appear here.")
+                    }
+                case .auto:
+                    ContentUnavailableView {
+                        Label("No automatic conversations yet", systemImage: "bolt.heart")
+                    } description: {
+                        Text("When a new weigh-in or workout reaches Apple Health, the conversation that logs it appears here.")
+                    }
+                case .archived:
+                    ContentUnavailableView {
+                        Label("No archived conversations", systemImage: "archivebox")
+                    } description: {
+                        Text("Swipe a conversation and tap Archive to hide it from your list. It stays here until you restore it.")
+                    }
+                default:
+                    ContentUnavailableView {
+                        Label("No favorites yet", systemImage: "star")
+                    } description: {
+                        Text("Swipe a conversation and tap Favorite to star it.")
+                    }
                 }
             }
         } else if let found = searchRows {
@@ -655,13 +698,11 @@ struct ThreadListView: View {
         for index in offsets {
             let thread = sectionThreads[index]
             coordinator.cancel(thread.id)
-            // If the thread had a bridge session, durably enqueue its remote deletion
-            // (DELETE /jesse/session/{id}) BEFORE the local delete reads it — the
+            // If the bridge knows the thread, durably enqueue its remote deletion
+            // (DELETE /jesse/conversation/{id}) BEFORE the local delete reads it — the
             // local SwiftData delete stays instant; the remote reclaim is best-effort
             // and retried on the next foreground if the laptop is asleep now.
-            if let sessionId = thread.sessionId, !sessionId.isEmpty {
-                coordinator.enqueueSessionDeletion(sessionId)
-            }
+            coordinator.enqueueDeletion(of: thread)
             // The draft lives outside the object graph, so it no longer cascades with the
             // row — say so here. `ComposerDraftStore.sweep` at launch is the backstop for
             // any path that forgets.
@@ -817,8 +858,10 @@ final class ThreadListLayoutCache {
     }
 }
 
-/// The abandoned conversations `pruneEmpty` removes: purely local (no `sessionId`) and
-/// with no turns, unless the caller says to keep one.
+/// The abandoned conversations `pruneEmpty` removes: purely local (no `sessionId`, and never
+/// registered with the bridge) and with no turns, unless the caller says to keep one. A chat the
+/// list adopted before its first turn finished has no session yet, but it is registered: only
+/// the bridge may take it away.
 ///
 /// EMPTINESS IS ANSWERED BY THE STORE, never by touching a conversation's turns. This
 /// used to loop over every conversation in the list and read `turns.isEmpty` first, which
@@ -831,7 +874,7 @@ enum EmptyConversations {
 
     static func candidates() -> FetchDescriptor<JesseThread> {
         FetchDescriptor<JesseThread>(
-            predicate: #Predicate { $0.sessionId == nil && $0.turns.isEmpty })
+            predicate: #Predicate { $0.sessionId == nil && $0.registeredAt == nil && $0.turns.isEmpty })
     }
 
     /// Test hook: how many conversations the last reap loaded. Only candidates may be, so a

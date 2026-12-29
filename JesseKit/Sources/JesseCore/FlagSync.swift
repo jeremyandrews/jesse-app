@@ -66,6 +66,27 @@ public nonisolated protocol FlagSyncing: Sendable {
                               read: ReadWrite?) async throws
 }
 
+/// The flags of one conversation this device changed later than the bridge did, on their way up.
+public nonisolated struct FlagPush: Equatable, Sendable {
+    public let conversationId: String
+    public let favorite: FlagWrite?
+    public let archived: FlagWrite?
+    public let read: ReadWrite?
+
+    public init(conversationId: String, favorite: FlagWrite? = nil, archived: FlagWrite? = nil,
+                read: ReadWrite? = nil) {
+        self.conversationId = conversationId
+        self.favorite = favorite
+        self.archived = archived
+        self.read = read
+    }
+
+    public func send(to client: any FlagSyncing) async throws {
+        try await client.setFlags(conversationId: conversationId, favorite: favorite,
+                                  archived: archived, read: read)
+    }
+}
+
 public extension FlagSyncing {
     nonisolated func setFlags(conversationId: String, favorite: FlagWrite?, archived: FlagWrite?,
                               read: ReadWrite?) async throws {}
@@ -142,7 +163,24 @@ public enum FlagReconciler {
                                  serverArchived: Bool, serverArchivedUpdatedMs: Int,
                                  serverReadThroughMs: Int = 0, serverReadUpdatedMs: Int = 0,
                                  client: any FlagSyncing) async -> Bool {
-        guard let cid = thread.conversationId, !cid.isEmpty else { return false }
+        let (changed, push) = apply(
+            thread: thread,
+            serverFavorite: serverFavorite, serverFavoriteUpdatedMs: serverFavoriteUpdatedMs,
+            serverArchived: serverArchived, serverArchivedUpdatedMs: serverArchivedUpdatedMs,
+            serverReadThroughMs: serverReadThroughMs, serverReadUpdatedMs: serverReadUpdatedMs)
+        try? await push?.send(to: client)
+        return changed
+    }
+
+    /// The local half of `reconcile`: adopt every strictly-newer server value now, and return
+    /// what has to go up instead of sending it. For a caller that must save before it waits on
+    /// the network.
+    public static func apply(thread: JesseThread,
+                             serverFavorite: Bool, serverFavoriteUpdatedMs: Int,
+                             serverArchived: Bool, serverArchivedUpdatedMs: Int,
+                             serverReadThroughMs: Int = 0, serverReadUpdatedMs: Int = 0)
+        -> (changed: Bool, push: FlagPush?) {
+        guard let cid = thread.conversationId, !cid.isEmpty else { return (false, nil) }
 
         let favorite = decide(localValue: thread.isFavorite, localMs: thread.favoriteUpdatedMs,
                               serverValue: serverFavorite, serverMs: serverFavoriteUpdatedMs)
@@ -185,10 +223,10 @@ public enum FlagReconciler {
             break
         }
 
-        if favoritePush != nil || archivedPush != nil || readPush != nil {
-            try? await client.setFlags(conversationId: cid, favorite: favoritePush,
-                                       archived: archivedPush, read: readPush)
+        guard favoritePush != nil || archivedPush != nil || readPush != nil else {
+            return (localChanged, nil)
         }
-        return localChanged
+        return (localChanged, FlagPush(conversationId: cid, favorite: favoritePush,
+                                       archived: archivedPush, read: readPush))
     }
 }

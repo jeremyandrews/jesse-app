@@ -30,6 +30,10 @@ use jesse_bridge::hostrun::{
 };
 use serde_json::json;
 
+// The one way a test writes a script it will start, shared with the crate's unit tests.
+#[path = "../src/testutil/executable.rs"]
+mod executable;
+
 const SECRET: &str = "s3cr3t-env-value-9a71";
 const PLAIN: &str = "plain-env-value-41be";
 
@@ -227,7 +231,8 @@ fn main() {
     .unwrap();
     let dump = base.join("agent-env.txt");
     let stub = base.join("claude-stub");
-    std::fs::write(
+    // Never written in this process: see `src/testutil/executable.rs` for the ETXTBSY race.
+    executable::write_executable(
         &stub,
         format!(
             "#!/bin/sh\n/bin/cat > /dev/null\n/usr/bin/env > '{}'\n\
@@ -236,14 +241,7 @@ fn main() {
              printf 'Stub done.\\n' > \"$JESSE_RUN_REPORT\"\n",
             dump.display()
         ),
-    )
-    .unwrap();
-    assert!(Command::new("/bin/chmod")
-        .arg("755")
-        .arg(&stub)
-        .status()
-        .unwrap()
-        .success());
+    );
 
     let runner = PathBuf::from(env!("CARGO_BIN_EXE_jesse-runner"));
     let mut repos = BTreeMap::new();

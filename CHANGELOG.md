@@ -14,6 +14,10 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.273.1] - 2026-12-30
+
+**Tests that start a script or Git hook they just wrote, in the bridge and the eval harness, place it through `write_executable`, so the start can no longer fail with "Text file busy"** ([#429](https://github.com/jeremyandrews/jesse-app/pull/429)).
+
 ## [App 1.0 (234)] - 2026-12-30
 
 **The app no longer crashes at launch when several HealthKit queries log their dates at once: libc builds its number formatting table on first use and is not safe when two threads do so together, so the app now builds it before UIKit and its own code start** ([#428](https://github.com/jeremyandrews/jesse-app/pull/428)).

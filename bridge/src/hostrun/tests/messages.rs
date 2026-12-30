@@ -17,13 +17,10 @@ pub(super) fn hook_fires(r: &Rig, run_id: &str, at: &str) -> Option<String> {
 
 /// The runner and `jesse-hook` beside it, as deployed, in the scratch folder.
 fn place_runner(s: &Scratch) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
     let bin = s.base.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     for name in ["jesse-runner", "jesse-hook"] {
-        let p = bin.join(name);
-        std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::write_executable(&bin.join(name), "#!/bin/sh\nexit 0\n");
     }
     bin.join("jesse-runner")
 }

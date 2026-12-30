@@ -7,6 +7,14 @@
 use std::fs;
 use std::process::Command;
 
+// The one way a test writes a script it will start: the bridge's own helper, included rather
+// than copied. Its header describes the "Text file busy" race it closes.
+#[path = "../../bridge/src/testutil/executable.rs"]
+mod executable;
+// The one `qmd` stand-in, shared with the crate's unit tests so the stress test below covers it.
+#[path = "../src/fake_qmd.rs"]
+mod fake_qmd;
+
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_jesse-eval")
 }
@@ -705,33 +713,7 @@ fn compare_reports_parity_between_the_two_good_runs() {
 // binary (a shell script whose stdout is a canned hit list) so CI can prove the selection and
 // the store filter with no `qmd` installed anywhere.
 
-/// Write a `qmd` stand-in that prints `canned` for any `search`/`query` invocation and
-/// succeeds on `--version`. Returns its path.
-///
-/// `/bin/sh`, and nothing in it needs an escape: the JSON is written to its own file and the
-/// script `cat`s it. CI's `/bin/sh` is dash, where a `printf '\xNN'` a bash author would
-/// reach for silently emits the literal text.
-fn fake_qmd(dir: &std::path::Path, canned: &str) -> std::path::PathBuf {
-    let json = dir.join("hits.json");
-    fs::write(&json, canned).unwrap();
-    let bin = dir.join("qmd");
-    fs::write(
-        &bin,
-        format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'qmd 0.0.0-fake'; exit 0; fi\n\
-             : > {marker}\ncat {json}\n",
-            marker = dir.join("was-run").display(),
-            json = json.display(),
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    bin
-}
+use fake_qmd::fake_qmd;
 
 /// Run a one-task suite on the direct driver with the given extra args, returning the task
 /// row and its transcript text — the transcript read here, before the temp dir is dropped,
@@ -1195,4 +1177,123 @@ fn workflows_v1_a_turn_that_does_nothing_fails_every_task() {
             assert_eq!(t["error"], serde_json::Value::Null, "{}", t["id"]);
         }
     }
+}
+
+// ---- QT8: a fake program is never busy the moment it is written -----------------------
+//
+// Linux refuses to start a file any process holds open for writing ("Text file busy"). A
+// helper that writes its script in this process opens such a descriptor, and a child forked
+// by another test thread while it is open keeps a copy until its own exec. The stress test
+// below is the reason `fake_qmd` (shared with the unit tests) goes through
+// `write_executable`; the one after it proves the stress run never leaves a thread behind.
+
+/// Start `bin --version` and say whether it started. Any failure other than "busy" is a
+/// broken test, not a lost race, so it panics.
+fn started(bin: &std::path::Path) -> bool {
+    match Command::new(bin).arg("--version").output() {
+        Ok(out) => {
+            assert!(out.status.success(), "{} --version: {out:?}", bin.display());
+            true
+        }
+        Err(e) if e.raw_os_error() == Some(26) => false, // ETXTBSY
+        Err(e) => panic!("cannot run {}: {e}", bin.display()),
+    }
+}
+
+/// Sets the flag when dropped, so the forkers stop however the writers end, a panic included.
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+const WRITERS: usize = 8;
+const ROUNDS: usize = 40;
+const FORKERS: usize = 4;
+const FORKS: usize = 400;
+
+/// `WRITERS` threads each run `write_and_start` `ROUNDS` times (false means "busy") while
+/// `FORKERS` threads start `/bin/true`, counting each into `forks`. Returns the busy count.
+///
+/// Bounded: each forker starts at most `FORKS` children and stops as soon as the writers are
+/// done. Every thread is scoped, so none outlives this call, and a writer's panic stops the
+/// forkers and then propagates.
+fn stress(
+    forks: &std::sync::atomic::AtomicUsize,
+    write_and_start: impl Fn() -> bool + Sync,
+) -> usize {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let done = AtomicBool::new(false);
+    let busy = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..FORKERS {
+            s.spawn(|| {
+                for _ in 0..FORKS {
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    Command::new("/bin/true").status().unwrap();
+                    forks.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        // Dropped after the writers are joined, or while unwinding from a writer's panic:
+        // either way the forkers see it before `scope` joins them.
+        let _stop = StopOnDrop(&done);
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|_| {
+                s.spawn(|| {
+                    for _ in 0..ROUNDS {
+                        if !write_and_start() {
+                            busy.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            if let Err(p) = w.join() {
+                std::panic::resume_unwind(p);
+            }
+        }
+    });
+    busy.into_inner()
+}
+
+/// MANY THREADS, EACH STARTING ITS FAKE THE MOMENT IT IS WRITTEN, while other threads fork
+/// children of their own. With the script written in this process, every one of twelve runs
+/// on Linux found it busy at least seven times in 320 starts.
+#[test]
+fn a_fake_qmd_starts_the_moment_it_is_written_whatever_else_is_forking() {
+    let forks = std::sync::atomic::AtomicUsize::new(0);
+    let busy = stress(&forks, || {
+        let dir = tempfile::tempdir().unwrap();
+        started(&fake_qmd(dir.path(), "[]"))
+    });
+    let starts = WRITERS * ROUNDS;
+    eprintln!(
+        "fake_qmd stress: {busy} busy out of {starts} starts ({} competing children)",
+        forks.into_inner()
+    );
+    assert_eq!(busy, 0, "{busy} of {starts} starts found the fake busy");
+}
+
+/// A WRITER THAT PANICS STOPS EVERY FORKER BEFORE THE PANIC LEAVES `stress`: the panic comes
+/// back out (so every thread was joined), and the forkers quit far short of their `FORKS`
+/// budget instead of spawning on to the end of it.
+#[test]
+fn a_writer_that_panics_stops_the_forkers_before_the_stress_run_returns() {
+    let forks = std::sync::atomic::AtomicUsize::new(0);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        stress(&forks, || panic!("a writer fails"))
+    }));
+    let payload = r.expect_err("the writer's panic propagates");
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"a writer fails"));
+    let forks = forks.into_inner();
+    assert!(
+        forks < FORKERS * FORKS / 2,
+        "the forkers started {forks} children after a writer panicked"
+    );
 }

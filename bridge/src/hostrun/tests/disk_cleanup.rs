@@ -112,15 +112,14 @@ fn env_of(file: &Path) -> BTreeMap<String, String> {
 /// environment to `<run dir>/agent.env`.
 fn run_agent_dumping_env(s: &Scratch, dir: &Path) -> BTreeMap<String, String> {
     let agent = s.base.join("agent.sh");
-    std::fs::write(
+    // Never written in this process: see `testutil/executable.rs` for the ETXTBSY race.
+    crate::testutil::write_executable(
         &agent,
         format!(
             "#!/bin/sh\nenv > {}\ncat > /dev/null\necho ok > \"$JESSE_RUN_REPORT\"\n",
             dir.join("agent.env").display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    );
     update_run(dir, |r| r.claude = agent.to_string_lossy().into_owned()).unwrap();
     assert_eq!(runner::run(dir, false), 0);
     env_of(&dir.join("agent.env"))

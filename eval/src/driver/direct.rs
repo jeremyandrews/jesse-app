@@ -557,32 +557,7 @@ mod tests {
 
     // ---- D12: the index the bridge selects, buildable and observable here ---------------
 
-    /// A `qmd` stand-in: prints `canned` for a search, succeeds on `--version`, and TOUCHES
-    /// A MARKER so a caller can prove the binary was actually reached.
-    ///
-    /// `/bin/sh`, and deliberately free of escapes — CI's `/bin/sh` is dash, where the
-    /// `printf '\xNN'` a bash author reaches for emits the literal text instead.
-    fn fake_qmd(dir: &Path, canned: &str) -> std::path::PathBuf {
-        let json = dir.join("hits.json");
-        std::fs::write(&json, canned).unwrap();
-        let bin = dir.join("qmd");
-        std::fs::write(
-            &bin,
-            format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'qmd 0.0.0-fake'; exit 0; fi\n\
-                 : > {marker}\ncat {json}\n",
-                marker = dir.join("was-run").display(),
-                json = json.display(),
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        bin
-    }
+    use crate::fake_qmd::fake_qmd;
 
     /// Search `store_files` through `index`, returning the hit ids.
     fn search_ids(index: &EvalIndex, dir: &Path, files: &[(&str, &str)]) -> Vec<String> {

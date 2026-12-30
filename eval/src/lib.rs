@@ -23,6 +23,9 @@ mod suite_checks;
 #[cfg(test)]
 #[path = "../../bridge/src/testutil/executable.rs"]
 mod executable;
+// The one `qmd` stand-in, shared with `tests/integration.rs`.
+#[cfg(test)]
+mod fake_qmd;
 pub mod transcript;
 pub mod workspace;
 

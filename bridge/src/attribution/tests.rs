@@ -34,6 +34,17 @@ fn scratch(tag: &str) -> Scratch {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let hooks = install(&dir.join("state")).expect("the hooks install");
+    // `install` writes each hook in this process, and Git starts them below: a child forked by
+    // another test thread meanwhile can hold that write descriptor and make the hook "busy".
+    // The same bytes are put back on an inode this process never opened for writing (see
+    // `testutil/executable.rs`); `install` itself is still what produced them.
+    for (name, body, exec) in hook_files() {
+        if exec {
+            let path = hooks.join(&name);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body, "{name}");
+            crate::testutil::write_executable(&path, body);
+        }
+    }
     Scratch { dir, hooks }
 }
 

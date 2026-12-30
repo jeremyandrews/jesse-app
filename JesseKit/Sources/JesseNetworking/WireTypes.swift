@@ -642,9 +642,13 @@ struct JesseConversationsBody: Decodable {
     /// Both only on a page (`?limit=`).
     let total: Int?
     let hasMore: Bool
+    /// Both only when the request carried `changes_since`, and never from an older bridge.
+    let full: Bool?
+    let syncToken: String?
     enum CodingKeys: String, CodingKey {
-        case conversations, deleted, total
+        case conversations, deleted, total, full
         case hasMore = "has_more"
+        case syncToken = "sync_token"
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -652,6 +656,8 @@ struct JesseConversationsBody: Decodable {
         deleted = try c.decodeIfPresent([ConversationTombstone].self, forKey: .deleted) ?? []
         total = try c.decodeIfPresent(Int.self, forKey: .total)
         hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+        full = try c.decodeIfPresent(Bool.self, forKey: .full)
+        syncToken = try c.decodeIfPresent(String.self, forKey: .syncToken)
     }
 }
 
@@ -1428,9 +1434,13 @@ struct JesseConversationHydrateBody: Decodable {
     let conversationId: String
     let turns: [HydratedTurn]
     let nextCursor: String
+    /// Only on a page (`?last=`), and never from an older bridge.
+    let hasOlder: Bool?
+    let before: String?
     enum CodingKeys: String, CodingKey {
         case conversationId = "conversation_id"
-        case turns
+        case turns, before
         case nextCursor = "next_cursor"
+        case hasOlder = "has_older"
     }
 }

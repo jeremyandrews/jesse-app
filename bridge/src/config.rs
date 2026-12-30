@@ -1826,6 +1826,15 @@ impl Config {
             .map(|d| PathBuf::from(d).join("deletions.json"))
     }
 
+    /// The file the conversation list's change numbers are persisted to (a sibling of
+    /// `flags.json`), or `None` when persistence is disabled (then a restart costs each client
+    /// one full list). Holds conversation ids, row hashes and numbers, never content.
+    pub fn list_changes_file(&self) -> Option<PathBuf> {
+        self.state_dir
+            .as_deref()
+            .map(|d| PathBuf::from(d).join("list-changes.json"))
+    }
+
     /// The file the conversation registry is persisted to (a sibling of `titles.json`),
     /// or `None` when persistence is disabled (then the registry is in-memory only and
     /// every transcript is re-adopted on restart), the same degradation the job / title /

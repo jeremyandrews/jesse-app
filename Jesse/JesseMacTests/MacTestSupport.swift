@@ -133,8 +133,56 @@ final class MacFakeBridgeClient: BridgeClientProtocol, @unchecked Sendable {
     nonisolated func listConversations(since: UInt64?, etag: String?) async throws -> ConversationsResult {
         lock.withLock { conversations }
     }
+    /// Set to play a bridge that has sync tokens: answers the first page of the whole list
+    /// (nil) and what changed since a token.
+    private var pages: (@Sendable (String?) throws -> ConversationsPage)?
+    private var _askedSince: [String?] = []
+    var askedSince: [String?] { lock.withLock { _askedSince } }
+    func answerPages(_ handler: @escaping @Sendable (String?) throws -> ConversationsPage) {
+        lock.withLock { pages = handler }
+    }
+    nonisolated func firstConversationsPage(etag: String?, limit: Int) async throws
+        -> FirstConversationsPage {
+        let handler = lock.withLock { () -> (@Sendable (String?) throws -> ConversationsPage)? in
+            _askedSince.append(nil)
+            return pages
+        }
+        if let handler { return .page(try handler(nil)) }
+        switch try await listConversations(since: nil, etag: etag) {
+        case .notModified: return .notModified
+        case let .conversations(list, deleted, etag):
+            return .page(ConversationsPage(conversations: list, deleted: deleted, etag: etag))
+        }
+    }
+    nonisolated func conversationChanges(since token: String, limit: Int) async throws
+        -> ConversationsPage {
+        try lock.withLock {
+            _askedSince.append(token)
+            guard let pages else { throw JesseError.badResponse(500, "no pages scripted") }
+            return try pages(token)
+        }
+    }
+
+    /// Every flag push that reached the bridge, and whether they fail.
+    private var _flagPushes: [FlagPush] = []
+    private var _flagsFail = false
+    var flagPushes: [FlagPush] { lock.withLock { _flagPushes } }
+    /// Every push tried, failed ones too.
+    private var _flagAttempts = 0
+    var flagAttempts: Int { lock.withLock { _flagAttempts } }
+    var flagsFail: Bool {
+        get { lock.withLock { _flagsFail } }
+        set { lock.withLock { _flagsFail = newValue } }
+    }
     nonisolated func setFlags(conversationId: String, favorite: FlagWrite?, archived: FlagWrite?,
-                              read: ReadWrite?) async throws {}
+                              read: ReadWrite?) async throws {
+        try lock.withLock {
+            _flagAttempts += 1
+            if _flagsFail { throw JesseError.connectionLost }
+            _flagPushes.append(FlagPush(conversationId: conversationId, favorite: favorite,
+                                        archived: archived, read: read))
+        }
+    }
     nonisolated func deleteConversation(_ conversationId: String) async throws {
         lock.withLock { _deleted.append(conversationId) }
     }

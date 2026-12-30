@@ -486,6 +486,19 @@ see the ATS note in [Known installation problems](#known-installation-problems).
   instead of blaming the laptop, because the turn is still running there regardless.
   **Re-check** is still on the screen — it is just no longer the only way back.
 
+  **After the first full load only the chats that changed are downloaded.** Every refresh,
+  a pull included, asks the bridge for what changed since the last one that was saved, usually
+  well under a kilobyte. A star, archive or read mark that could not be sent goes up with the next
+  refresh. The Mac app does the same. An older bridge is still asked for the whole list.
+
+  **A long chat opens on its newest messages.** The phone loads the last 30 and is ready for a
+  reply. Older ones go in above, 30 at a time, without moving what is on screen: by themselves
+  while the chat is open, or only when you scroll up if data is to be saved (cellular, Low Data
+  Mode or *Use less data*). A row at the top says *"Loading older messages…"*, or *"Could not
+  load older messages"* with **Try again**, or offers **Load older messages** when nothing is on
+  its way. What is still missing is remembered when the app
+  quits. The Mac app loads a chat whole.
+
   **On a slow or distant link the newest chats come first.** The phone reads the list a page
   at a time, the 50 newest and then the rest, and each page is on screen and saved before the
   next is asked for. A chat goes away only when the bridge says it was deleted, never because a

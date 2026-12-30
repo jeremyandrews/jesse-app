@@ -137,6 +137,8 @@ final class AppModelContainerMigrationTests: XCTestCase {
             XCTAssertEqual(thread.readThroughMs, 0, "readThroughMs defaults to 0")
             XCTAssertEqual(thread.readUpdatedMs, 0, "readUpdatedMs defaults to 0")
             XCTAssertFalse(thread.hasUnreadReply, "which reads as READ")
+            // A chat stored whole stays whole: nothing says its start is missing.
+            XCTAssertNil(thread.olderHistoryCursor, "olderHistoryCursor defaults to nil")
         }
 
         // The relationship + a Turn's provenance + the attachment's bytes all survive.

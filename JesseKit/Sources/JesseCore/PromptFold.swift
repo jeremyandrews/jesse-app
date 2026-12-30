@@ -84,7 +84,7 @@ extension Turn {
     public var promptHint: String? {
         guard isUser else { return nil }
         let opening = thread.map { t in
-            t.orderedTurns.first(where: { $0.isUser })?.id == id
+            t.olderHistoryCursor == nil && t.orderedTurns.first(where: { $0.isUser })?.id == id
         } ?? false
         return promptHint(isOpeningTurn: opening)
     }
@@ -185,8 +185,11 @@ nonisolated public enum TranscriptItem: Identifiable {
     }
 
     /// Resolve a thread's ordered turns into rendered rows. The ONE function both apps call.
+    /// While older history is still missing, no turn here is the one that opened the
+    /// conversation.
     public static func items(_ turns: [Turn]) -> [TranscriptItem] {
-        let openingUser = turns.first(where: { $0.isUser })?.id
+        let openingUser = turns.first?.thread?.olderHistoryCursor == nil
+            ? turns.first(where: { $0.isUser })?.id : nil
         return ReplyFold.rows(turns.map(\.transcriptKind)).map { row in
             switch row {
             case .user(let i):
@@ -214,9 +217,10 @@ extension JesseThread {
     /// The whole conversation as a role-labelled Markdown transcript, for Share and Copy.
     /// Every prompt, thinking and answer is in full and labelled, so nothing a fold hides is
     /// lost from what is shared. Raw text, so links and formatting survive, with a blank line
-    /// between parts so it reads cleanly when pasted.
+    /// between parts so it reads cleanly when pasted. Says so when older messages are not here.
     public var sharedTranscript: String {
-        TranscriptItem.items(orderedTurns).compactMap { item -> String? in
+        let missing = olderHistoryCursor == nil ? [] : [Self.olderHistoryMissing]
+        return (missing + TranscriptItem.items(orderedTurns).compactMap { item -> String? in
             switch item {
             case .user(let t):
                 return "**You:** \(t.text)"
@@ -228,8 +232,10 @@ extension JesseThread {
                 if let answer { parts.append("**Jesse:** \(answer.text)") }
                 return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
             }
-        }.joined(separator: "\n\n")
+        }).joined(separator: "\n\n")
     }
+
+    public static let olderHistoryMissing = "(Earlier messages are not on this device yet.)"
 
     /// The most recent ANSWER in this conversation, never a prompt or narration: what a list
     /// preview or a notification may show.

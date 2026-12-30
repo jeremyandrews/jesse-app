@@ -8,9 +8,14 @@ import Foundation
 //
 // PRESENCE-BASED on purpose: an ABSENT cursor ("never hydrated") is distinct from a cursor at
 // the very beginning ("hydrated, nothing before the start"). That distinction is what lets a
-// client tell an adopted stub (no cursor, no local turns, so import the whole transcript)
-// apart from a locally-started thread (no cursor but its own turns already present, so seed
-// the cursor to the end and import nothing).
+// client tell an adopted stub (no cursor, no local turns) apart from a locally-started thread
+// (no cursor but its own turns already present, so seed the cursor to the end and import
+// nothing). The phone imports a stub's newest page and keeps the place of the older ones on the
+// thread (`JesseThread.olderHistoryCursor`); the Mac, and a bridge without pages, import the
+// whole transcript.
+//
+// A cursor outlives the store its turns were saved in, so it is used only for a thread that has
+// something to continue (`JesseThread.canContinueTranscript`).
 //
 // Kept in `UserDefaults` (small strings keyed by conversation id), NOT the SwiftData schema,
 // so tracking sync state adds no column to the model and needs no migration. The backing

@@ -148,10 +148,96 @@ final class ConversationPagingTests: XCTestCase {
         XCTAssertEqual(first.etag, "\"whole\"")
         XCTAssertEqual(first.total, 80)
         XCTAssertTrue(first.hasMore)
-        XCTAssertEqual(ListStubURLProtocol.requests.last?.url?.query, "limit=50&offset=0")
+        XCTAssertEqual(ListStubURLProtocol.requests.last?.url?.query, "limit=50&offset=0&changes_since=",
+                       "the first page asks for a sync token too")
 
         _ = try await client().conversationsPage(limit: 500, offset: 50)
         XCTAssertEqual(ListStubURLProtocol.requests.last?.url?.query, "limit=500&offset=50")
+    }
+
+    // MARK: - Only what changed
+
+    private func changes(_ rows: [Int], token: String?, more: Bool = false) -> ConversationsPage {
+        ConversationsPage(conversations: rows.map(row), deleted: [], etag: nil, total: rows.count,
+                          hasMore: more, syncToken: token, isChanges: true)
+    }
+
+    func testChangesAreThePullAndMoveTheTokenPageByPage() {
+        var pull = ConversationPull(changesSince: "a.1")
+        XCTAssertEqual(pull.changesSince, "a.1")
+        pull.take(changes([1, 2], token: "a.3", more: true))
+        XCTAssertEqual(pull.token, "a.3", "what came is saved, so its token may be")
+        XCTAssertFalse(pull.isFinished)
+        pull.take(changes([3], token: "a.4"))
+        XCTAssertTrue(pull.isComplete)
+        XCTAssertEqual(pull.token, "a.4")
+    }
+
+    /// The bridge does not know the token, or is too old to know tokens: its answer is the first
+    /// page of the list, and the rest is read as ever.
+    func testAnAnswerThatIsNotChangesIsTheFirstPageOfTheList() {
+        let list = Array(0..<120)
+        var pull = ConversationPull(changesSince: "a.1")
+        pull.take(ConversationsPage(conversations: list.prefix(50).map(row), deleted: [], etag: nil,
+                                    total: 120, hasMore: true, syncToken: "b.9"))
+        XCTAssertNil(pull.changesSince)
+        XCTAssertEqual(pull.offset, 50)
+        XCTAssertNil(pull.token, "not until the whole list is in")
+        pull.take(cut(list, pull))
+        XCTAssertTrue(pull.isComplete)
+        XCTAssertEqual(pull.token, "b.9", "the first page's, which is the oldest")
+
+        var old = ConversationPull(changesSince: "a.1")
+        old.take(ConversationsPage(conversations: list.map(row), deleted: [], etag: nil))
+        XCTAssertTrue(old.isComplete)
+        XCTAssertNil(old.token)
+    }
+
+    func testChangesThatLeadNowhereEndInTheWholeList() {
+        for stuck in [changes([1], token: "a.1", more: true), changes([1], token: nil)] {
+            var pull = ConversationPull(changesSince: "a.1")
+            pull.take(stuck)
+            XCTAssertFalse(pull.isFinished)
+            XCTAssertTrue(pull.isAtStart)
+            XCTAssertNil(pull.changesSince)
+        }
+    }
+
+    func testAskingForChanges() async throws {
+        ListStubURLProtocol.answer = { _ in
+            (200, [:], #"{"conversations":[],"deleted":[],"total":0,"has_more":false,"full":false,"sync_token":"a.4"}"#)
+        }
+        let page = try await client().conversationChanges(since: "a.3", limit: 50)
+        XCTAssertTrue(page.isChanges)
+        XCTAssertEqual(page.syncToken, "a.4")
+        XCTAssertEqual(ListStubURLProtocol.requests.map { $0.url?.query }, ["changes_since=a.3&limit=50"])
+
+        for body in [#"{"conversations":[],"deleted":[],"full":true,"sync_token":"b.1"}"#,
+                     #"{"conversations":[],"deleted":[]}"#] {
+            ListStubURLProtocol.answer = { _ in (200, [:], body) }
+            let page = try await client().conversationChanges(since: "a.3", limit: 50)
+            XCTAssertFalse(page.isChanges, body)
+        }
+    }
+
+    func testAskingForAPageOfATranscript() async throws {
+        ListStubURLProtocol.answer = { _ in
+            (200, [:], #"{"conversation_id":"c","turns":[],"next_cursor":"0:9","has_older":true,"before":"s:40"}"#)
+        }
+        let newest = try await client().hydratePage(conversationId: "c", last: 30, before: nil)
+        XCTAssertTrue(newest.isPage)
+        XCTAssertEqual(newest.before, "s:40")
+        XCTAssertEqual(newest.nextCursor, "0:9")
+        _ = try await client().hydratePage(conversationId: "c", last: 30, before: "s:40")
+        XCTAssertEqual(ListStubURLProtocol.requests.map { $0.url?.query }, ["last=30", "last=30&before=s:40"])
+
+        // A bridge without pages answers with everything.
+        ListStubURLProtocol.answer = { _ in
+            (200, [:], #"{"conversation_id":"c","turns":[],"next_cursor":"0:9"}"#)
+        }
+        let whole = try await client().hydratePage(conversationId: "c", last: 30, before: nil)
+        XCTAssertFalse(whole.isPage)
+        XCTAssertNil(whole.before)
     }
 
     // MARK: - The session

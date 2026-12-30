@@ -937,6 +937,10 @@ pub struct ConversationsQuery {
     /// How many of the newest conversations to pass over first. Read only with `limit`.
     #[serde(default)]
     pub offset: Option<usize>,
+    /// Only what changed after this `sync_token`, and a new token. Empty for a client that has
+    /// none yet: the whole list, and the token to follow it from.
+    #[serde(default)]
+    pub changes_since: Option<String>,
 }
 
 /// What a list or transcript answer cost, left on the response for [`log_answer`].
@@ -1045,7 +1049,9 @@ fn etag_list_response(headers: &HeaderMap, body: String) -> Response {
 /// `GET /jesse/conversations` serves the canonical conversation list, newest first. Same
 /// bearer auth and rate limiter as `/jesse`. `?since=<unix seconds>` returns only
 /// conversations touched after that. `?limit=` with an optional `?offset=` returns one page of
-/// what is left, plus `total` and `has_more`. Honors `If-None-Match` with a strong ETag over the
+/// what is left, plus `total` and `has_more`. `?changes_since=` returns what changed after a
+/// token, or the whole list when the token cannot be used, and says which in `full` (see
+/// [`ListChanges`]). Honors `If-None-Match` with a strong ETag over the
 /// body (`304 Not Modified`, empty body, when it matches). A missing projects dir
 /// yields an empty list, not an error.
 ///
@@ -1072,6 +1078,13 @@ pub async fn jesse_conversations(
         ));
     }
 
+    if params.changes_since.is_some() && params.since.is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "since and changes_since do not go together".to_string(),
+        ));
+    }
+
     build_off_runtime(move || {
         let dirs = st.transcript_dirs();
         let now_ms = system_time_to_ms(SystemTime::now());
@@ -1082,15 +1095,30 @@ pub async fn jesse_conversations(
             limit,
             offset: params.offset.unwrap_or(0),
         });
-        let (conversations, total) = list_conversations_page(
-            &dirs,
-            &st.conversations,
-            params.since,
-            &st.titles,
-            &st.flags,
-            page,
-        );
+        let list = |page| {
+            list_conversations_page(
+                &dirs,
+                &st.conversations,
+                params.since,
+                &st.titles,
+                &st.flags,
+                page,
+            )
+        };
+        let answer = match &params.changes_since {
+            None => {
+                let (rows, total) = list(page);
+                let end = page.map_or(0, |p| p.offset).saturating_add(rows.len());
+                (rows, total, end < total, None)
+            }
+            Some(token) => {
+                let a = st.list_changes.answer(token, page, now_ms, || list(None).0);
+                (a.rows, a.total, a.has_more, Some((a.full, a.sync_token)))
+            }
+        };
+        let (conversations, total, has_more, follow) = answer;
         let items = conversations.len();
+        // Read after the rows, so a conversation deleted meanwhile is in one or the other.
         let deleted: Vec<Value> = st
             .deletions
             .recent(now_ms)
@@ -1098,9 +1126,13 @@ pub async fn jesse_conversations(
             .map(|t| json!({ "conversation_id": t.session_id, "deleted_ms": t.deleted_ms }))
             .collect();
         let mut body = json!({ "conversations": conversations, "deleted": deleted });
-        if let Some(page) = page {
+        if page.is_some() {
             body["total"] = json!(total);
-            body["has_more"] = json!(page.offset.saturating_add(items) < total);
+            body["has_more"] = json!(has_more);
+        }
+        if let Some((full, sync_token)) = follow {
+            body["full"] = json!(full);
+            body["sync_token"] = json!(sync_token);
         }
         let body = body.to_string();
         let cost = AnswerCost {
@@ -1432,6 +1464,52 @@ pub struct ConversationHydrateQuery {
     /// the whole conversation from the beginning.
     #[serde(default)]
     pub after: Option<String>,
+    /// Return only the newest this many turns, or with `before` this many above it.
+    #[serde(default)]
+    pub last: Option<usize>,
+    /// The `before` cursor of the page below. Read with `last`.
+    #[serde(default)]
+    pub before: Option<String>,
+}
+
+/// Where a turn stands in a conversation: its segment, then its place in it. `None` for a key
+/// that names no segment of it.
+fn turn_place(session_ids: &[String], key: &str) -> Option<(usize, u64)> {
+    let (sid, at) = key.rsplit_once(':')?;
+    Some((session_ids.iter().position(|s| s == sid)?, at.parse().ok()?))
+}
+
+/// Cut one page from the end of a whole history: its last `n` turns, or the last `n` above the
+/// place `before`. Returns them with the cursor for the page above, `None` when there is none.
+///
+/// The cursor is the `turn_key` of the page's first turn, which stays where it is while the
+/// conversation grows. When the turn it names is gone (its file was swept), the page is cut at
+/// where the turn stood.
+///
+/// The whole history is read for every page, so a page can only ever be a piece of the full
+/// read, with the same keys, text and files. What a page saves is the download.
+fn page_turns(
+    mut turns: Vec<HydratedTurn>,
+    session_ids: &[String],
+    n: usize,
+    before: Option<(usize, u64)>,
+) -> (Vec<HydratedTurn>, Option<String>) {
+    if before.is_some() {
+        let below = |t: &HydratedTurn| {
+            let place = t
+                .turn_key
+                .as_deref()
+                .and_then(|k| turn_place(session_ids, k));
+            place >= before
+        };
+        turns.truncate(turns.iter().position(below).unwrap_or(turns.len()));
+    }
+    let page = turns.split_off(turns.len().saturating_sub(n));
+    let above = match page.first() {
+        Some(first) if !turns.is_empty() => first.turn_key.clone(),
+        _ => None,
+    };
+    (page, above)
 }
 
 /// Re-attach a conversation's stored artifacts to the hydrated turns that produced them.
@@ -1496,6 +1574,10 @@ pub fn attach_artifacts(turns: &mut [HydratedTurn], stored: &[ArtifactRecord]) {
 /// within the conversation, so a client can merge history without duplicating a turn it
 /// already holds.
 ///
+/// `?last=<n>` returns only the newest `n` turns, with `before`, the cursor for the page above,
+/// and `has_older`. `?before=<cursor>&last=<n>` returns that page. `next_cursor` is the end of
+/// the conversation either way, so `after` goes on from a newest page as from a full read.
+///
 /// The turn shaping is unchanged from the session route: user utterances
 /// wrapper-stripped, visible assistant text only, and skipping `isSidechain`, `isMeta`,
 /// tool use, thinking-only turns, `tool_result` carriers, non-turn line types, and
@@ -1525,8 +1607,21 @@ pub async fn jesse_conversation_hydrate(
         let Some(rec) = st.conversations.get(&conversation_id) else {
             return Err((StatusCode::NOT_FOUND, "unknown conversation".to_string()));
         };
-        let start = parse_hydrate_cursor(params.after.as_deref())
-            .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+        let refuse = |msg: String| (StatusCode::BAD_REQUEST, msg);
+        let start = parse_hydrate_cursor(params.after.as_deref()).map_err(refuse)?;
+        let paged = params.last.is_some() || params.before.is_some();
+        if paged && params.after.as_deref().is_some_and(|c| !c.is_empty()) {
+            return Err(refuse("after does not go with last or before".to_string()));
+        }
+        if paged && params.last.unwrap_or(0) == 0 {
+            return Err(refuse("last must be 1 or more".to_string()));
+        }
+        let before = match params.before.as_deref() {
+            None => None,
+            Some(key) => Some(turn_place(&rec.session_ids, key).ok_or_else(|| {
+                refuse("before is not a cursor of this conversation".to_string())
+            })?),
+        };
         let dirs = st.transcript_dirs();
         let (mut turns, next_cursor) =
             hydrate_conversation_in(&dirs, &rec.session_ids, start, Some(&st.cfg)).map_err(
@@ -1542,12 +1637,22 @@ pub async fn jesse_conversation_hydrate(
         // if it had never existed — the file would still be in the store, still fetchable,
         // and completely invisible. See `attach_artifacts` for the binding.
         attach_artifacts(&mut turns, &st.artifacts.for_conversation(&conversation_id));
-        let body = serde_json::to_string(&json!({
+        let mut older = None;
+        if let Some(n) = params.last {
+            // After the files are attached: a page alone cannot tell which of two replies with
+            // the same words returned one.
+            (turns, older) = page_turns(turns, &rec.session_ids, n, before);
+        }
+        let mut body = json!({
             "conversation_id": conversation_id,
             "turns": turns,
             "next_cursor": next_cursor,
-        }))
-        .unwrap_or_else(|_| r#"{"turns":[]}"#.to_string());
+        });
+        if params.last.is_some() {
+            body["has_older"] = json!(older.is_some());
+            body["before"] = json!(older);
+        }
+        let body = body.to_string();
         let cost = AnswerCost {
             items: turns.len(),
             bytes: body.len(),

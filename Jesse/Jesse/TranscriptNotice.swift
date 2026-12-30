@@ -12,6 +12,11 @@ enum TranscriptNotice: Equatable {
     static let loadingText = "Loading this chat…"
     static let failedText = "Could not load this chat"
     static let retryText = "Try again"
+    /// The row above the oldest message here, while the ones before it are not here yet.
+    static let olderLoadingText = "Loading older messages…"
+    static let olderFailedText = "Could not load older messages"
+    /// The same row while data is being saved and nobody has scrolled: nothing is on its way.
+    static let olderWaitingText = "Load older messages"
 
     /// While a turn is running its own progress is what an empty screen is about, so a load says
     /// nothing then and a failure takes only the small line.

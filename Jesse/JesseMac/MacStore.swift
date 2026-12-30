@@ -338,6 +338,15 @@ final class MacCoordinator {
         if thread.registeredAt == nil { thread.registeredAt = Date() }
     }
 
+    /// How the sync reads the conversations held here. Injected so a test can make it fail.
+    private let fetch: @MainActor (ModelContext, FetchDescriptor<JesseThread>) throws -> [JesseThread]
+
+    /// The bridge's sync token, so a refresh asks only for the conversations that changed, as on
+    /// the phone. The ETag below is for a bridge that has none.
+    private let listSyncStore = ConversationSyncStore()
+    /// Stars, archives and read marks the bridge has not confirmed.
+    private let unsentFlags = UnsentFlagStore()
+
     private var sessionsETag: String? {
         get { UserDefaults.standard.string(forKey: "sessions.etag") }
         set { UserDefaults.standard.set(newValue, forKey: "sessions.etag") }
@@ -380,7 +389,9 @@ final class MacCoordinator {
          capture: InboxCaptureService? = nil,
          streamStallWindow: TimeInterval = 60,
          pollSpacing: TimeInterval = 1,
-         save: @escaping @MainActor (ModelContext) throws -> Void = { try $0.save() }) {
+         save: @escaping @MainActor (ModelContext) throws -> Void = { try $0.save() },
+         fetch: @escaping @MainActor (ModelContext, FetchDescriptor<JesseThread>) throws -> [JesseThread]
+            = { try $0.fetch($1) }) {
         // Resolved in the body, not in a default argument: the service's default is
         // main-actor-isolated and a default argument is evaluated off the actor.
         self.offline = offline ?? OfflineAnswerService.shared
@@ -393,6 +404,7 @@ final class MacCoordinator {
         self.streamStallWindow = streamStallWindow
         self.pollSpacing = pollSpacing
         self.save = save
+        self.fetch = fetch
     }
 
     private var client: any BridgeClientProtocol { makeClient(configStore.config) }
@@ -1139,7 +1151,8 @@ final class MacCoordinator {
     /// cannot disagree about what counts as a turn already held.
     func hydrate(thread: JesseThread, context: ModelContext) async {
         guard configStore.isConfigured, let cid = thread.conversationId, !cid.isEmpty else { return }
-        let after = MacCursorStore.cursor(cid)
+        // A cursor from another store would leave this copy without its history.
+        let after = thread.canContinueTranscript ? MacCursorStore.cursor(cid) : nil
         do {
             let (turns, next) = try await client.hydrate(conversationId: cid, after: after)
             guard !turns.isEmpty else {
@@ -1210,8 +1223,9 @@ final class MacCoordinator {
     /// `ConversationReconciler` both apps use: adopt threads started elsewhere, refresh
     /// server-authoritative titles and the current session, converge the favorite/archive
     /// flags across devices (last-writer-wins; see `FlagReconciler`), and honor cross-device
-    /// deletion tombstones. ETag-conditioned, so an unchanged list is a cheap 304. Also drains
-    /// any queued remote deletions (best-effort) whenever the list is pulled.
+    /// deletion tombstones. Once the whole list has been read it asks only for what changed since
+    /// (`ConversationPull`, the same rules as the phone); a bridge that cannot tell is asked with
+    /// an ETag, so an unchanged list is a cheap 304. Also drains any queued remote deletions (best-effort) whenever the list is pulled.
     func refreshSessions(context: ModelContext) async {
         guard configStore.isConfigured else { return }
         // Same re-entrancy guard the phone has: two overlapping refreshes would fetch the same
@@ -1223,31 +1237,94 @@ final class MacCoordinator {
         drainSessionDeletions()
         let cli = makeClient(configStore.config)
         do {
-            switch try await cli.listConversations(since: nil, etag: sessionsETag) {
-            case .notModified:
-                // A completed round trip, so whatever red the window is painting is about
-                // a world that no longer exists. Clearing here and in the adopt path
-                // below is what stops ONE transient failure from leaving a permanent
-                // "disconnected" banner: `send` cleared this flag and nothing else did,
-                // so a Mac that failed a sync at 2am still looked broken at 9.
-                lastError = nil
-                sessionRefreshFailures = 0
-                return
-            case let .conversations(list, deleted, etag):
-                await upsert(list, deleted: deleted, client: cli, context: context)
-                // The ETag is written AFTER the adopt, never before. A partial or
-                // throwing `upsert` with the tag already stored would wedge every later
-                // pull into a cheap `304` describing a list this device never finished
-                // applying — the local store permanently missing threads the bridge
-                // believes were delivered. Storing it last means the worst case is one
-                // redundant full pull.
-                sessionsETag = etag
-                lastError = nil
-                sessionRefreshFailures = 0
-            }
+            try await pullConversations(cli, context: context)
+            // A completed round trip, so whatever red the window is painting is about
+            // a world that no longer exists. Clearing here is what stops ONE transient
+            // failure from leaving a permanent "disconnected" banner: `send` cleared this
+            // flag and nothing else did, so a Mac that failed a sync at 2am still looked
+            // broken at 9.
+            lastError = nil
+            sessionRefreshFailures = 0
         } catch {
             lastError = Self.friendly(error)
             sessionRefreshFailures += 1
+        }
+    }
+
+    /// Read, apply and save the list, or what changed in it.
+    ///
+    /// The token and the ETag are written AFTER the save, never before. With either stored first,
+    /// a pass that was cut short would wedge every later pull into "nothing changed", about a
+    /// list this device never finished applying: the local store permanently missing threads the
+    /// bridge believes were delivered. Storing it last means the worst case is one redundant pull.
+    private func pullConversations(_ cli: any BridgeClientProtocol, context: ModelContext) async throws {
+        let store = LocalStoreIdentity.of(context.container)
+        // What is remembered is about threads that some other store holds.
+        if listSyncStore.isForeign(to: store) {
+            sessionsETag = nil
+            listSyncStore.setToken(nil, for: store)
+            appliedTombstones = nil
+        }
+        var pull = ConversationPull(changesSince: listSyncStore.token(for: store))
+        while !pull.isFinished {
+            let page: ConversationsPage
+            if let since = pull.changesSince {
+                page = try await cli.conversationChanges(since: since, limit: pull.limit)
+            } else if pull.isAtStart {
+                switch try await cli.firstConversationsPage(etag: sessionsETag, limit: pull.limit) {
+                case .notModified:
+                    await sendUnsentFlags(cli, context: context)
+                    return
+                case let .page(first): page = first
+                }
+            } else {
+                page = try await cli.conversationsPage(limit: pull.limit, offset: pull.offset)
+            }
+            let tombstones = Set(page.deleted.map(\.conversationId))
+            // Nothing changed, as most refreshes find: no pass over every conversation for that.
+            if !page.isChanges || !page.conversations.isEmpty || tombstones != appliedTombstones {
+                try upsert(page.conversations, deleted: page.deleted, context: context)
+                appliedTombstones = tombstones
+            }
+            pull.take(page)
+            if let token = pull.token { listSyncStore.setToken(token, for: store) }
+        }
+        // Once, after the last page: each is a call against the rate limit the pages share.
+        await sendUnsentFlags(cli, context: context)
+        // It never held still long enough to be seen whole: the next refresh reads it again.
+        guard pull.isComplete else { return }
+        let hasToken = store != nil && pull.token != nil
+        sessionsETag = hasToken ? nil : pull.etag
+        if !hasToken { listSyncStore.setToken(nil, for: store) }
+    }
+
+    /// The deletions the last applied page carried. Every page carries them all.
+    @ObservationIgnored private var appliedTombstones: Set<String>?
+
+    /// Take the bridge's newer flags, and remember what is newer here until it has gone up.
+    private func applyFlags(_ thread: JesseThread, from c: ConversationSummary) {
+        let push = FlagReconciler.apply(
+            thread: thread,
+            serverFavorite: c.favorite, serverFavoriteUpdatedMs: Int(c.favoriteUpdatedMs),
+            serverArchived: c.archived, serverArchivedUpdatedMs: Int(c.archivedUpdatedMs),
+            serverReadThroughMs: Int(c.readThroughMs),
+            serverReadUpdatedMs: Int(c.readUpdatedMs)).push
+        if let push { unsentFlags.add(push) }
+    }
+
+    /// Send the flags changed here that the bridge has not confirmed. One that fails is left for
+    /// the next refresh.
+    private func sendUnsentFlags(_ cli: any BridgeClientProtocol, context: ModelContext) async {
+        for id in unsentFlags.conversationIds {
+            // Not read is not gone: the change waits for the next refresh.
+            guard let found = try? fetch(context, FetchDescriptor<JesseThread>(
+                predicate: #Predicate { $0.conversationId == id })) else { continue }
+            let thread = found.first
+            guard let push = thread.flatMap(unsentFlags.push) else {
+                unsentFlags.forget(id)
+                continue
+            }
+            await unsentFlags.send(push, to: cli)
         }
     }
 
@@ -1268,8 +1345,9 @@ final class MacCoordinator {
     /// diverge: legacy-bind a pre-upgrade thread, merge duplicates already on the device, then
     /// plan and apply adopt / update / delete-local, then save.
     private func upsert(_ list: [ConversationSummary], deleted: [ConversationTombstone],
-                        client cli: any BridgeClientProtocol, context: ModelContext) async {
-        let existing = (try? context.fetch(FetchDescriptor<JesseThread>())) ?? []
+                        context: ModelContext) throws {
+        // Thrown, not taken for an empty store: that would adopt every chat a second time.
+        let existing = try fetch(context, FetchDescriptor<JesseThread>())
 
         // ── Pass 1: legacy bind ────────────────────────────────────────────────────────
         var conversationForSession: [String: String] = [:]
@@ -1287,7 +1365,7 @@ final class MacCoordinator {
         mergeDuplicateThreads(existing, remote: list, context: context)
 
         // ── Pass 3: plan and apply ────────────────────────────────────────────────────
-        let live = (try? context.fetch(FetchDescriptor<JesseThread>())) ?? []
+        let live = try fetch(context, FetchDescriptor<JesseThread>())
         var byConversation: [String: JesseThread] = [:]
         for t in live {
             guard let cid = t.conversationId, !cid.isEmpty else { continue }
@@ -1308,9 +1386,11 @@ final class MacCoordinator {
             // The initializer minted a FRESH random id; an adopted thread must not keep it.
             t.conversationId = c.conversationId
             t.sessionId = c.sessionId
-            if c.registeredMs > 0 {
-                t.registeredAt = Date(timeIntervalSince1970: TimeInterval(c.registeredMs) / 1000)
-            }
+            // Never nil, as on the phone: it is what tells this from a thread that exists only
+            // here, which the empty-thread cleanup may take. A list of changes would not bring
+            // it back.
+            t.registeredAt = c.registeredMs > 0
+                ? Date(timeIntervalSince1970: TimeInterval(c.registeredMs) / 1000) : Date()
             t.aiTitle = c.title
             t.updatedAt = stamp
             t.adoptSentFor(from: c)
@@ -1318,13 +1398,7 @@ final class MacCoordinator {
             // adopted from the phone shows its dot without waiting to be opened.
             t.noteReply(atUnixMillis: Int(c.lastReplyMs))
             context.insert(t)
-            await FlagReconciler.reconcile(
-                thread: t,
-                serverFavorite: c.favorite, serverFavoriteUpdatedMs: Int(c.favoriteUpdatedMs),
-                serverArchived: c.archived, serverArchivedUpdatedMs: Int(c.archivedUpdatedMs),
-                serverReadThroughMs: Int(c.readThroughMs),
-                serverReadUpdatedMs: Int(c.readUpdatedMs),
-                client: cli)
+            applyFlags(t, from: c)
         }
 
         // UPDATE an existing thread: the same rules the phone applies, so the two agree.
@@ -1341,13 +1415,7 @@ final class MacCoordinator {
             // A reply that landed on the phone shows its dot here from the list pull
             // alone. `max`, never assignment — see the phone's half.
             t.noteReply(atUnixMillis: Int(c.lastReplyMs))
-            await FlagReconciler.reconcile(
-                thread: t,
-                serverFavorite: c.favorite, serverFavoriteUpdatedMs: Int(c.favoriteUpdatedMs),
-                serverArchived: c.archived, serverArchivedUpdatedMs: Int(c.archivedUpdatedMs),
-                serverReadThroughMs: Int(c.readThroughMs),
-                serverReadUpdatedMs: Int(c.readUpdatedMs),
-                client: cli)
+            applyFlags(t, from: c)
         }
 
         // DELETE-LOCAL a thread the bridge tombstoned (deleted on the phone): remove it
@@ -1359,8 +1427,8 @@ final class MacCoordinator {
             MacCursorStore.clear(cid)
         }
 
-        // ── Pass 4: save once ─────────────────────────────────────────────────────────
-        try? context.save()
+        // ── Pass 4: save once. A save that fails is thrown, so these are not called done ──
+        try context.save()
     }
 
     /// Collapse every group of local threads sharing one conversation id into the group's
@@ -1472,34 +1540,36 @@ final class MacCoordinator {
 
     /// Optimistic best-effort push of a just-toggled FAVORITE up to the bridge so the
     /// phone converges on its next sync. No-op for a thread with no `session_id`. A failed
-    /// push is swallowed: the local `favoriteUpdatedMs` is now newer than the server, so
-    /// the next `refreshSessions` reconcile re-pushes it (the LWW reconcile self-heals, so
-    /// no retry queue is needed and a failure never surfaces to the user).
+    /// push never surfaces to the user: it is remembered in `unsentFlags`, and goes up with the
+    /// next `refreshSessions`.
     func pushFavoriteChange(for thread: JesseThread) {
         guard let cid = thread.conversationId, !cid.isEmpty else { return }
         let write = FlagWrite(value: thread.isFavorite, updatedMs: thread.favoriteUpdatedMs)
-        let cli = makeClient(configStore.config)
-        Task { try? await cli.setFlags(conversationId: cid, favorite: write, archived: nil, read: nil) }
+        push(FlagPush(conversationId: cid, favorite: write))
     }
 
     /// Optimistic best-effort push of a just-toggled ARCHIVE up. Mirror of
-    /// `pushFavoriteChange`; same self-healing best-effort semantics.
+    /// `pushFavoriteChange`.
     func pushArchivedChange(for thread: JesseThread) {
         guard let cid = thread.conversationId, !cid.isEmpty else { return }
         let write = FlagWrite(value: thread.isArchived, updatedMs: thread.archivedUpdatedMs)
-        let cli = makeClient(configStore.config)
-        Task { try? await cli.setFlags(conversationId: cid, favorite: nil, archived: write, read: nil) }
+        push(FlagPush(conversationId: cid, archived: write))
     }
 
     /// Optimistic best-effort push of a just-changed READ MARK up, so the phone's dot
-    /// clears (or comes back) on its next sync. Mirror of `pushFavoriteChange`; same
-    /// self-healing best-effort semantics. Call it only when the mark actually changed —
+    /// clears (or comes back) on its next sync. Mirror of `pushFavoriteChange`.
+    /// Call it only when the mark actually changed —
     /// this runs on every selection and every activation.
     func pushReadChange(for thread: JesseThread) {
         guard let cid = thread.conversationId, !cid.isEmpty else { return }
         let write = ReadWrite(throughMs: thread.readThroughMs, updatedMs: thread.readUpdatedMs)
+        push(FlagPush(conversationId: cid, read: write))
+    }
+
+    private func push(_ push: FlagPush) {
+        unsentFlags.add(push)
         let cli = makeClient(configStore.config)
-        Task { try? await cli.setFlags(conversationId: cid, favorite: nil, archived: nil, read: write) }
+        Task { await unsentFlags.send(push, to: cli) }
     }
 
     // MARK: Helpers

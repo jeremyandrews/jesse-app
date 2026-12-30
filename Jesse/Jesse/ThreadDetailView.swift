@@ -149,12 +149,18 @@ struct ThreadDetailView: View {
     // Haptic decisions, pulled out of `body` as typed methods so the SwiftUI
     // type-checker doesn't have to infer the trailing closures inline (the
     // already-large `body` tips over its complexity budget otherwise).
-    // A reply just landed iff the turn count rose while the run is no longer in
+    // A reply just landed iff a turn was added at the END while the run is no longer in
     // flight — `finish` appends the Jesse turn and clears the run together, while
-    // the optimistic user-turn append happens with `running` still true.
-    private func completionFeedback(old: Int, new: Int) -> SensoryFeedback? {
-        new > old && !running ? .success : nil
+    // the optimistic user-turn append happens with `running` still true. Older messages
+    // arriving at the top are not one.
+    private func completionFeedback(old: TranscriptEnd, new: TranscriptEnd) -> SensoryFeedback? {
+        new.last != old.last && new.count > old.count && !running ? .success : nil
     }
+    private struct TranscriptEnd: Equatable {
+        let last: UUID?
+        let count: Int
+    }
+    private var transcriptEnd: TranscriptEnd { TranscriptEnd(last: turns.last?.id, count: turns.count) }
     private func errorFeedback(old: String?, new: String?) -> SensoryFeedback? {
         new != nil && new != old ? .error : nil
     }
@@ -164,6 +170,17 @@ struct ThreadDetailView: View {
     // "jump to latest" button; the follow decision itself lives in the pure,
     // unit-tested `TranscriptScroll` helper.
     @State private var isAtBottom = true
+    // Older messages are fetched when the top comes near, once the reader has scrolled.
+    @State private var isNearTop = false
+    @State private var hasScrolled = false
+    // False while the chat is still on its way to its newest message.
+    @State private var hasLanded = false
+    @State private var fetchingOlder: Task<Void, Never>?
+    // Whether the last scroll came to rest at the newest message. Unlike `isAtBottom` it does
+    // not change when rows are added, so it still knows after older ones went in above.
+    @State private var restsAtEnd = true
+    // The row at the top of the screen. Bound so that rows added above it leave it there.
+    @State private var topRow: UUID?
     // Which folds (Prompt and Thinking rows) are open, by turn id. View state on purpose: it
     // lasts while this conversation is open and is gone when it is reopened, so every open
     // starts on the answer.
@@ -191,13 +208,13 @@ struct ThreadDetailView: View {
         .padding()
         // Haptics (iOS 17 `.sensoryFeedback`, not UIFeedbackGenerator): a light
         // tap on send, a success tap when a reply lands, and an error tap when a
-        // failure surfaces. The completion tap keys off `turns.count` rising while
+        // failure surfaces. The completion tap keys off a new last turn while
         // NOT running — that is the moment `finish` appends the Jesse turn and
         // clears the run in one mutation. The optimistic user-turn append happens
         // while `running` is still true (so it's excluded), and a user Cancel
         // neither appends a turn nor sets an error (so it stays silent).
         .sensoryFeedback(.impact(weight: .light), trigger: sendHaptic)
-        .sensoryFeedback(trigger: turns.count, completionFeedback)
+        .sensoryFeedback(trigger: transcriptEnd, completionFeedback)
         .sensoryFeedback(trigger: coordinator.error(for: thread.id), errorFeedback)
         .navigationTitle(navigationTitleText)
         .navigationBarTitleDisplayMode(.inline)
@@ -215,7 +232,10 @@ struct ThreadDetailView: View {
         .task(id: thread.id) {
             await coordinator.hydrateOnOpen(thread: thread, context: context)
         }
-        .onDisappear { [id = thread.id] in coordinator.transcriptClosed(id) }
+        .onDisappear { [id = thread.id] in
+            fetchingOlder?.cancel()
+            coordinator.transcriptClosed(id)
+        }
         // A staged discussion opens ON the composer, empty and focused: not firing a
         // turn is only an improvement if the user's first move is to type. (A thread
         // opened any other way keeps the keyboard down, as before.)
@@ -286,7 +306,7 @@ struct ThreadDetailView: View {
                     } catch {
                         Log.run.error("favorite toggle save failed: \(error.localizedDescription)")
                     }
-                    // Best-effort mirror to the bridge so the Mac converges; self-healing
+                    // Mirror to the bridge so the Mac converges; sent again
                     // if it fails (see RunCoordinator.pushFavoriteChange).
                     coordinator.pushFavoriteChange(for: thread)
                 } label: {
@@ -329,6 +349,11 @@ struct ThreadDetailView: View {
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
+                // Beside the messages, not one of them: the row the position is held by must be
+                // one that is still at the same place in the chat when older ones are in.
+                if thread.olderHistoryCursor != nil, !turns.isEmpty {
+                    olderMessagesRow.padding(.bottom, 14)
+                }
                 LazyVStack(alignment: .leading, spacing: 14) {
                     let notice = TranscriptNotice.decide(
                         coordinator.transcriptLoadStates[thread.id],
@@ -433,6 +458,25 @@ struct ThreadDetailView: View {
                     Color.clear.frame(height: 1).id(Self.bottomAnchor)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .scrollTargetLayout()
+            }
+            .scrollPosition(id: $topRow, anchor: .top)
+            .onScrollPhaseChange { _, phase in
+                if let rests = TranscriptScroll.restsAtEnd(phase: phase, isAtBottom: isAtBottom) {
+                    restsAtEnd = rests
+                }
+                if phase == .interacting { hasScrolled = true }
+                fetchOlderIfNearTop()
+            }
+            // The bound row holds a transcript that was scrolled. One nobody has touched is
+            // where the app put it, at the end, and is put there again.
+            .onChange(of: thread.olderHistoryCursor) { _, _ in
+                if restsAtEnd { scrollToBottom(proxy, animated: false) }
+            }
+            // Still near the top with the new rows laid out: nothing else would say so again.
+            .task(id: thread.olderHistoryCursor) {
+                try? await Task.sleep(for: .milliseconds(300))
+                if !Task.isCancelled { fetchOlderIfNearTop() }
             }
             // Track whether the user is parked at the bottom straight from the
             // scroll geometry, tolerating rubber-banding and the growing partial.
@@ -444,9 +488,26 @@ struct ThreadDetailView: View {
             } action: { _, atBottom in
                 isAtBottom = atBottom
             }
-            // A finished reply (turns.count) or the running flag flipping follows
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                TranscriptScroll.isNearTop(contentOffsetY: geo.contentOffset.y,
+                                           containerHeight: geo.containerSize.height)
+            } action: { _, nearTop in
+                isNearTop = nearTop
+                fetchOlderIfNearTop()
+            }
+            // A finished reply (a new last turn) or the running flag flipping follows
             // only when at the bottom; a settled change animates gently.
-            .onChange(of: turns.count) { _, _ in autoScroll(proxy, trigger: .jesseTurnAppended) }
+            // Messages that arrive in an empty chat are the chat being opened, however far
+            // below the screen its newest one is.
+            .onChange(of: turns.last?.id) { _, _ in
+                autoScroll(proxy, trigger: hasLanded ? .jesseTurnAppended : .appeared)
+            }
+            .task(id: turns.isEmpty) {
+                guard !turns.isEmpty else { return }
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { return }
+                hasLanded = true
+            }
             .onChange(of: running) { _, _ in autoScroll(proxy, trigger: .runningChanged) }
             // Keep the newest streamed text in view as it grows — but never
             // animate a delta (a 0.2s tween against a moving target is the
@@ -483,6 +544,50 @@ struct ThreadDetailView: View {
             }
             .font(.caption)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// Above the oldest message here while the ones before it are not: on their way, or not
+    /// loaded, with a way to try again. One height for both, so that a retry moves nothing.
+    private var olderMessagesRow: some View {
+        HStack(spacing: 8) {
+            if coordinator.olderLoadStates[thread.id] == .failed {
+                Text(TranscriptNotice.olderFailedText)
+                    .foregroundStyle(.secondary)
+                Button(TranscriptNotice.retryText) {
+                    Task { await coordinator.loadOlder(of: thread, context: context) }
+                }
+            } else if coordinator.olderLoadStates[thread.id] == nil, !hasScrolled,
+                      !coordinator.isLoadingHistoryInBackground(thread.id) {
+                // Also for whoever does not scroll with a finger.
+                Button(TranscriptNotice.olderWaitingText) {
+                    Task { await coordinator.loadOlder(of: thread, context: context) }
+                }
+            } else {
+                ProgressView().controlSize(.small)
+                Text(TranscriptNotice.olderLoadingText)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.caption)
+        .frame(maxWidth: .infinity, minHeight: 32)
+    }
+
+    /// Fetch older messages for as long as the top is near. One page usually puts it far away
+    /// again; a page of very short messages may not. Never before the reader has scrolled: a chat
+    /// whose newest page is short opens near its top, and with data to be saved that is no reason
+    /// to download more.
+    private func fetchOlderIfNearTop() {
+        guard hasScrolled, isNearTop, fetchingOlder == nil, thread.olderHistoryCursor != nil,
+              coordinator.olderLoadStates[thread.id] != .failed else { return }
+        fetchingOlder = Task {
+            while !Task.isCancelled, isNearTop, thread.modelContext != nil,
+                  thread.olderHistoryCursor != nil, coordinator.olderLoadStates[thread.id] != .failed {
+                await coordinator.loadOlder(of: thread, context: context)
+                // Let the new rows be laid out before asking where the top is now.
+                try? await Task.sleep(for: .milliseconds(300))
+            }
+            fetchingOlder = nil
         }
     }
 
@@ -1263,7 +1368,7 @@ struct ThreadDetailView: View {
         } catch {
             Log.run.error("mark-read save failed: \(error.localizedDescription)")
         }
-        // Best-effort mirror so the Mac's dot clears too; self-healing if it fails, exactly
+        // Mirror so the Mac's dot clears too; sent again if it fails, exactly
         // like the favorite push (see RunCoordinator.pushReadChange).
         coordinator.pushReadChange(for: thread)
     }
@@ -1276,7 +1381,7 @@ struct ThreadDetailView: View {
         // The user just spoke — re-enable follow so the appended turn (and the
         // reply that streams after it) jumps to the bottom, even if they'd
         // scrolled up to read history. This is the `.userSentTurn` semantics:
-        // the turns.count bump that `coordinator.send` triggers now scrolls
+        // the new last turn that `coordinator.send` adds now scrolls
         // because `isAtBottom` is true again.
         isAtBottom = true
         // `coordinator.send` clears the thread's error itself. Don't clear it here

@@ -14,6 +14,10 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [App 1.0 (234)] - 2026-12-30
+
+**The app no longer crashes at launch when several HealthKit queries log their dates at once: libc builds its number formatting table on first use and is not safe when two threads do so together, so the app now builds it before any other thread starts** ([#428](https://github.com/jeremyandrews/jesse-app/pull/428)).
+
 ## [bridge 0.273.0, App 1.0 (233)] - 2026-12-29
 
 **After the first full load only changed chats are downloaded (`changes_since`), and a long chat opens on its newest messages while older ones load above (`last`, `before`)** ([#427](https://github.com/jeremyandrews/jesse-app/pull/427)).

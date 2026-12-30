@@ -10,7 +10,16 @@ import JesseVault
 // is a SwiftData-persisted conversation. Runs are owned by an app-scoped
 // RunCoordinator so they continue across navigation and many run at once.
 
+/// The process entry point. It exists to run one thing before `UIApplicationMain` starts any
+/// other thread; see `LibcNumberTable`.
 @main
+enum JesseMain {
+    static func main() {
+        LibcNumberTable.build()
+        JesseApp.main()
+    }
+}
+
 struct JesseApp: App {
     // Owns the remote-notification + tap callbacks (see PushManager.swift).
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
@@ -23,10 +32,16 @@ struct JesseApp: App {
     // first-successful-turn hook is the moment we ask for push authorization.
     @State private var coordinator: RunCoordinator
 
+    /// Whether libc's number table was already built when the app began to start, which is
+    /// what keeps the launch's concurrent HealthKit queries from racing to build it.
+    private(set) static var numberTableWasBuiltFirst = false
+
     // Both are built HERE rather than as property defaults, because the coordinator has
     // to be handed the SAME box the tab bar later fills — two separate defaults would
     // give it one nobody ever points at a replayer.
     init() {
+        Self.numberTableWasBuiltFirst = LibcNumberTable.isBuilt
+
         // Crash recovery for a transcription that was killed mid-run. The composer's
         // scratch directory holds nothing but working copies of recordings, and nothing
         // is legitimately in flight at launch, so anything still there is a private

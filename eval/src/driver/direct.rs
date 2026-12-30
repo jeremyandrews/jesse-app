@@ -565,9 +565,10 @@ mod tests {
     fn fake_qmd(dir: &Path, canned: &str) -> std::path::PathBuf {
         let json = dir.join("hits.json");
         std::fs::write(&json, canned).unwrap();
-        let bin = dir.join("qmd");
-        std::fs::write(
-            &bin,
+        // Never opened for writing in this process, so it cannot be "busy" when started: see
+        // `bridge/src/testutil/executable.rs`.
+        crate::executable::write_executable(
+            &dir.join("qmd"),
             format!(
                 "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'qmd 0.0.0-fake'; exit 0; fi\n\
                  : > {marker}\ncat {json}\n",
@@ -575,13 +576,6 @@ mod tests {
                 json = json.display(),
             ),
         )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        bin
     }
 
     /// Search `store_files` through `index`, returning the hit ids.

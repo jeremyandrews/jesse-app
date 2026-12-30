@@ -7,6 +7,11 @@
 use std::fs;
 use std::process::Command;
 
+// The one way a test writes a script it will start: the bridge's own helper, included rather
+// than copied. Its header describes the "Text file busy" race it closes.
+#[path = "../../bridge/src/testutil/executable.rs"]
+mod executable;
+
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_jesse-eval")
 }
@@ -714,9 +719,10 @@ fn compare_reports_parity_between_the_two_good_runs() {
 fn fake_qmd(dir: &std::path::Path, canned: &str) -> std::path::PathBuf {
     let json = dir.join("hits.json");
     fs::write(&json, canned).unwrap();
-    let bin = dir.join("qmd");
-    fs::write(
-        &bin,
+    // Never opened for writing in this process, so it cannot be "busy" when started: see
+    // `bridge/src/testutil/executable.rs`.
+    executable::write_executable(
+        &dir.join("qmd"),
         format!(
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'qmd 0.0.0-fake'; exit 0; fi\n\
              : > {marker}\ncat {json}\n",
@@ -724,13 +730,6 @@ fn fake_qmd(dir: &std::path::Path, canned: &str) -> std::path::PathBuf {
             json = json.display(),
         ),
     )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    bin
 }
 
 /// Run a one-task suite on the direct driver with the given extra args, returning the task
@@ -1195,4 +1194,70 @@ fn workflows_v1_a_turn_that_does_nothing_fails_every_task() {
             assert_eq!(t["error"], serde_json::Value::Null, "{}", t["id"]);
         }
     }
+}
+
+// ---- QT8: a fake program is never busy the moment it is written -----------------------
+//
+// Linux refuses to start a file any process holds open for writing ("Text file busy"). A
+// helper that writes its script in this process opens such a descriptor, and a child forked
+// by another test thread while it is open keeps a copy until its own exec. These two tests
+// are the reason `fake_qmd` goes through `write_executable`.
+
+/// Start `bin --version` and say whether it started. Any failure other than "busy" is a
+/// broken test, not a lost race, so it panics.
+fn started(bin: &std::path::Path) -> bool {
+    match Command::new(bin).arg("--version").output() {
+        Ok(out) => {
+            assert!(out.status.success(), "{} --version: {out:?}", bin.display());
+            true
+        }
+        Err(e) if e.raw_os_error() == Some(26) => false, // ETXTBSY
+        Err(e) => panic!("cannot run {}: {e}", bin.display()),
+    }
+}
+
+/// MANY THREADS, EACH STARTING ITS FAKE THE MOMENT IT IS WRITTEN, while other threads fork
+/// children of their own the whole time. With the script written in this process, every one
+/// of twelve runs on Linux found it busy at least eight times in 320 starts.
+#[test]
+fn a_fake_qmd_starts_the_moment_it_is_written_whatever_else_is_forking() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    const WRITERS: usize = 8;
+    const ROUNDS: usize = 40;
+    let done = Arc::new(AtomicBool::new(false));
+    let busy = Arc::new(AtomicUsize::new(0));
+    let forkers: Vec<_> = (0..4)
+        .map(|_| {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    Command::new("/bin/true").status().unwrap();
+                }
+            })
+        })
+        .collect();
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|_| {
+            let busy = busy.clone();
+            std::thread::spawn(move || {
+                for _ in 0..ROUNDS {
+                    let dir = tempfile::tempdir().unwrap();
+                    if !started(&fake_qmd(dir.path(), "[]")) {
+                        busy.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+        })
+        .collect();
+    for w in writers {
+        w.join().unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    for f in forkers {
+        f.join().unwrap();
+    }
+    let busy = busy.load(Ordering::Relaxed);
+    eprintln!("fake_qmd stress: {busy} busy out of {} starts", WRITERS * ROUNDS);
+    assert_eq!(busy, 0, "{busy} of {} starts found the fake busy", WRITERS * ROUNDS);
 }

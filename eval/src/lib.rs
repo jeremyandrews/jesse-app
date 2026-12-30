@@ -18,6 +18,11 @@ pub mod state;
 pub mod suite;
 #[cfg(test)]
 mod suite_checks;
+// The one way a test writes a script it will start: the bridge's own helper, included rather
+// than copied. Its header describes the "Text file busy" race it closes.
+#[cfg(test)]
+#[path = "../../bridge/src/testutil/executable.rs"]
+mod executable;
 pub mod transcript;
 pub mod workspace;
 

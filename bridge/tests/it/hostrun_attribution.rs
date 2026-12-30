@@ -184,7 +184,8 @@ fn a_studio_run_cannot_push_attribution_and_one_that_tries_needs_you() {
     let out = base.join("out");
     std::fs::create_dir_all(&out).unwrap();
     let stub = base.join("claude-stub");
-    std::fs::write(
+    // Never written in this process: see `src/testutil/executable.rs` for the ETXTBSY race.
+    crate::common::executable::write_executable(
         &stub,
         format!(
             r#"#!/bin/sh
@@ -204,14 +205,7 @@ printf 'Pushed the change.\n' > "$JESSE_RUN_REPORT"
 "#,
             out = out.display()
         ),
-    )
-    .unwrap();
-    assert!(Command::new("/bin/chmod")
-        .arg("755")
-        .arg(&stub)
-        .status()
-        .unwrap()
-        .success());
+    );
 
     let runner = PathBuf::from(env!("CARGO_BIN_EXE_jesse-runner"));
     let attribution_dir = base.join("state").join(attribution::DIR);

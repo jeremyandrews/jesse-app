@@ -14,6 +14,10 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.273.1] - 2026-12-30
+
+**Tests that start a script they just wrote, in the bridge and the eval harness, write it through `write_executable`, so the start can no longer fail with "Text file busy"** ([#428](https://github.com/jeremyandrews/jesse-app/pull/428)).
+
 ## [bridge 0.273.0, App 1.0 (233)] - 2026-12-29
 
 **After the first full load only changed chats are downloaded (`changes_since`), and a long chat opens on its newest messages while older ones load above (`last`, `before`)** ([#427](https://github.com/jeremyandrews/jesse-app/pull/427)).

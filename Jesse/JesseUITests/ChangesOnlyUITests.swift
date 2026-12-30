@@ -73,14 +73,14 @@ final class ChangesOnlyUITests: XCTestCase {
 
         // To the top, while the older page is on its way.
         let row = app.staticTexts[Self.loading]
-        for _ in 0..<40 where !(row.exists && row.isHittable) { app.swipeDown(velocity: .slow) }
+        for _ in 0..<40 where !isOnScreen(row) { app.swipeDown(velocity: .slow) }
         XCTAssertTrue(row.isHittable, "the progress row")
         let kept = message(90)
         XCTAssertTrue(kept.exists && app.frame.contains(kept.frame))
         shot("3-older-messages-loading")
         let y = kept.frame.minY
         wait("the older page was answered") { self.pages == 2 }
-        wait("the older page came") { !row.isHittable }
+        wait("the older page came") { !self.isOnScreen(row) }
         RunLoop.current.run(until: Date().addingTimeInterval(2))
         shot("5-older-messages-above")
         XCTAssertEqual(kept.frame.minY, y, accuracy: 4, "what was on screen stays where it was")
@@ -96,7 +96,7 @@ final class ChangesOnlyUITests: XCTestCase {
         open()
         let row = app.staticTexts[Self.failed]
         let end = Date().addingTimeInterval(Self.patience)
-        while !(row.exists && row.isHittable), Date() < end { app.swipeDown() }
+        while !isOnScreen(row), Date() < end { app.swipeDown() }
         XCTAssertTrue(row.isHittable, "the failure is said")
         XCTAssertTrue(message(90).exists, "above the messages that did load")
         shot("4-older-messages-failed")
@@ -106,7 +106,7 @@ final class ChangesOnlyUITests: XCTestCase {
         app.buttons["Try again"].tap()
         XCTAssertTrue(row.waitForNonExistence(timeout: Self.patience))
         // It arrives above the screen, which stays where it is; then there is more to scroll to.
-        wait("the page came") { !app.staticTexts[Self.loading].isHittable }
+        wait("the page came") { !self.isOnScreen(app.staticTexts[Self.loading]) }
         RunLoop.current.run(until: Date().addingTimeInterval(1))
         XCTAssertEqual(message(90).frame.minY, y, accuracy: 4)
         app.swipeDown(velocity: .slow)
@@ -154,6 +154,13 @@ final class ChangesOnlyUITests: XCTestCase {
 
     /// Transcript pages asked for so far.
     private var pages: Int { stub.calls.filter { $0.contains("/transcript?last=30") }.count }
+
+    /// By its frame: `isHittable` is an error, not false, for a row that is just leaving.
+    private func isOnScreen(_ row: XCUIElement) -> Bool {
+        guard row.exists else { return false }
+        let y = row.frame.midY
+        return y > app.navigationBars.firstMatch.frame.maxY && y < app.frame.maxY
+    }
 
     private func message(_ n: Int) -> XCUIElement {
         app.descendants(matching: .any)

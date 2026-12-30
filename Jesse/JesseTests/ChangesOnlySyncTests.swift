@@ -590,10 +590,14 @@ final class ChangesOnlySyncTests: XCTestCase {
     func testAMessageTypedHereIsMatchedToItsOwnLine() async throws {
         let chat = try adopted(turns: 0)
         let typed = Date()
-        bridge.transcripts[Self.cid(1)] = (0..<40).map {
-            Self.turn($0 % 2 == 0 ? "user" : "assistant", "ok", $0, at: typed.addingTimeInterval(Double($0 - 100) * 600))
-        } + [Self.turn("user", "ok", 40, at: typed.addingTimeInterval(2)),
-             Self.turn("assistant", "done", 41, at: typed.addingTimeInterval(9))]
+        let older: [HydratedTurn] = (0..<40).map { (n: Int) -> HydratedTurn in
+            let role: String = n % 2 == 0 ? "user" : "assistant"
+            let minutes: Int = (n - 100) * 10
+            return Self.turn(role, "ok", n, at: typed.addingTimeInterval(Double(minutes) * 60))
+        }
+        let own: [HydratedTurn] = [Self.turn("user", "ok", 40, at: typed.addingTimeInterval(2)),
+                                   Self.turn("assistant", "done", 41, at: typed.addingTimeInterval(9))]
+        bridge.transcripts[Self.cid(1)] = older + own
         let mine = Turn(role: .user, text: "ok", createdAt: typed)
         mine.thread = chat
         context.insert(mine)

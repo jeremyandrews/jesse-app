@@ -14,9 +14,9 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
-## [App 1.0 (235)] - 2026-12-30
+## [App 1.0 (236)] - 2026-12-31
 
-**The Mac tests and the iPhone UI tests compile on the nightly runner's Xcode 26.6 again; only test code changed** ([#430](https://github.com/jeremyandrews/jesse-app/pull/430)).
+**The Mac tests and the iPhone unit and UI tests compile on the nightly runner's Xcode 26.6 again; only test code changed** ([#430](https://github.com/jeremyandrews/jesse-app/pull/430)).
 
 ## [bridge 0.273.1] - 2026-12-30
 

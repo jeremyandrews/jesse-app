@@ -1258,6 +1258,14 @@ fn a_fake_qmd_starts_the_moment_it_is_written_whatever_else_is_forking() {
         f.join().unwrap();
     }
     let busy = busy.load(Ordering::Relaxed);
-    eprintln!("fake_qmd stress: {busy} busy out of {} starts", WRITERS * ROUNDS);
-    assert_eq!(busy, 0, "{busy} of {} starts found the fake busy", WRITERS * ROUNDS);
+    eprintln!(
+        "fake_qmd stress: {busy} busy out of {} starts",
+        WRITERS * ROUNDS
+    );
+    assert_eq!(
+        busy,
+        0,
+        "{busy} of {} starts found the fake busy",
+        WRITERS * ROUNDS
+    );
 }

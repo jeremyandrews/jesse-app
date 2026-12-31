@@ -286,11 +286,13 @@ final class SlowBridgeStub: @unchecked Sendable {
         let end = before.flatMap { $0.split(separator: ":").last }.flatMap { Int($0) } ?? Self.longTurns
         let first = max(0, end - last)
         let iso = ISO8601DateFormatter()
-        let turns: [[String: Any]] = (first..<end).map { n in
-            ["role": n % 2 == 0 && !isFolded ? "user" : "assistant", "text": Self.longText(n),
-             "narration": isFolded && n % 30 != 29,
-             "turn_key": "sess-\(run)-0:\(n)",
-             "timestamp": iso.string(from: started.addingTimeInterval(Double(n - Self.longTurns) * 60))]
+        let turns = (first..<end).map { (n: Int) -> [String: Any] in
+            let role: String = n % 2 == 0 && !isFolded ? "user" : "assistant"
+            let narration: Bool = isFolded && n % 30 != 29
+            let minutes: Int = n - Self.longTurns
+            let at: Date = started.addingTimeInterval(Double(minutes) * 60)
+            return ["role": role, "text": Self.longText(n), "narration": narration,
+                    "turn_key": "sess-\(run)-0:\(n)", "timestamp": iso.string(from: at)]
         }
         return Self.json(["conversation_id": id(0), "next_cursor": "0:\(Self.longTurns)", "turns": turns,
                           "has_older": first > 0,

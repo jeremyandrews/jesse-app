@@ -54,6 +54,7 @@ final class MacReminderNotificationTests: XCTestCase {
         XCTAssertTrue(UNUserNotificationCenter.current().delegate === MacNotificationDelegate.shared)
     }
 
+    @MainActor
     final class FakeCenter: MacNotificationCentering {
         weak var delegate: (any UNUserNotificationCenterDelegate)?
         private(set) var registered: [Set<UNNotificationCategory>] = []

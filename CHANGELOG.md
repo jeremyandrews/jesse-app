@@ -16,7 +16,7 @@ CI both run it). See the "Versioning" section of `bridge/README.md`.
 
 ## [App 1.0 (237)] - 2027-01-01
 
-**Two iPhone tests that failed on the nightly's slower runner no longer depend on its speed; only test code changed** ([#NNN](https://github.com/jeremyandrews/jesse-app/pull/NNN)). Root causes: the outbox test waited for the item to be deleted, which happens when the server accepts the message, and then checked at once that the run had ended, which happens only when the reply lands; the long chat test went on looking at a progress row it had already found until the stub's 12 second delay ran out, and then scrolled on into the page that had arrived.
+**Two iPhone tests that failed on the nightly's slower runner no longer depend on its speed; only test code changed** ([#431](https://github.com/jeremyandrews/jesse-app/pull/431)). Root causes: the outbox test waited for the item to be deleted, which happens when the server accepts the message, and then checked at once that the run had ended, which happens only when the reply lands; the long chat test went on looking at a progress row it had already found until the stub's 12 second delay ran out, and then scrolled on into the page that had arrived.
 
 ## [App 1.0 (236)] - 2026-12-31
 

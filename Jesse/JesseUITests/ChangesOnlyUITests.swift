@@ -64,22 +64,30 @@ final class ChangesOnlyUITests: XCTestCase {
     }
 
     func testALongChatOpensOnItsNewestMessagesAndOlderOnesGoAbove() {
-        stub.olderPageDelay = 12
+        stub.holdsOlderPages = true
         launchSavingData()
         open()
         shot("2-long-chat-just-opened")
         XCTAssertTrue(app.textViews["composer.input"].isHittable, "ready to reply")
         XCTAssertEqual(pages, 1, "nothing older was asked for")
 
-        // To the top, while the older page is on its way.
+        // To the top, and no further, while the older page is on its way. The stub holds that page
+        // until this test has looked: it used to answer after 12 seconds, and the loop went on
+        // looking at a row it had already found, so on a slow machine the page arrived first and
+        // the loop scrolled on into it, past message 90. Hittable too: a swipe can stop with the
+        // row below the navigation bar's frame but still hidden under its fade.
         let row = app.staticTexts[Self.loading]
-        for _ in 0..<40 where !isOnScreen(row) { app.swipeDown(velocity: .slow) }
+        for _ in 0..<40 {
+            if isOnScreen(row), row.isHittable { break }
+            app.swipeDown(velocity: .slow)
+        }
         XCTAssertTrue(row.isHittable, "the progress row")
         let kept = message(90)
         XCTAssertTrue(kept.exists && app.frame.contains(kept.frame))
         shot("3-older-messages-loading")
         let y = kept.frame.minY
-        wait("the older page was answered") { self.pages == 2 }
+        wait("the older page was asked for") { self.pages == 2 }
+        stub.holdsOlderPages = false
         wait("the older page came") { !self.isOnScreen(row) }
         RunLoop.current.run(until: Date().addingTimeInterval(2))
         shot("5-older-messages-above")
@@ -88,6 +96,28 @@ final class ChangesOnlyUITests: XCTestCase {
 
         app.swipeDown(velocity: .slow)
         XCTAssertTrue(message(88).exists, "and scrolling on shows them")
+    }
+
+    /// The stub's side of the test above: a page can be held for longer than its client waits in
+    /// silence, and is still the answer to the one call that asked for it.
+    func testAHeldOlderPageDoesNotTimeOut() async throws {
+        stub.holdsOlderPages = true
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 4
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(stub.port)/jesse/conversations/"
+            + "\(stub.id(0))/transcript?last=30&before=0:90"))
+        let held = try XCTUnwrap(stub)
+        Task {
+            try await Task.sleep(for: .seconds(10))
+            held.holdsOlderPages = false
+        }
+        let (data, _) = try await session.data(from: url)
+        let page = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual((page["turns"] as? [Any])?.count, 30)
+        XCTAssertFalse(held.holdsOlderPages, "it came when it was let go, not before")
+        XCTAssertEqual(pages, 1)
     }
 
     func testOlderMessagesThatDoNotLoadSaySoAndCanBeTriedAgain() {

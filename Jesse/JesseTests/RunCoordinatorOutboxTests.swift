@@ -134,6 +134,9 @@ final class RunCoordinatorOutboxTests: XCTestCase {
         let context = try makeContext()
         let fake = OutboxFakeClient([.running("job-1")])
         let coordinator = makeCoordinator(fake)
+        // The ACK deletes the item; the run ends later, when the reply lands. Held here so that
+        // the two are checked one after the other, whatever the scheduling.
+        fake.holdsResult = true
 
         let thread = JesseThread(mode: .ask)
         coordinator.send(thread: thread, text: "hi there", voice: false, context: context)
@@ -147,6 +150,10 @@ final class RunCoordinatorOutboxTests: XCTestCase {
 
         await waitUntil("the ACK to delete the item") { self.outboxItems(context).isEmpty }
         XCTAssertTrue(outboxItems(context).isEmpty, "the 202 ACK deletes the outbox item")
+        XCTAssertTrue(coordinator.isRunning(thread.id), "delivered is not answered: still running")
+
+        fake.releaseResult()
+        await waitUntil("the run to end") { !coordinator.isRunning(thread.id) }
         XCTAssertFalse(coordinator.isRunning(thread.id))
         XCTAssertNil(coordinator.error(for: thread.id))
     }

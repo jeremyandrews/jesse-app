@@ -64,22 +64,29 @@ final class ChangesOnlyUITests: XCTestCase {
     }
 
     func testALongChatOpensOnItsNewestMessagesAndOlderOnesGoAbove() {
-        stub.olderPageDelay = 12
+        stub.holdsOlderPages = true
         launchSavingData()
         open()
         shot("2-long-chat-just-opened")
         XCTAssertTrue(app.textViews["composer.input"].isHittable, "ready to reply")
         XCTAssertEqual(pages, 1, "nothing older was asked for")
 
-        // To the top, while the older page is on its way.
+        // To the top, and no further, while the older page is on its way. The stub holds that page
+        // until this test has looked: it used to answer after 12 seconds, and the loop went on
+        // looking at a row it had already found, so on a slow machine the page arrived first and
+        // the loop scrolled on into it, past message 90.
         let row = app.staticTexts[Self.loading]
-        for _ in 0..<40 where !isOnScreen(row) { app.swipeDown(velocity: .slow) }
+        for _ in 0..<40 {
+            if isOnScreen(row) { break }
+            app.swipeDown(velocity: .slow)
+        }
         XCTAssertTrue(row.isHittable, "the progress row")
         let kept = message(90)
         XCTAssertTrue(kept.exists && app.frame.contains(kept.frame))
         shot("3-older-messages-loading")
         let y = kept.frame.minY
-        wait("the older page was answered") { self.pages == 2 }
+        wait("the older page was asked for") { self.pages == 2 }
+        stub.holdsOlderPages = false
         wait("the older page came") { !self.isOnScreen(row) }
         RunLoop.current.run(until: Date().addingTimeInterval(2))
         shot("5-older-messages-above")

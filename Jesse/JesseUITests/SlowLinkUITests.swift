@@ -124,9 +124,8 @@ final class SlowBridgeStub: @unchecked Sendable {
 
     /// With sync tokens and transcript pages. Off, it is a bridge from before both.
     var isCurrent = false
-    /// How long every answer takes, and what an older page takes on top.
+    /// How long every answer takes.
     var delay: TimeInterval = 1
-    var olderPageDelay: TimeInterval = 0
     /// The long chat is nearly all narration, which folds: a page of it is a few lines.
     var isFolded = false
 
@@ -142,6 +141,16 @@ final class SlowBridgeStub: @unchecked Sendable {
     var drop: Set<Call> {
         get { lock.withLock { dropped } }
         set { lock.withLock { dropped = newValue } }
+    }
+
+    private let olderPages = NSCondition()
+    private var olderPagesHeld = false
+    /// While true an older page that was asked for is not answered; setting it back to false
+    /// answers it. So a test looks at a page on its way for as long as the looking takes, on any
+    /// machine, instead of hoping to be done within a delay.
+    var holdsOlderPages: Bool {
+        get { olderPages.withLock { olderPagesHeld } }
+        set { olderPages.withLock { olderPagesHeld = newValue; olderPages.broadcast() } }
     }
 
     private var asked: [String] = []
@@ -194,6 +203,7 @@ final class SlowBridgeStub: @unchecked Sendable {
     }
 
     func stop() {
+        holdsOlderPages = false
         let fd = lock.withLock { () -> Int32 in
             defer { listenFD = -1 }
             return listenFD
@@ -338,7 +348,10 @@ final class SlowBridgeStub: @unchecked Sendable {
         let isHead = words[0] == "HEAD"
         func text(_ name: String) -> String? { url.queryItems?.first { $0.name == name }?.value }
         if url.path.hasPrefix("/jesse/conversations") { lock.withLock { asked.append(words[1]) } }
-        Thread.sleep(forTimeInterval: delay + (text("before") == nil ? 0 : olderPageDelay))
+        Thread.sleep(forTimeInterval: delay)
+        if text("before") != nil {
+            olderPages.withLock { while olderPagesHeld { olderPages.wait() } }
+        }
 
         var status = "200 OK"
         let body: String

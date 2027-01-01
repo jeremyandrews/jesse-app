@@ -74,10 +74,11 @@ final class ChangesOnlyUITests: XCTestCase {
         // To the top, and no further, while the older page is on its way. The stub holds that page
         // until this test has looked: it used to answer after 12 seconds, and the loop went on
         // looking at a row it had already found, so on a slow machine the page arrived first and
-        // the loop scrolled on into it, past message 90.
+        // the loop scrolled on into it, past message 90. Hittable too: a swipe can stop with the
+        // row below the navigation bar's frame but still hidden under its fade.
         let row = app.staticTexts[Self.loading]
         for _ in 0..<40 {
-            if isOnScreen(row) { break }
+            if isOnScreen(row), row.isHittable { break }
             app.swipeDown(velocity: .slow)
         }
         XCTAssertTrue(row.isHittable, "the progress row")

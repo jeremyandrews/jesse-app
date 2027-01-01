@@ -145,9 +145,14 @@ final class SlowBridgeStub: @unchecked Sendable {
 
     private let olderPages = NSCondition()
     private var olderPagesHeld = false
-    /// While true an older page that was asked for is not answered; setting it back to false
-    /// answers it. So a test looks at a page on its way for as long as the looking takes, on any
-    /// machine, instead of hoping to be done within a delay.
+    /// While true an older page that was asked for is on its way but does not arrive; setting it
+    /// back to false sends the rest. So a test looks at a page on its way for as long as the
+    /// looking takes, instead of hoping to be done within a delay.
+    ///
+    /// The answer has begun meanwhile, and a space (which JSON allows in front) follows every
+    /// second: the app gives up on a transcript after 60 seconds without a byte and asks again,
+    /// which would be one call more than the test counts. Its limit for a whole answer, five
+    /// minutes, still applies.
     var holdsOlderPages: Bool {
         get { olderPages.withLock { olderPagesHeld } }
         set { olderPages.withLock { olderPagesHeld = newValue; olderPages.broadcast() } }
@@ -349,8 +354,15 @@ final class SlowBridgeStub: @unchecked Sendable {
         func text(_ name: String) -> String? { url.queryItems?.first { $0.name == name }?.value }
         if url.path.hasPrefix("/jesse/conversations") { lock.withLock { asked.append(words[1]) } }
         Thread.sleep(forTimeInterval: delay)
-        if text("before") != nil {
-            olderPages.withLock { while olderPagesHeld { olderPages.wait() } }
+        let head = "Content-Type: application/json\r\nETag: \"\(run)\"\r\nConnection: close\r\n"
+        var hasBegun = false
+        while text("before") != nil, holdsOlderPages {
+            // No length, since it is not known yet: the answer ends where the connection does.
+            guard write(hasBegun ? " " : "HTTP/1.1 200 OK\r\n\(head)\r\n ", to: conn) else { return }
+            hasBegun = true
+            olderPages.withLock {
+                if olderPagesHeld { _ = olderPages.wait(until: Date().addingTimeInterval(1)) }
+            }
         }
 
         var status = "200 OK"
@@ -381,15 +393,24 @@ final class SlowBridgeStub: @unchecked Sendable {
         } else {
             body = #"{"ok":true,"version":"0.999.0"}"#
         }
-        let bytes = Array(("HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nETag: \"\(run)\"\r\n"
-            + "Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n" + body).utf8)
+        if !hasBegun {
+            guard write("HTTP/1.1 \(status)\r\n\(head)Content-Length: \(body.utf8.count)\r\n\r\n", to: conn)
+            else { return }
+        }
+        _ = write(body, to: conn)
+    }
+
+    /// False when the app has given up on the connection.
+    private func write(_ text: String, to conn: Int32) -> Bool {
+        let bytes = Array(text.utf8)
         var sent = 0
         while sent < bytes.count {
             let wrote = bytes.withUnsafeBytes {
                 send(conn, $0.baseAddress!.advanced(by: sent), bytes.count - sent, 0)
             }
-            if wrote <= 0 { return }
+            if wrote <= 0 { return false }
             sent += wrote
         }
+        return true
     }
 }

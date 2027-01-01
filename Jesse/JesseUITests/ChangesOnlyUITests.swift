@@ -98,6 +98,28 @@ final class ChangesOnlyUITests: XCTestCase {
         XCTAssertTrue(message(88).exists, "and scrolling on shows them")
     }
 
+    /// The stub's side of the test above: a page can be held for longer than its client waits in
+    /// silence, and is still the answer to the one call that asked for it.
+    func testAHeldOlderPageDoesNotTimeOut() async throws {
+        stub.holdsOlderPages = true
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 4
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(stub.port)/jesse/conversations/"
+            + "\(stub.id(0))/transcript?last=30&before=0:90"))
+        let held = try XCTUnwrap(stub)
+        Task {
+            try await Task.sleep(for: .seconds(10))
+            held.holdsOlderPages = false
+        }
+        let (data, _) = try await session.data(from: url)
+        let page = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual((page["turns"] as? [Any])?.count, 30)
+        XCTAssertFalse(held.holdsOlderPages, "it came when it was let go, not before")
+        XCTAssertEqual(pages, 1)
+    }
+
     func testOlderMessagesThatDoNotLoadSaySoAndCanBeTriedAgain() {
         stub.drop = [.olderPages]
         launchSavingData()

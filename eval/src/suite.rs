@@ -24,7 +24,7 @@ pub struct Suite {
 }
 
 /// The harness ids a task may name in `harnesses`, as the bridge's model registry spells them.
-pub const KNOWN_HARNESSES: &[&str] = &["claude-code", "codex", "direct"];
+pub const KNOWN_HARNESSES: &[&str] = &["claude-code", "codex", "antigravity", "direct"];
 
 /// Where a task runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -288,7 +288,7 @@ pub struct Task {
     #[serde(default)]
     pub rubric: Option<String>,
     pub assertions: Vec<Assertion>,
-    /// The harnesses this task applies to (`claude-code`, `codex`, `direct`). Empty means
+    /// The harnesses this task applies to (`claude-code`, `codex`, `antigravity`, `direct`). Empty means
     /// every harness. A driver that knows its harness SKIPS a task that does not name it, and
     /// the scorecard reports it as a skip, never a fail. Drivers with no harness of their own
     /// (`claude-cli`, `direct`) run every task, as before.

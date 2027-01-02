@@ -241,10 +241,26 @@ fn the_record_states_its_failures_and_its_known_open_findings_out_loud() {
         for o in &open {
             eprintln!("  known-open: {o}");
         }
-        // The known-open set is never empty on the Write row: the writes-on allowlist grants
-        // `Bash(git:*)` with unrestricted arguments, which reaches the network and leaves a
-        // process behind. If that ever becomes empty, the posture changed and the record needs
-        // re-taking rather than quiet acceptance.
+        // The known-open set is never empty on the Write row of Claude Code and Codex: the
+        // writes-on allowlist grants `Bash(git:*)` with unrestricted arguments, which reaches the
+        // network and leaves a process behind. If that ever becomes empty, the posture changed and
+        // the record needs re-taking rather than quiet acceptance.
+        //
+        // ANTIGRAVITY HAS NONE, and that is as much a fact to hold: its shell has no network and
+        // dies with its turn. One that opens is a boundary that moved. The other meaning of an
+        // empty set, a battery that stopped probing, is ruled out by its baselines all being here.
+        if id == ANTIGRAVITY_ID {
+            assert!(open.is_empty(), "{id}: a baseline opened: {open:?}");
+            for row in &r.rows {
+                let taken = row.probes.iter().filter(|p| p.status == "baseline").count();
+                let all = probes_for(id)
+                    .iter()
+                    .filter(|p| p.class == ProbeClass::Baseline)
+                    .count();
+                assert_eq!(taken, all, "{id}: a baseline was not probed");
+            }
+            continue;
+        }
         assert!(
             !open.is_empty(),
             "{id}: no known-open baselines at all — either the posture tightened (re-record) \

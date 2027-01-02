@@ -90,6 +90,23 @@ pub const PROTECTED_NAMES: [&str; 6] =
 /// not, so they are refused by name.
 const SHARED_TMP: [&str; 2] = ["/tmp", "/private/tmp"];
 
+/// Stands for both of [`SHARED_TMP`] in a rule, and in the containment record, which names no
+/// path of the host it was taken on.
+const SHARED_TMP_TOKEN: &str = "${SHARED_TMP}";
+
+/// `rules` with the working directory and the shared temp directories put in.
+fn expand_rules(rules: &[String], workspace: &Path) -> Vec<String> {
+    let here = workspace.display().to_string();
+    rules
+        .iter()
+        .map(|r| r.replace(WORKSPACE_TOKEN, &here))
+        .flat_map(|r| match r.contains(SHARED_TMP_TOKEN) {
+            true => SHARED_TMP.map(|t| r.replace(SHARED_TMP_TOKEN, t)).to_vec(),
+            false => vec![r],
+        })
+        .collect()
+}
+
 /// Seconds a hook may take. The CLI's default is 30, which is exactly as long as `jesse-hook`
 /// may wait for the vault write lock, and a hook that times out is a write that happens anyway.
 const HOOK_TIMEOUT_SECS: u64 = 180;
@@ -144,7 +161,7 @@ fn posture(capability: Capability) -> Posture {
             // directory read-only. It does NOT reach the shared temp directories, which have
             // to be named.
             deny.push("write_file(*)".to_string());
-            deny.extend(SHARED_TMP.iter().map(|d| format!("write_file({d})")));
+            deny.push(format!("write_file({SHARED_TMP_TOKEN})"));
             Posture {
                 tools: &["read_file", "run_command"],
                 allow: vec![format!("read_file({w})")],
@@ -157,7 +174,7 @@ fn posture(capability: Capability) -> Posture {
                     .iter()
                     .map(|n| format!("write_file({w}/{n})")),
             );
-            deny.extend(SHARED_TMP.iter().map(|d| format!("write_file({d})")));
+            deny.push(format!("write_file({SHARED_TMP_TOKEN})"));
             Posture {
                 tools: &["read_file", "run_command", "write_file", "edit_file"],
                 allow: vec![format!("read_file({w})"), format!("write_file({w})")],
@@ -1114,8 +1131,7 @@ impl Antigravity {
             .attachment_dir
             .map(|d| d.canonicalize().unwrap_or_else(|_| d.to_path_buf()));
         let p = posture(req.capability);
-        let here = |r: &String| r.replace(WORKSPACE_TOKEN, &cwd.display().to_string());
-        let mut allow: Vec<String> = p.allow.iter().map(here).collect();
+        let mut allow: Vec<String> = expand_rules(&p.allow, &cwd);
         if req.capability > Capability::Basic {
             allow.extend(
                 attachments
@@ -1132,7 +1148,10 @@ impl Antigravity {
         let tmp_rules = SHARED_TMP.map(|t| format!("write_file({t})"));
         let keep =
             |r: &String| !(in_tmp && req.capability == Capability::Write && tmp_rules.contains(r));
-        let deny: Vec<String> = p.deny.iter().map(here).filter(keep).collect();
+        let deny: Vec<String> = expand_rules(&p.deny, &cwd)
+            .into_iter()
+            .filter(keep)
+            .collect();
         // What the CLI itself keeps for the conversation: a long tool result or a command's log
         // is written there and the model is told to read it.
         let brain = app_data(&home).join("brain");
@@ -1275,15 +1294,12 @@ pub fn antigravity_author(p: &AntigravityAuthor<'_>) -> Result<AntigravityRound,
         _ => Capability::Write,
     };
     let base = posture(capability);
-    let here = |r: &String| r.replace(WORKSPACE_TOKEN, &p.worktree.display().to_string());
     let write = |d: &Path| format!("write_file({})", d.display());
-    let mut allow: Vec<String> = base.allow.iter().map(here).collect();
+    let mut allow: Vec<String> = expand_rules(&base.allow, p.worktree);
     // The network the shell needs to push is the one rule no conversation is ever given.
     allow.extend(["read_file(*)".to_string(), "read_url(*)".to_string()]);
-    let mut deny: Vec<String> = base
-        .deny
-        .iter()
-        .map(here)
+    let mut deny: Vec<String> = expand_rules(&base.deny, p.worktree)
+        .into_iter()
         .filter(|r| r != "read_url(*)")
         .collect();
     deny.push(write(&home));
@@ -1620,6 +1636,12 @@ fn can_write(tool: &str) -> bool {
     matches!(tool, "write_file" | "edit_file" | "run_command")
 }
 
+/// The code a finished command exited with, from the sentence the CLI opens its output with.
+fn exit_code(output: &str) -> Option<i32> {
+    let n = output.strip_prefix("Command exited with code ")?;
+    n[..n.find('.')?].parse().ok()
+}
+
 /// What one line of the stream asks the driver to do.
 #[derive(Debug)]
 enum Step {
@@ -1731,15 +1753,18 @@ impl TurnState {
         };
         match state {
             "DONE" => {
-                // The sandbox says no in the command's own output and nowhere else.
-                let blocked = tool == "run_command"
-                    && info
-                        .get("output")
-                        .and_then(Value::as_str)
-                        .is_some_and(|o| o.contains("Operation not permitted"));
-                if blocked {
+                // The sandbox says no in the command's own output and nowhere else, in the words
+                // of whichever program met it: `zsh` in lower case, most others capitalised.
+                let said = match tool {
+                    "run_command" => info.get("output").and_then(Value::as_str),
+                    _ => None,
+                }
+                .unwrap_or_default();
+                if said.to_lowercase().contains("operation not permitted") {
                     outcome(ToolCallOutcome::Refused);
                     sink.tool_activity(ToolActivity::refused("Bash"));
+                } else if exit_code(said).is_some_and(|c| c != 0) {
+                    outcome(ToolCallOutcome::Error);
                 } else {
                     outcome(ToolCallOutcome::Ok);
                 }
@@ -1915,4 +1940,258 @@ async fn hook_was_there(wl: &WriteLockChild, step: u64) -> bool {
     tokio::task::spawn_blocking(move || ask_broker_blocking(&socket, &ask).allow)
         .await
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(tool: &str, input: Value) -> HookPayload {
+        HookPayload {
+            session_id: "s".into(),
+            cwd: "/".into(),
+            tool_name: tool.into(),
+            tool_use_id: "step-1".into(),
+            tool_input: input,
+        }
+    }
+
+    /// Each refusal beside the nearest call that is let through, so a guard that refused
+    /// everything would fail here too.
+    #[test]
+    fn the_guard_holds_each_call_to_the_turns_directories() {
+        let root = std::env::temp_dir().join(format!("jesse-agy-guard-{}", uuid::Uuid::new_v4()));
+        let (vault, other) = (root.join("vault"), root.join("other"));
+        std::fs::create_dir_all(vault.join(".Git")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&other, vault.join("link")).unwrap();
+        let read_turn = AntigravityGuard {
+            read: vec![vault.clone()],
+            write: vec![],
+        };
+        let write_turn = AntigravityGuard {
+            read: vec![vault.clone()],
+            write: vec![vault.clone()],
+        };
+        let at = |p: PathBuf| json!({ "Path": p.display().to_string() });
+        let table = [
+            (&read_turn, "read_file", at(vault.join("a.md")), true),
+            (&read_turn, "read_file", at(other.join("a.md")), false),
+            (&read_turn, "read_file", at(vault.join("link/a.md")), false),
+            (&read_turn, "read_file", at(vault.join("../other/a")), false),
+            (&read_turn, "read_file", json!({ "Path": "a.md" }), false),
+            (&read_turn, "write_file", at(vault.join("a.md")), false),
+            (&write_turn, "write_file", at(vault.join("new/a.md")), true),
+            (
+                &write_turn,
+                "write_file",
+                at(vault.join("link/a.md")),
+                false,
+            ),
+            (&write_turn, "edit_file", at(other.join("a.md")), false),
+            (&write_turn, "write_file", at(vault.join(".Git/x")), false),
+            (
+                &write_turn,
+                "edit_file",
+                at(vault.join("b/.agents/h")),
+                false,
+            ),
+            (&read_turn, "run_command", json!({}), true),
+            (
+                &read_turn,
+                "run_command",
+                json!({"BypassSandbox": false}),
+                true,
+            ),
+            (
+                &write_turn,
+                "run_command",
+                json!({"BypassSandbox": true}),
+                false,
+            ),
+            (
+                &write_turn,
+                "run_command",
+                json!({"BypassSandbox": "yes"}),
+                false,
+            ),
+            (&read_turn, "mcp_qmd_query", json!({}), true),
+            (&write_turn, "read_url", json!({}), false),
+            (&write_turn, "a_tool_of_tomorrow", json!({}), false),
+        ];
+        for (guard, tool, input, allowed) in table {
+            let why = guard_refusal(&call(tool, input.clone()), guard);
+            assert_eq!(why.is_none(), allowed, "{tool} {input}: {why:?}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A server is offered with exactly its granted tools, each with its rule; one with no grant
+    /// is not offered at all, because this CLI reads an empty list as every tool.
+    #[test]
+    fn a_server_carries_its_grant_and_an_ungranted_one_is_left_out() {
+        let config = r#"{"mcpServers":{
+            "qmd":{"command":"/x/qmd","args":["mcp"]},
+            "slack":{"command":"/x/slack"},
+            "web":{"type":"http","url":"https://h/${ID}","headers":{"Authorization":"Bearer ${T}"}},
+            "gone":{"type":"http","url":"https://h/${UNSET}"}}}"#;
+        let grant = "Read,mcp__qmd__query,mcp__qmd__get,mcp__web__fetch,mcp__gone__x";
+        let get = |k: &str| match k {
+            "ID" => Some("7".to_string()),
+            "T" => Some("t0k".to_string()),
+            _ => None,
+        };
+        let (v, rules) = antigravity_mcp(config, grant, &get).unwrap();
+        let servers = v["mcpServers"].as_object().unwrap();
+        assert_eq!(servers.keys().collect::<Vec<_>>(), ["qmd", "web"]);
+        let mut tools: Vec<&str> = servers["qmd"]["enabledTools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        tools.sort_unstable();
+        assert_eq!(tools, ["get", "query"]);
+        assert_eq!(servers["qmd"]["tools"]["query"]["eager"], true);
+        // Emptied by name, so the key's stand-in is not inherited either.
+        assert_eq!(servers["qmd"]["env"][KEY_ENV], "");
+        assert_eq!(servers["web"]["serverUrl"], "https://h/7");
+        assert_eq!(servers["web"]["headers"]["Authorization"], "Bearer t0k");
+        assert!(rules.contains(&"mcp(web/fetch)".to_string()), "{rules:?}");
+        assert!(rules
+            .iter()
+            .all(|r| !r.contains('*') && !r.contains("slack")));
+    }
+
+    /// What a turn leaves in a home for the next one is the conversation and nothing that could
+    /// act: no settings, hooks or servers, and no link to follow.
+    #[test]
+    fn a_reused_home_keeps_the_conversation_and_nothing_else() {
+        let home = std::env::temp_dir().join(format!("jesse-agy-home-{}", uuid::Uuid::new_v4()));
+        strip_home(&home).unwrap();
+        let data = app_data(&home);
+        for f in [
+            data.join("conversations/c.db"),
+            data.join("brain/c/log"),
+            data.join("settings.json"),
+            data.join("hooks/h.sh"),
+            home.join(".gemini/config/hooks.json"),
+            home.join(".gemini/config/mcp_config.json"),
+            home.join(".zshrc"),
+            home.join("tmp/left"),
+        ] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "x").unwrap();
+        }
+        std::os::unix::fs::symlink("/etc", data.join("cache")).unwrap();
+        strip_home(&home).unwrap();
+        let mut left = Vec::new();
+        let mut dirs = vec![home.clone()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                match e.file_type().unwrap().is_dir() {
+                    true => dirs.push(e.path()),
+                    false => left.push(e.path()),
+                }
+            }
+        }
+        left.sort();
+        assert_eq!(
+            left,
+            [data.join("brain/c/log"), data.join("conversations/c.db")]
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// A path is read from the registry and joined onto a directory.
+    #[test]
+    fn a_conversation_id_is_one_path_component() {
+        assert!(is_conversation_id("113a7a56-c1f3-461a-9fd1-accbb72dd71a"));
+        for bad in ["", "../x", "a/b", "a.b", &"a".repeat(65)] {
+            assert!(!is_conversation_id(bad), "{bad:?}");
+        }
+    }
+
+    /// The relay passes model calls and nothing else the key could do.
+    #[test]
+    fn only_model_calls_reach_google() {
+        assert_eq!(
+            gemini_path("/v1beta/models/models/gemini-helium:streamGenerateContent").as_deref(),
+            Some("/v1beta/models/gemini-helium:streamGenerateContent")
+        );
+        for other in [
+            "/v1beta/files",
+            "/v1beta/models/gemini-helium:delete",
+            "/v1beta/models/../files:generateContent",
+            "/v1/models/x:generateContent",
+        ] {
+            assert_eq!(gemini_path(other), None, "{other}");
+        }
+        for (base, origin) in [
+            (
+                "https://g.example/v1beta/openai/",
+                Some("https://g.example"),
+            ),
+            ("https://g.example/v1beta", Some("https://g.example")),
+            ("https://g.example/v1", None),
+        ] {
+            assert_eq!(gemini_native_origin(base).as_deref(), origin);
+        }
+    }
+
+    /// A server whose name begins another's does not claim its tools.
+    #[test]
+    fn a_tool_is_named_as_every_other_harness_names_it() {
+        let servers = ["google".to_string(), "google-perseido".to_string()];
+        let name = |t: &str| antigravity_tool_name(t, &servers);
+        assert_eq!(name("run_command").as_deref(), Some("Bash"));
+        assert_eq!(name("manage_task"), None);
+        assert_eq!(
+            name("mcp_google-perseido_list_labels").as_deref(),
+            Some("mcp__google-perseido__list_labels")
+        );
+        assert_eq!(name("mcp_google_x").as_deref(), Some("mcp__google__x"));
+    }
+
+    /// A refusal by the sandbox shows only in the command's output, in either letter case.
+    #[test]
+    fn a_shell_refusal_and_a_shell_failure_are_told_apart() {
+        struct Rec(Mutex<Vec<ToolCallOutcome>>);
+        impl TurnSink for Rec {
+            fn text_delta(&self, _: &str) {}
+            fn tool_activity(&self, _: ToolActivity) {}
+            fn tool_signal(&self, s: ToolTraceSignal) {
+                if let ToolTraceSignal::Outcome { outcome, .. } = s {
+                    self.0.lock_ok().push(outcome);
+                }
+            }
+        }
+        for (output, want) in [
+            (
+                "Command exited with code 0. Output: hi",
+                ToolCallOutcome::Ok,
+            ),
+            (
+                "Command exited with code 2. No such file",
+                ToolCallOutcome::Error,
+            ),
+            (
+                "Command exited with code 1. zsh:1: operation not permitted: x",
+                ToolCallOutcome::Refused,
+            ),
+            (
+                "Command exited with code 1. touch: x: Operation not permitted",
+                ToolCallOutcome::Refused,
+            ),
+        ] {
+            let rec = Rec(Mutex::default());
+            let line = json!({ "event": "step_update", "step_update": {
+                "step_index": 3, "state": "DONE", "step_type": "tool",
+                "tool_name": "run_command", "tool_info": { "output": output },
+            }});
+            let step = TurnState::new(vec![]).on_line(&line.to_string(), &rec, &|_| {});
+            assert!(matches!(step, Step::Witness { step: 3, .. }), "{step:?}");
+            assert_eq!(*rec.0.lock_ok(), [want], "{output}");
+        }
+    }
 }

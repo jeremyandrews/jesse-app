@@ -702,7 +702,7 @@ fn an_antigravity_round_keeps_the_sandbox_and_hides_the_key() {
             build_dirs: &[],
             user_home: &home,
             permission_mode: mode,
-            origin: "https://gemini.example".into(),
+            origin: "https://gemini.example",
             slug: "gemini-test",
             key: GEMINI_KEY,
             effort: Some("high"),

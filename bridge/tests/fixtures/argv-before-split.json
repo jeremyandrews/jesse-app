@@ -1,4 +1,176 @@
 {
+  "antigravity": {
+    "diet": {
+      "argv": [
+        "--no-server",
+        "--disable-slash-commands",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--agent",
+        "jesse",
+        "--model",
+        "jesse-model",
+        "--effort",
+        "medium"
+      ],
+      "cwd": "/scratch",
+      "env_keys": [
+        "AGY_CLI_DISABLE_AUTO_UPDATE",
+        "GEMINI_API_KEY",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GOOGLE_GEMINI_BASE_URL",
+        "HOME",
+        "TMPDIR",
+        "ZDOTDIR"
+      ]
+    },
+    "main-read": {
+      "argv": [
+        "--no-server",
+        "--disable-slash-commands",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--agent",
+        "jesse",
+        "--model",
+        "jesse-model",
+        "--effort",
+        "medium"
+      ],
+      "cwd": "/vault",
+      "env_keys": [
+        "AGY_CLI_DISABLE_AUTO_UPDATE",
+        "GEMINI_API_KEY",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GOOGLE_GEMINI_BASE_URL",
+        "HOME",
+        "TMPDIR",
+        "ZDOTDIR"
+      ]
+    },
+    "main-write": {
+      "argv": [
+        "--no-server",
+        "--disable-slash-commands",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--agent",
+        "jesse",
+        "--model",
+        "jesse-model",
+        "--effort",
+        "medium"
+      ],
+      "cwd": "/vault",
+      "env_keys": [
+        "AGY_CLI_DISABLE_AUTO_UPDATE",
+        "GEMINI_API_KEY",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GOOGLE_GEMINI_BASE_URL",
+        "HOME",
+        "TMPDIR",
+        "ZDOTDIR"
+      ]
+    },
+    "main-write-resume": {
+      "argv": [
+        "--no-server",
+        "--disable-slash-commands",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--agent",
+        "jesse",
+        "--model",
+        "jesse-model",
+        "--effort",
+        "medium",
+        "--conversation",
+        "sess-1"
+      ],
+      "cwd": "/vault",
+      "env_keys": [
+        "AGY_CLI_DISABLE_AUTO_UPDATE",
+        "GEMINI_API_KEY",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GOOGLE_GEMINI_BASE_URL",
+        "HOME",
+        "TMPDIR",
+        "ZDOTDIR"
+      ]
+    },
+    "title": {
+      "argv": [
+        "--no-server",
+        "--disable-slash-commands",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--agent",
+        "jesse",
+        "--model",
+        "jesse-model",
+        "--effort",
+        "medium"
+      ],
+      "cwd": "/vault",
+      "env_keys": [
+        "AGY_CLI_DISABLE_AUTO_UPDATE",
+        "GEMINI_API_KEY",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GOOGLE_GEMINI_BASE_URL",
+        "HOME",
+        "TMPDIR",
+        "ZDOTDIR"
+      ]
+    },
+    "vaultqa": {
+      "argv": [
+        "--no-server",
+        "--disable-slash-commands",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--agent",
+        "jesse",
+        "--model",
+        "jesse-model",
+        "--effort",
+        "medium"
+      ],
+      "cwd": "/vault",
+      "env_keys": [
+        "AGY_CLI_DISABLE_AUTO_UPDATE",
+        "GEMINI_API_KEY",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GOOGLE_GEMINI_BASE_URL",
+        "HOME",
+        "TMPDIR",
+        "ZDOTDIR"
+      ]
+    }
+  },
   "claude-code": {
     "diet": {
       "argv": [

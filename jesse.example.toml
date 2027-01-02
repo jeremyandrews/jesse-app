@@ -498,7 +498,7 @@ Answer the question I asked, not the one you wish I had asked.
 #
 #     JESSE_MODEL_GLM_MODEL=accounts/fireworks/models/glm-5p2
 #     JESSE_MODEL_GLM_VERSION=5.2          # picker now reads "GLM 5.2"
-#     JESSE_MODEL_GLM_PRICE_CACHED=0.14    # 5.2's cached rate differs from 5.3's
+#     JESSE_MODEL_GLM_PRICE_CACHED=0.14    # 5.2's cached rate differs from 5.4's
 #
 # A version inside the ID could not do that: the id is what the switch PERSISTS, so
 # changing it orphans a stored selection, and leaving it stale makes the picker lie.
@@ -516,10 +516,10 @@ Answer the question I asked, not the one you wish I had asked.
 # harness only where it does not. Fireworks serves all three families below on
 # `/v1/messages` — each was run through a resumed two-turn tool loop on the pinned claude
 # CLI on 2026-09-10 (Qwen 4 Max, which replaced 3.8 Max, through a tool round trip on
-# 2026-12-23), so all three are claude-code entries:
+# 2026-12-23, and GLM 5.4, which replaced 5.3, on 2027-01-02), so all three are claude-code entries:
 #
 #     id     model                                   version   deck (in / cached / out)
-#     glm    accounts/fireworks/models/glm-5p3       5.3       1.40 / 0.26 / 4.40
+#     glm    accounts/fireworks/models/glm-5p4       5.4       1.40 / 0.26 / 4.40
 #     kimi   accounts/fireworks/models/kimi-k3p1-pro K3.1 Pro  2.00 / 0.20 / 10.00
 #     qwen   accounts/fireworks/models/qwen4-max     4 Max     1.50 / 0.075 / 4.50
 #
@@ -574,6 +574,16 @@ Answer the question I asked, not the one you wish I had asked.
 # aliases of `kimi`. The recommendation rested on K3's tool loop failing on the Anthropic
 # surface, which was fixed on Fireworks' side and did not reproduce on 2026-09-10. A leftover
 # `JESSE_MODEL_KIMI_CODEX_*` variable arms nothing and is named by a startup warning.
+#
+# GLM 5.4 REPLACED GLM 5.3 (`glm`) in bridge 0.274.0, at the same price. It reads images itself
+# (the colours and sides of a test image were right on 10 of 10 calls, 2027-01-02), so it stays
+# UNPAIRED like `kimi`; 5.3 cannot see images. These lines pin 5.3 back, effort scale included:
+#
+#     JESSE_MODEL_GLM_MODEL=accounts/fireworks/models/glm-5p3
+#     JESSE_MODEL_GLM_VERSION=5.3
+#     JESSE_MODEL_GLM_PRICE_IN=1.40        # the three rates are 5.4's too, so these
+#     JESSE_MODEL_GLM_PRICE_CACHED=0.26    # matter only if the built-in deck moves
+#     JESSE_MODEL_GLM_PRICE_OUT=4.40
 #
 # QWEN 4 MAX REPLACED QWEN 3.8 MAX (`qwen`) in bridge 0.269.0. Fireworks retires 3.8 Max from
 # serverless on 2027-01-19; until then these lines pin it back, effort scale included:
@@ -882,7 +892,8 @@ Answer the question I asked, not the one you wish I had asked.
 #                  answer is a control that silently does nothing, which is the one thing the
 #                  picker is not allowed to offer. The built-ins' scales were set from live
 #                  turns, not vendor tables (see `effort_from_env` in bridge/src/config.rs):
-#                    glm ......... low, high, max     fable ......... high, max
+#                    glm ......... high, max (on 5.4; a 5.3 pin keeps low, high, max)
+#                    fable ....... high, max
 #                    opus ........ medium, xhigh, max (its CLI default is `medium`)
 #                    sonnet ...... medium, max (its CLI default is `medium`)
 #                                  (both on 5.6; a 5.5 pin keeps medium, high, max)
@@ -1053,11 +1064,11 @@ Answer the question I asked, not the one you wish I had asked.
 # label = "Fireworks GLM"
 # kind = "hosted"
 # base_url = "https://api.fireworks.ai/inference"
-# model = "accounts/fireworks/models/glm-5p3"
+# model = "accounts/fireworks/models/glm-5p4"
 # auth_token_env = "FIREWORKS_API_KEY"
 #                                          # no read_only: read-write, the default
 # harness = "claude-code"                  # the default; shown here for completeness
-# price = { in_per_m = 1.40, cached_per_m = 0.26, out_per_m = 4.40 }   # GLM 5.3's deck
+# price = { in_per_m = 1.40, cached_per_m = 0.26, out_per_m = 4.40 }   # GLM 5.4's deck
 # health = { path = "/v1/messages", interval_secs = 60, timeout_secs = 15 }  # it thinks
 
 # An OpenAI-style "codex" model run through the ANTHROPIC-SURFACE GATEWAY, on the
@@ -1200,7 +1211,7 @@ Answer the question I asked, not the one you wish I had asked.
 # Vision helpers — let a hosted TEXT model "see" image/PDF attachments
 # ---------------------------------------------------------------------------
 #
-# A text model (GLM, Codex, …) can't read images. It gains vision ONLY by being
+# A text model (GLM 5.3, Codex, …) can't read images. It gains vision ONLY by being
 # PAIRED with one or more registered VISION HELPERS. A helper is just another
 # registered model (a [[models]] entry / JESSE_MODEL_* triple) whose base_url points
 # at the provider or the local Anthropic-surface gateway; the bridge calls it directly
@@ -1213,7 +1224,8 @@ Answer the question I asked, not the one you wish I had asked.
 # backend. That is a real egress of user uploads (consistent with running a hosted text
 # model there). Keep uploads local by pairing a local-only helper alias instead.
 #
-# DO NOT PAIR A NATIVELY-MULTIMODAL MODEL. `kimi` (K3.1 Pro) reads images itself, so leaving it
+# DO NOT PAIR A NATIVELY-MULTIMODAL MODEL. `kimi` (K3.1 Pro) reads images itself, as do
+# `glm` (GLM 5.4) and `qwen` (Qwen 4 Max), so leaving it
 # UNPAIRED is what gives it vision: attachments take the CLI Read-tool path and the child
 # hands the model the actual image. Pairing it would transcribe the image to text first
 # and hide the pixels from a model that can see them — worse answers AND a second billed
@@ -1240,7 +1252,8 @@ Answer the question I asked, not the one you wish I had asked.
 # auth_token_env = "FIREWORKS_API_KEY"
 # price = { in_per_m = 0.20, cached_per_m = 0.02, out_per_m = 0.60 }
 #
-# 2) Pair a text model with them (role: "doc" | "general" | "any"). Declarative:
+# 2) Pair a text model with them (role: "doc" | "general" | "any"). Declarative, on a `glm`
+#    pinned back to 5.3 (GLM 5.4 reads images itself and wants no helper):
 #
 # [[models]]
 # id = "glm"

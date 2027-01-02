@@ -1481,7 +1481,7 @@ fn loose_f64(v: Option<&Value>) -> f64 {
 }
 
 /// Whether a billing bucket's model name is this registry slug: equal, or equal in its last
-/// path segment (`accounts/fireworks/models/glm-5p3` against `glm-5p3`).
+/// path segment (`accounts/fireworks/models/glm-5p4` against `glm-5p4`).
 fn slug_matches(slug: &str, name: &str) -> bool {
     let last = |s: &str| s.rsplit('/').next().unwrap_or(s).to_ascii_lowercase();
     slug.eq_ignore_ascii_case(name) || last(slug) == last(name)
@@ -2064,7 +2064,7 @@ mod tests {
             out_per_m: 10.0,
         };
         let models = [
-            fw_ref("glm", "accounts/fireworks/models/glm-5p3", PriceDeck::ZERO),
+            fw_ref("glm", "accounts/fireworks/models/glm-5p4", PriceDeck::ZERO),
             // A bare slug matches the bucket's full model name by its last segment.
             fw_ref("kimi", "kimi-k3p1-pro", kimi_deck),
         ];

@@ -87,7 +87,7 @@ impl TranscriptionWire {
 pub struct TranscriptionCapability {
     pub wire: TranscriptionWire,
     /// The model slug the speech request names, which may differ from the entry's chat slug
-    /// (`whisper-v3-turbo` beside `glm-5p3`).
+    /// (`whisper-v3-turbo` beside `glm-5p4`).
     pub model: String,
     /// A base URL for the speech request when the provider serves audio on another host than
     /// the entry's (Fireworks). `None` uses the entry's own base URL.

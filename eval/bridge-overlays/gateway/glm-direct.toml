@@ -13,12 +13,12 @@
 [[models]]
 id = "glm-direct"
 family = "GLM"
-version = "5.3 (direct)"
+version = "5.4 (direct)"
 kind = "hosted"
 harness = "direct"
 wire = "chat"
 base_url = "https://api.fireworks.ai/inference/v1"
-model = "accounts/fireworks/models/glm-5p3"
+model = "accounts/fireworks/models/glm-5p4"
 auth_token_env = "JESSE_MODEL_GLM_AUTH_TOKEN"
 price = { in_per_m = 1.40, cached_per_m = 0.26, out_per_m = 4.40 }
 health = { timeout_secs = 15 }

@@ -2745,7 +2745,8 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
 ///
 /// | model (measured)         | low           | medium         | high           | xhigh          | max              | declared            |
 /// |--------------------------|---------------|----------------|----------------|----------------|------------------|---------------------|
-/// | GLM 5.3 (09-10)          | 1,176 / 2,824 | 5,462 / 3,646  | 6,234 / 5,976* | —              | 16,000+ / 10,531 | low, high, max      |
+/// | GLM 5.4 (2027-01-02)     | 11,651 / 19,418 | 16,067 / 37,293 | 24,936 / 18,683* | 36,692 / 52,145 | 25,342 / 64,000+ | high, max |
+/// | GLM 5.3 (09-10, superseded)| 1,176 / 2,824 | 5,462 / 3,646 | 6,234 / 5,976* | —             | 16,000+ / 10,531 | low, high, max (5.3 pin) |
 /// | Qwen 4 Max (12-23)       | 22,504 / 12,045 | 13,672 / 11,721 | 13,717 / 12,261* | 12,581 / 17,571 | 37,583 / 30,737 | none |
 /// | Qwen 3.8 Max (09-10, superseded)| 4,197 / 6,286 | —       | 8,365 / 8,953* | —              | 9,580 / 11,803   | low, high, max (3.8 pin) |
 /// | Opus 5.6 (12-21)         | 2,133 / 2,048 | 2,217 / 2,192* | 2,600 / 2,827  | 3,078 / 2,925  | 5,267 / 5,318    | medium, xhigh, max  |
@@ -2760,7 +2761,7 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
 /// | Muse Spark Open (10-15)  | 1,759 / 1,131 | 2,053 / 2,001  | 4,128 / 3,877* | 4,279 / 3,921  | 3,129 / 3,181    | low, medium, high   |
 /// | MiniMax M4 (12-23)       | 22,140 / 17,081 | 29,987 / 12,412 | 24,844 / 29,039* | 20,765 / 36,156 | 31,934 / 31,108 | low, high, max |
 ///
-/// (Output tokens; dates are 2026. GLM's `medium` measured with its `high`, so it is left out.
+/// (Output tokens; dates are 2026 unless a year is given. GLM 5.3's `medium` measured with its `high`, so it is left out.
 /// Opus 5 and Fable were re-run on a second prompt with the same result: `low` indistinguishable
 /// from the default, `max` two to four times the output.) Kimi K3 declared nothing because
 /// `low` and `max` overlapped completely on two prompts — its vendor documents three levels,
@@ -2804,6 +2805,24 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
 /// surface accepts all five CLI values and refuses an unknown one with a 400. With no
 /// `--effort` the CLI (2.1.357) sends `high` for this slug (captured against a local listener,
 /// nothing sent to a provider).
+///
+/// **GLM 5.4 was measured on 2027-01-02** against Fireworks' `/v1/messages`, on the same two kinds
+/// of prompt as MiniMax M4, with adaptive thinking, `output_config.effort` set as the CLI sets it
+/// and a 64,000 `max_tokens` cap (`+`: stopped there). The row above is the second prompt's first
+/// two samples; the first prompt's read `low` 1,854 / 2,693, `medium` 1,574 / 1,763, `high`
+/// 1,544 / 2,286, `xhigh` 3,972 / 6,331, `max` 7,586 / 5,640. Two samples did not settle it, so
+/// `low` was taken to five per prompt and `high`, `xhigh` and `max` to ten. Medians, first prompt
+/// then second: `low` 1,768 and 15,591, `high` 2,564 and 19,910, `xhigh` 4,676 and 40,687, `max`
+/// 6,593 and 62,185 (four of the ten hit the cap, so that one is a floor). Nine of ten `max`
+/// samples on the first prompt and eight of ten on the second sat above every `high` one, so
+/// `max` is declared beside the default. `low` and `medium` overlapped `high` on both prompts,
+/// and `xhigh` overlapped `high` and `max` on both, so none of the three cleared the
+/// bar; `JESSE_MODEL_GLM_EFFORT=high,xhigh,max` declares the middle step. Every first prompt
+/// answer was right; on the second, three of five `low` and three of ten `high` answers were
+/// wrong, and every `xhigh` and `max` turn that finished was right. A turn naming no effort on
+/// the raw surface ran 10,247 / 2,538 and 64,000+ / 64,000+. The surface accepts the same eight
+/// values as Kimi's. With no `--effort` the CLI (2.1.358) sends `high` for this slug (captured
+/// against a local listener, nothing sent to a provider).
 ///
 /// **Qwen 4 Max was measured on 2026-12-23**, the same way on the same two prompts, every sample
 /// finished and correct. The row above is the second; the first read `low` 2,860 / 1,625,
@@ -3651,7 +3670,23 @@ fn is_fireworks_api(base_url: &str) -> bool {
     })
 }
 
-/// The `glm` env-triple entry (hosted on Fireworks' Anthropic surface), pointed at GLM 5.3.
+/// The slugs the `glm` entry ran before bridge 0.274.0. Both ran with the scale measured on 5.3.
+const GLM_5P2_MODEL: &str = "accounts/fireworks/models/glm-5p2";
+const GLM_5P3_MODEL: &str = "accounts/fireworks/models/glm-5p3";
+
+/// The built-in effort scale for the `glm` entry, chosen by slug as [`qwen_effort_scale`] is.
+/// GLM 5.4 declares `high` and `max`, the only levels that stood apart on it (see the table
+/// above [`effort_from_env`]). An entry pinned back to 5.3 keeps the scale measured on 5.3, and
+/// one pinned to 5.2 keeps that same scale, which is what it had.
+fn glm_effort_scale(slug: Option<&str>) -> Option<EffortScale> {
+    let values: &[&str] = match slug {
+        Some(GLM_5P2_MODEL | GLM_5P3_MODEL) => &["low", "high", "max"],
+        _ => &["high", "max"],
+    };
+    Some(EffortScale::scale(values, "high"))
+}
+
+/// The `glm` env-triple entry (hosted on Fireworks' Anthropic surface), pointed at GLM 5.4.
 /// base + model DEFAULT; only the token must be supplied, so an operator arms GLM with a
 /// single secret env var.
 ///
@@ -3661,25 +3696,41 @@ fn is_fireworks_api(base_url: &str) -> bool {
 /// two launch-environment lines and no release. Pinning a deploy back to 5.2 is those two
 /// lines plus `JESSE_MODEL_GLM_PRICE_CACHED=0.14`, since 5.2's cached rate differs.
 ///
-/// One harness, `claude-code`: Fireworks serves GLM 5.3 on `/v1/messages`, verified live on
-/// 2026-09-10 with a resumed two-turn `Read` loop on the pinned CLI.
+/// **5.4 SINCE BRIDGE 0.274.0; 5.3 BEFORE IT.**
+/// `JESSE_MODEL_GLM_MODEL=accounts/fireworks/models/glm-5p3` with `JESSE_MODEL_GLM_VERSION=5.3`
+/// pins 5.3 back, effort scale included ([`glm_effort_scale`]); its deck is 5.4's. The id, alias,
+/// harness, level, probe budget and transcription defaults did not move. **THE EVIDENCE, all of it
+/// measured on 2027-01-02:**
+/// * the slug `accounts/fireworks/models/glm-5p4` is in `GET /inference/v1/models`
+///   (`supports_image_input` and `supports_tools` true, `context_length` 1,048,576);
+/// * `/v1/messages` serves it: a plain turn answered, a turn defining one tool came back with
+///   `stop_reason: tool_use` and a well-formed `tool_use` block (id `chatcmpl-tool-<hash>`), and
+///   the turn returning that tool's result completed. One harness, `claude-code`, so no
+///   Responses-surface entry;
+/// * it sees images on that surface, which 5.3 did not: the colours and sides of a two-colour PNG
+///   were right on five of five calls at 1024 px and five of five at 128 px. One 128 px answer
+///   added that one half was "possibly very slightly wider", which it was not;
+/// * effort: `high` and `max` declared, default `high` (see the table above [`effort_from_env`]);
+/// * the deck is the pricing page's (see [`FW_GLM_5P4_IN_PER_M`]).
+///
+/// NO vision pairing by default, for the same reason as Kimi: it reads images itself, and an
+/// unpaired entry hands the model the real image through the CLI's `Read` tool rather than a
+/// helper's transcription of it.
 fn glm_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) -> RegistryModel {
+    let slug = env_string("JESSE_MODEL_GLM_MODEL");
+    let effort = glm_effort_scale(slug.as_deref());
     let backend = resolve_model_backend(
         "glm",
         env_string("JESSE_MODEL_GLM_BASE_URL"),
         env_string("JESSE_MODEL_GLM_AUTH_TOKEN"),
-        env_string("JESSE_MODEL_GLM_MODEL"),
+        slug,
         Some(FIREWORKS_ANTHROPIC_BASE_URL),
-        Some("accounts/fireworks/models/glm-5p3"),
+        Some("accounts/fireworks/models/glm-5p4"),
     );
-    let version = model_version_from_env("JESSE_MODEL_GLM", Some("5.3"));
+    let version = model_version_from_env("JESSE_MODEL_GLM", Some("5.4"));
     RegistryModel {
         family: Some("GLM".to_string()),
-        effort: effort_from_env(
-            "JESSE_MODEL_GLM",
-            "glm",
-            Some(EffortScale::scale(&["low", "high", "max"], "high")),
-        ),
+        effort: effort_from_env("JESSE_MODEL_GLM", "glm", effort),
         codex: CodexTuning::default(),
         id: "glm".to_string(),
         label: derive_model_label("GLM", version.as_deref(), None),
@@ -3697,23 +3748,23 @@ fn glm_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) -
         auth_scheme: None,
         quirks: DirectQuirks::default(),
         thinking: None,
-        // GLM 5.3's published deck, NOT 5.2's: the cached rate differs (0.26 against 0.14).
+        // GLM 5.4's published deck, the same as 5.3's. 5.2's cached rate differs (0.14).
         // Env-overridable like Kimi's, which GLM's deck was not before this entry moved.
         price: model_price_from_env(
             "JESSE_MODEL_GLM",
             PriceDeck {
-                in_per_m: FW_GLM_5P3_IN_PER_M,
-                cached_per_m: FW_GLM_5P3_CACHED_PER_M,
+                in_per_m: FW_GLM_5P4_IN_PER_M,
+                cached_per_m: FW_GLM_5P4_CACHED_PER_M,
                 cache_write_per_m: None,
-                out_per_m: FW_GLM_5P3_OUT_PER_M,
+                out_per_m: FW_GLM_5P4_OUT_PER_M,
             },
         ),
         health: HealthConfig {
             interval_secs: default_interval_secs,
-            // GLM 5.3 runs with reasoning always on, and a `max_tokens: 1` probe does not bound
-            // thinking time. 5.2 answered in under a second and kept the 3 s default; 5.3
-            // measured 0.9–1.4 s on 2026-09-10, which says nothing about a slow day. A probe
-            // that times out keeps a reachable model out of the picker entirely.
+            // GLM 5.4 thinks before it answers, and a `max_tokens: 1` probe does not bound
+            // thinking time: ten probes on 2027-01-02 took 1.13 to 2.32 s, except one at
+            // 8.06 s, which the 3 s default would have failed. A probe that times out keeps a
+            // reachable model out of the picker entirely.
             timeout_secs: resolve_health_timeout(
                 None,
                 global_timeout_secs,
@@ -3722,7 +3773,7 @@ fn glm_env_entry(default_interval_secs: u64, global_timeout_secs: Option<u64>) -
             ..HealthConfig::default()
         },
         // Pair GLM with vision helpers via `JESSE_MODEL_GLM_VISION` (id[:role],…) and
-        // `JESSE_MODEL_GLM_VISION_COMPLEMENTARY`. Unset → no vision (today's behavior).
+        // `JESSE_MODEL_GLM_VISION_COMPLEMENTARY`. Unset → no helper: GLM 5.4 reads images itself.
         vision: parse_vision_partners(&env_string("JESSE_MODEL_GLM_VISION").unwrap_or_default()),
         vision_complementary: env_flag_true("JESSE_MODEL_GLM_VISION_COMPLEMENTARY"),
         transcription: transcription_from_env("JESSE_MODEL_GLM", Some(fireworks_transcription())),
@@ -7287,6 +7338,7 @@ mod tests {
         let _g = ENV_LOCK.lock_ok();
         let vars = [
             "JESSE_MODEL_GLM_EFFORT",
+            "JESSE_MODEL_GLM_MODEL",
             "JESSE_MODEL_KIMI_EFFORT",
             "JESSE_MODEL_QWEN_EFFORT",
             "JESSE_MODEL_QWEN_MODEL",
@@ -7314,10 +7366,10 @@ mod tests {
             vec!["medium".to_string(), "xhigh".into(), "max".into()],
             "medium".to_string(),
         ));
-        assert_eq!(
-            scale(glm_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None)),
-            lhm
-        );
+        // GLM 5.4 (2027-01-02): only `max` stood clear of the default. 5.3's `low, high, max` is
+        // kept for a 5.3 pin; see the GLM pin test.
+        let hm = Some((vec!["high".to_string(), "max".into()], "high".to_string()));
+        assert_eq!(scale(glm_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None)), hm);
         // Qwen 4 Max (2026-12-23): every level overlapped the default. 3.8 Max's `low, high, max`
         // is kept for a 3.8 pin; see the Qwen pin test.
         assert_eq!(
@@ -7386,7 +7438,7 @@ mod tests {
         std::env::set_var("JESSE_MODEL_GLM_EFFORT", "low,max");
         assert_eq!(
             scale(glm_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None)),
-            lhm,
+            hm,
             "an override without 'high' keeps the built-in scale"
         );
         // The required value is the BUILT-IN's default, not a constant: for opus it is
@@ -9040,18 +9092,18 @@ mod tests {
             std::env::remove_var(var);
         }
 
-        // The built-in default is GLM 5.3 now — the bump this whole mechanism was built for,
+        // The built-in default is GLM 5.4 now, the bump this whole mechanism was built for,
         // made in code once so an operator does not have to make it in every plist.
         let before = glm_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None);
-        assert_eq!(before.label, "GLM 5.3");
-        assert_eq!(before.version.as_deref(), Some("5.3"));
+        assert_eq!(before.label, "GLM 5.4");
+        assert_eq!(before.version.as_deref(), Some("5.4"));
         assert_eq!(
             before.backend.as_ref().map(|(_, _, m)| m.as_str()),
-            Some("accounts/fireworks/models/glm-5p3")
+            Some("accounts/fireworks/models/glm-5p4")
         );
 
         // The configuration change a version move costs, in the direction a deploy that is
-        // not ready for 5.3 needs: pin back. Three lines, because 5.2's cached rate differs.
+        // not ready for 5.4 needs: pin back. Three lines, because 5.2's cached rate differs.
         std::env::set_var("JESSE_MODEL_GLM_MODEL", "accounts/fireworks/models/glm-5p2");
         std::env::set_var("JESSE_MODEL_GLM_VERSION", "5.2");
         std::env::set_var("JESSE_MODEL_GLM_PRICE_CACHED", "0.14");
@@ -9245,10 +9297,10 @@ mod tests {
     }
 
     /// ONE MODEL, ONE HARNESS. Each built-in model is registered once, and every Fireworks
-    /// family sits on the Anthropic surface because Fireworks serves all five there: GLM and
-    /// Kimi were run through a resumed two-turn tool loop on the pinned CLI on 2026-09-10, Muse
-    /// Spark Open through a `tool_use` round trip on 2026-10-15, MiniMax M4 and Qwen 4 Max on
-    /// 2026-12-23.
+    /// family sits on the Anthropic surface because Fireworks serves all five there: Kimi was
+    /// run through a resumed two-turn tool loop on the pinned CLI on 2026-09-10, Muse Spark Open
+    /// through a `tool_use` round trip on 2026-10-15, MiniMax M4 and Qwen 4 Max on 2026-12-23,
+    /// GLM 5.4 on 2027-01-02.
     ///
     /// What this replaces is a test asserting the opposite: two Kimi entries, one per surface,
     /// told apart by a parenthetical in the label. That was two containment postures behind one
@@ -9286,8 +9338,8 @@ mod tests {
             (
                 "glm",
                 "fw-glm",
-                "accounts/fireworks/models/glm-5p3",
-                "GLM 5.3",
+                "accounts/fireworks/models/glm-5p4",
+                "GLM 5.4",
             ),
             (
                 "kimi",
@@ -9422,8 +9474,8 @@ mod tests {
     ///
     /// A missing field is read as ZERO, which does not mean "unknown", it means "free": every
     /// cache read on that model would be silently under-reported, and on a long conversation
-    /// cache reads are most of the input. GLM is the trap — 5.3 kept 5.2's input and output
-    /// rates but not its cached rate, so a deck copied forward would look right at a glance.
+    /// cache reads are most of the input. GLM is the trap: 5.3 and 5.4 kept 5.2's input and
+    /// output rates but not its cached rate, so a deck copied forward would look right at a glance.
     #[test]
     fn each_fireworks_deck_is_its_own_models_published_deck() {
         let _g = ENV_LOCK.lock_ok();
@@ -9447,12 +9499,12 @@ mod tests {
         let glm = deck(glm_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None));
         let kimi = deck(kimi_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None));
         let qwen = deck(qwen_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None));
-        assert_eq!(glm, (1.40, 0.26, 4.40), "GLM 5.3");
+        assert_eq!(glm, (1.40, 0.26, 4.40), "GLM 5.4");
         assert_eq!(kimi, (2.00, 0.20, 10.00), "Kimi K3.1 Pro");
         assert_eq!(qwen, (1.50, 0.075, 4.50), "Qwen 4 Max");
         assert_ne!(
             glm.1, FW_GLM_CACHED_PER_M,
-            "GLM 5.2's cached rate carried forward onto 5.3"
+            "GLM 5.2's cached rate carried forward onto 5.4"
         );
         for (name, d) in [("glm", glm), ("kimi", kimi), ("qwen", qwen)] {
             assert!(d.1 > 0.0, "{name} ships with no cached rate: {d:?}");
@@ -9464,6 +9516,55 @@ mod tests {
                 None => std::env::remove_var(&k),
             }
         }
+    }
+
+    /// GLM 5.3 IS ONE PIN AWAY: the slug, version and price variables bring back the old entry
+    /// whole (label, deck, and the effort scale measured on 5.3), and the id does not move. The
+    /// prices set here differ from both built-in decks, so the test proves each variable is
+    /// read: 5.3 and 5.4 cost the same.
+    #[test]
+    fn glm_pins_back_to_5p3_from_the_environment() {
+        let _g = ENV_LOCK.lock_ok();
+        let vars = [
+            ("JESSE_MODEL_GLM_BASE_URL", None),
+            ("JESSE_MODEL_GLM_AUTH_TOKEN", Some("fw-glm")),
+            (
+                "JESSE_MODEL_GLM_MODEL",
+                Some("accounts/fireworks/models/glm-5p3"),
+            ),
+            ("JESSE_MODEL_GLM_VERSION", Some("5.3")),
+            ("JESSE_MODEL_GLM_PRICE_IN", Some("1.41")),
+            ("JESSE_MODEL_GLM_PRICE_CACHED", Some("0.27")),
+            ("JESSE_MODEL_GLM_PRICE_OUT", Some("4.41")),
+            ("JESSE_MODEL_GLM_PRICE_CACHE_WRITE", None),
+            ("JESSE_MODEL_GLM_EFFORT", None),
+        ];
+        let saved = vars.map(|(k, _)| (k, std::env::var(k).ok()));
+        for (k, v) in vars {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        let m = glm_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None);
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        assert_eq!((m.id.as_str(), m.label.as_str()), ("glm", "GLM 5.3"));
+        let slug = "accounts/fireworks/models/glm-5p3";
+        assert_eq!(m.backend.expect("armed").2, slug);
+        assert_eq!(m.subagent_model.as_deref(), Some(slug));
+        assert_eq!(
+            (m.price.in_per_m, m.price.cached_per_m, m.price.out_per_m),
+            (1.41, 0.27, 4.41)
+        );
+        assert_eq!(
+            m.effort,
+            Some(EffortScale::scale(&["low", "high", "max"], "high"))
+        );
     }
 
     /// UNTIL FIREWORKS RETIRES IT, 3.8 MAX IS ONE PIN AWAY: the slug, version and price variables
@@ -10077,8 +10178,8 @@ auth_token_env = "JESSE_MODEL_MINIMAX_AUTH_TOKEN"
 
     #[test]
     fn every_fireworks_model_gets_the_reasoning_probe_budget_and_yields_to_the_override() {
-        // The three Fireworks families here think before they answer (Kimi K3.1 Pro and GLM 5.3 run with
-        // reasoning always on, and Qwen 4 Max returned a thinking block on the live calls),
+        // The three Fireworks families here think before they answer (Kimi K3.1 Pro runs with
+        // reasoning always on, and GLM 5.4 and Qwen 4 Max returned thinking blocks on the live calls),
         // and a `max_tokens: 1` probe does not bound thinking time. So each gets the reasoning
         // budget rather than the 3 s default, which would mark a reachable model unhealthy and
         // keep it out of the picker. GLM used to be the exception (5.2 answered in under a

@@ -14,6 +14,10 @@ Every commit that changes a component **must** bump that component's version and
 add an entry here — enforced by `scripts/version-guard.sh` (the pre-push hook and
 CI both run it). See the "Versioning" section of `bridge/README.md`.
 
+## [bridge 0.274.0] - 2027-01-02
+
+**The hosted `glm` entry runs GLM 5.4 instead of 5.3 at the same price, reads images itself, and offers effort `high` and `max`; `JESSE_MODEL_GLM_MODEL`, `_VERSION` and `_PRICE_*` pin 5.3 back** ([#432](https://github.com/jeremyandrews/jesse-app/pull/432)).
+
 ## [App 1.0 (237)] - 2027-01-01
 
 **Two iPhone tests that failed on the nightly's slower runner now wait for the state they check instead of racing it; only test code changed** ([#431](https://github.com/jeremyandrews/jesse-app/pull/431)). Root causes: the outbox test waited for the item to be deleted, which happens when the server accepts the message, and then checked at once that the run had ended, which happens only when the reply lands; the long chat test went on looking at a progress row it had already found until the stub's 12 second delay ran out, and then scrolled on into the page that had arrived.

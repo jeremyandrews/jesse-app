@@ -50,18 +50,21 @@ pub const FW_KIMI_K3P1_PRO_IN_PER_M: f64 = 2.00;
 pub const FW_KIMI_K3P1_PRO_CACHED_PER_M: f64 = 0.20;
 pub const FW_KIMI_K3P1_PRO_OUT_PER_M: f64 = 10.00;
 
-/// GLM 5.3 on Fireworks: $1.40 in / $0.26 cached / $4.40 out (pricing page and model page,
-/// 2026-09-10). The DEFAULT deck for the `glm` registry entry, overridable via
-/// `JESSE_MODEL_GLM_PRICE_{IN,CACHED,OUT}`.
+/// GLM 5.4 on Fireworks (`glm-5p4`): $1.40 in / $0.26 cached / $4.40 out, the serverless
+/// standard tier (https://docs.fireworks.ai/serverless/pricing, read 2027-01-02; the model page,
+/// https://fireworks.ai/models/fireworks/glm-5p4, read the same day, agrees). The priority
+/// tier's $1.75 / $0.325 / $5.50 is not what a plain request is billed. The DEFAULT deck for the
+/// `glm` registry entry, overridable via `JESSE_MODEL_GLM_PRICE_{IN,CACHED,OUT}`. GLM 5.3, which
+/// the entry ran before bridge 0.274.0, has the same three rates.
 ///
 /// **A separate deck from `FW_GLM_*` above, not a copy of it.** Input and output match 5.2's,
-/// but the cached rate nearly doubled (0.14 → 0.26), and a deck carried forward from 5.2 would
-/// under-report every cache read — which on a long conversation is most of the input. The 5.2
-/// deck stays where it is because the shadow audit prices the gateway's `fw-glm` alias, and
-/// that alias still names `glm-5p2`.
-pub const FW_GLM_5P3_IN_PER_M: f64 = 1.40;
-pub const FW_GLM_5P3_CACHED_PER_M: f64 = 0.26;
-pub const FW_GLM_5P3_OUT_PER_M: f64 = 4.40;
+/// but the cached rate nearly doubled with 5.3 (0.14 → 0.26), and a deck carried forward
+/// from 5.2 would under-report every cache read, which on a long conversation is most of the
+/// input. The 5.2 deck stays where it is because the shadow audit prices the gateway's `fw-glm`
+/// alias, and that alias still names `glm-5p2`.
+pub const FW_GLM_5P4_IN_PER_M: f64 = 1.40;
+pub const FW_GLM_5P4_CACHED_PER_M: f64 = 0.26;
+pub const FW_GLM_5P4_OUT_PER_M: f64 = 4.40;
 
 /// Qwen 4 Max on Fireworks (`qwen4-max`): $1.50 in / $0.075 cached / $4.50 out, the serverless
 /// standard tier (https://docs.fireworks.ai/serverless/pricing, read 2026-12-23; the model page,

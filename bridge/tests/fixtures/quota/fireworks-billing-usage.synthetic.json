@@ -1,8 +1,8 @@
 {
   "serverlessCosts": [
     {
-      "group": { "model_name": "accounts/fireworks/models/glm-5p3" },
-      "modelName": "accounts/fireworks/models/glm-5p3",
+      "group": { "model_name": "accounts/fireworks/models/glm-5p4" },
+      "modelName": "accounts/fireworks/models/glm-5p4",
       "promptTokens": "1200000",
       "completionTokens": "80000",
       "cachedPromptTokens": "900000",

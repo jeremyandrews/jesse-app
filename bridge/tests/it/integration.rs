@@ -5182,7 +5182,7 @@ fn cfg_with_three_accounts() -> Config {
     glm.backend = Some((
         "https://api.fireworks.ai/inference".into(),
         "fw-secret-token".into(),
-        "accounts/fireworks/models/glm-5p3".into(),
+        "accounts/fireworks/models/glm-5p4".into(),
     ));
     Config {
         model_registry: ModelRegistry {

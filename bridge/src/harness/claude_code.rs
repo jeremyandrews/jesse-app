@@ -3933,7 +3933,7 @@ mod tests {
             panic!("claude-code is a spawned harness")
         };
         for (id, slug) in [
-            ("glm", "accounts/fireworks/models/glm-5p3"),
+            ("glm", "accounts/fireworks/models/glm-5p4"),
             ("kimi", "accounts/fireworks/models/kimi-k3p1-pro"),
             ("qwen", "accounts/fireworks/models/qwen4-max"),
         ] {

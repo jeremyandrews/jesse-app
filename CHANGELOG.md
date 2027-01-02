@@ -16,7 +16,7 @@ CI both run it). See the "Versioning" section of `bridge/README.md`.
 
 ## [bridge 0.274.0] - 2027-01-02
 
-**The hosted `glm` entry runs GLM 5.4 instead of 5.3 at the same price, reads images itself, and offers effort `high` and `max`; `JESSE_MODEL_GLM_MODEL`, `_VERSION` and `_PRICE_*` pin 5.3 back** ([#PRNUM](https://github.com/jeremyandrews/jesse-app/pull/PRNUM)).
+**The hosted `glm` entry runs GLM 5.4 instead of 5.3 at the same price, reads images itself, and offers effort `high` and `max`; `JESSE_MODEL_GLM_MODEL`, `_VERSION` and `_PRICE_*` pin 5.3 back** ([#432](https://github.com/jeremyandrews/jesse-app/pull/432)).
 
 ## [App 1.0 (237)] - 2027-01-01
 

@@ -9092,7 +9092,7 @@ mod tests {
             std::env::remove_var(var);
         }
 
-        // The built-in default is GLM 5.4 now — the bump this whole mechanism was built for,
+        // The built-in default is GLM 5.4 now, the bump this whole mechanism was built for,
         // made in code once so an operator does not have to make it in every plist.
         let before = glm_env_entry(DEFAULT_HEALTH_INTERVAL_SECS, None);
         assert_eq!(before.label, "GLM 5.4");
@@ -9474,7 +9474,7 @@ mod tests {
     ///
     /// A missing field is read as ZERO, which does not mean "unknown", it means "free": every
     /// cache read on that model would be silently under-reported, and on a long conversation
-    /// cache reads are most of the input. GLM is the trap — 5.3 and 5.4 kept 5.2's input and
+    /// cache reads are most of the input. GLM is the trap: 5.3 and 5.4 kept 5.2's input and
     /// output rates but not its cached rate, so a deck copied forward would look right at a glance.
     #[test]
     fn each_fireworks_deck_is_its_own_models_published_deck() {

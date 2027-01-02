@@ -2296,7 +2296,7 @@ mod tests {
     #[test]
     fn the_prompt_names_attach_file_only_where_the_turn_can_call_it() {
         let dir = Path::new("/v/.jesse-artifacts/job1");
-        for id in [CLAUDE_CODE_ID, CODEX_ID] {
+        for id in [CLAUDE_CODE_ID, CODEX_ID, ANTIGRAVITY_ID] {
             assert!(
                 artifact_prompt_suffix(dir, &caps(), id).contains("attach_file"),
                 "{id}"

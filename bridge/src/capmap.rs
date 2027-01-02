@@ -170,7 +170,7 @@ pub fn mcp_parts(name: &str) -> Option<(&str, &str)> {
 }
 
 /// Every harness id the map may name.
-pub const MAP_HARNESSES: &[&str] = &[CLAUDE_CODE_ID, CODEX_ID, DIRECT_ID];
+pub const MAP_HARNESSES: &[&str] = &[CLAUDE_CODE_ID, CODEX_ID, ANTIGRAVITY_ID, DIRECT_ID];
 
 /// Everything wrong with `map` as a description of `allowed`. Empty means the map covers the
 /// allowlist exactly: one row per grant, no row without a grant, and every row's own fields
@@ -262,6 +262,8 @@ pub fn harnesses_reaching(cfg: &Config, grant: &str) -> Vec<&'static str> {
                 .any(|t| t == tool)
         {
             out.push(CODEX_ID);
+            // The same set through the same allowlist: see `Antigravity::capability_args`.
+            out.push(ANTIGRAVITY_ID);
         }
         let direct: Vec<String> = cfg
             .direct
@@ -413,7 +415,7 @@ mod tests {
         };
         for (grant, missing) in &defects {
             let want = if in_process(grant) {
-                vec![CODEX_ID, DIRECT_ID]
+                vec![CODEX_ID, ANTIGRAVITY_ID, DIRECT_ID]
             } else {
                 vec![DIRECT_ID]
             };
@@ -527,9 +529,10 @@ mod tests {
         let golden: BTreeMap<String, BTreeMap<String, Vec<String>>> =
             serde_json::from_str(include_str!("../golden/capability-args.json"))
                 .expect("golden parses");
-        let harnesses: [(&str, Box<dyn Harness>); 3] = [
+        let harnesses: [(&str, Box<dyn Harness>); 4] = [
             (CLAUDE_CODE_ID, Box::new(ClaudeCode)),
             (CODEX_ID, Box::new(Codex)),
+            (ANTIGRAVITY_ID, Box::new(Antigravity)),
             (DIRECT_ID, Box::new(Direct)),
         ];
         let mut running: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();

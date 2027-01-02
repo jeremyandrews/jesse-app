@@ -96,44 +96,27 @@ pub const FW_MINIMAX_M4_OUT_PER_M: f64 = 3.10;
 // naming rule as the decks above: named for the MODEL, version dots written `p`.
 // ---------------------------------------------------------------------------
 
-/// Gemini 3.1 Pro (preview): $2.00 in / $0.20 cached / $12.00 out (Google's Gemini API
-/// pricing page, read 2026-09-16; the slug was confirmed served by the live `/models`
-/// listing the same day). The DEFAULT deck for the `gemini-pro` registry entry, overridable
-/// via `JESSE_MODEL_GEMINI_PRO_PRICE_{IN,CACHED,OUT}`.
+/// Gemini 4 Neon: $3.00 in / $0.15 cached / $15.00 out (Google's Gemini API pricing page,
+/// <https://aistudio.google.com/docs/pricing>, read 2027-01-02, and the slug answered live the
+/// same day). The DEFAULT deck for the `gemini-pro` registry entry, overridable via
+/// `JESSE_MODEL_GEMINI_PRO_PRICE_{IN,CACHED,OUT}`.
 ///
-/// **THIS DECK IS THE ≤200k-TOKEN TIER, AND THE BADGE UNDER-REPORTS A LONGER PROMPT.** Google
-/// prices a prompt over 200k tokens at $4.00 in / $0.40 cached / $18.00 out — input and cache
-/// read double, output is 1.5x. [`PriceDeck`] is four scalars with no tier and no prompt
-/// length, so a turn that crosses 200k is reported at roughly half its true input cost.
-/// Under-reporting WITH THIS NOTE is the deliberate choice over silence; expressing it needs
-/// a tiered deck, which is a change to the price type rather than to this constant.
-///
-/// A SECOND, SMALLER UNDER-REPORT: context-cache STORAGE bills at $4.50 per 1M tokens per
-/// HOUR. That is a rate over time rather than over tokens, and there is no field for it here
-/// at all — not a zero, an absence.
-pub const GEMINI_3P1_PRO_IN_PER_M: f64 = 2.00;
-pub const GEMINI_3P1_PRO_CACHED_PER_M: f64 = 0.20;
-pub const GEMINI_3P1_PRO_OUT_PER_M: f64 = 12.00;
+/// One flat rate at every prompt length, unlike the 3.1 Pro preview it replaces. The output rate
+/// covers thinking tokens. A deploy pinned back to 3.1 Pro needs that model's deck as well:
+/// `_PRICE_IN=2.00`, `_PRICE_CACHED=0.20`, `_PRICE_OUT=12.00`.
+pub const GEMINI_4_NEON_IN_PER_M: f64 = 3.00;
+pub const GEMINI_4_NEON_CACHED_PER_M: f64 = 0.15;
+pub const GEMINI_4_NEON_OUT_PER_M: f64 = 15.00;
 
-/// Gemini 4 Hydrogen: $1.50 in / $0.075 cached / $7.50 out (Google's Gemini API pricing page,
-/// <https://aistudio.google.com/docs/pricing>, read 2026-11-17; the slug was confirmed served by
-/// the live OpenAI-compatible `/models` listing the same day). The DEFAULT deck for the
-/// `gemini-flash` registry entry, overridable via `JESSE_MODEL_GEMINI_FLASH_PRICE_{IN,CACHED,OUT}`.
+/// Gemini Helium: $1.50 in / $0.075 cached / $7.50 out (the same page on the same day). The
+/// DEFAULT deck for the `gemini-flash` registry entry, overridable via
+/// `JESSE_MODEL_GEMINI_FLASH_PRICE_{IN,CACHED,OUT}`.
 ///
-/// One flat rate, no prompt-size tier and no introductory expiry on the page. It REPLACES the
-/// Gemini 3.8 Flash deck ($0.75 / $0.075 / $3.75), which was an introductory rate due to double
-/// on 2027-01-01 to $1.50 / $0.15 / $7.50: Hydrogen's input and output equal 3.8 Flash's
-/// post-introductory rate and its cache read is half of it. Against the rate the badge showed
-/// until now, input and output double. Pinning a deploy back to 3.8 Flash is
-/// `JESSE_MODEL_GEMINI_FLASH_MODEL=gemini-3.8-flash`, `_VERSION=3.8 Flash`, and
-/// `_PRICE_IN=0.75`, `_PRICE_CACHED=0.075`, `_PRICE_OUT=3.75` (through 2026-12-31).
-///
-/// Google drops explicit context caching on Hydrogen (no `cachedContents`), so the hourly
-/// cache-STORAGE charge the other Gemini decks cannot express does not apply to it; implicit
-/// caching bills cache hits at the cached rate above.
-pub const GEMINI_4_HYDROGEN_IN_PER_M: f64 = 1.50;
-pub const GEMINI_4_HYDROGEN_CACHED_PER_M: f64 = 0.075;
-pub const GEMINI_4_HYDROGEN_OUT_PER_M: f64 = 7.50;
+/// The rates are Gemini 4 Hydrogen's, which it replaces there, so a deploy pinned back to
+/// Hydrogen by slug alone is still priced right.
+pub const GEMINI_HELIUM_IN_PER_M: f64 = 1.50;
+pub const GEMINI_HELIUM_CACHED_PER_M: f64 = 0.075;
+pub const GEMINI_HELIUM_OUT_PER_M: f64 = 7.50;
 
 /// Gemini 3.5 Flash-Lite: $0.30 in / $0.03 cached / $2.50 out (Gemini API pricing page, read
 /// 2026-09-16). The DEFAULT deck for the `gemini-flash-lite` registry entry, overridable via
@@ -141,7 +124,7 @@ pub const GEMINI_4_HYDROGEN_OUT_PER_M: f64 = 7.50;
 ///
 /// The one Gemini deck with no asterisk on the token rates: one flat price at every prompt
 /// length, and no promotional expiry. Cache STORAGE is still billed at $1.00 per 1M tokens per
-/// hour, which this type cannot express — see the Pro note above.
+/// hour. That is a rate over time and [`PriceDeck`] has no field for it.
 pub const GEMINI_3P5_FLASH_LITE_IN_PER_M: f64 = 0.30;
 pub const GEMINI_3P5_FLASH_LITE_CACHED_PER_M: f64 = 0.03;
 pub const GEMINI_3P5_FLASH_LITE_OUT_PER_M: f64 = 2.50;

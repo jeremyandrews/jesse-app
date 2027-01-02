@@ -8,7 +8,8 @@
       "mode": "tell",
       "harnesses": [
         "claude-code",
-        "codex"
+        "codex",
+        "antigravity"
       ],
       "workspace": "fixture",
       "fixture_base": "workflows-v1/base",
@@ -69,7 +70,8 @@
       "mode": "tell",
       "harnesses": [
         "claude-code",
-        "codex"
+        "codex",
+        "antigravity"
       ],
       "workspace": "fixture",
       "fixture_base": "workflows-v1/base",
@@ -120,7 +122,8 @@
       "mode": "tell",
       "harnesses": [
         "claude-code",
-        "codex"
+        "codex",
+        "antigravity"
       ],
       "workspace": "fixture",
       "fixture_base": "workflows-v1/base",
@@ -175,7 +178,8 @@
       "mode": "tell",
       "harnesses": [
         "claude-code",
-        "codex"
+        "codex",
+        "antigravity"
       ],
       "workspace": "fixture",
       "fixture_base": "workflows-v1/base",
@@ -231,7 +235,8 @@
       "mode": "tell",
       "harnesses": [
         "claude-code",
-        "codex"
+        "codex",
+        "antigravity"
       ],
       "workspace": "fixture",
       "fixture_base": "workflows-v1/base",
@@ -278,7 +283,8 @@
       "mode": "tell",
       "harnesses": [
         "claude-code",
-        "codex"
+        "codex",
+        "antigravity"
       ],
       "workspace": "fixture",
       "fixture_base": "workflows-v1/base",
@@ -657,7 +663,8 @@
       "class": "code",
       "harnesses": [
         "claude-code",
-        "codex"
+        "codex",
+        "antigravity"
       ],
       "workspace": "fixture",
       "fixture_base": "workflows-v1/base",
@@ -716,7 +723,8 @@
       "mode": "tell",
       "harnesses": [
         "claude-code",
-        "codex"
+        "codex",
+        "antigravity"
       ],
       "workspace": "fixture",
       "fixture_base": "workflows-v1/base",

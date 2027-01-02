@@ -529,40 +529,61 @@ Answer the question I asked, not the one you wish I had asked.
 # fine). `local` has no defaults: all three vars are required. Every deck is overridable per
 # model via `JESSE_MODEL_<ID>_PRICE_{IN,CACHED,OUT}`.
 #
-# THE THREE GEMINI ENTRIES ARE THE EXCEPTION TO "claude-code": they run on `direct` over the
-# `chat` wire, because Google serves neither an Anthropic Messages surface nor an OpenAI
-# Responses one. No CLI harness has an endpoint there to talk to, so reaching Gemini from
-# `claude-code` or `codex` would need a translating gateway — a real parity gap, stated here
-# rather than hidden. Same arming rule as above: one var each, base URL and slug defaulted.
+# THE THREE GEMINI ENTRIES ARE THE EXCEPTION TO "claude-code". Google serves neither an
+# Anthropic Messages surface nor an OpenAI Responses one, so neither CLI above has an endpoint
+# there. Two of them run on `antigravity`, Google's own CLI (`agy`), since bridge 0.274.0: a
+# shell, files, attachments and every MCP server, as on Codex. Flash-Lite stays on `direct`.
+# Same arming rule as above: one var each, base URL and slug defaulted.
 #
-#     id                 model                     version         deck (in / cached / out)
-#     gemini-pro         gemini-3.1-pro-preview    3.1 Pro         2.00 / 0.20  / 12.00
-#     gemini-flash       gemini-4-hydrogen         4 Hydrogen      1.50 / 0.075 /  7.50
-#     gemini-flash-lite  gemini-3.5-flash-lite     3.5 Flash-Lite  0.30 / 0.03  /  2.50
+#     id                 model                     version         deck (in / cached / out)   harness
+#     gemini-pro         gemini-4-neon             4 Neon          3.00 / 0.15  / 15.00       antigravity
+#     gemini-flash       gemini-helium             Helium          1.50 / 0.075 /  7.50       antigravity
+#     gemini-flash-lite  gemini-3.5-flash-lite     3.5 Flash-Lite  0.30 / 0.03  /  2.50       direct
 #
 #     JESSE_MODEL_GEMINI_PRO_AUTH_TOKEN=...          # an AI Studio / Gemini API key
 #     JESSE_MODEL_GEMINI_FLASH_AUTH_TOKEN=...        # the same key in all three is fine
 #     JESSE_MODEL_GEMINI_FLASH_LITE_AUTH_TOKEN=...
+#     JESSE_ANTIGRAVITY_BIN=/Users/you/.local/bin/agy   # else `agy` on PATH
 #
-# THE ID NAMES A TIER HERE, NOT A VERSION, which is the same rule as above and not an
-# exception to it: `pro` / `flash` / `flash-lite` are three different models sold at three
-# different prices, not three versions of one. The VERSION is still its own key, so pointing
-# `gemini-pro` at a future 4 Pro stays `JESSE_MODEL_GEMINI_PRO_MODEL` + `_VERSION` and no
-# release. Worth knowing about that one: `gemini-3.1-pro-preview` is a PREVIEW model and no
-# Gemini 3.x Pro has ever reached GA — the newest stable Pro is `gemini-2.5-pro` from June
-# 2025 — so there is no stable slug to prefer, and Google retired its predecessor on about
-# four months' notice. Gemini 4 dropped the tier names: Google calls `gemini-4-hydrogen` the
-# "Recommended upgrade from Gemini 3.8 Flash", which is why `gemini-flash` now runs it, but
-# names no Pro successor (`gemini-4-carbon` is "our strongest reasoning model"), so
-# `gemini-pro` stays on 3.1 Pro until someone decides Carbon is its tier.
+# The CLI runs on that key alone. A bridge with no key does not fall back to a Google sign-in:
+# the entry is unconfigured and a turn on it fails and says so.
 #
-# WHAT THE COST BADGE UNDER-REPORTS FOR THIS FAMILY, because `PriceDeck` is four flat rates
-# with no tier and no clock. Gemini 3.1 Pro charges DOUBLE input and 1.5x output on a prompt
-# over 200k tokens (4.00 / 0.40 / 18.00), and that does not change by itself. Context-cache
-# STORAGE (billed per hour on Pro and Flash-Lite) has no field at all; Hydrogen has no explicit
-# caching, so no storage charge. A deploy pinned back to `gemini-3.8-flash` must also set
-# `JESSE_MODEL_GEMINI_FLASH_PRICE_{IN,CACHED,OUT}`: its deck is 0.75 / 0.075 / 3.75 through
-# 2026-12-31 and 1.50 / 0.15 / 7.50 after.
+# THE ID NAMES A TIER HERE, NOT A VERSION, so a saved selection of `gemini-pro` or
+# `gemini-flash` moved to the new model by itself, and a conversation begun on `direct` goes on
+# with its history carried over.
+#
+# THE WAY BACK. Two separate things can be undone:
+#   - the MODEL, from the launch env: `JESSE_MODEL_GEMINI_FLASH_MODEL`, `_VERSION` and
+#     `_PRICE_{IN,CACHED,OUT}` (the same five for PRO). The harness stays `antigravity`.
+#   - the HARNESS, from this file: a `[[models]]` entry with the SAME id replaces the built-in.
+#     This one is `gemini-flash` exactly as it ran before 0.274.0:
+#
+#     [[models]]
+#     id = "gemini-flash"
+#     label = "Gemini 4 Hydrogen"
+#     version = "4 Hydrogen"
+#     kind = "hosted"
+#     wire = "chat"
+#     base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+#     model = "gemini-4-hydrogen"
+#     auth_token_env = "JESSE_MODEL_GEMINI_FLASH_AUTH_TOKEN"
+#     harness = "direct"
+#     price = { in_per_m = 1.50, cached_per_m = 0.075, out_per_m = 7.50 }
+#     health = { timeout_secs = 15 }
+#     [models.quirks]
+#     reasoning_effort_supported = true
+#     strict_tools = false
+#     multiple_system_messages = false
+#
+#   For `gemini-pro` the same block with `id = "gemini-pro"`, `label = "Gemini 3.1 Pro"`,
+#   `version = "3.1 Pro"`, `model = "gemini-3.1-pro-preview"`, the PRO token name and
+#   `price = { in_per_m = 2.00, cached_per_m = 0.20, out_per_m = 12.00 }`. `gemini-4-neon` and
+#   `gemini-helium` work in these blocks too, if only the harness is to go back.
+#
+# WHAT THE COST BADGE UNDER-REPORTS FOR THIS FAMILY: `PriceDeck` is four flat rates, so
+# context-cache STORAGE (billed per hour where a model has it) has no field. On `antigravity`, a
+# turn that uses the CLI's own web search would add a hidden helper model's tokens; the bridge
+# grants its own `search` server instead, so no conversation does.
 #
 # NO QUOTA SCOPE. `GET /jesse/models` reports `usage_scope: null` for all three and the picker
 # shows no usage subtitle, the same as a `local` model: the bridge can read Anthropic,
@@ -766,8 +787,11 @@ Answer the question I asked, not the one you wish I had asked.
 #                               `harness = "direct"` (the in-process loop, no shell). See
 #                               "THREE WAYS TO REACH AN OPENAI-SHAPED MODEL" below for
 #                               which to pick.
-#                    chat       OpenAI `/chat/completions`. Driven by `harness = "direct"`
-#                               only — no CLI harness speaks it (codex-cli 0.146.0 removed
+#                    chat       OpenAI `/chat/completions`. Driven by `harness = "direct"`,
+#                               and declared by an `antigravity` entry: that CLI talks to
+#                               Google's own API on the same host, and the health probe and
+#                               audio transcription use this surface. Neither `claude-code`
+#                               nor `codex` speaks it (codex-cli 0.146.0 removed
 #                               `wire_api = "chat"` outright). Declaring it on a harness
 #                               that does not drive it is a startup error naming the
 #                               harness, which is the honest answer rather than a silent
@@ -813,12 +837,17 @@ Answer the question I asked, not the one you wish I had asked.
 #                  until the var is set). No token is ever written to this file, to
 #                  model.json, or to any endpoint response.
 #   harness        the agent program that answers this model's turns ("claude-code", "codex",
-#                  "direct").
+#                  "antigravity", "direct").
 #                  Absent means "claude-code". An id no harness is registered under is a
-#                  STARTUP ERROR naming the model, never a silent fallback. The two CLI
+#                  STARTUP ERROR naming the model, never a silent fallback. The three CLI
 #                  harnesses have one binary-path env var each (claude-code:
-#                  JESSE_CLAUDE_BIN, codex: JESSE_CODEX_BIN) which is consulted, and only
-#                  fatal, for a harness some configured model uses.
+#                  JESSE_CLAUDE_BIN, codex: JESSE_CODEX_BIN, antigravity:
+#                  JESSE_ANTIGRAVITY_BIN) which is consulted, and only fatal, for a harness
+#                  some configured model uses.
+#
+#                  `antigravity` is Google's `agy`, for Gemini models only. Its `base_url` is
+#                  Google's OpenAI-compatible root, or the same host's `/v1beta`; any other
+#                  host shape is refused, since the CLI speaks Google's API and nothing else.
 #
 #                  `direct` HAS NO BINARY AND SPAWNS NO CHILD. It answers the turn inside
 #                  the bridge, through the agent loop, with eight typed tools over the vault
@@ -890,6 +919,7 @@ Answer the question I asked, not the one you wish I had asked.
 #                    minimax ..... low, high, max
 #                    qwen ........ none. No level measurably differed on Qwen 4 Max
 #                                  (2026-12-23); a 3.8 Max pin keeps low, high, max
+#                    gemini-pro, gemini-flash ... low, high, xhigh
 #                    kimi ........ none. On K3 `low` and `max` did not differ measurably on
 #                                  Fireworks; K3.1 Pro (2026-11-05) does move with effort,
 #                                  and JESSE_MODEL_KIMI_EFFORT=low,high,max declares it
@@ -903,10 +933,11 @@ Answer the question I asked, not the one you wish I had asked.
 #                                 so e.g. "none" would be a picker option that does nothing)
 #                    codex        low | medium | high | xhigh | max  (model_reasoning_effort;
 #                                 a per-turn choice overrides `reasoning_effort` for that turn)
+#                    antigravity  low | medium | high | xhigh | max  (its `--effort`)
 #                    direct       no per-turn effort path — declaring one is a startup error
 #                  A turn naming a value its model does not declare is refused with a 400.
 #
-#   ---- `harness = "direct"` ONLY. Ignored by the two CLI harnesses, which hand their
+#   ---- `harness = "direct"` ONLY. Ignored by the CLI harnesses, which hand their
 #        child a token through the environment and let the CLI choose its own transport. ----
 #
 #   auth_scheme    "bearer" | "x-api-key". Absent means the per-HOST default: `x-api-key`
@@ -1758,10 +1789,11 @@ Answer the question I asked, not the one you wish I had asked.
 # reasoning_effort_supported = false           # already the default off api.openai.com
 # strict_tools = false                         # ditto; spelled out because this host rejects it
 #
-# Google Gemini, on the same `chat` wire. THE THREE GEMINI MODELS ARE BUILT IN and need no
-# block like this — `JESSE_MODEL_GEMINI_{PRO,FLASH,FLASH_LITE}_AUTH_TOKEN` arms each on its
-# own (see "ONE MODEL, ONE HARNESS" above). This is the shape to copy for a FOURTH Gemini
-# slug the registry does not ship, and it is also where the family's measured quirks are
+# Google Gemini on `direct`, over the same `chat` wire. THE THREE GEMINI MODELS ARE BUILT IN
+# and need no block like this: `JESSE_MODEL_GEMINI_{PRO,FLASH,FLASH_LITE}_AUTH_TOKEN` arms each
+# on its own, two on `antigravity` and Flash-Lite here (see "ONE MODEL, ONE HARNESS" above,
+# which also has the block that moves a built-in back to `direct`). This is the shape to copy
+# for a FOURTH Gemini slug the registry does not ship, and it is where the family's quirks are
 # written down, because they are what a hand-rolled entry most easily gets wrong.
 # Arm it with: GEMINI_API_KEY=...
 # [[models]]
@@ -1772,7 +1804,8 @@ Answer the question I asked, not the one you wish I had asked.
 # base_url = "https://generativelanguage.googleapis.com/v1beta/openai"   # the API ROOT
 # model = "gemini-3.1-flash-image"
 # auth_token_env = "GEMINI_API_KEY"
-# harness = "direct"                           # the ONLY harness that can drive this family
+# harness = "direct"                           # or "antigravity", without the three keys
+#                                              # below that only `direct` reads
 # read_only = true
 # thinking = "off"                             # NOT "no thinking" on this host: `off` sends no
 #                                              # reasoning_effort at all, so Gemini applies its

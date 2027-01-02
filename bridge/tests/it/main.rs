@@ -25,6 +25,8 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod antigravity_live;
+mod antigravity_turn;
 mod argv_split_fixture;
 mod buildsvc_sandbox;
 mod chat_lists;

@@ -1419,6 +1419,7 @@ mod tests {
             for (name, support) in [
                 ("claude-code", &CLAUDE_CODE_ATTACHMENTS),
                 ("codex", &CODEX_ATTACHMENTS),
+                ("antigravity", &ANTIGRAVITY_ATTACHMENTS),
             ] {
                 assert!(
                     support.takes(ext) || CONVERTED.contains(&ext),

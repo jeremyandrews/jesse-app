@@ -9,6 +9,7 @@ use crate::hostrun::pace::*;
 use crate::quota::{QuotaScopeId, QuotaSnapshot, QuotaSource, QuotaWindow};
 
 const KIMI_KEY: &str = "fw-test-key-never-on-disk";
+const GEMINI_KEY: &str = "gemini-test-key-never-on-disk";
 const HOUR: u64 = 3_600_000;
 
 /// The registry as the reviewers see it: Codex on the Codex harness, Kimi and Claude on Claude
@@ -38,6 +39,7 @@ impl Reviewer for AuthorReviewer {
             "codex-write" => ("Codex", "codex"),
             "kimi" => ("Kimi K3.1 Pro", "claude-code"),
             "opus" => ("Claude Opus", "claude-code"),
+            "gemini-pro" => ("Gemini 4 Neon", "antigravity"),
             _ => return Err(format!("reviewer {id:?} is not a model this bridge knows")),
         };
         Ok(ReviewerInfo {
@@ -80,6 +82,16 @@ impl Authors for FakeAuthors {
                     ..AuthorLaunch::default()
                 },
                 token: Some(KIMI_KEY.into()),
+            }),
+            Author::Antigravity => Ok(AuthorKit {
+                launch: AuthorLaunch {
+                    program: "/bin/echo".into(),
+                    model: Some("gemini-test".into()),
+                    args: vec!["high".into()],
+                    base_url: Some("https://gemini.example".into()),
+                    ..AuthorLaunch::default()
+                },
+                token: Some(GEMINI_KEY.into()),
             }),
             Author::Claude => Err("claude needs no kit".into()),
         }
@@ -593,6 +605,7 @@ fn devjob_start_takes_kimi_and_any_on_the_studio_and_refuses_gemini() {
         ("claude", AgentChoice::Claude),
         ("codex", AgentChoice::Codex),
         ("kimi", AgentChoice::Kimi),
+        ("antigravity", AgentChoice::Antigravity),
         ("any", AgentChoice::Any),
     ] {
         let v = json!({ "host": "studio", "prompt": "x", "branch_slug": "x", "repo": "o/n", "agent": a });
@@ -608,15 +621,157 @@ fn devjob_start_takes_kimi_and_any_on_the_studio_and_refuses_gemini() {
     // The cluster still runs its own three, and not kimi.
     let v = json!({ "repo": "o/n", "prompt": "x", "branch_slug": "x", "agent": "kimi" });
     assert!(devjob::plan_start(args(v), devjob::Agent::Claude).is_err());
-    // The tool's enum names all five, and its description says what overflow does.
+    let v = json!({ "repo": "o/n", "prompt": "x", "branch_slug": "x", "agent": "antigravity" });
+    let e = devjob::plan_start(args(v), devjob::Agent::Claude).unwrap_err();
+    assert!(e.contains("applies only with host"), "{e}");
+    // The tool's enum names all six, and its description says what overflow does.
     let tools = devjob::tool_descriptors_with_studio();
     let start = &tools[0];
     assert_eq!(
         start["inputSchema"]["properties"]["agent"]["enum"],
-        json!(["claude", "codex", "gemini", "kimi", "any"])
+        json!(["claude", "codex", "gemini", "kimi", "antigravity", "any"])
     );
     let d = start["description"].as_str().unwrap();
     assert!(d.contains("while Claude is paused or paced an any run starts on the first healthy of Codex and Kimi"), "{d}");
+}
+
+/// Gemini writes a Studio run only when it is named, is reviewed by another agent, and never by
+/// itself; its key reaches the runner's job and no file. The cloud refuses it.
+#[tokio::test(start_paused = true)]
+async fn antigravity_authors_by_name_only_and_never_reviews_itself() {
+    let s = Scratch::new();
+    vault_fixture(&s);
+    remote_fixture(&s);
+    let mut st = settings(&s);
+    st.max_per_repo = 3;
+    st.default_reviewers = vec!["gemini-pro".into()];
+    let r = rig_with(&s, st);
+    let reviewer = Arc::new(AuthorReviewer::default());
+    r.svc.attach_reviewer(reviewer.clone());
+    r.svc.attach_authors(Arc::new(FakeAuthors));
+    assert!(!DEFAULT_OVERFLOW_AGENTS.contains(&"antigravity"));
+
+    let mut req = free("a");
+    req.reviewer = Some(crate::hostrun::review::ReviewerArg::One(
+        "gemini-pro".into(),
+    ));
+    let pick = Some(AgentChoice::Antigravity);
+    let e = r.svc.start_as(req, None, pick).await.unwrap_err();
+    assert!(e.message().contains("is Antigravity"), "{}", e.message());
+
+    r.svc.start_as(free("g"), None, pick).await.unwrap();
+    let g = r.svc.get("s-g").unwrap();
+    assert_eq!(g.author, Some(Author::Antigravity));
+    assert_eq!(g.author_model().as_deref(), Some("gemini-test"));
+    assert_eq!(g.reviewer_ids(), vec!["codex-write".to_string()]);
+    assert_eq!(
+        r.svc.author_secret(&g).unwrap().as_deref(),
+        Some(GEMINI_KEY)
+    );
+    let record = std::fs::read_to_string(r.svc.settings.run_dir("s-g").join("run.json")).unwrap();
+    assert!(!record.contains(GEMINI_KEY));
+
+    // Another author's run it may review.
+    let pick = Some(AgentChoice::Claude);
+    r.svc.start_as(free("c"), None, pick).await.unwrap();
+    let c = r.svc.get("s-c").unwrap();
+    assert_eq!(c.reviewer_ids(), vec!["gemini-pro".to_string()]);
+
+    assert!(CloudChoice::parse("antigravity").is_err());
+    let one = ["antigravity".to_string()];
+    assert!(parse_overflow_in("[devjob.cloud]", &one).is_err());
+    assert_eq!(parse_overflow(&one).unwrap(), vec![Author::Antigravity]);
+}
+
+/// One Antigravity author round on disk: the sandbox stands whatever the permission mode, writes
+/// stop at the run, its repository and the build directories, and the key is in no file, argument
+/// or variable.
+#[test]
+fn an_antigravity_round_keeps_the_sandbox_and_hides_the_key() {
+    let s = Scratch::new();
+    let run = s.base.join("run");
+    let tree = run.join("worktree");
+    std::fs::create_dir_all(&tree).unwrap();
+    let git = s.base.join("repo.git");
+    let home = s.base.join("user");
+    let round = |mode: &str, conversation: Option<&str>| {
+        crate::antigravity_author(&crate::AntigravityAuthor {
+            run_dir: &run,
+            worktree: &tree,
+            git_dir: Some(&git),
+            build_dirs: &[],
+            user_home: &home,
+            permission_mode: mode,
+            origin: "https://gemini.example",
+            slug: "gemini-test",
+            key: GEMINI_KEY,
+            effort: Some("high"),
+            hook: Some(std::path::Path::new("/x/jesse-hook")),
+            conversation,
+        })
+    };
+    let built = round("bypassPermissions", None).unwrap();
+    assert!(!built.args.iter().any(|a| a.contains("dangerously")));
+    assert!(!format!("{:?} {:?}", built.args, built.env).contains(GEMINI_KEY));
+    let mut all = String::new();
+    let mut dirs = vec![run.join(crate::ANTIGRAVITY_AUTHOR_HOME)];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            match e.file_type().unwrap().is_dir() {
+                true => dirs.push(e.path()),
+                false => all.push_str(&String::from_utf8_lossy(&std::fs::read(e.path()).unwrap())),
+            }
+        }
+    }
+    assert!(!all.contains(GEMINI_KEY));
+    assert!(all.contains(&format!("write_file({})", run.display())));
+    assert!(all.contains(&format!("write_file({})", git.display())));
+    assert!(!all.contains(&format!("write_file({})", home.display())));
+    assert!(!all.contains("write_file(*)") && !all.contains("unsandboxed"));
+
+    // A `plan` run writes nothing.
+    round("plan", None).unwrap();
+    let settings = run
+        .join(crate::ANTIGRAVITY_AUTHOR_HOME)
+        .join(".gemini/antigravity-cli/settings.json");
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap();
+    let allow = doc["permissions"]["allow"].to_string();
+    assert!(!allow.contains("write_file("), "{allow}");
+
+    // A conversation that is not there is an error, never a fresh start under its name.
+    let gone = Some("0b0f2c1e-3c5e-4a52-8f0a-6b1d5a0c9e11");
+    let e = round("bypassPermissions", gone).err().unwrap();
+    assert!(e.contains("is not in"), "{e}");
+}
+
+#[test]
+fn an_antigravity_stream_gives_its_conversation_its_report_and_readable_lines() {
+    let id = "0b0f2c1e-3c5e-4a52-8f0a-6b1d5a0c9e11";
+    let stream = [
+        json!({ "event": "init", "conversation_id": id, "init": { "model": "m" } }),
+        json!({ "step_update": { "step_index": 1, "state": "DONE", "tool_name": "run_command",
+            "tool_info": { "parameters": { "CommandLine": "git status" } } } }),
+        json!({ "step_update": { "step_index": 2, "state": "ACTIVE", "text_delta": "Added the " } }),
+        json!({ "step_update": { "step_index": 2, "state": "DONE", "text_delta": "line." } }),
+        json!({ "result": { "status": "SUCCESS", "response": "Added the line." } }),
+    ]
+    .map(|v| v.to_string())
+    .join("\n");
+    assert_eq!(
+        stream
+            .lines()
+            .find_map(crate::antigravity_conversation_of)
+            .as_deref(),
+        Some(id)
+    );
+    assert_eq!(
+        stream::last_result(&stream).as_deref(),
+        Some("Added the line.")
+    );
+    assert_eq!(
+        stream::readable_lines(&stream),
+        ["Bash: git status", "Added the line."]
+    );
 }
 
 #[test]

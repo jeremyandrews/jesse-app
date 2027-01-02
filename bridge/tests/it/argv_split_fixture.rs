@@ -299,6 +299,10 @@
 //! and `default_tools_approval_mode`. No other site moved. Regenerated with no `GIT_CONFIG_*`
 //! in the environment.
 //!
+//! **AND AGAIN, in bridge 0.274.0, for the third spawned harness, `antigravity`.** Its rows are
+//! new, and no row of the other two moved. Most of its boundary is in files and not in arguments:
+//! `bridge/golden/capability-args.json` and the containment record pin that half.
+//!
 //! To regenerate — which should only ever happen alongside a DELIBERATE argv change, in the
 //! same commit as its changelog entry: `JESSE_ARGV_FIXTURE_WRITE=1 cargo test --test
 //! argv_split_fixture`.
@@ -348,6 +352,59 @@ fn seed_codex_rollout(cfg: &Config) {
         ),
     )
     .expect("the rollout");
+}
+
+/// What an Antigravity child needs before it can be built: directories that exist, a saved
+/// conversation to resume, a key and the hook helper. Paths under `state_dir`, which
+/// [`capture_antigravity`] takes out again.
+fn antigravity_fixture(cfg: &Config) -> (Config, ActiveModel, WriteLockChild) {
+    let root = PathBuf::from(cfg.state_dir.as_ref().expect("a state directory"))
+        .canonicalize()
+        .expect("it exists");
+    let mut cfg = cfg.clone();
+    cfg.vault = root.join("vault").display().to_string();
+    cfg.scratch_dir = Some(root.join("scratch").display().to_string());
+    let saved = antigravity_home_base(&cfg).join("fixture-home/.gemini/antigravity-cli");
+    for d in [
+        root.join("vault"),
+        root.join("scratch"),
+        saved.join("conversations"),
+    ] {
+        std::fs::create_dir_all(d).expect("a fixture directory");
+    }
+    std::fs::write(saved.join(format!("conversations/{RESUME_SESSION}.db")), "")
+        .expect("the saved conversation");
+    let mut model = ActiveModel::ambient();
+    model.env = Some((
+        "https://gemini.invalid/v1beta/openai".to_string(),
+        "key".to_string(),
+        "slug".to_string(),
+    ));
+    let lock = WriteLockChild {
+        socket: "/broker.sock".into(),
+        turn: TURN_ID.to_string(),
+        conversation: "fixture".to_string(),
+        helper: "/jesse-hook".into(),
+        rules_root: None,
+    };
+    (cfg, model, lock)
+}
+
+/// [`capture`], without what varies by host: the scratch root in `cwd`, and the few variables
+/// this harness hands on only when the bridge itself has them.
+fn capture_antigravity(cmd: &Command, cfg: &Config) -> Value {
+    let root = PathBuf::from(&cfg.vault);
+    let root = root.parent().expect("a parent").display().to_string();
+    let mut v = capture(cmd);
+    v["cwd"] = json!(v["cwd"].as_str().unwrap_or_default().replace(&root, ""));
+    if let Some(keys) = v["env_keys"].as_array_mut() {
+        keys.retain(|k| {
+            !["PATH", "LANG", "LC_ALL", "TZ", "USER", "LOGNAME", "SHELL"]
+                .iter()
+                .any(|h| k == h)
+        });
+    }
+    v
 }
 
 /// A config whose every argv-visible value is FIXED, so the capture is identical on every
@@ -415,7 +472,7 @@ fn capture(cmd: &Command) -> Value {
 fn rows() -> Value {
     let cfg = fixture_config();
     seed_codex_rollout(&cfg);
-    let ambient = ActiveModel::ambient();
+    let (agy_cfg, agy_model, agy_lock) = antigravity_fixture(&cfg);
     let mut out = serde_json::Map::new();
     for id in KNOWN_HARNESS_IDS {
         let harness = cfg.harnesses.get(id).expect("registered");
@@ -431,6 +488,11 @@ fn rows() -> Value {
         // captured, and would fail the key comparison below until it was.
         let Runner::Spawned(spawned) = harness.runner() else {
             continue;
+        };
+        let agy = *id == ANTIGRAVITY_ID;
+        let (cfg, ambient) = match agy {
+            true => (agy_cfg.clone(), agy_model.clone()),
+            false => (cfg.clone(), ActiveModel::ambient()),
         };
         let mcp = main_mcp_config(&cfg, spawned);
         let cases: Vec<(&str, TurnRequest<'_>)> = vec![
@@ -484,9 +546,16 @@ fn rows() -> Value {
             ),
         ];
         let mut per = serde_json::Map::new();
-        for (label, req) in cases {
+        for (label, mut req) in cases {
+            if agy && req.capability == Capability::Write {
+                req.write_lock = Some(&agy_lock);
+            }
             let cmd = spawned.build_turn(&cfg, &req).expect("a child");
-            per.insert(label.to_string(), capture(&cmd));
+            let seen = match agy {
+                true => capture_antigravity(&cmd, &cfg),
+                false => capture(&cmd),
+            };
+            per.insert(label.to_string(), seen);
         }
         out.insert((*id).to_string(), Value::Object(per));
     }

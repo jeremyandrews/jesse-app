@@ -66,7 +66,7 @@ impl Authors for Models {
                 },
                 token: Some("fw-never-in-the-cloud".into()),
             }),
-            Author::Claude => Err("claude needs no kit".into()),
+            Author::Claude | Author::Antigravity => Err("not a cloud author".into()),
         }
     }
 }

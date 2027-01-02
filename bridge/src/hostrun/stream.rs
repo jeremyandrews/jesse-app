@@ -43,15 +43,21 @@ pub fn read_stream_from(run_dir: &Path, offset: u64) -> String {
     all[at..].to_string()
 }
 
-/// The text of the last `result` event, when it has one; on a Codex author's stream
-/// (`codex exec --json`), its last agent message.
+/// The text of the last `result` event, when it has one (an Antigravity author's carries it as
+/// `result.response`); on a Codex author's stream (`codex exec --json`), its last agent message.
 pub fn last_result(stream: &str) -> Option<String> {
     stream
         .lines()
         .rev()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|v| v.get("type").and_then(Value::as_str) == Some("result"))
-        .filter_map(|v| v.get("result").and_then(Value::as_str).map(str::to_string))
+        .filter_map(|v| {
+            if let Some(a) = v.get("result").and_then(|r| r.get("response")) {
+                return a.as_str().map(str::to_string);
+            }
+            let result = v.get("type").and_then(Value::as_str) == Some("result");
+            let text = v.get("result").and_then(Value::as_str).map(str::to_string);
+            text.filter(|_| result)
+        })
         .find(|s| !s.trim().is_empty())
         .or_else(|| {
             stream
@@ -89,6 +95,39 @@ fn codex_item(v: &Value) -> Option<(&str, String)> {
         _ => None,
     }?;
     Some((kind, detail))
+}
+
+/// An Antigravity `step_update`: text as it is written, into `text` until its step is done, and one
+/// line for a finished tool call.
+fn antigravity_step(v: &Value, text: &mut String, out: &mut Vec<String>) {
+    let Some(step) = v.get("step_update") else {
+        return;
+    };
+    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    if let Some(d) = s(step, "text_delta") {
+        text.push_str(&d);
+    }
+    if s(step, "state").as_deref() == Some("ACTIVE") {
+        return;
+    }
+    out.extend(
+        std::mem::take(text)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string),
+    );
+    let Some(tool) = s(step, "tool_name") else {
+        return;
+    };
+    let Some(name) = crate::antigravity_tool_name(&tool, &[]) else {
+        return;
+    };
+    let p = &step["tool_info"]["parameters"];
+    let input = match name.as_str() {
+        "Bash" => serde_json::json!({ "command": s(p, "CommandLine") }),
+        _ => serde_json::json!({ "file_path": s(p, "Path") }),
+    };
+    out.push(tool_line(&name, &input));
 }
 
 /// The session id the stream's `init` event names, if any.
@@ -139,10 +178,12 @@ fn short_path(p: &str) -> String {
 /// call. Tool results, system events and anything unparseable are left out.
 pub fn readable_lines(stream: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let mut streaming = String::new();
     for line in stream.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        antigravity_step(&v, &mut streaming, &mut out);
         // A Codex author's events, in the same shape: its text, and one line per command or
         // edit.
         if let Some((kind, d)) = codex_item(&v) {

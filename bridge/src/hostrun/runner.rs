@@ -421,10 +421,13 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
         .ok_or_else(|| "run.json has no round".to_string())?;
     let author = rec.author();
     let codex = author == Author::Codex;
+    let antigravity = author == Author::Antigravity;
+    // These two name their own session, on their stream.
+    let names_itself = codex || antigravity;
     let first = new_session(&rec);
-    // Claude Code (Claude or Kimi) is told its session id; Codex names its own thread on its
-    // stream, read below.
-    let session = match (&rec.session_id, codex) {
+    // Claude Code (Claude or Kimi) is told its session id; Codex and Antigravity name their own on
+    // their stream, read below.
+    let session = match (&rec.session_id, names_itself) {
         (Some(s), _) => Some(s.clone()),
         (None, true) => None,
         (None, false) => {
@@ -465,9 +468,10 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
     }
     // The run's own settings file: the attribution settings, and the steer hook that hands the
     // agent Jeremy's messages after each tool call. Rewritten every round, like the hooks.
-    // Claude Code's own: Codex reads no such file, and its git still runs the hooks.
+    // Claude Code's own: Codex and Antigravity read no such file, and their git still runs the
+    // hooks.
     let settings = match agent_settings(attribution.is_some(), sibling_hook().as_deref()) {
-        Some(doc) if !codex => {
+        Some(doc) if !names_itself => {
             let path = dir.join(AGENT_SETTINGS);
             let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
             crate::write_atomic(&path, &bytes)
@@ -481,6 +485,8 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
     let hooks = attribution
         .as_ref()
         .map(|a| a.join(crate::attribution::HOOKS_DIR));
+    // An Antigravity author's hold on the key, let go when the round ends.
+    let mut lease = None;
     let (program, args, extra_env) = match author {
         Author::Claude => (
             rec.claude.clone(),
@@ -536,6 +542,44 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
                 )],
             )
         }
+        Author::Antigravity => {
+            let launch = rec
+                .author_launch
+                .clone()
+                .ok_or_else(|| "the run records no Antigravity launch".to_string())?;
+            let key = std::env::var(AUTHOR_TOKEN_ENV)
+                .ok()
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| "the bridge handed this round no Gemini API key".to_string())?;
+            let (Some(slug), Some(origin)) = (&launch.model, &launch.base_url) else {
+                return Err("the run's Antigravity launch names no model or backend".into());
+            };
+            let user_home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
+            let builds: Vec<std::path::PathBuf> = build_dirs(dir, &file_env, &rec.agent_env)
+                .into_iter()
+                .map(|(_, v)| v.into())
+                .collect();
+            let round = crate::antigravity_author(&crate::AntigravityAuthor {
+                run_dir: dir,
+                worktree: &worktree,
+                git_dir: git_common_dir(&worktree).as_deref(),
+                build_dirs: &builds,
+                user_home: Path::new(&user_home),
+                permission_mode: &rec.permission_mode,
+                origin,
+                slug,
+                key: &key,
+                effort: launch.args.first().map(String::as_str),
+                hook: sibling_hook().as_deref(),
+                conversation: session.as_deref(),
+            })?;
+            lease = Some(round.lease);
+            (launch.program.clone(), round.args, round.env)
+        }
+    };
+    let input = match author {
+        Author::Antigravity => crate::antigravity_input(&input),
+        _ => input,
     };
     eprintln!(
         "jesse-runner: {} round {}: {} {}",
@@ -608,6 +652,17 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
                     thread_unknown = false;
                 }
             }
+            if antigravity && thread_unknown {
+                let named = crate::antigravity_conversation_of(&String::from_utf8_lossy(&line));
+                if let Some(id) = named {
+                    // No desk command: like Kimi's, its session needs its key to be taken over.
+                    let _ = update_run(dir, |r| {
+                        r.session_id = Some(id.clone());
+                        r.desk_command = None;
+                    });
+                    thread_unknown = false;
+                }
+            }
             line.push(b'\n');
             let _ = stream.write_all(&line);
             let _ = stream.flush();
@@ -622,6 +677,7 @@ fn run_round(dir: &Path) -> Result<ExitInfo, String> {
         }
     }
     let status = child.wait();
+    drop(lease.take());
     // The Codex login copy lives only while Codex runs.
     if codex {
         super::author::clear_codex_login(dir);

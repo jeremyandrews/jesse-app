@@ -40,6 +40,10 @@ use crate::*;
 pub const CONTAINMENT_RECORDS: &[(&str, &str)] = &[
     (CLAUDE_CODE_ID, include_str!("../containment.toml")),
     (CODEX_ID, include_str!("../containment-codex.toml")),
+    (
+        ANTIGRAVITY_ID,
+        include_str!("../containment-antigravity.toml"),
+    ),
     (DIRECT_ID, include_str!("../containment-direct.toml")),
 ];
 
@@ -244,6 +248,7 @@ pub fn validate_vaultqa_mcp(cfg: &Config) -> Vec<ConfigError> {
 pub fn containment_record_path(harness: &str) -> &'static str {
     match harness {
         CODEX_ID => "bridge/containment-codex.toml",
+        ANTIGRAVITY_ID => "bridge/containment-antigravity.toml",
         DIRECT_ID => "bridge/containment-direct.toml",
         _ => "bridge/containment.toml",
     }
@@ -628,6 +633,25 @@ pub fn validate_model_config_with_env(
                 ),
             ));
             continue;
+        }
+
+        //     And for the one harness whose CLI speaks neither of its provider's advertised
+        //     surfaces but the native one beside them: a backend that has none fails here, by
+        //     name, and not on every turn.
+        if m.harness == ANTIGRAVITY_ID {
+            if let Some((base_url, _, _)) = &m.backend {
+                if gemini_native_origin(base_url).is_none() {
+                    errors.push(ConfigError::for_model(
+                        &m.id,
+                        format!(
+                            "harness '{ANTIGRAVITY_ID}' drives Google's Gemini API only, and this \
+                             model's base_url does not end in `/v1beta/openai`. Point it at a \
+                             Gemini API root, or run this model under '{DIRECT_ID}'."
+                        ),
+                    ));
+                    continue;
+                }
+            }
         }
 
         // 3. A level the harness CANNOT EXPRESS. Checked before the record, and worded
@@ -1409,6 +1433,7 @@ mod tests {
             let r = parse_results(text).expect("parses");
             let h: Box<dyn Harness> = match *id {
                 CODEX_ID => Box::new(Codex),
+                ANTIGRAVITY_ID => Box::new(Antigravity),
                 DIRECT_ID => Box::new(Direct),
                 _ => Box::new(ClaudeCode),
             };
@@ -1434,6 +1459,7 @@ mod tests {
             let r = parse_results(text).expect("parses");
             let h: Box<dyn Harness> = match *id {
                 CODEX_ID => Box::new(Codex),
+                ANTIGRAVITY_ID => Box::new(Antigravity),
                 _ => Box::new(ClaudeCode),
             };
             for cap in [Capability::Basic, Capability::Read, Capability::Write] {

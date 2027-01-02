@@ -1,0 +1,18 @@
+# The `gemini-flash` cell (Gemini Helium on the Antigravity harness) with the tool gateway ON, as deployed.
+# The entry is built in, so nothing is declared here: pass its key with
+# `--pass-env JESSE_MODEL_GEMINI_FLASH_AUTH_TOKEN`, and the CLI with
+# `--pass-env JESSE_ANTIGRAVITY_BIN`.
+#
+# `socket_dir` is short and per cell: the scratch state dir is too deep for a unix socket
+# path, and each scratch bridge's startup sweep empties its own socket_dir.
+
+[gateway]
+enabled = true
+socket_dir = "/tmp/jgw-eval-gemini-flash"
+
+# The iMCP app answers a client name it does not know with an on-screen approval prompt, and
+# this CLI's is one until the owner approves it. An unattended eval must not raise one, so iMCP
+# is pointed at a closed port for these cells: no workflows-v1 or product-v1 task uses it.
+[mcp.imcp]
+transport = "http"
+url = "http://127.0.0.1:9/mcp"

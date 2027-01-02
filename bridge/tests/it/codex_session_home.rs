@@ -219,6 +219,7 @@ async fn run_turn(
                 req: &req,
                 sink: &sink,
                 on_session: &on_session,
+                child_pid: child.id(),
             },
         )
         .await;

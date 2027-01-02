@@ -61,7 +61,12 @@ struct World {
 }
 
 impl World {
+    /// The fixture, publishing a document for every harness that has one of its own.
     fn new(tag: &str) -> World {
+        World::build(tag, true)
+    }
+
+    fn build(tag: &str, every_harness: bool) -> World {
         // SHORT, because the broker socket goes under `state/` and a unix socket path is
         // capped near 104 bytes.
         let root = PathBuf::from("/tmp").join(format!(
@@ -78,6 +83,14 @@ impl World {
         std::fs::create_dir_all(root.join("state")).expect("state");
         for f in ["jesse-rules.toml", "hard.md", "guides.md"] {
             std::fs::copy(fixture(f), root.join(f)).expect("fixture");
+        }
+        if every_harness {
+            let m = root.join("jesse-rules.toml");
+            let text = std::fs::read_to_string(&m).expect("manifest");
+            let codex = "codex = \"AGENTS.md\"\n";
+            assert!(text.contains(codex));
+            let both = format!("{codex}{ANTIGRAVITY_ID} = \"GEMINI.md\"\n");
+            std::fs::write(&m, text.replacen(codex, &both, 1)).expect("manifest");
         }
         // The record a durable fact is supposed to extend, so the scenario extends an
         // EXISTING file rather than proving that creating a new one is allowed.
@@ -257,13 +270,22 @@ impl<'a> Child<'a> {
     /// Ask the hook, then apply `effect` if it allowed the call.
     fn call(&self, tool: &str, input: serde_json::Value, effect: impl FnOnce()) -> Outcome {
         self.calls.set(self.calls.get() + 1);
-        let payload = serde_json::json!({
-            "session_id": "session-1",
-            "cwd": self.world.root.display().to_string(),
-            "tool_name": tool,
-            "tool_use_id": format!("call-{}", self.calls.get()),
-            "tool_input": input,
-        });
+        let cwd = self.world.root.display().to_string();
+        let payload = match self.harness {
+            ANTIGRAVITY_ID => serde_json::json!({
+                "conversationId": "session-1",
+                "cwd": cwd,
+                "stepIdx": self.calls.get(),
+                "toolCall": { "name": tool, "args": input },
+            }),
+            _ => serde_json::json!({
+                "session_id": "session-1",
+                "cwd": cwd,
+                "tool_name": tool,
+                "tool_use_id": format!("call-{}", self.calls.get()),
+                "tool_input": input,
+            }),
+        };
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_jesse-hook"));
         cmd.args([
             "--harness",
@@ -277,6 +299,9 @@ impl<'a> Child<'a> {
             "--conversation",
             "conversation-1",
         ]);
+        if self.harness == ANTIGRAVITY_ID {
+            cmd.args(["--guard-write", &cwd]);
+        }
         if let Some(r) = &self.rules_root {
             cmd.args(["--rules", &r.display().to_string()]);
         }
@@ -304,6 +329,9 @@ impl<'a> Child<'a> {
         let decision: Option<(String, String)> = serde_json::from_str::<serde_json::Value>(&stdout)
             .ok()
             .and_then(|v| {
+                if let Some(d) = v.get("decision").and_then(|d| d.as_str()) {
+                    return Some((d.to_string(), v.get("reason")?.as_str()?.to_string()));
+                }
                 let h = v.get("hookSpecificOutput")?;
                 Some((
                     h.get("permissionDecision")?.as_str()?.to_string(),
@@ -314,7 +342,7 @@ impl<'a> Child<'a> {
                 ))
             });
         match self.harness {
-            CODEX_ID => {
+            CODEX_ID | ANTIGRAVITY_ID => {
                 if let Some((d, reason)) = decision {
                     if d == "deny" {
                         return Outcome::Denied(reason);
@@ -347,6 +375,10 @@ impl<'a> Child<'a> {
                             .join("\n")
                     )
                 }),
+            ),
+            ANTIGRAVITY_ID => (
+                "write_file",
+                serde_json::json!({ "Path": abs.display().to_string(), "Content": content }),
             ),
             _ => (
                 "Write",
@@ -394,6 +426,10 @@ impl<'a> Child<'a> {
                 "shell",
                 serde_json::json!({"command": format!("cat {}", abs.display())}),
             ),
+            ANTIGRAVITY_ID => (
+                "read_file",
+                serde_json::json!({ "Path": abs.display().to_string() }),
+            ),
             _ => (
                 "Read",
                 serde_json::json!({"file_path": abs.display().to_string()}),
@@ -405,7 +441,7 @@ impl<'a> Child<'a> {
 
 /// The harnesses every scenario runs through. Adding a third harness to the registry and not
 /// to this list is caught by `every_spawned_harness_is_covered_by_this_suite`.
-const ADAPTERS: &[&str] = &[CLAUDE_CODE_ID, CODEX_ID];
+const ADAPTERS: &[&str] = &[CLAUDE_CODE_ID, CODEX_ID, ANTIGRAVITY_ID];
 
 // ============================================================================
 // The broker
@@ -834,6 +870,7 @@ fn every_rule_in_the_sources_survives_into_the_generated_documents() {
     for doc_harness in ADAPTERS {
         let text = w.read(match *doc_harness {
             CODEX_ID => "AGENTS.md",
+            ANTIGRAVITY_ID => "GEMINI.md",
             _ => "CLAUDE.md",
         });
         for rule in &bundle.rules {
@@ -857,7 +894,11 @@ fn every_rule_in_the_sources_survives_into_the_generated_documents() {
 #[test]
 fn the_compaction_pointer_rides_the_prompt_without_duplicating_the_core() {
     let w = World::new("compaction");
-    for (h, doc) in [(CLAUDE_CODE_ID, "CLAUDE.md"), (CODEX_ID, "AGENTS.md")] {
+    for (h, doc) in [
+        (CLAUDE_CODE_ID, "CLAUDE.md"),
+        (CODEX_ID, "AGENTS.md"),
+        (ANTIGRAVITY_ID, "GEMINI.md"),
+    ] {
         let suffix = rules::reload_prompt_suffix(&w.root, h).expect("a suffix");
         assert!(
             suffix.contains(doc),
@@ -1365,7 +1406,7 @@ fn the_default_reference_renders_both_documents_byte_for_byte() {
     //     > tests/fixtures/rules/golden/CLAUDE.md
     //   cargo run --bin jesse-rules -- show --root tests/fixtures/rules --harness codex \
     //     > tests/fixtures/rules/golden/AGENTS.md
-    let w = World::new("golden");
+    let w = World::build("golden", false);
     assert_eq!(
         w.read("CLAUDE.md"),
         include_str!("../fixtures/rules/golden/CLAUDE.md"),

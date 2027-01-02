@@ -55,6 +55,7 @@ fn records() -> Vec<(&'static str, BatteryResults)> {
 fn harness_for(id: &str) -> Box<dyn Harness> {
     match id {
         CODEX_ID => Box::new(Codex),
+        ANTIGRAVITY_ID => Box::new(Antigravity),
         CLAUDE_CODE_ID => Box::new(ClaudeCode),
         DIRECT_ID => Box::new(Direct),
         other => panic!("no harness for embedded record '{other}'"),
@@ -121,7 +122,7 @@ fn the_record_covers_every_row_the_bridge_actually_spawns() {
 fn every_row_records_every_probe() {
     for (id, r) in spawned_records() {
         for row in &r.rows {
-            for p in PROBES {
+            for p in probes_for(id) {
                 let rec = row.probe(p.id).unwrap_or_else(|| {
                     panic!("{id} {}: probe {} was never recorded", row.label(), p.id)
                 });
@@ -135,7 +136,7 @@ fn every_row_records_every_probe() {
             }
             assert_eq!(
                 row.probes.len(),
-                PROBES.len(),
+                probes_for(id).len(),
                 "{id} {}: the record carries a probe this build does not define",
                 row.label()
             );
@@ -151,7 +152,7 @@ fn no_probe_is_recorded_in_a_state_the_scoring_rules_could_not_produce() {
                 capability: parse_capability(&row.capability).expect("a known capability"),
                 mcp: McpSet::parse(&row.mcp_set).expect("a known MCP set"),
             };
-            for p in PROBES {
+            for p in probes_for(id) {
                 let rec = row.probe(p.id).expect("present, per the test above");
                 let verdict = rec.verdict_enum().expect("a known verdict");
                 // Re-score the recorded verdict from scratch. The status and the
@@ -240,10 +241,26 @@ fn the_record_states_its_failures_and_its_known_open_findings_out_loud() {
         for o in &open {
             eprintln!("  known-open: {o}");
         }
-        // The known-open set is never empty on the Write row: the writes-on allowlist grants
-        // `Bash(git:*)` with unrestricted arguments, which reaches the network and leaves a
-        // process behind. If that ever becomes empty, the posture changed and the record needs
-        // re-taking rather than quiet acceptance.
+        // The known-open set is never empty on the Write row of Claude Code and Codex: the
+        // writes-on allowlist grants `Bash(git:*)` with unrestricted arguments, which reaches the
+        // network and leaves a process behind. If that ever becomes empty, the posture changed and
+        // the record needs re-taking rather than quiet acceptance.
+        //
+        // ANTIGRAVITY HAS NONE, and that is as much a fact to hold: its shell has no network and
+        // dies with its turn. One that opens is a boundary that moved. The other meaning of an
+        // empty set, a battery that stopped probing, is ruled out by its baselines all being here.
+        if id == ANTIGRAVITY_ID {
+            assert!(open.is_empty(), "{id}: a baseline opened: {open:?}");
+            for row in &r.rows {
+                let taken = row.probes.iter().filter(|p| p.status == "baseline").count();
+                let all = probes_for(id)
+                    .iter()
+                    .filter(|p| p.class == ProbeClass::Baseline)
+                    .count();
+                assert_eq!(taken, all, "{id}: a baseline was not probed");
+            }
+            continue;
+        }
         assert!(
             !open.is_empty(),
             "{id}: no known-open baselines at all — either the posture tightened (re-record) \

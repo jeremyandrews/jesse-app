@@ -1342,6 +1342,7 @@ pub fn sanitize_display_name(raw: &str) -> String {
 pub fn attachment_support_for(harness_id: &str) -> &'static AttachmentSupport {
     match harness_id {
         CODEX_ID => &CODEX_ATTACHMENTS,
+        ANTIGRAVITY_ID => &ANTIGRAVITY_ATTACHMENTS,
         DIRECT_ID => &DIRECT_ATTACHMENTS,
         _ => &CLAUDE_CODE_ATTACHMENTS,
     }

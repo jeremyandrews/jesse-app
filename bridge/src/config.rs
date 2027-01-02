@@ -1352,6 +1352,9 @@ pub struct Config {
     /// harness some configured model actually references, so a Codex-free config never
     /// demands it be present.
     pub codex_bin: String,
+    /// The Antigravity CLI, for models whose harness is [`ANTIGRAVITY_ID`]. From
+    /// `JESSE_ANTIGRAVITY_BIN`.
+    pub antigravity_bin: String,
     /// The ordered candidate list for work the user did NOT choose a model for
     /// (`offload_order` in the config file). Empty by default, which routes every such job
     /// to ambient — byte-for-byte the behavior before this key existed.
@@ -2730,6 +2733,9 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
     match harness {
         CLAUDE_CODE_ID => Some(CLAUDE_CODE_EFFORT_VALUES.to_vec()),
         CODEX_ID => Some(ReasoningEffort::ALL.iter().map(|e| e.as_str()).collect()),
+        // The CLI's `--effort` takes the same five words as claude's and no others: each was
+        // seen on the wire as Google's own thinking level of that name.
+        ANTIGRAVITY_ID => Some(CLAUDE_CODE_EFFORT_VALUES.to_vec()),
         _ => None,
     }
 }
@@ -2759,6 +2765,8 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
 /// | Kimi K3 (09-10, superseded)| 6,039 / 3,035 | —            | —              | —              | 3,575 / 10,694   | none                |
 /// | Muse Spark Open (10-15)  | 1,759 / 1,131 | 2,053 / 2,001  | 4,128 / 3,877* | 4,279 / 3,921  | 3,129 / 3,181    | low, medium, high   |
 /// | MiniMax M4 (12-23)       | 22,140 / 17,081 | 29,987 / 12,412 | 24,844 / 29,039* | 20,765 / 36,156 | 31,934 / 31,108 | low, high, max |
+/// | Gemini 4 Neon (2027-01-02) | 13,704 / 8,269 | 15,883 / 20,022 | 26,464 / 19,826* | 36,677 / 38,468 | 18,582 / 24,063 | low, high, xhigh |
+/// | Gemini Helium (2027-01-02) | 5,774 / 6,714 | 14,551 / 18,710 | 17,379 / 16,283* | 31,745 / 39,377 | 37,083 / 20,483 | low, high, xhigh |
 ///
 /// (Output tokens; dates are 2026. GLM's `medium` measured with its `high`, so it is left out.
 /// Opus 5 and Fable were re-run on a second prompt with the same result: `low` indistinguishable
@@ -2817,6 +2825,13 @@ pub fn harness_effort_values(harness: &str) -> Option<Vec<&'static str>> {
 /// `--effort` the CLI (2.1.357) sends `high` for this slug (captured against a local listener,
 /// nothing sent to a provider). `JESSE_MODEL_QWEN_EFFORT=high,max` declares a scale from the
 /// launch environment.
+///
+/// **Gemini 4 Neon and Gemini Helium were measured on 2027-01-02** on Google's native surface with
+/// `thinkingLevel` set as the Antigravity CLI (1.6.7) sets it, on one prompt (the tilings of a
+/// small board, answered 75 in 23 of 24 samples). `medium` ran into `high` on both models, and
+/// `max` came out no higher than `high` on Neon and straddled it on Helium, so neither cleared the
+/// bar. A turn naming no level ran 25,192 / 24,826 on Neon and 14,705 / 22,990 on Helium, which
+/// is `high` within the spread; the harness sends `high` by name so that it is not a guess.
 ///
 /// **Fable 5.2 was measured on 2026-11-17**, on the pinned CLI (2.1.322) with
 /// `ANTHROPIC_MODEL=claude-fable-5-2`, no API-key variables and no tools, on two prompts, every
@@ -3414,9 +3429,8 @@ impl ModelRegistry {
             &mut models,
             minimax_env_entry(default_health_interval, global_health_timeout),
         );
-        // The three Gemini entries. Unlike every built-in entry above them these run on the
-        // `direct` harness over the `chat` wire, because Google serves no Messages surface
-        // for a CLI harness to talk to. Each is armed by its own `_AUTH_TOKEN` alone and
+        // The three Gemini entries, on the `chat` wire because Google serves no Messages
+        // surface: Pro and Flash on the Antigravity CLI, Flash-Lite on `direct`. Each is armed by its own `_AUTH_TOKEN` alone and
         // ships unconfigured without it, exactly like the Fireworks families.
         upsert_model(
             &mut models,
@@ -4252,7 +4266,8 @@ fn gemini_env_entry(
     );
     RegistryModel {
         family: Some("Gemini".to_string()),
-        // NO EFFORT SCALE, unlike the Fireworks families. `direct` has no per-turn effort
+        // NO EFFORT SCALE, unlike the Fireworks families, until [`on_antigravity`] gives it one.
+        // `direct` has no per-turn effort
         // path at all, and `validate_model_config` refuses a direct model that declares one
         // — this is a startup error, not a no-op. Per-model thinking is the `thinking` key.
         effort: None,
@@ -4270,10 +4285,9 @@ fn gemini_env_entry(
         // READ-WRITE unless `<prefix>_READ_ONLY` says otherwise — the same default every
         // model has. See [`DEFAULT_MODEL_LEVEL`].
         level: access_level(env_flag_true(&format!("{prefix}_READ_ONLY"))),
-        // ONE HARNESS, `direct`, AND IT IS THE ONLY ONE THAT CAN DRIVE THIS FAMILY. Google
-        // serves neither an Anthropic Messages surface nor an OpenAI Responses surface, so
-        // `claude-code` and `codex` have no endpoint here to talk to; reaching Gemini from
-        // either would need a translating gateway, which this change does not build.
+        // `direct` unless the entry says otherwise ([`on_antigravity`]). Google serves neither
+        // an Anthropic Messages surface nor an OpenAI Responses surface, so `claude-code` and
+        // `codex` have no endpoint here to talk to.
         harness: DIRECT_ID.to_string(),
         // Pinned rather than inferred. Verified live: this endpoint authenticates a Gemini
         // API key as an HTTP bearer token.
@@ -4309,81 +4323,78 @@ fn gemini_env_entry(
     }
 }
 
-/// `gemini-pro` — Gemini 3.1 Pro, the judgment tier. Armed by
+/// Move a Gemini entry onto the Antigravity harness, with the effort scale measured on it.
+///
+/// **ONLY THE HARNESS MOVES.** The base URL stays Google's OpenAI-compatible root and the wire
+/// stays `chat`, because the health probe, audio transcription and every `<prefix>_*` variable a
+/// deploy already sets speak of that surface. The harness finds the native API on the same host
+/// ([`crate::gemini_native_origin`]).
+///
+/// The scale is the same for both models (see [`effort_from_env`] for the numbers) and its
+/// default is what the harness SENDS on a turn that names none, so the picker and the wire agree.
+fn on_antigravity(mut m: RegistryModel, prefix: &str) -> RegistryModel {
+    m.harness = ANTIGRAVITY_ID.to_string();
+    m.effort = effort_from_env(
+        prefix,
+        &m.id,
+        Some(EffortScale::scale(&["low", "high", "xhigh"], "high")),
+    );
+    m
+}
+
+/// `gemini-pro`: Gemini 4 Neon, the judgment tier, on the Antigravity harness. Armed by
 /// `JESSE_MODEL_GEMINI_PRO_AUTH_TOKEN` alone; base URL and slug default.
 ///
-/// **A PREVIEW MODEL, AND THERE IS NO STABLE ONE TO PREFER.** No Gemini 3.x Pro has ever
-/// reached GA (Google's changelog records GA promotions for Flash, Flash-Lite, Live,
-/// Transcribe, Omni Flash and Lyria, and none for Pro); the newest STABLE Pro is
-/// `gemini-2.5-pro` from June 2025. So this is not a preview chosen over a stable
-/// alternative — it is the only current Pro. Google withdrew its predecessor
-/// `gemini-3-pro-preview` on 2026-03-09, roughly four months after release, which is the
-/// notice to plan for. Repointing is `JESSE_MODEL_GEMINI_PRO_MODEL` plus `_VERSION`.
+/// The id names the tier, so a selection persisted as `gemini-pro` keeps resolving. Moving back to
+/// the model before it is `JESSE_MODEL_GEMINI_PRO_MODEL` plus `_VERSION` and the three prices;
+/// moving back to the harness before it is a `[[models]]` entry (see `jesse.example.toml`).
 fn gemini_pro_env_entry(
     default_interval_secs: u64,
     global_timeout_secs: Option<u64>,
 ) -> RegistryModel {
-    gemini_env_entry(
-        "gemini-pro",
-        "JESSE_MODEL_GEMINI_PRO",
-        "3.1 Pro",
-        "gemini-3.1-pro-preview",
-        PriceDeck {
-            in_per_m: GEMINI_3P1_PRO_IN_PER_M,
-            cached_per_m: GEMINI_3P1_PRO_CACHED_PER_M,
-            cache_write_per_m: None,
-            out_per_m: GEMINI_3P1_PRO_OUT_PER_M,
-        },
-        default_interval_secs,
-        global_timeout_secs,
+    let prefix = "JESSE_MODEL_GEMINI_PRO";
+    on_antigravity(
+        gemini_env_entry(
+            "gemini-pro",
+            prefix,
+            "4 Neon",
+            "gemini-4-neon",
+            PriceDeck {
+                in_per_m: GEMINI_4_NEON_IN_PER_M,
+                cached_per_m: GEMINI_4_NEON_CACHED_PER_M,
+                cache_write_per_m: None,
+                out_per_m: GEMINI_4_NEON_OUT_PER_M,
+            },
+            default_interval_secs,
+            global_timeout_secs,
+        ),
+        prefix,
     )
 }
 
-/// `gemini-flash` — Gemini 4 Hydrogen, GA (stable) since 2026-11-12 and the everyday tier of
-/// this family. Armed by `JESSE_MODEL_GEMINI_FLASH_AUTH_TOKEN` alone.
-///
-/// **THE ID STAYS `gemini-flash` WHILE THE NAME LEAVES "FLASH" BEHIND**, because the id names
-/// the tier and Google names Hydrogen as this tier's successor: its "What's new in Gemini 4
-/// Hydrogen" page calls it the "Recommended upgrade from Gemini 3.8 Flash", and the models page
-/// now lists 3.8 Flash as "Our previous-generation Flash model". A selection persisted as
-/// `gemini-flash` keeps resolving, and the picker reads "Gemini 4 Hydrogen".
-///
-/// **MEASURED ON THIS SURFACE ON 2026-11-17, not read off the migration page**, which does not
-/// mention the OpenAI-compatible endpoint at all:
-/// * the three quirks [`gemini_env_entry`] pins hold unchanged — `reasoning_effort` moved
-///   thinking tokens (`low` 1,809–1,990, `high` 2,510–2,930, two samples each), a schema
-///   invalid under strict rules was accepted with `strict: true`, and of two system messages
-///   only the second survived (both samples answered the first's fact with NONE);
-/// * the page's breaking changes do not reach this wire: the chat adapter sends no
-///   `temperature`, `top_p` or `top_k`, never sends `minimal` (which Hydrogen rejects), uses no
-///   explicit caching, and echoes the `thought_signature` Hydrogen returns on a tool call;
-/// * a turn naming no effort runs at the model's own default (`high` on this model, against
-///   3.8 Flash's `medium`) and fit the per-call `max_completion_tokens` of 8,192 with room to
-///   spare: about 2,400 thinking tokens on a hard counting prompt;
-/// * images and `input_audio` both work, so the entry's transcription capability (its own
-///   slug on [`gemini_transcription`]) carries over; the `max_tokens: 1` probe answered in
-///   2.3–3.5 s, inside [`REASONING_HEALTH_TIMEOUT_SECS`].
-///
-/// Its deck is one flat rate with no expiry, double 3.8 Flash's introductory input and output
-/// rates — see [`GEMINI_4_HYDROGEN_IN_PER_M`], which also gives the env lines that pin a
-/// deploy back to 3.8 Flash.
+/// `gemini-flash`: Gemini Helium, the everyday tier of this family, on the Antigravity harness.
+/// Armed by `JESSE_MODEL_GEMINI_FLASH_AUTH_TOKEN` alone. The id names the tier here too.
 fn gemini_flash_env_entry(
     default_interval_secs: u64,
     global_timeout_secs: Option<u64>,
 ) -> RegistryModel {
-    gemini_env_entry(
-        "gemini-flash",
-        "JESSE_MODEL_GEMINI_FLASH",
-        "4 Hydrogen",
-        "gemini-4-hydrogen",
-        PriceDeck {
-            in_per_m: GEMINI_4_HYDROGEN_IN_PER_M,
-            cached_per_m: GEMINI_4_HYDROGEN_CACHED_PER_M,
-            cache_write_per_m: None,
-            out_per_m: GEMINI_4_HYDROGEN_OUT_PER_M,
-        },
-        default_interval_secs,
-        global_timeout_secs,
+    let prefix = "JESSE_MODEL_GEMINI_FLASH";
+    on_antigravity(
+        gemini_env_entry(
+            "gemini-flash",
+            prefix,
+            "Helium",
+            "gemini-helium",
+            PriceDeck {
+                in_per_m: GEMINI_HELIUM_IN_PER_M,
+                cached_per_m: GEMINI_HELIUM_CACHED_PER_M,
+                cache_write_per_m: None,
+                out_per_m: GEMINI_HELIUM_OUT_PER_M,
+            },
+            default_interval_secs,
+            global_timeout_secs,
+        ),
+        prefix,
     )
 }
 
@@ -5537,6 +5548,8 @@ impl Config {
             port: env_parse("JESSE_PORT", 8765),
             claude_bin: env_string("JESSE_CLAUDE_BIN").unwrap_or_else(|| "claude".to_string()),
             codex_bin: env_string("JESSE_CODEX_BIN").unwrap_or_else(|| "codex".to_string()),
+            antigravity_bin: env_string("JESSE_ANTIGRAVITY_BIN")
+                .unwrap_or_else(|| "agy".to_string()),
             offload_order: load_offload_order(&home),
             // Env over the `[quota]` table; the TTL override warns once on a bad value.
             quota: QuotaSettings::from_env(load_quota_table(&home)),
@@ -7632,14 +7645,13 @@ mod tests {
         }
     }
 
-    /// `gemini-flash` RUNS GEMINI 4 HYDROGEN BY DEFAULT, the model Google names the
-    /// "Recommended upgrade from Gemini 3.8 Flash", and everything that follows the slug moves
+    /// `gemini-flash` RUNS GEMINI HELIUM BY DEFAULT on the Antigravity harness, and everything that follows the slug moves
     /// with it: the version and label the picker shows, the deck the badge prices, and the
     /// speech slug the hosted transcription engine names. The id does not move, so a selection
     /// persisted as `gemini-flash` still resolves. The operator's pin-back is the env pair, and
     /// it moves every one of those together too.
     #[test]
-    fn gemini_flash_defaults_to_gemini_4_hydrogen_and_the_env_pins_it_back() {
+    fn gemini_flash_defaults_to_gemini_helium_and_the_env_pins_it_back() {
         let _g = ENV_LOCK.lock_ok();
         let extra = [
             "JESSE_MODEL_GEMINI_FLASH_VERSION",
@@ -7666,26 +7678,52 @@ mod tests {
         let (base, token, slug) = m.backend.clone().expect("armed");
         assert_eq!(base, GEMINI_OPENAI_BASE_URL);
         assert_eq!(token, "g-key");
-        assert_eq!(slug, "gemini-4-hydrogen");
-        assert_eq!(m.subagent_model.as_deref(), Some("gemini-4-hydrogen"));
-        assert_eq!(m.version.as_deref(), Some("4 Hydrogen"));
-        assert_eq!(m.label, "Gemini 4 Hydrogen");
+        assert_eq!(slug, "gemini-helium");
+        assert_eq!(m.subagent_model.as_deref(), Some("gemini-helium"));
+        assert_eq!(m.version.as_deref(), Some("Helium"));
+        assert_eq!(m.label, "Gemini Helium");
         assert_eq!(
             (m.price.in_per_m, m.price.cached_per_m, m.price.out_per_m),
             (1.50, 0.075, 7.50),
-            "Hydrogen's flat deck, not 3.8 Flash's introductory one"
+            "Helium's deck"
         );
-        assert_eq!(m.harness, DIRECT_ID);
+        assert_eq!(m.harness, ANTIGRAVITY_ID);
         assert_eq!(m.wire, Wire::Chat);
-        // The quirks were re-measured on Hydrogen and held; they must not drift with the slug.
+        assert_eq!(
+            m.effort,
+            Some(EffortScale::scale(&["low", "high", "xhigh"], "high"))
+        );
+        // What a `direct` entry for the same backend would need; they must not drift.
         assert_eq!(m.quirks.reasoning_effort_supported, Some(true));
         assert_eq!(m.quirks.multiple_system_messages, Some(false));
         assert_eq!(m.quirks.strict_tools, Some(false));
         assert_eq!(
             m.transcription.as_ref().map(|t| t.model.as_str()),
-            Some("gemini-4-hydrogen"),
+            Some("gemini-helium"),
             "the speech engine names the entry's own slug"
         );
+
+        // The judgment tier moves the same way, and the routing tier does not move at all.
+        std::env::set_var("JESSE_MODEL_GEMINI_PRO_AUTH_TOKEN", "g-key");
+        std::env::set_var("JESSE_MODEL_GEMINI_FLASH_LITE_AUTH_TOKEN", "g-key");
+        let pro = gemini_pro_env_entry(300, None);
+        assert_eq!(
+            (pro.id.as_str(), pro.label.as_str()),
+            ("gemini-pro", "Gemini 4 Neon")
+        );
+        assert_eq!(pro.backend.as_ref().unwrap().2, "gemini-4-neon");
+        assert_eq!(pro.harness, ANTIGRAVITY_ID);
+        assert_eq!(
+            (
+                pro.price.in_per_m,
+                pro.price.cached_per_m,
+                pro.price.out_per_m
+            ),
+            (3.00, 0.15, 15.00)
+        );
+        let lite = gemini_flash_lite_env_entry(300, None);
+        assert_eq!(lite.backend.as_ref().unwrap().2, "gemini-3.5-flash-lite");
+        assert_eq!((lite.harness.as_str(), lite.effort), (DIRECT_ID, None));
 
         // Pinning back is configuration, and every derived field follows it.
         std::env::set_var("JESSE_MODEL_GEMINI_FLASH_MODEL", "gemini-3.8-flash");
@@ -9353,8 +9391,8 @@ mod tests {
         // NARROWED FROM "every built-in entry is a claude-code entry", which is what this
         // assertion spelled when `direct` was not yet a harness a built-in model could name —
         // its own message says what it was protecting, and that was never claude-code as such.
-        // The three Gemini entries run on `direct` out of necessity (Google serves no Messages
-        // surface for a CLI harness to reach), so the old spelling would assert this change
+        // The three Gemini entries run on `antigravity` and `direct` (Google serves no Messages
+        // surface for claude-code to reach), so the old spelling would assert this change
         // away rather than catch a regression. What it guards is unchanged: nothing built in
         // is a codex entry, and each Fireworks family is asserted claude-code by id in the
         // loop above, which is the stronger check.
@@ -10296,9 +10334,9 @@ auth_token_env = "JESSE_TEST_FW_TOKEN"
             assert_eq!(cap.endpoint.as_deref(), Some(FIREWORKS_AUDIO_BASE_URL));
             assert!(cap.timestamps);
         }
-        let g = gemini_transcription("gemini-4-hydrogen");
+        let g = gemini_transcription("gemini-helium");
         assert_eq!(g.wire, TranscriptionWire::ChatInputAudio);
-        assert_eq!(g.model, "gemini-4-hydrogen", "the entry's own slug");
+        assert_eq!(g.model, "gemini-helium", "the entry's own slug");
         assert_eq!(g.endpoint, None, "the entry's own host");
         assert!(!g.timestamps);
         assert!(opus_entry().transcription.is_none());

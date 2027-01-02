@@ -521,18 +521,21 @@ be held (phone suspended, connection blip, an older client).
 > and the reply never landed. So: a stalled, erroring, or never-opening stream
 > must never delay or block the reply — the poll resolves it regardless.
 
-### Three harnesses
+### Four harnesses
 
 | Harness | How a turn is answered | Boundary | Record |
 | --- | --- | --- | --- |
 | `claude-code` | spawns `claude -p`, reads `stream-json` | a named tool allowlist with path scopes, plus strict MCP | `containment.toml` |
 | `codex` | spawns `codex app-server --listen stdio://` and **drives it over JSON-RPC**, reading stderr beside it | an OS sandbox (`sandbox_mode`, `writable_roots`, no network) | `containment-codex.toml` |
+| `antigravity` | spawns Google's `agy` headless, feeds it one JSON line on stdin and reads its `stream-json` | an agent file naming the exact tools, permission rules, the CLI's OS sandbox with no network, and a guard in `jesse-hook` | `containment-antigravity.toml` |
 | `direct` | **no child** — the `agent/` turn loop, in this process | eight typed tools dispatched by exact name, over a path-jailed store | `containment-direct.toml` |
 
-The first two are `Runner::Spawned`; the third is `Runner::InProcess`. The two spawned ones
+The first three are `Runner::Spawned`; the last is `Runner::InProcess`. The spawned ones
 differ again in how their child is READ, which is `SpawnedHarness::reader`: Claude Code
 returns `TurnReader::Lines` (a one-way `stream-json` stdout the bridge parses), Codex returns
-`TurnReader::Duplex` (a JSON-RPC peer the harness talks to). Since 0.121.0 both stream text —
+`TurnReader::Duplex` (a JSON-RPC peer the harness talks to), and Antigravity returns `Duplex`
+too, because its driver asks the lock broker about each write before it reads on. Since 0.121.0
+all of them stream text:
 `codex exec --json` carried no token-level delta for the visible answer at all, which is why
 that harness drives the App Server instead. A model picks its
 harness with `harness = "..."`, and the model chip in the app picks the model — so a `direct`
@@ -543,7 +546,44 @@ are `vault_list`, `vault_search`, `vault_read`, `fetch_url` at `read`, plus
 `vault_write`, `vault_edit`, `vault_move`, `deliver_artifact` at `write` — and `basic` is a
 genuinely empty tool set, which is the level Codex cannot express at all. There is no argv to
 record, so `Harness::capability_args` records the **manifest** (`["--tools", "a,b,c"]`, sorted)
-and the startup gate compares that by the same strict equality it uses for the other two.
+and the startup gate compares that by the same strict equality it uses for the others.
+
+### The `antigravity` harness (0.274.0)
+
+Google's Antigravity CLI runs `gemini-pro` (Gemini 4 Neon) and `gemini-flash` (Gemini Helium).
+Everything in `src/harness/antigravity.rs` was measured on `agy 1.6.7`; the CLI is closed
+source, so a new version is a new battery run.
+
+- **Install.** `install.sh` from Google, then `JESSE_ANTIGRAVITY_BIN` with the absolute path. The
+  key is the entry's own `JESSE_MODEL_GEMINI_{PRO,FLASH}_AUTH_TOKEN`. There is no fallback to a
+  Google sign-in: with no key the turn fails and says so.
+- **One child per turn, one home per conversation.** `HOME` is
+  `<state dir>/antigravity-homes/<id>`, mode 0700. Every setting, rule, hook and server file in
+  it is written again before each turn; only the CLI's own conversation database is kept, so a
+  conversation survives a bridge restart. A missing database is `HarnessError::unavailable`,
+  never a blank conversation under the old id. Homes age out with Codex's.
+- **The key never reaches the child.** The bridge runs a relay on loopback (`src/keyrelay.rs`)
+  and gives the child a one-turn stand-in; the relay puts the real key on model calls only.
+- **MCP servers are the main turn's own set**, with the same per-tool grants. The CLI has room
+  for 20,000 tokens of tool definitions and silently drops what does not fit, so thirteen
+  servers are loaded in full (`EAGER_SERVERS`) and the rest are called by name through the CLI's
+  `call_mcp_tool`. The instructions list every tool of every server, and the activity line, the
+  usage audit and the trace name a lazy call for the tool it calls.
+- **Hooks fail open in this CLI**: one that crashes or times out is ignored and the tool runs.
+  `jesse-hook` answers deny on its own errors here, and after every tool that can write the
+  driver asks the lock broker whether a hook saw it. If none did, the turn fails and says so.
+- **The sandboxed shell has no network** and writes only the working directory. A page is read
+  through the `search` and `browser` servers, as on Codex.
+- **A working directory holding Antigravity hooks, servers or agents** (`.agents/hooks.json` and
+  the like, up to the repository's root) is refused, because the CLI would run them unsandboxed.
+- **Instructions.** The turn is given the working directory's `GEMINI.md`, else `AGENTS.md`, else
+  `CLAUDE.md`; with `JESSE_RULES_ROOT` the generated output for `antigravity`.
+- **Audio** is still read by the same entries over Google's OpenAI surface; only turns moved.
+
+See [`../SECURITY.md`](../SECURITY.md#the-antigravity-harness-googles-cli-0274) for the boundary,
+its proof and what is left over.
+
+### More on `direct`
 
 Since 0.112.0 it can also be granted **stdio MCP servers** (`[[direct.mcp]]`), which is the one
 place it starts a child process. Off by default; the shipped record grants only `house` (0.170.0, Streamable HTTP, below). Each granted
@@ -551,7 +591,7 @@ tool is named individually — there is no wildcard form — and appears as
 `mcp__<server>__<tool>`, so the granted names join the `--tools` token above and **a grant
 change costs a record change**: add a server and the bridge refuses to start until the battery
 is re-run and `containment-direct.toml` re-committed. Its child gets `env_clear()` plus five
-named variables, which is stricter than the MCP children the two CLI harnesses launch. See
+named variables, which is stricter than the MCP children the CLI harnesses launch. See
 [`../SECURITY.md`](../SECURITY.md#mcp-servers-on-a-direct-turn-directmcp-01120).
 
 Its containment record is generated rather than hand-written, from the agent crate's own
@@ -578,7 +618,7 @@ answers the two separately:
 | Trait | What lives on it | Who implements it |
 | --- | --- | --- |
 | `Harness` | identity and policy: `id`, `streams_text`, `expresses`, `default_concurrency`, `supports_write_lock`, `capability_args`, `shipped_rows`, `transcript_dir`, `attachment_support`, `supports_wire`, and `runner` | every harness |
-| `SpawnedHarness` | everything that only means something for a **child process**: `build_turn`, `parser`, `main_mcp_config`, `classify_stderr_line`, `stderr_classifier`, `hook_write_target`, `hook_read_target` | `claude-code`, `codex` |
+| `SpawnedHarness` | everything that only means something for a **child process**: `build_turn`, `parser`, `main_mcp_config`, `classify_stderr_line`, `stderr_classifier`, `hook_write_target`, `hook_read_target` | `claude-code`, `codex`, `antigravity` |
 | `InProcessHarness` | `run_turn` — one whole turn, awaited in this process, with a `TurnSink` for the two mid-turn events and a `CancellationToken` for cancellation | **nothing yet**; the contract is written for the agent-loop adoption |
 
 `Harness::runner()` returns `Runner::Spawned(&dyn SpawnedHarness)` or
@@ -620,15 +660,16 @@ before the key existed resolves to exactly what it already meant**:
 Set it as `wire = "…"` in a `[[models]]` entry or as `JESSE_MODEL_<ID>_WIRE` for the
 env-triple models. `Harness::supports_wire` says which wires a harness can drive a turn over
 — `claude-code` drives `messages` only; `codex` drives `responses` (a provider endpoint) and
-`messages` (its own subscription login, which names no provider); `direct` drives all three —
+`messages` (its own subscription login, which names no provider); `antigravity` takes `chat`
+entries on Google's host and drives their native API; `direct` drives all three —
 and `validate_model_config` refuses a pairing at **startup**, naming the model, the wire and
 the harness, rather than silently downgrading it.
 
-**`chat` IS A `direct`-ONLY SURFACE**, and the three Gemini models are what drive it: Google
-serves neither an Anthropic Messages surface nor an OpenAI Responses one, so no CLI harness
-has an endpoint there to talk to. That is a real parity gap and not an oversight — reaching
-Gemini from `claude-code` or `codex` would need a translating gateway, which nothing here
-builds. A Gemini model declaring either harness is refused at startup by the rule above.
+**`chat` IS THE GEMINI MODELS' SURFACE.** Google serves neither an Anthropic Messages surface
+nor an OpenAI Responses one, so `claude-code` and `codex` have no endpoint there, and a Gemini
+model declaring either is refused at startup by the rule above. `gemini-pro` and `gemini-flash`
+run on `antigravity` and `gemini-flash-lite` on `direct`; all three keep `wire = "chat"`, because
+the health probe and audio transcription use that surface whichever harness answers the turn.
 The health probe's default path follows the **wire**, not the kind:
 `/chat/completions` for `chat` and `responses`, `/v1/messages` for `messages`. (`responses`
 probing the chat path is deliberate and unchanged: the minimal probe body is valid on both
@@ -1325,7 +1366,10 @@ Fireworks' `/v1/messages` with the `kimi` entry's base URL, key and model, exact
 reviewer runs).
 
 - **Asking for one.** `devjob_start` with `host: "studio"` takes `agent`: `claude`, `codex`,
-  `kimi` or `any` (`gemini` is refused on the Studio; it runs on the cluster only). A draft may
+  `kimi`, `antigravity` or `any` (`gemini` is refused on the Studio; it runs on the cluster
+  only). `antigravity` (0.274.0) is Gemini 4 Neon through Google's CLI, on the `gemini-pro`
+  entry. It is never picked for an `any` run: not in the default `overflow_agents`, and only by
+  name otherwise. A draft may
   say the same as `devjob-agent:`. The start wins over the draft; with neither, `any`. A draft
   that must stay on Claude says `devjob-agent: claude`.
 - **Overflow.** An `any` run starts on Claude as before. When it would wait only because Claude is
@@ -1362,8 +1406,12 @@ reviewer runs).
   login with another model. Kimi's key goes to the round's
   launchd job only and the job file is rewritten without it once launchd has read it; it is never
   in `run.json`, a log or a report.
+  Antigravity runs `agy` headless with a home of its own in the run directory, its sandbox on at
+  every permission mode, the worktree, the run directory and the repository's git directory
+  writable and the network open; the key stays with the runner, behind the same relay a
+  conversation uses, and is in no file, log or report.
 - **Who reviews.** An author never reviews its own run. A Codex run is reviewed by Claude
-  (`opus`) when Claude is not held, else by Kimi; a Kimi run by Codex. A default reviewer that is
+  (`opus`) when Claude is not held, else by Kimi; a Kimi or an Antigravity run by Codex. A default reviewer that is
   the author is replaced at the first start (recorded as a substitution); a start or draft that
   names the author itself as reviewer is refused, and an `any` run that names Codex as reviewer
   overflows to Kimi. The same holds later: `devjob_review` refuses the author, and a review time
@@ -1678,8 +1726,8 @@ to, and the session that did the work judges what that model said.
   running or waiting. `auto_reply` (default true) hands off at once; false writes the note,
   pushes `Run <id> reviewed`, and waits for `devjob_review_reply { run_id }`, which sends the
   same fixed reply.
-- **How the reviewer runs.** Through its own harness (`claude-code` and `codex` at `read`, with no
-  MCP servers; `direct` at `basic`, with no tools), with no session, no write lock and no secret
+- **How the reviewer runs.** Through its own harness (`claude-code`, `codex` and `antigravity` at
+  `read`, with no MCP servers; `direct` at `basic`, with no tools), with no session, no write lock and no secret
   beyond its own model's key, in a detached worktree of the run's head under the run directory
   (`review-<n>`). The run's own worktree is never touched. It is given the diff from the merge
   base with `main` to the head (cut at 192 KiB), the prompt's task section and the focus, and
@@ -2429,7 +2477,7 @@ One content-free line per call (tool, outcome, ms, rows) goes to stderr and to
 `healthdb_mcp_query_total` and `healthdb_mcp_schema_total` by outcome (`ok`, `rejected`,
 `timeout`, `error`, `unavailable`).
 
-**Registered on all three harnesses since 0.173.0**, when `[healthdb]` has an `ro_url_file`:
+**Registered on every harness since 0.173.0** (on `antigravity` since 0.274.0), when `[healthdb]` has an `ro_url_file`:
 Claude Code and Codex main turns carry it as the twenty-fourth server (`healthdb` in
 `MAIN_CHILD_MCP_CONFIG`, kept or dropped by `render_child_mcp`), with both tools in
 `DEFAULT_ALLOWED_TOOLS`; Codex forwards the three path variables through
@@ -3028,7 +3076,7 @@ string. This is the other direction.
 
 ### The constraint that decides the shape
 
-On **both** harnesses the only writable location is the turn's own working directory:
+On **every spawned** harness the only writable location is the turn's own working directory:
 
 * **Claude Code** — `--add-dir` grants READS inside the named directory and confers no
   write. Measured against claude 2.1.223: with `Write(./**)` allowed and the directory
@@ -3036,6 +3084,8 @@ On **both** harnesses the only writable location is the turn's own working direc
 * **Codex** — `sandbox_workspace_write.writable_roots` is exactly the turn's cwd, with
   `/tmp` and `$TMPDIR` excluded so a write cannot be laundered through a world-writable
   path.
+* **Antigravity**: its sandbox writes the working directory and a private temp directory, and
+  the shared `/tmp` is denied by rule for the same reason.
 
 So the staging directory is **inside the working directory** and the bridge moves files
 out of it the moment the turn ends. No containment record moves for any of this: that
@@ -3297,6 +3347,8 @@ session jsonl whose **last-modified time is older than `JESSE_SESSION_TTL_DAYS`*
   and `plugins/cache` from any home whose conversation has been idle for an hour —
   keeping its sqlite state and rollouts, never following a link — and logs what it
   reclaimed. A refreshed download does not count toward a home's age.
+- **Antigravity homes age out the same way** (`<state dir>/antigravity-homes/<id>`), one per
+  conversation, each holding the CLI's conversation database.
 - **Conversation records are swept too.** After the transcript sweep, a conversation
   record whose bound transcripts are **all** gone and whose own `registered_ms` is
   past the TTL is dropped, together with its title and flag rows. A conversation
@@ -4418,7 +4470,8 @@ same token as the bridge" is degraded-and-named rather than fatal.
 ## Shared instruction bundle (`JESSE_RULES_ROOT`)
 
 Claude Code discovers `CLAUDE.md` in its working directory when the process starts. Codex
-discovers `AGENTS.md` in the same place. Two files maintained separately are two sets of rules
+discovers `AGENTS.md` in the same place, and an Antigravity turn is handed `GEMINI.md` when there
+is one. Two files maintained separately are two sets of rules
 the moment either is edited, and no amount of care keeps them the same. This makes both of
 them **outputs of one generation with a byte-identical shared core**.
 
@@ -4433,6 +4486,7 @@ byte for byte what it was. Unsetting it again is the complete rollback and needs
   <canonical sources>.md    ordinary Markdown carrying explicitly marked rule blocks
   CLAUDE.md                 GENERATED  (claude-code, and what the in-process `direct` harness reads)
   AGENTS.md                 GENERATED  (codex)
+  GEMINI.md                 GENERATED  (antigravity; optional, AGENTS.md serves it otherwise)
   .jesse-rules/state.json   what was last published: per-output and per-source hashes
   .jesse-rules/previous/    the recoverable previous generation
 ```

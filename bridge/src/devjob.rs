@@ -211,6 +211,8 @@ impl Agent {
             crate::hostrun::author::Author::Claude => Agent::Claude,
             crate::hostrun::author::Author::Codex => Agent::Codex,
             crate::hostrun::author::Author::Kimi => Agent::Kimi,
+            // Refused at the start: the cloud's own Gemini agent is the one it has.
+            crate::hostrun::author::Author::Antigravity => Agent::Gemini,
         }
     }
 
@@ -416,7 +418,8 @@ pub fn plan_start(mut args: DevJobArgs, default_agent: Agent) -> Result<StartPla
                         .into(),
                 );
             }
-            if let Some(a @ ("kimi" | "any")) = args.agent.as_deref().map(str::trim) {
+            if let Some(a @ ("kimi" | "antigravity" | "any")) = args.agent.as_deref().map(str::trim)
+            {
                 return Err(format!(
                     "agent {a:?} applies only with host \"studio\" or \"cloud\": the cluster \
                      runs claude, codex or gemini"
@@ -529,7 +532,7 @@ pub fn plan_start(mut args: DevJobArgs, default_agent: Agent) -> Result<StartPla
     }
 }
 
-/// The agent a Studio start asks to author the run (`agent`): claude, codex, kimi or any
+/// The agent a Studio start asks to author the run (`agent`): claude, codex, kimi, antigravity or any
 /// ([`crate::hostrun::author::AgentChoice`]); gemini is the cluster's only. `None` when absent:
 /// the draft's `devjob-agent:`, else any.
 pub fn studio_agent(
@@ -5538,7 +5541,8 @@ pub fn tool_descriptors_with_studio() -> Vec<Value> {
              limit (its five hour or seven day window at or above the bridge's pace), runs on \
              it wait queued with waiting_for \"limit (pacing)\" until the window resets; again: \
              true or a devjob_reply starts one at once. On the Studio agent picks who writes \
-             the code (claude, codex, kimi, or any, the default and a draft's devjob-agent:), \
+             the code (claude, codex, kimi, antigravity (Gemini), or any, the default and a \
+             draft's devjob-agent:), \
              and while Claude is paused or paced an any run starts on the first healthy of \
              Codex and Kimi instead of waiting, keeps that agent for its life, and is never \
              reviewed by its own author."
@@ -5555,12 +5559,12 @@ pub fn tool_descriptors_with_studio() -> Vec<Value> {
             props.insert(
                 "agent".into(),
                 json!({ "type": "string",
-                        "enum": ["claude", "codex", "gemini", "kimi", "any"],
+                        "enum": ["claude", "codex", "gemini", "kimi", "antigravity", "any"],
                         "description": "who writes the code. Cluster: claude, codex or gemini, \
                             default the bridge's [devjob] default_agent. Host studio: claude, \
-                            codex, kimi or any; absent is the draft's devjob-agent:, else any, \
+                            codex, kimi, antigravity (Gemini 4 Neon) or any; absent is the draft's devjob-agent:, else any, \
                             which runs on Claude and overflows to Codex or Kimi while Claude is \
-                            held. Gemini is the cluster's only" }),
+                            held. gemini is the cluster's only" }),
             );
             props.insert(
                 "host".into(),
@@ -6158,7 +6162,7 @@ pub fn with_cloud_pools(
             ));
         }
         props["agent"] = json!({ "type": "string",
-                                 "enum": ["claude", "codex", "gemini", "kimi", "any"],
+                                 "enum": ["claude", "codex", "gemini", "kimi", "antigravity", "any"],
                                  "description": "who writes the code. Cluster: claude, codex or \
                                      gemini, default the bridge's [devjob] default_agent. Host \
                                      studio or cloud: claude, codex, kimi or any; absent is the \
@@ -6167,7 +6171,9 @@ pub fn with_cloud_pools(
                                      overflow agent while healthy, else on the first healthy of \
                                      Codex or Kimi, else waits for Claude; picked again at every \
                                      round. claude, codex or kimi keep that agent for every \
-                                     round. Gemini runs on the cluster and the cloud only" });
+                                     round. antigravity, Gemini 4 Neon, is \
+                                     the Studio's only and by name only; gemini runs on the \
+                                     cluster and the cloud only" });
         if props.get("priority").is_some() {
             props["priority"]["description"] = json!("host studio or cloud: how soon the run wants a slot while queued; queued runs start highest first, oldest first within a level, on either host, and a priority never stops a running run or bypasses a cap. Absent: the draft's devjob-priority:, else normal. Change it while queued with devjob_priority");
         }

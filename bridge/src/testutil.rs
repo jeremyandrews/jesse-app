@@ -20,6 +20,7 @@ pub(crate) fn test_config() -> Config {
         port: 8765,
         claude_bin: "claude".to_string(),
         codex_bin: "codex".to_string(),
+        antigravity_bin: "agy".to_string(),
         timeout_secs: 1800,
         partial_blocks: DEFAULT_PARTIAL_BLOCKS,
         partial_bytes: DEFAULT_PARTIAL_BYTES,

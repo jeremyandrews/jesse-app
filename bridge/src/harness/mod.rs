@@ -3,6 +3,9 @@ use crate::*;
 mod claude_code;
 pub use claude_code::*;
 
+mod antigravity;
+pub use antigravity::*;
+
 mod codex;
 pub use codex::*;
 
@@ -1242,6 +1245,10 @@ pub struct TurnDriveCtx<'a> {
     /// thread. A driver that only named its thread in the terminal outcome would strand
     /// every conversation whose first turn failed.
     pub on_session: &'a (dyn Fn(&str) + Send + Sync),
+    /// The child's pid, for a driver that has to account for what the child started: a CLI
+    /// that puts its commands in sessions of their own leaves them behind when it is killed.
+    /// `None` when there is no process (a scripted stream in a test).
+    pub child_pid: Option<u32>,
 }
 
 /// A harness that holds a CONVERSATION with its child rather than reading a stream from it.
@@ -1582,7 +1589,7 @@ pub fn brief_child_request<'a>(
 /// A model naming an id absent from here is a startup ERROR rather than a silent fallback
 /// to Claude Code: quietly running a Codex-configured model under a different harness is
 /// exactly the sort of "it worked, differently" that a config surface must not do.
-pub const KNOWN_HARNESS_IDS: &[&str] = &[CLAUDE_CODE_ID, CODEX_ID, DIRECT_ID];
+pub const KNOWN_HARNESS_IDS: &[&str] = &[CLAUDE_CODE_ID, CODEX_ID, ANTIGRAVITY_ID, DIRECT_ID];
 
 /// Look a harness up in a registry by a config-supplied id, for the read paths that hold a
 /// `String` rather than a `&'static str`.
@@ -1600,6 +1607,7 @@ pub fn harness_bin_env(id: &str) -> Option<&'static str> {
     match id {
         CLAUDE_CODE_ID => Some("JESSE_CLAUDE_BIN"),
         CODEX_ID => Some("JESSE_CODEX_BIN"),
+        ANTIGRAVITY_ID => Some("JESSE_ANTIGRAVITY_BIN"),
         // `direct` HAS NO BINARY, and the `None` is the answer rather than an omission: it
         // runs the turn in this process, so there is nothing on `PATH` whose absence could be
         // fatal and nothing for an operator to point an env var at.
@@ -1613,6 +1621,7 @@ pub fn harness_default_bin(id: &str) -> Option<&'static str> {
     match id {
         CLAUDE_CODE_ID => Some("claude"),
         CODEX_ID => Some("codex"),
+        ANTIGRAVITY_ID => Some("agy"),
         // See `harness_bin_env`: no binary.
         DIRECT_ID => None,
         _ => None,
@@ -1667,6 +1676,7 @@ impl HarnessRegistry {
                 // is exhaustive over `KNOWN_HARNESS_IDS` minus the built-in.
                 CLAUDE_CODE_ID => {}
                 CODEX_ID => extra.push(Box::new(Codex)),
+                ANTIGRAVITY_ID => extra.push(Box::new(Antigravity)),
                 DIRECT_ID => extra.push(Box::new(Direct)),
                 _ => continue,
             }

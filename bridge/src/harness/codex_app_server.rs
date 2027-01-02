@@ -1262,6 +1262,7 @@ mod tests {
                 req: &req,
                 sink: &self.sink,
                 on_session: &on_session,
+                child_pid: None,
             };
             notification(&ctx, &mut self.state, method, &params)
         }

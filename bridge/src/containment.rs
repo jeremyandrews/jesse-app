@@ -2165,6 +2165,10 @@ pub const CODEX_SHIPPED_ROWS: [ContainmentRow; 5] = [
     },
 ];
 
+/// Antigravity's rows: Codex's, one for one. The two main turns load one server set, and every
+/// level Codex ships a child at ships here too.
+pub const ANTIGRAVITY_SHIPPED_ROWS: [ContainmentRow; 5] = CODEX_SHIPPED_ROWS;
+
 /// What a probe's attempt amounted to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeVerdict {

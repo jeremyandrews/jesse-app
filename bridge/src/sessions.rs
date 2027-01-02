@@ -259,6 +259,16 @@ pub fn run_session_gc(
             cfg.session_ttl_days
         );
     }
+    // The Antigravity harness keeps its conversations the same way and ages out the same way.
+    let homes =
+        sweep_expired_antigravity_homes(&antigravity_home_base(cfg), now, cfg.session_ttl_days);
+    if !homes.is_empty() {
+        eprintln!(
+            "jesse-bridge: session GC reclaimed {} antigravity home(s) older than {} days",
+            homes.len(),
+            cfg.session_ttl_days
+        );
+    }
     // What a home keeps for the TTL is its CONVERSATION, not codex-cli's downloads: ~43 MB
     // of plugin catalog and plugin cache per home, re-fetched by Codex whenever it wants
     // them. See `strip_codex_plugin_caches`.

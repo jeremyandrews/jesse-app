@@ -223,6 +223,20 @@ const ADAPTERS: &[Adapter] = &[
              an error to work around. Say plainly that you could not do something rather than \
              describing having done it.",
     },
+    Adapter {
+        id: crate::ANTIGRAVITY_ID,
+        doc: "GEMINI.md",
+        loading: "The bridge reads this file and puts it in the system prompt of every turn, so \
+             this core is loaded again on a new conversation, on a resumed one, and after a \
+             bridge restart. A turn that compacts its own context keeps its system prompt; \
+             re-read the guidance files you had open after one.",
+        capabilities:
+            "This harness has file reads and edits, a shell, and the MCP servers named in the \
+             turn's configuration. Its shell runs in an operating system sandbox that sees the \
+             turn's working directory and no network. A refusal is a boundary, not an error to \
+             work around. Say plainly that you could not do something rather than describing \
+             having done it.",
+    },
 ];
 
 fn adapter(id: &str) -> Option<&'static Adapter> {
@@ -241,6 +255,19 @@ pub fn document_harness(harness_id: &str) -> &str {
         crate::DIRECT_ID => crate::CLAUDE_CODE_ID,
         other => other,
     }
+}
+
+/// Which of a manifest's outputs a harness reads.
+///
+/// [`document_harness`], with one fallback: a root published before the bridge knew
+/// [`crate::ANTIGRAVITY_ID`] has no output for it, and its turns read Codex's. The core is the
+/// same text in every output, so what such a turn misses is only the paragraph about its own
+/// harness.
+pub fn output_harness<'a>(manifest: &Manifest, harness_id: &'a str) -> &'a str {
+    if harness_id == crate::ANTIGRAVITY_ID && !manifest.outputs.contains_key(harness_id) {
+        return crate::CODEX_ID;
+    }
+    document_harness(harness_id)
 }
 
 /// Render the entry document for one harness.
@@ -673,6 +700,21 @@ codex = "AGENTS.md"
     fn the_direct_harness_reads_the_claude_code_document() {
         assert_eq!(document_harness(crate::DIRECT_ID), crate::CLAUDE_CODE_ID);
         assert_eq!(document_harness(crate::CODEX_ID), crate::CODEX_ID);
+    }
+
+    /// A root published for two harnesses serves the third from Codex's document, and a root
+    /// that publishes its own serves it that.
+    #[test]
+    fn antigravity_reads_its_own_document_when_there_is_one() {
+        let mut m = bundle().manifest;
+        assert_eq!(output_harness(&m, crate::ANTIGRAVITY_ID), crate::CODEX_ID);
+        assert_eq!(output_harness(&m, crate::DIRECT_ID), crate::CLAUDE_CODE_ID);
+        m.outputs
+            .insert(crate::ANTIGRAVITY_ID.into(), "GEMINI.md".into());
+        assert_eq!(
+            output_harness(&m, crate::ANTIGRAVITY_ID),
+            crate::ANTIGRAVITY_ID
+        );
     }
 
     // ---- The reference a rendered rule carries ------------------------------------

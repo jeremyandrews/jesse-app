@@ -131,7 +131,7 @@ impl PreflightReport {
 pub fn preflight(root: &Path, harness_id: &str) -> Result<PreflightReport, RuleError> {
     let canon = canonical_root(root)?;
     let v = verify(&canon)?;
-    let doc_harness = document_harness(harness_id).to_string();
+    let doc_harness = output_harness(&v.bundle.manifest, harness_id).to_string();
     let out = v
         .rendered
         .iter()
@@ -192,7 +192,9 @@ pub fn preflight(root: &Path, harness_id: &str) -> Result<PreflightReport, RuleE
 pub fn reload_prompt_suffix(root: &Path, harness_id: &str) -> Option<String> {
     let canon = canonical_root(root).ok()?;
     let manifest = Manifest::load(&canon).ok()?;
-    let doc = manifest.outputs.get(document_harness(harness_id))?;
+    let doc = manifest
+        .outputs
+        .get(output_harness(&manifest, harness_id))?;
     Some(format!(
         "\n\nYour working directory carries `{doc}`, the generated entry document whose \
          mandatory core was loaded when this turn started. If your context is compacted part \

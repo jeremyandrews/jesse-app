@@ -132,6 +132,8 @@ mod house;
 mod housequery;
 mod inbound;
 mod jobstore;
+/// The loopback relay that keeps an API key out of a child's environment.
+pub mod keyrelay;
 mod levelgate;
 mod listchanges;
 /// The MCP server table. NOT glob-exported: its item names (`row`, `MCP_SERVERS`) are
@@ -159,6 +161,8 @@ mod probe;
 // The battery signs its own executable with the deployment's identity (see the module).
 #[cfg(feature = "containment-probe")]
 pub mod probesign;
+/// Ending a turn's child and everything it started.
+pub mod proctree;
 mod profile;
 mod prompt;
 mod queue;

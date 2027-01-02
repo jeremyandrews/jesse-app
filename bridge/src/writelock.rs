@@ -176,6 +176,9 @@ pub enum HookRequest {
         #[serde(alias = "read")]
         baseline: Option<String>,
     },
+    /// The BRIDGE asks: did a pre hook let this call through? For a CLI whose hooks fail open
+    /// ([`crate::ANTIGRAVITY_ID`]), where a write can finish with no hook having run at all.
+    Seen { turn: String, tool_use_id: String },
 }
 
 /// The broker's answer. A deny is a NORMAL, recoverable outcome — the model is told to
@@ -232,6 +235,9 @@ struct BrokerInner {
     /// sidecar keyed there would not survive a resume. Both harnesses have a bridge
     /// conversation id for the whole thread.
     baselines: HashMap<String, HashMap<PathBuf, String>>,
+    /// Per-TURN calls a pre hook was let through for, so [`HookRequest::Seen`] can be answered
+    /// after the locks themselves are gone. Forgotten with the turn.
+    seen: HashMap<String, std::collections::HashSet<String>>,
 }
 
 /// The in-bridge lock broker. One per process, shared behind an `Arc`.
@@ -348,6 +354,7 @@ impl LockBroker {
     /// not depend on the child behaving.
     pub fn release_turn(&self, turn: &str) {
         let mut g = self.inner.lock_ok();
+        g.seen.remove(turn);
         let before = g.held.len();
         g.held.retain(|_, h| h.turn != turn);
         let freed = before - g.held.len();
@@ -580,7 +587,20 @@ impl LockBroker {
                             .to_string(),
                     );
                 }
+                self.inner
+                    .lock_ok()
+                    .seen
+                    .entry(turn)
+                    .or_default()
+                    .insert(tool_use_id);
                 HookResponse::allow()
+            }
+            HookRequest::Seen { turn, tool_use_id } => {
+                let g = self.inner.lock_ok();
+                match g.seen.get(&turn).is_some_and(|s| s.contains(&tool_use_id)) {
+                    true => HookResponse::allow(),
+                    false => HookResponse::deny("no pre hook was let through for this call"),
+                }
             }
             HookRequest::Post {
                 turn,

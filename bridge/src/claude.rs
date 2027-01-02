@@ -302,6 +302,7 @@ async fn run_stateless_oneshot(
             format!("failed to spawn {}: {e}", cfg.claude_bin),
         )
     })?;
+    let child_pid = child.id();
     let stdin = child.stdin.take();
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Err((
@@ -381,6 +382,7 @@ async fn run_stateless_oneshot(
                     req,
                     sink: &sink,
                     on_session: &on_session,
+                    child_pid,
                 };
                 Ok((Some(driver.drive(stdin, stdout, ctx).await), String::new()))
             }
@@ -901,6 +903,7 @@ async fn run_spawned_turn(
         // configured `Stdio::null()` (Claude Code takes its prompt as an argument and never
         // reads stdin), which is not an error until something tries to WRITE to it — see the
         // duplex arm below, which refuses rather than deadlocking on a pipe that is not there.
+        let child_pid = child.id();
         let stdin = child.stdin.take();
         // Map a missing pipe to an error rather than `.expect()` (M2): a panic
         // here on the spawned turn task would otherwise leave the job stuck
@@ -1071,6 +1074,7 @@ async fn run_spawned_turn(
                         req: &req,
                         sink: &sink,
                         on_session: &on_session,
+                        child_pid,
                     };
                     Ok(Some(driver.drive(stdin, stdout, ctx).await))
                 }

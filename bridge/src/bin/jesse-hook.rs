@@ -21,6 +21,14 @@
 //!   * **codex-cli 0.146.0** — a `hookSpecificOutput` JSON object on STDOUT carrying
 //!     `permissionDecision: "deny"`.
 //!
+//!   * **Antigravity CLI 1.6.7**: a `{"decision":"deny","reason":…}` object on STDOUT and exit 0.
+//!     It treats every other ending (a non-zero exit, a crash, a timeout, other output) as
+//!     PERMISSION, so for this harness each of those is turned into that object: see
+//!     [`deny_every_failure`].
+//!
+//! On that harness this binary is also the turn's guard ([`guard_refusal`]), which holds each
+//! call to the directories the turn was given, with the lock or (`jesse-hook guard`) without.
+//!
 //! # It fails CLOSED
 //!
 //! Every error path — an unreachable broker, an unparseable payload, a malformed reply —
@@ -32,8 +40,9 @@
 use std::io::Read;
 
 use jesse_bridge::{
-    ask_broker_blocking, registry_harness, HarnessRegistry, HookPayload, HookRequest, Runner,
-    WriteTarget, CLAUDE_CODE_ID, CODEX_ID,
+    antigravity_call_succeeded, antigravity_hook_payload, ask_broker_blocking, guard_refusal,
+    registry_harness, AntigravityGuard, HarnessRegistry, HookPayload, HookRequest, Runner,
+    WriteTarget, ANTIGRAVITY_ID, CLAUDE_CODE_ID, CODEX_ID,
 };
 
 struct Args {
@@ -44,16 +53,19 @@ struct Args {
     conversation: String,
     /// The shared instruction bundle's source root, when this deployment has one.
     rules: Option<String>,
+    /// The directories an Antigravity turn may use. Empty for every other harness.
+    guard: AntigravityGuard,
 }
 
-fn parse_args() -> Option<Args> {
+fn parse_args(argv: impl Iterator<Item = String>) -> Option<Args> {
     let mut harness = None;
     let mut event = None;
     let mut socket = None;
     let mut turn = None;
     let mut conversation = None;
     let mut rules = None;
-    let mut it = std::env::args().skip(1);
+    let mut guard = AntigravityGuard::default();
+    let mut it = argv;
     while let Some(flag) = it.next() {
         let mut take = || it.next();
         match flag.as_str() {
@@ -63,6 +75,8 @@ fn parse_args() -> Option<Args> {
             "--turn" => turn = take(),
             "--conversation" => conversation = take(),
             "--rules" => rules = take(),
+            "--guard-read" => guard.read.push(take()?.into()),
+            "--guard-write" => guard.write.push(take()?.into()),
             _ => return None,
         }
     }
@@ -78,6 +92,7 @@ fn parse_args() -> Option<Args> {
         // flag and deny every write, which is the safe direction and is also why the two ship
         // and deploy together (see `deploy-bins.toml`).
         rules,
+        guard,
     })
 }
 
@@ -95,6 +110,13 @@ fn deny(harness: &str, reason: &str) -> ! {
                         "permissionDecisionReason": reason,
                     }
                 })
+            );
+            std::process::exit(0);
+        }
+        ANTIGRAVITY_ID => {
+            println!(
+                "{}",
+                serde_json::json!({ "decision": "deny", "reason": reason })
             );
             std::process::exit(0);
         }
@@ -211,11 +233,68 @@ fn steer() -> ! {
     std::process::exit(0)
 }
 
+/// Make a crash of this process a refusal on the harness that would read it as consent.
+fn deny_every_failure() {
+    std::panic::set_hook(Box::new(|info| {
+        deny(
+            ANTIGRAVITY_ID,
+            &format!("jesse-hook crashed ({info}); refusing the tool call"),
+        )
+    }));
+}
+
+/// `jesse-hook guard --harness antigravity --guard-read <dir>… [--guard-write <dir>…]`: the
+/// guard alone, for a turn that takes no write lock.
+fn guard_only(argv: impl Iterator<Item = String>) -> ! {
+    // The lock's own arguments, so there is one parser and one meaning for each flag.
+    let lock_args = [
+        "--event",
+        "pre",
+        "--socket",
+        "",
+        "--turn",
+        "",
+        "--conversation",
+        "",
+    ];
+    let argv = argv.chain(lock_args.map(str::to_string));
+    let Some(args) = parse_args(argv) else {
+        deny(
+            ANTIGRAVITY_ID,
+            "jesse-hook: bad arguments; refusing the tool call",
+        );
+    };
+    let mut raw = String::new();
+    let read = std::io::stdin().read_to_string(&mut raw);
+    match read.ok().and_then(|_| antigravity_hook_payload(&raw)) {
+        None => deny(ANTIGRAVITY_ID, "jesse-hook could not read the hook payload"),
+        Some(p) => match guard_refusal(&p, &args.guard) {
+            Some(why) => deny(ANTIGRAVITY_ID, &why),
+            None => allow(),
+        },
+    }
+}
+
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("steer") {
+    let mut argv = std::env::args().skip(1).peekable();
+    if argv.peek().map(String::as_str) == Some("steer") {
         steer();
     }
-    let Some(args) = parse_args() else {
+    // Read off the raw arguments, before anything that can fail.
+    let antigravity = std::env::args().any(|a| a == ANTIGRAVITY_ID);
+    if antigravity {
+        deny_every_failure();
+    }
+    if argv.peek().map(String::as_str) == Some("guard") {
+        guard_only(argv.skip(1));
+    }
+    let Some(args) = parse_args(argv) else {
+        if antigravity {
+            deny(
+                ANTIGRAVITY_ID,
+                "jesse-hook: bad arguments; refusing the tool call",
+            );
+        }
         // No harness known yet, so answer in the dialect that is safe for both: a non-zero
         // exit blocks on Claude Code, and Codex treats a hook error as a failure to allow.
         eprintln!("jesse-hook: bad arguments; refusing the tool call rather than allowing it");
@@ -226,7 +305,11 @@ fn main() {
     if std::io::stdin().read_to_string(&mut raw).is_err() {
         deny(&args.harness, "jesse-hook could not read the hook payload");
     }
-    let payload: HookPayload = match serde_json::from_str(&raw) {
+    let parsed = match args.harness.as_str() {
+        ANTIGRAVITY_ID => antigravity_hook_payload(&raw).ok_or("it names no tool call".to_string()),
+        _ => serde_json::from_str(&raw).map_err(|e| e.to_string()),
+    };
+    let payload: HookPayload = match parsed {
         Ok(p) => p,
         Err(e) => deny(
             &args.harness,
@@ -237,7 +320,7 @@ fn main() {
     // The harness is what knows how to read its own payload. `registry_harness` resolves the
     // id the bridge baked into this command line; an id this build cannot construct is a
     // wiring fault, and the safe answer to a wiring fault is to deny.
-    let registry = HarnessRegistry::for_models([CLAUDE_CODE_ID, CODEX_ID]);
+    let registry = HarnessRegistry::for_models([CLAUDE_CODE_ID, CODEX_ID, ANTIGRAVITY_ID]);
     let Some(harness) = registry_harness(&registry, &args.harness) else {
         deny(
             &args.harness,
@@ -275,6 +358,12 @@ fn main() {
     // cannot be read HERE means something changed underneath a running turn, and the safe
     // answer to that is the same one an unreachable broker gets.
     if args.event == "pre" {
+        // The guard first of all: a call it refuses is nobody else's business.
+        if args.harness == ANTIGRAVITY_ID {
+            if let Some(why) = guard_refusal(&payload, &args.guard) {
+                deny(&args.harness, &why);
+            }
+        }
         if let Some(root) = &args.rules {
             enforce_rules(&args, harness, &payload, std::path::Path::new(root));
         }
@@ -312,12 +401,17 @@ fn main() {
             // shape. A `WriteTarget::Global` (a shell command, an unrecognised tool) names no
             // file, so it records nothing rather than guessing — the same conservative default
             // `hook_read_target` documents.
+            //
+            // A call that FAILED leaves nothing. Only Antigravity reports one here (its post hook
+            // runs after a failed edit too), and recording the file then would make this
+            // conversation look current on text it has never seen.
             baseline: harness
                 .hook_read_target(&payload)
                 .or_else(|| match harness.hook_write_target(&payload) {
                     WriteTarget::Path(p) => Some(p),
                     WriteTarget::Global | WriteTarget::None => None,
                 })
+                .filter(|_| args.harness != ANTIGRAVITY_ID || antigravity_call_succeeded(&raw))
                 .map(|p| p.display().to_string()),
         },
         other => deny(

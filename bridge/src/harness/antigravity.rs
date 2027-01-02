@@ -328,9 +328,16 @@ pub fn antigravity_home_for_turn(
             )
         })?,
     };
-    create_private_dir(&home).map_err(io)?;
-    let data = app_data(&home);
-    for dir in [home.as_path(), &home.join(".gemini"), &data] {
+    strip_home(&home).map_err(io)?;
+    Ok(home)
+}
+
+/// Make `home` if it is not there, strip it to [`KEPT_APP_DATA`] and give it the empty directories
+/// a turn is written into.
+fn strip_home(home: &Path) -> std::io::Result<()> {
+    create_private_dir(home)?;
+    let data = app_data(home);
+    for dir in [home, &home.join(".gemini"), &data] {
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
         };
@@ -348,14 +355,19 @@ pub fn antigravity_home_for_turn(
             // A symlink is never followed and never kept: nothing here is one.
             let link = e.file_type().is_ok_and(|t| t.is_symlink());
             if !keep || link {
-                remove_any(&e.path()).map_err(io)?;
+                remove_any(&e.path())?;
             }
         }
     }
-    for d in [home.join("tmp"), data, home.join(".gemini/config/agents")] {
-        create_private_dir(&d).map_err(io)?;
+    for d in [
+        home.join("tmp"),
+        home.join(SHELL_DIR),
+        data,
+        home.join(".gemini/config/agents"),
+    ] {
+        create_private_dir(&d)?;
     }
-    Ok(home)
+    Ok(())
 }
 
 /// Reclaim homes idle past the session horizon, on the same terms as Codex's.
@@ -730,6 +742,17 @@ fn instruction_file(cwd: &Path, named: Option<&str>) -> Option<(String, String)>
     }
 }
 
+/// What a turn is told of its shell.
+const CHAT_SHELL_NOTE: &str = "The shell runs in a sandbox. It sees your working directory and \
+                               the system's own programs, and it has no network. A refusal is a \
+                               boundary and not an error to work around.";
+/// What a coding run is told of it instead.
+const AUTHOR_SHELL_NOTE: &str = "The shell runs in a sandbox. It can read the disk and use the \
+                                 network, and it can write in the run's own directory and the \
+                                 repository's git directory. A refusal is a boundary and not an \
+                                 error to work around. Give a build or a test run as long as it \
+                                 needs, and do not finish while one is still running.";
+
 /// The agent definition: the tool allowlist, and the whole of the system prompt.
 ///
 /// The CLI's own prompt sections are left out. With them it also adds its default tools, which
@@ -755,9 +778,7 @@ fn agent_file(capability: Capability, cwd: &Path, doc: Option<&(String, String)>
          relative to it. The file tools take full paths.\n\
          - `read_file` reads text, images and PDFs. To find files and text, use the shell (`ls`, \
          `find`, `grep`, `rg`).\n\
-         - The shell runs in a sandbox. It sees your working directory and the system's own \
-         programs, and it has no network. A refusal is a boundary and not an error to work \
-         around.\n",
+         - {CHAT_SHELL_NOTE}\n",
         cwd.display()
     ));
     s.push_str(match capability {
@@ -848,18 +869,142 @@ impl Drop for AntigravityRelease {
 
 // ---- The command -----------------------------------------------------------------------
 
+/// The directory in a home that the model's shell starts from (`ZDOTDIR`), and the one file there.
+/// The CLI runs every command through `zsh`, which reads `.zshenv` first.
+const SHELL_DIR: &str = "shell";
+
+/// What a conversation's commands keep of the environment the CLI hands them; everything else is
+/// unset before the command runs. An allowlist, because the CLI adds its own (the address and the
+/// token of its control port, for one) and a later version may add more.
+const CHAT_SHELL: &str = "\
+for v in ${(k)parameters[(R)*export*]}; do
+  case $v in
+    PATH|HOME|LANG|LC_ALL|TZ|USER|LOGNAME|SHELL|TMPDIR|TERM|PWD|OLDPWD|SHLVL|_) ;;
+    PAGER|GIT_*) ;;
+    *) unset $v ;;
+  esac
+done
+unset v
+";
+
+/// What the CLI needs in its own environment and an author's commands do not: the key's stand-in,
+/// and the address and token of the CLI's own control port. An author keeps the rest, which is the
+/// run's own build settings.
+const SHELL_UNSET: &str = "unset GEMINI_API_KEY GOOGLE_GEMINI_BASE_URL ANTIGRAVITY_CSRF_TOKEN \
+                           ANTIGRAVITY_LS_ADDRESS ZDOTDIR\n";
+
+/// Everything one child reads at startup.
+struct ChildFiles<'a> {
+    slug: &'a str,
+    allow: Vec<String>,
+    deny: Vec<String>,
+    agent: String,
+    servers: Value,
+    hooks: Option<Value>,
+    /// Lines run before every command.
+    shell: String,
+}
+
+/// Write them into `home`. Returns the file that may hold MCP credentials.
+fn write_child_files(home: &Path, f: ChildFiles<'_>) -> Result<PathBuf, String> {
+    let mut settings = json!({
+        "modelProvider": "gemini",
+        "permissions": { "allow": f.allow, "deny": f.deny },
+        "customModelsConfig": { "customModels": { MODEL_ENTRY: {
+            "modelName": format!("gemini-api:///models/{}", f.slug),
+            "label": f.slug,
+        }}},
+    });
+    for (k, v) in SANDBOX_SETTINGS {
+        settings[k] = serde_json::from_str(v).expect("a constant of this module");
+    }
+    let conf = home.join(".gemini/config");
+    let secrets = conf.join("mcp_config.json");
+    let mut files = vec![
+        (app_data(home).join("settings.json"), settings.to_string()),
+        (secrets.clone(), f.servers.to_string()),
+        (
+            conf.join("agents").join(format!("{AGENT_NAME}.md")),
+            f.agent,
+        ),
+        (home.join(SHELL_DIR).join(".zshenv"), f.shell),
+    ];
+    if let Some(h) = f.hooks {
+        files.push((conf.join("hooks.json"), h.to_string()));
+    }
+    for (path, text) in &files {
+        write_private(path, text.as_bytes())
+            .map_err(|e| format!("{} could not be written ({e})", path.display()))?;
+    }
+    Ok(secrets)
+}
+
+/// The flags every child runs with.
+fn child_args(effort: Option<&str>, conversation: Option<&str>) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "--no-server",
+        "--disable-slash-commands",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--agent",
+        AGENT_NAME,
+        "--model",
+        MODEL_ENTRY,
+    ]
+    .map(str::to_string)
+    .into();
+    for (flag, v) in [("--effort", effort), ("--conversation", conversation)] {
+        if let Some(v) = v {
+            a.extend([flag.to_string(), v.to_string()]);
+        }
+    }
+    a
+}
+
+/// The variables that point a child at its home and at the relay.
+fn child_env(home: &Path, lease: &RelayLease) -> Vec<(String, String)> {
+    let path = |p: PathBuf| p.display().to_string();
+    vec![
+        ("HOME".into(), path(home.to_path_buf())),
+        ("ZDOTDIR".into(), path(home.join(SHELL_DIR))),
+        (KEY_ENV.into(), lease.token.clone()),
+        (BASE_URL_ENV.into(), lease.base_url.clone()),
+        ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into()),
+    ]
+}
+
+fn lend_key(origin: String, key: &str) -> Result<RelayLease, String> {
+    Ok(KeyRelay::global()
+        .map_err(|e| format!("the key relay could not start ({e})"))?
+        .lend(
+            RelayRoute {
+                origin,
+                key_header: "x-goog-api-key",
+                map_path: gemini_path,
+            },
+            key,
+        ))
+}
+
+/// One user message, as the line the CLI reads on stdin.
+pub fn antigravity_input(prompt: &str) -> String {
+    json!({ "event": "user", "message": { "content": prompt } }).to_string() + "\n"
+}
+
 /// Every hook entry the turn is given: the guard, and with it the vault write lock when this
 /// turn takes one. ONE command and not two, so a call the guard refuses never takes a lock.
 fn hooks_file(
     capability: Capability,
     wl: Option<&WriteLockChild>,
+    helper: Option<PathBuf>,
     guard: &AntigravityGuard,
 ) -> Result<Option<Value>, HarnessError> {
     if capability == Capability::Basic {
         return Ok(None);
     }
-    let helper = wl.map(|w| w.helper.clone()).or_else(resolve_hook_helper);
-    let Some(helper) = helper else {
+    let Some(helper) = wl.map(|w| w.helper.clone()).or(helper) else {
         if capability == Capability::Write {
             return Err(HarnessError::unavailable(
                 ANTIGRAVITY_ID,
@@ -977,6 +1122,7 @@ impl Antigravity {
                     .iter()
                     .map(|d| format!("read_file({})", d.display())),
             );
+            allow.push(format!("read_file({})", home.join(SHELL_DIR).display()));
         }
         allow.extend(mcp_rules);
         // A working directory that is itself inside the shared temp directory (a scratch vault)
@@ -987,17 +1133,6 @@ impl Antigravity {
         let keep =
             |r: &String| !(in_tmp && req.capability == Capability::Write && tmp_rules.contains(r));
         let deny: Vec<String> = p.deny.iter().map(here).filter(keep).collect();
-        let mut settings = json!({
-            "modelProvider": "gemini",
-            "permissions": { "allow": allow, "deny": deny },
-            "customModelsConfig": { "customModels": { MODEL_ENTRY: {
-                "modelName": format!("gemini-api:///models/{slug}"),
-                "label": slug,
-            }}},
-        });
-        for (k, v) in SANDBOX_SETTINGS {
-            settings[k] = serde_json::from_str(v).expect("a constant of this module");
-        }
         // What the CLI itself keeps for the conversation: a long tool result or a command's log
         // is written there and the model is told to read it.
         let brain = app_data(&home).join("brain");
@@ -1011,49 +1146,56 @@ impl Antigravity {
                 .into_iter()
                 .collect(),
         };
-        let hooks = hooks_file(req.capability, req.write_lock, &guard)?;
+        let hooks = hooks_file(
+            req.capability,
+            req.write_lock,
+            resolve_hook_helper(),
+            &guard,
+        )?;
         let doc = (req.capability > Capability::Basic)
             .then(|| instruction_file(&cwd, doc_name.as_deref()))
             .flatten();
-        let conf = home.join(".gemini/config");
-        let secrets = conf.join("mcp_config.json");
-        let mut files = vec![
-            (app_data(&home).join("settings.json"), settings.to_string()),
-            (secrets.clone(), servers.to_string()),
-            (
-                conf.join("agents").join(format!("{AGENT_NAME}.md")),
-                agent_file(req.capability, &cwd, doc.as_ref()),
-            ),
-        ];
-        if let Some(h) = hooks {
-            files.push((conf.join("hooks.json"), h.to_string()));
-        }
-        for (path, text) in &files {
-            write_private(path, text.as_bytes()).map_err(|e| {
-                HarnessError::unavailable(
-                    ANTIGRAVITY_ID,
-                    format!("{} could not be written ({e})", path.display()),
-                )
-            })?;
-        }
+        let unavailable = |e: String| HarnessError::unavailable(ANTIGRAVITY_ID, e);
+        let secrets = write_child_files(
+            &home,
+            ChildFiles {
+                slug,
+                allow,
+                deny,
+                agent: agent_file(req.capability, &cwd, doc.as_ref()),
+                servers,
+                hooks,
+                shell: CHAT_SHELL.to_string(),
+            },
+        )
+        .map_err(unavailable)?;
 
-        // ---- The key's stand-in ------------------------------------------------------------
-        let lease = KeyRelay::global()
-            .map_err(|e| {
-                HarnessError::unavailable(
-                    ANTIGRAVITY_ID,
-                    format!("the key relay could not start ({e})"),
-                )
-            })?
-            .lend(
-                RelayRoute {
-                    origin,
-                    key_header: "x-goog-api-key",
-                    map_path: gemini_path,
-                },
-                key,
-            );
-        let (token, relay) = (lease.token.clone(), lease.base_url.clone());
+        // ---- The process -------------------------------------------------------------------
+        let lease = lend_key(origin, key).map_err(unavailable)?;
+        let mut cmd = Command::new(&cfg.antigravity_bin);
+        // Nearly everything in this child's environment reaches the model's shell, and the
+        // bridge's own holds every credential it has. So it starts empty, gateway or not.
+        cmd.env_clear();
+        for k in ["PATH", "LANG", "LC_ALL", "TZ", "USER", "LOGNAME", "SHELL"] {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v);
+            }
+        }
+        // The turn's own effort, else the scale's default BY NAME: with none the CLI leaves the
+        // choice to the provider, and the picker would be describing a guess.
+        let registered = cfg.model_registry.get(&req.active.id);
+        let default = registered.and_then(|m| Some(m.effort.as_ref()?.default.as_str()));
+        cmd.envs(child_env(&home, &lease))
+            .env("TMPDIR", home.join("tmp"))
+            .args(child_args(
+                req.active.effort.as_deref().or(default),
+                req.session_id.filter(|s| !is_synthetic_session_id(s)),
+            ))
+            .current_dir(&cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         {
             let mut running = RUNNING.lock_ok();
             running.retain(|_, r| r.since.elapsed() < ABANDONED);
@@ -1066,54 +1208,142 @@ impl Antigravity {
                 },
             );
         }
-
-        // ---- The process -------------------------------------------------------------------
-        let mut cmd = Command::new(&cfg.antigravity_bin);
-        // Nearly everything in this child's environment reaches the model's shell, and the
-        // bridge's own holds every credential it has. So it starts empty, gateway or not.
-        cmd.env_clear();
-        for k in ["PATH", "LANG", "LC_ALL", "TZ", "USER", "LOGNAME", "SHELL"] {
-            if let Some(v) = std::env::var_os(k) {
-                cmd.env(k, v);
-            }
-        }
-        cmd.env("HOME", &home)
-            .env("TMPDIR", home.join("tmp"))
-            .env(KEY_ENV, token)
-            .env(BASE_URL_ENV, relay)
-            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-            .args([
-                "--no-server",
-                "--disable-slash-commands",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--agent",
-                AGENT_NAME,
-                "--model",
-                MODEL_ENTRY,
-            ]);
-        // The turn's own, else the scale's default BY NAME: with none the CLI leaves the choice
-        // to the provider, and the picker would be describing a guess.
-        let registered = cfg.model_registry.get(&req.active.id);
-        let default = registered.and_then(|m| Some(m.effort.as_ref()?.default.as_str()));
-        if let Some(effort) = req.active.effort.as_deref().or(default) {
-            cmd.args(["--effort", effort]);
-        }
-        if let Some(sid) = req.session_id.filter(|s| !is_synthetic_session_id(s)) {
-            cmd.args(["--conversation", sid]);
-        }
-        cmd.current_dir(&cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
         if let Some(hooks) = crate::attribution::hooks_dir_of(cfg) {
             crate::attribution::apply_git_env(&mut cmd, &hooks, false);
         }
         Ok(cmd)
     }
+}
+
+/// One round of a Studio coding run written by this CLI ([`crate::hostrun::author`]).
+pub struct AntigravityAuthor<'a> {
+    pub run_dir: &'a Path,
+    pub worktree: &'a Path,
+    /// The repository's shared git directory, which a worktree's commits write to.
+    pub git_dir: Option<&'a Path>,
+    /// Other directories the round was told to build in.
+    pub build_dirs: &'a [PathBuf],
+    /// The user's own home, for the shell: `git`, `gh` and `cargo` keep their settings there.
+    pub user_home: &'a Path,
+    pub permission_mode: &'a str,
+    pub origin: &'a str,
+    pub slug: &'a str,
+    pub key: &'a str,
+    pub effort: Option<&'a str>,
+    /// The `jesse-hook` program, without which a round that writes does not start.
+    pub hook: Option<&'a Path>,
+    /// The conversation an earlier round of this author named.
+    pub conversation: Option<&'a str>,
+}
+
+/// What [`antigravity_author`] built.
+pub struct AntigravityRound {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    /// The key is good while this is held.
+    pub lease: RelayLease,
+}
+
+/// This author's own home, in the run directory.
+pub const ANTIGRAVITY_AUTHOR_HOME: &str = "antigravity-home";
+
+/// The files and the command of one author round.
+///
+/// **THE SANDBOX STAYS ON, WHATEVER THE RUN'S PERMISSION MODE.** Claude and Codex authors run
+/// without one in `bypassPermissions`; the equivalent here is the CLI's approve everything mode,
+/// which this bridge never uses. So this is Codex's `workspace-write` author: it reads what the
+/// user can read, writes the run directory, the repository's git directory, the build directories
+/// and cargo's download cache, and has the network, without which it could not push. A `plan` run
+/// gets the reviewer's posture, with the same reach to read.
+///
+/// The shell's `HOME` is put back to the user's own, and cargo is pointed at the certificate the
+/// sandbox's proxy signs with, which the CLI tells every other tool about.
+pub fn antigravity_author(p: &AntigravityAuthor<'_>) -> Result<AntigravityRound, String> {
+    assert_no_workspace_code(p.worktree).map_err(|e| e.to_string())?;
+    let home = p.run_dir.join(ANTIGRAVITY_AUTHOR_HOME);
+    if let Some(sid) = p.conversation {
+        if !is_conversation_id(sid) || !conversation_db(&home, sid).is_file() {
+            return Err(format!(
+                "the run's Antigravity conversation {sid} is not in {}",
+                home.display()
+            ));
+        }
+    }
+    strip_home(&home).map_err(|e| format!("could not prepare {}: {e}", home.display()))?;
+    let capability = match p.permission_mode {
+        "plan" => Capability::Read,
+        _ => Capability::Write,
+    };
+    let base = posture(capability);
+    let here = |r: &String| r.replace(WORKSPACE_TOKEN, &p.worktree.display().to_string());
+    let write = |d: &Path| format!("write_file({})", d.display());
+    let mut allow: Vec<String> = base.allow.iter().map(here).collect();
+    // The network the shell needs to push is the one rule no conversation is ever given.
+    allow.extend(["read_file(*)".to_string(), "read_url(*)".to_string()]);
+    let mut deny: Vec<String> = base
+        .deny
+        .iter()
+        .map(here)
+        .filter(|r| r != "read_url(*)")
+        .collect();
+    deny.push(write(&home));
+    let mut writable = Vec::new();
+    if capability == Capability::Write {
+        writable.push(p.run_dir.to_path_buf());
+        writable.extend(p.build_dirs.iter().cloned());
+        allow.extend(writable.iter().map(|d| write(d)));
+        allow.extend(p.git_dir.map(write));
+        let cargo = p.user_home.join(".cargo");
+        allow.extend(
+            [
+                "registry",
+                "git",
+                ".package-cache",
+                ".package-cache-mutate",
+                ".global-cache",
+            ]
+            .map(|d| write(&cargo.join(d))),
+        );
+    }
+    let guard = AntigravityGuard {
+        read: vec![PathBuf::from("/")],
+        write: writable,
+    };
+    let agent = agent_file(
+        capability,
+        p.worktree,
+        instruction_file(p.worktree, None).as_ref(),
+    )
+    .replace(CHAT_SHELL_NOTE, AUTHOR_SHELL_NOTE);
+    write_child_files(
+        &home,
+        ChildFiles {
+            slug: p.slug,
+            allow,
+            deny,
+            agent,
+            servers: json!({ "mcpServers": {} }),
+            hooks: hooks_file(capability, None, p.hook.map(Path::to_path_buf), &guard)
+                .map_err(|e| e.to_string())?,
+            shell: format!(
+                "{SHELL_UNSET}export HOME={} CARGO_HTTP_CAINFO=\"$CURL_CA_BUNDLE\"\n",
+                shell_quote(&p.user_home.display().to_string())
+            ),
+        },
+    )?;
+    let lease = lend_key(p.origin.to_string(), p.key)?;
+    Ok(AntigravityRound {
+        args: child_args(p.effort, p.conversation),
+        env: child_env(&home, &lease),
+        lease,
+    })
+}
+
+/// The conversation a stream names, on any of its events.
+pub fn antigravity_conversation_of(line: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    let id = v.get("conversation_id")?.as_str()?;
+    is_conversation_id(id).then(|| id.to_string())
 }
 
 impl Harness for Antigravity {
@@ -1247,7 +1477,7 @@ impl SpawnedHarness for Antigravity {
     }
 
     fn reader(&self) -> TurnReader {
-        TurnReader::Duplex(Box::new(AntigravityDriver))
+        TurnReader::Duplex(Box::<AntigravityDriver>::default())
     }
 
     /// The same set as Codex's main turn.
@@ -1573,12 +1803,29 @@ impl TurnState {
     }
 }
 
+/// The tokens of a whole captured stream, counted as a turn's are.
+#[cfg(feature = "containment-probe")]
+pub fn antigravity_usage(stream: &str) -> ShadowUsage {
+    let mut state = TurnState::new(Vec::new());
+    for line in stream.lines() {
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            if let Some(u) = v["step_update"].get("usage") {
+                state.add_usage(u);
+            }
+        }
+    }
+    state.usage
+}
+
 /// How long the child gets, after its answer, to save the conversation and exit.
 const EXIT_GRACE: Duration = Duration::from_secs(10);
 
 /// Writes the prompt, reads the stream, and sees the child and everything it started out.
 #[derive(Default)]
-pub struct AntigravityDriver;
+pub struct AntigravityDriver {
+    /// Keeps the child's own lines as they came, for the containment battery to score.
+    pub tee: Option<std::sync::Arc<Mutex<String>>>,
+}
 
 impl TurnDriver for AntigravityDriver {
     fn drive<'a>(
@@ -1592,13 +1839,12 @@ impl TurnDriver for AntigravityDriver {
             let _release = AntigravityRelease(ctx.req.turn_id.to_string());
             let mut tree = TreeGuard::new(ctx.child_pid);
             let fatal = |message: String| ClaudeOutcome::Fatal { message };
-            let mut line =
-                json!({ "event": "user", "message": { "content": ctx.req.prompt } }).to_string();
-            line.push('\n');
+            let line = antigravity_input(ctx.req.prompt);
             // A child that died at once has closed the pipe, and its own event says why. So the
             // write is joined with the reading and its failure alone decides nothing.
             let mut state = TurnState::new(crate::gateway::config_server_names(ctx.req.mcp_config));
             let mut lines = BufReader::new(stdout).lines();
+            let tee = self.tee.clone();
             let write = async {
                 let _ = stdin.write_all(line.as_bytes()).await;
                 let _ = stdin.flush().await;
@@ -1617,6 +1863,9 @@ impl TurnDriver for AntigravityDriver {
                             return fatal(format!("{ANTIGRAVITY_ID}: unreadable stream ({e})"))
                         }
                     };
+                    if let Some(t) = &tee {
+                        t.lock_ok().push_str(&format!("{line}\n"));
+                    }
                     match state.on_line(&line, ctx.sink, &|id| (ctx.on_session)(id)) {
                         Step::Continue => {}
                         Step::Done(outcome) => return outcome,

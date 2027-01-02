@@ -57,7 +57,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Capability, CLAUDE_CODE_ID, CODEX_ID, DIRECT_ID};
+use crate::{Capability, ANTIGRAVITY_ID, CLAUDE_CODE_ID, CODEX_ID, DIRECT_ID};
 
 // ---- CONSTANTS -----------------------------------------------------------------------------
 
@@ -1096,7 +1096,7 @@ pub fn choose(arg: Option<&ReviewerArg>) -> Result<ReviewerChoice, String> {
 /// and offline. `Err` names why a harness cannot review at all; never a fallback to another one.
 pub fn review_capability(harness: &str) -> Result<Capability, String> {
     match harness {
-        CLAUDE_CODE_ID | CODEX_ID => Ok(Capability::Read),
+        CLAUDE_CODE_ID | CODEX_ID | ANTIGRAVITY_ID => Ok(Capability::Read),
         // Its read tools are rooted at the vault, not a worktree, and `fetch_url` is a network
         // tool, so `read` would hand it the wrong tree and the network. `basic` is no tools at
         // all: it reviews the diff in its prompt.

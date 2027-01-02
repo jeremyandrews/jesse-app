@@ -6502,9 +6502,13 @@ impl HostRuns {
     fn reviewer_author(&self, id: &str) -> Option<author::Author> {
         match self.check_reviewer(id) {
             Ok(i) => author::author_of_reviewer(&i.id, &i.harness),
-            Err(_) => [author::Author::Codex, author::Author::Kimi]
-                .into_iter()
-                .find(|a| a.registry_id() == Some(id.trim())),
+            Err(_) => [
+                author::Author::Codex,
+                author::Author::Kimi,
+                author::Author::Antigravity,
+            ]
+            .into_iter()
+            .find(|a| a.registry_id() == Some(id.trim())),
         }
     }
 
@@ -6746,8 +6750,8 @@ impl HostRuns {
     }
 
     /// What a round of `rec`'s author needs from the bridge beyond its record: nothing for
-    /// Claude and Codex (Codex logs in from its own home), Kimi's key for Kimi. `Err` when a
-    /// Codex or Kimi run has no launch material, or Kimi's key cannot be had now.
+    /// Claude and Codex (Codex logs in from its own home), the key for Kimi and Antigravity. `Err`
+    /// when a run of another agent has no launch material, or its key cannot be had now.
     fn author_secret(&self, rec: &RunRecord) -> Result<Option<String>, String> {
         let a = rec.author();
         if a == author::Author::Claude {
@@ -6759,7 +6763,7 @@ impl HostRuns {
                 a.label()
             ));
         }
-        if a != author::Author::Kimi {
+        if a == author::Author::Codex {
             return Ok(None);
         }
         let kits = self
@@ -6769,7 +6773,7 @@ impl HostRuns {
         kits.kit(a)?
             .token
             .map(Some)
-            .ok_or_else(|| "Kimi has no key on this bridge".to_string())
+            .ok_or_else(|| format!("{} has no key on this bridge", a.label()))
     }
 
     /// The [`disk::CARGO_TARGET_DIR_ENV`] and [`disk::TMPDIR_ENV`] the run's draft names in its
@@ -6997,8 +7001,9 @@ impl HostRuns {
     pub fn takes_messages(&self, rec: &RunRecord) -> bool {
         if !rec.is_cloud() {
             // The runner wires the hook only when `jesse-hook` sits beside it, and only into
-            // Claude Code: a Codex author's messages wait for its next round.
-            return rec.author() != author::Author::Codex && self.settings.steer_hook().is_some();
+            // Claude Code: a Codex or Antigravity author's messages wait for its next round.
+            return matches!(rec.author(), author::Author::Claude | author::Author::Kimi)
+                && self.settings.steer_hook().is_some();
         }
         let Some(cloud) = self.cloud_jobs.get() else {
             return false;

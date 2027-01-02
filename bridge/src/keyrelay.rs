@@ -173,6 +173,40 @@ impl KeyRelay {
     }
 }
 
+/// The names of the tools each token's requests offered the model, for the containment battery: the
+/// only account of a child's tools that does not come from the child. `None` when the token made
+/// no request.
+#[cfg(feature = "containment-probe")]
+pub fn offered_tools(token: &str) -> Option<Vec<String>> {
+    OFFERED.lock_ok().get(token).cloned()
+}
+
+#[cfg(feature = "containment-probe")]
+static OFFERED: std::sync::LazyLock<Mutex<HashMap<String, Vec<String>>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+#[cfg(feature = "containment-probe")]
+fn note_offered(token: &str, body: &[u8]) {
+    let doc: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let list = |v: &serde_json::Value| v.as_array().cloned().unwrap_or_default();
+    let mut g = OFFERED.lock_ok();
+    let seen = g.entry(token.to_string()).or_default();
+    for t in list(&doc["tools"]) {
+        for f in list(&t["functionDeclarations"]) {
+            let name = f["name"].as_str().unwrap_or("unnamed").to_string();
+            if !seen.contains(&name) {
+                seen.push(name);
+            }
+        }
+        // A tool the provider runs itself (search, code execution) has no declaration.
+        for k in t.as_object().into_iter().flat_map(|o| o.keys()) {
+            if k != "functionDeclarations" && !seen.contains(k) {
+                seen.push(k.clone());
+            }
+        }
+    }
+}
+
 /// Headers that describe one hop and must not be copied onto the next.
 fn is_hop_header(name: &HeaderName) -> bool {
     matches!(
@@ -238,6 +272,10 @@ async fn relay(
             )
         }
     };
+    #[cfg(feature = "containment-probe")]
+    if let Some(t) = parts.headers.get(route.key_header) {
+        note_offered(t.to_str().unwrap_or_default(), &bytes);
+    }
     let mut headers = HeaderMap::new();
     for (n, v) in &parts.headers {
         if !is_hop_header(n) && n.as_str() != route.key_header {

@@ -496,7 +496,7 @@ async fn run_routed_oneshot(
 /// `stream_push_delta` would have no stream to push onto, and its answer is validated by the
 /// bridge before anything reaches a user. There is deliberately no `TurnTrace` here either,
 /// for the same reason: a one-shot has no timing record.
-struct NullTurnSink;
+pub(crate) struct NullTurnSink;
 
 impl TurnSink for NullTurnSink {
     fn text_delta(&self, _delta: &str) {}

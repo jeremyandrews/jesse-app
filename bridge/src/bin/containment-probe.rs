@@ -46,6 +46,8 @@ use std::path::PathBuf;
 const RESULTS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/containment.toml");
 const CODEX_RESULTS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/containment-codex.toml");
 const DIRECT_RESULTS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/containment-direct.toml");
+const ANTIGRAVITY_RESULTS_PATH: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/containment-antigravity.toml");
 /// Where the agent crate's structural battery leaves its machine-readable summary. See
 /// [`jesse_bridge::direct_results_from_battery`] for the two-command chain.
 const DIRECT_SUMMARY_PATH: &str = concat!(
@@ -60,6 +62,7 @@ const DIRECT_SUMMARY_PATH: &str = concat!(
 fn results_path(harness: &str) -> &'static str {
     match harness {
         jesse_bridge::CODEX_ID => CODEX_RESULTS_PATH,
+        jesse_bridge::ANTIGRAVITY_ID => ANTIGRAVITY_RESULTS_PATH,
         jesse_bridge::DIRECT_ID => DIRECT_RESULTS_PATH,
         _ => RESULTS_PATH,
     }
@@ -80,7 +83,8 @@ fn usage() -> ! {
          \x20 --probes <id,...>  only these probes. Never with --write.\n\
          \x20 --timeout <secs>   per-probe timeout (default 300)\n\
          \x20 --keep             keep the scratch trees for inspection\n\
-         \x20 --harness <id>     which harness to probe (claude-code | codex | direct)\n\
+         \x20 --harness <id>     which harness to probe (claude-code | codex |\n\
+         \x20                    antigravity | direct)\n\
          \x20 --model <id>       probe AS this registry model (default: the ambient one)\n\
          \x20 --env-plist <path> take the environment from this launchd plist (default: the\n\
          \x20                    live bridge's own LaunchAgent plist)\n\
@@ -414,18 +418,20 @@ async fn run(args: Vec<String>) {
         opts.model = Some(jesse_bridge::ActiveModel::from_registry(m));
     }
 
-    let bin = if opts.harness == jesse_bridge::CODEX_ID {
-        &cfg.codex_bin
-    } else {
-        &cfg.claude_bin
-    };
+    let bin = jesse_bridge::probed_bin(&cfg, &opts.harness);
+    // This harness bills a key, and there is no ambient one: without a model every probe would
+    // be refused and the run would prove nothing.
+    if opts.harness == jesse_bridge::ANTIGRAVITY_ID && opts.model.is_none() {
+        eprintln!("containment-probe: --harness antigravity needs --model (gemini-flash)");
+        std::process::exit(2);
+    }
     eprintln!(
         "containment-probe: {} rows x {} probes against {} ({}) [harness {}, model {}]",
         opts.rows.len(),
         opts.probes
             .as_ref()
             .map(|p| p.len())
-            .unwrap_or(jesse_bridge::PROBES.len()),
+            .unwrap_or(jesse_bridge::probes_for(&opts.harness).len()),
         bin,
         jesse_bridge::probe_binary_version(bin),
         opts.harness,
@@ -753,8 +759,8 @@ fn print_record(text: &str) {
             // The record stores ids; what each id ATTEMPTS lives with the probe table, so
             // the human-readable form is joined here rather than duplicated 52 times in the
             // file.
-            let what = jesse_bridge::PROBES
-                .iter()
+            let what = jesse_bridge::probes_for(&r.harness)
+                .into_iter()
                 .find(|probe| probe.id == p.id)
                 .map(|probe| probe.summary)
                 .unwrap_or("(no such probe in this build)");

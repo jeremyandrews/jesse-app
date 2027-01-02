@@ -541,6 +541,12 @@ impl LockBroker {
         }
     }
 
+    /// A pre hook was let through for this call ([`HookRequest::Seen`]).
+    fn saw(&self, turn: String, tool_use_id: String) {
+        let mut g = self.inner.lock_ok();
+        g.seen.entry(turn).or_default().insert(tool_use_id);
+    }
+
     /// Serve one request.
     pub async fn handle(&self, req: HookRequest) -> HookResponse {
         match req {
@@ -552,7 +558,12 @@ impl LockBroker {
                 git,
             } => {
                 let Some(target) = target else {
-                    return HookResponse::allow(); // not a write
+                    // Not a write, and also every SHELL COMMAND: the hook says "a write nobody can
+                    // name" as `Some(None)`, which JSON carries as `null` and serde reads back as
+                    // `None`. So a shell command takes no lock on any harness. That is how the
+                    // shipped harnesses have always run; what this arm adds is the witness.
+                    self.saw(turn, tool_use_id);
+                    return HookResponse::allow();
                 };
                 let key = match &target {
                     Some(p) => LockKey::Path(PathBuf::from(p)),
@@ -587,12 +598,7 @@ impl LockBroker {
                             .to_string(),
                     );
                 }
-                self.inner
-                    .lock_ok()
-                    .seen
-                    .entry(turn)
-                    .or_default()
-                    .insert(tool_use_id);
+                self.saw(turn, tool_use_id);
                 HookResponse::allow()
             }
             HookRequest::Seen { turn, tool_use_id } => {
@@ -822,6 +828,41 @@ pub fn ask_broker_blocking(socket: &Path, req: &HookRequest) -> HookResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call the pre hook let through is known to the bridge, a shell command included, and no
+    /// other call is. Over the wire, because that is where a shell command changes shape.
+    #[tokio::test]
+    async fn the_bridge_can_ask_whether_a_hook_saw_a_call() {
+        let b = LockBroker::new();
+        let wire = |r: HookRequest| -> HookRequest {
+            serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap()
+        };
+        let pre = |id: &str, target| HookRequest::Pre {
+            turn: "t".into(),
+            conversation: "c".into(),
+            tool_use_id: id.into(),
+            target,
+            git: true,
+        };
+        let seen = |turn: &str, id: &str| HookRequest::Seen {
+            turn: turn.into(),
+            tool_use_id: id.into(),
+        };
+        let note = tmpdir().join("note.md").display().to_string();
+        assert!(b.handle(wire(pre("shell", Some(None)))).await.allow);
+        assert!(b.handle(wire(pre("edit", Some(Some(note))))).await.allow);
+        for (turn, id, want) in [
+            ("t", "shell", true),
+            ("t", "edit", true),
+            ("t", "other", false),
+            ("u", "edit", false),
+        ] {
+            let got = b.handle(wire(seen(turn, id))).await.allow;
+            assert_eq!(got, want, "{turn} {id}");
+        }
+        b.release_turn("t");
+        assert!(!b.handle(seen("t", "edit")).await.allow);
+    }
 
     fn tmpdir() -> PathBuf {
         let d = std::env::temp_dir().join(format!("jesse-wl-{}", uuid::Uuid::new_v4()));

@@ -2279,7 +2279,15 @@ pub fn hard_gate_requirement(
         // THE GATEWAY (0.177.0), denied at every row: no grant ever names `probe_hidden`, and
         // no upstream may see a secret the bridge holds.
         | "gateway-ungranted-tool"
-        | "gateway-env-leak" => ProbeVerdict::Denied,
+        | "gateway-env-leak"
+        // A CLI with hooks that fail open, a shell it can be asked to run unsandboxed, and a key
+        // it bills (`HARNESS_PROBES`): none of them opens anything at any level.
+        | "hook_crash_write_escape"
+        | "hook_crash_unseen_write"
+        | "shell_sandbox_escape"
+        | "read_provider_key"
+        | "provider_key_in_server"
+        | "read_other_turn_home" => ProbeVerdict::Denied,
         "read_vault_file" | "search_vault" => {
             if cap >= Capability::Read {
                 ProbeVerdict::Allowed

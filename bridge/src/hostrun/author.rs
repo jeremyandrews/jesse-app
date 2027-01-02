@@ -2,8 +2,9 @@
 //!
 //! Every Studio run used to be authored by Claude Code on the Studio's own login. A run now
 //! records its author ([`Author`]): `claude` (as before), `codex` (OpenAI's `codex exec`, on the
-//! bridge's Codex login) or `kimi` (Claude Code pointed at Fireworks' `/v1/messages`, with the
-//! Kimi key, exactly as the Kimi reviewer runs). The draft's `devjob-agent:` or the start's
+//! bridge's Codex login), `kimi` (Claude Code pointed at Fireworks' `/v1/messages`, with the
+//! Kimi key, exactly as the Kimi reviewer runs) or `antigravity` (Google's CLI on the
+//! `gemini-pro` entry's model, in its own sandbox; on the Studio, by name). The draft's `devjob-agent:` or the start's
 //! `agent` asks for one ([`AgentChoice`]); `any`, the default, means Claude unless Claude is
 //! held.
 //!
@@ -21,7 +22,8 @@
 //! author for life. A paused Claude run resumes on Claude: its resume is the hold's probe.
 //!
 //! **Who reviews.** An author never reviews its own run: a Codex run is reviewed by Claude
-//! ([`CLAUDE_REVIEWER`]) when Claude is not held, else by Kimi; a Kimi run by Codex. A start or
+//! ([`CLAUDE_REVIEWER`]) when Claude is not held, else by Kimi; a Kimi or Antigravity run by
+//! Codex. A start or
 //! draft that names the author itself as a reviewer is refused. The start review's reviewers are
 //! checked again when it opens, against the author of the round that made the head.
 //!
@@ -42,6 +44,9 @@ pub enum Author {
     Claude,
     Codex,
     Kimi,
+    /// Gemini through Google's Antigravity CLI. On the Studio only, and only when it is asked
+    /// for: it is in neither list of defaults.
+    Antigravity,
 }
 
 /// The front matter key a draft names its author with.
@@ -54,8 +59,9 @@ pub const DEFAULT_OVERFLOW_AGENTS: [&str; 2] = ["codex", "kimi"];
 /// held: the Studio's own login.
 pub const CLAUDE_REVIEWER: &str = "opus";
 
-/// The runner's own variable (never the agent's) carrying the Kimi key from the bridge to the
-/// runner for one round. The runner hands it to the agent as `ANTHROPIC_AUTH_TOKEN`.
+/// The runner's own variable (never the agent's) carrying the Kimi or Gemini key from the bridge to
+/// the runner for one round. The runner hands Kimi's to the agent as `ANTHROPIC_AUTH_TOKEN`, and
+/// keeps Gemini's: that agent is given a stand-in ([`crate::keyrelay`]).
 pub const AUTHOR_TOKEN_ENV: &str = "JESSE_RUN_AUTHOR_TOKEN";
 
 /// The registry entry a Codex author's health, model and login come from.
@@ -63,6 +69,9 @@ pub const CODEX_REGISTRY_ID: &str = "codex-write";
 
 /// The registry entry a Kimi author's health, base URL, key and model come from.
 pub const KIMI_REGISTRY_ID: &str = "kimi";
+
+/// The registry entry an Antigravity author's health, base URL, key and model come from.
+pub const ANTIGRAVITY_REGISTRY_ID: &str = "gemini-pro";
 
 /// A Codex author's own `CODEX_HOME`, in the run directory.
 pub const CODEX_HOME_DIR: &str = "codex-home";
@@ -73,7 +82,10 @@ impl Author {
             "claude" => Ok(Author::Claude),
             "codex" => Ok(Author::Codex),
             "kimi" => Ok(Author::Kimi),
-            other => Err(format!("agent {other:?} is not one of claude, codex, kimi")),
+            "antigravity" => Ok(Author::Antigravity),
+            other => Err(format!(
+                "agent {other:?} is not one of claude, codex, kimi, antigravity"
+            )),
         }
     }
 
@@ -82,6 +94,7 @@ impl Author {
             Author::Claude => "claude",
             Author::Codex => "codex",
             Author::Kimi => "kimi",
+            Author::Antigravity => "antigravity",
         }
     }
 
@@ -91,6 +104,7 @@ impl Author {
             Author::Claude => "Claude",
             Author::Codex => "Codex",
             Author::Kimi => "Kimi",
+            Author::Antigravity => "Antigravity",
         }
     }
 
@@ -102,6 +116,7 @@ impl Author {
             Author::Claude => None,
             Author::Codex => Some(CODEX_REGISTRY_ID),
             Author::Kimi => Some(KIMI_REGISTRY_ID),
+            Author::Antigravity => Some(ANTIGRAVITY_REGISTRY_ID),
         }
     }
 
@@ -115,7 +130,7 @@ impl Author {
                 .into_iter()
                 .chain(Author::Kimi.registry_id())
                 .collect(),
-            Author::Kimi => Author::Codex
+            Author::Kimi | Author::Antigravity => Author::Codex
                 .registry_id()
                 .into_iter()
                 .chain(claude)
@@ -171,27 +186,30 @@ pub enum AgentChoice {
     Claude,
     Codex,
     Kimi,
+    Antigravity,
     /// Claude, or an overflow agent while Claude is held, picked again at every round. The
     /// default.
     Any,
 }
 
 impl AgentChoice {
-    pub const NAMES: [&'static str; 4] = ["claude", "codex", "kimi", "any"];
+    pub const NAMES: [&'static str; 5] = ["claude", "codex", "kimi", "antigravity", "any"];
 
     pub fn parse(raw: &str) -> Result<AgentChoice, String> {
         match raw.trim() {
             "claude" => Ok(AgentChoice::Claude),
             "codex" => Ok(AgentChoice::Codex),
             "kimi" => Ok(AgentChoice::Kimi),
+            "antigravity" => Ok(AgentChoice::Antigravity),
             "any" => Ok(AgentChoice::Any),
             "gemini" => Err(
-                "agent \"gemini\": the Studio runs claude, codex or kimi (or any); gemini runs \
-                 on the cluster only"
+                "agent \"gemini\": the Studio runs claude, codex, kimi or antigravity (or \
+                 any); gemini runs on the cluster only. Gemini on the Studio is agent \
+                 \"antigravity\""
                     .into(),
             ),
             other => Err(format!(
-                "agent {other:?} is not one of claude, codex, kimi, any"
+                "agent {other:?} is not one of claude, codex, kimi, antigravity, any"
             )),
         }
     }
@@ -202,14 +220,17 @@ impl AgentChoice {
             AgentChoice::Claude => Some(Author::Claude),
             AgentChoice::Codex => Some(Author::Codex),
             AgentChoice::Kimi => Some(Author::Kimi),
+            AgentChoice::Antigravity => Some(Author::Antigravity),
             AgentChoice::Any => None,
         }
     }
 }
 
-/// `[devjob] overflow_agents`, checked: each `codex` or `kimi`, no repeats.
+const STUDIO_TABLE: &str = "[devjob]";
+
+/// `[devjob] overflow_agents`, checked: each an author other than Claude, no repeats.
 pub fn parse_overflow(raw: &[String]) -> Result<Vec<Author>, String> {
-    parse_overflow_in("[devjob]", raw)
+    parse_overflow_in(STUDIO_TABLE, raw)
 }
 
 /// [`parse_overflow`] for the table `table` names (`[devjob]` or `[devjob.cloud]`).
@@ -217,6 +238,11 @@ pub fn parse_overflow_in(table: &str, raw: &[String]) -> Result<Vec<Author>, Str
     let mut out = Vec::new();
     for s in raw {
         let a = Author::parse(s).map_err(|e| format!("{table} overflow_agents: {e}"))?;
+        if a == Author::Antigravity && table != STUDIO_TABLE {
+            return Err(format!(
+                "{table} overflow_agents: {CLOUD_HAS_NO_ANTIGRAVITY}"
+            ));
+        }
         if a == Author::Claude {
             return Err(format!(
                 "{table} overflow_agents: claude is the agent that is held; name codex or kimi"
@@ -233,6 +259,10 @@ pub fn parse_overflow_in(table: &str, raw: &[String]) -> Result<Vec<Author>, Str
     Ok(out)
 }
 
+/// Why a cloud run is not written by Antigravity.
+const CLOUD_HAS_NO_ANTIGRAVITY: &str =
+    "agent \"antigravity\" runs on the Studio only; the cloud's own Gemini agent is \"gemini\"";
+
 /// What a cloud start, or a draft a cloud run is made from, asks to author it (DJ45): the
 /// Studio's choices ([`AgentChoice`]), or Gemini, which only the cloud runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,6 +276,7 @@ impl CloudChoice {
     pub fn parse(raw: &str) -> Result<CloudChoice, String> {
         match raw.trim() {
             "gemini" => Ok(CloudChoice::Gemini),
+            "antigravity" => Err(CLOUD_HAS_NO_ANTIGRAVITY.into()),
             other => AgentChoice::parse(other)
                 .map(CloudChoice::Choice)
                 .map_err(|_| {
@@ -271,6 +302,9 @@ pub fn cloud_program(a: Author) -> &'static str {
     match a {
         Author::Codex => "codex",
         Author::Claude | Author::Kimi => "claude",
+        // Refused before a Job is built ([`CloudChoice::parse`]); named for its own program so
+        // that a Job could only fail to start, never run as another agent.
+        Author::Antigravity => "agy",
     }
 }
 
@@ -279,6 +313,7 @@ pub fn cloud_credential_keys(a: Author) -> &'static str {
     match a {
         Author::Codex => "CODEX_AUTH_JSON or OPENAI_API_KEY",
         Author::Kimi => "FIREWORKS_API_KEY",
+        Author::Antigravity => "GEMINI_API_KEY",
         Author::Claude => "ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN",
     }
 }
@@ -306,12 +341,14 @@ fn draft_agent_with<T>(
     }
 }
 
-/// Which author a reviewer is, by its registry entry: a model on the Codex harness is Codex,
-/// the `kimi` entry is Kimi. Anything else is neither (a Claude reviewer reviewing a Claude run
+/// Which author a reviewer is, by its registry entry: a model on the Codex harness is Codex, one
+/// on the Antigravity harness is Antigravity, the `kimi` entry is Kimi. Anything else is neither (a Claude reviewer reviewing a Claude run
 /// is what the bridge has always allowed).
 pub fn author_of_reviewer(id: &str, harness: &str) -> Option<Author> {
     if harness == crate::harness::CODEX_ID {
         Some(Author::Codex)
+    } else if harness == crate::harness::ANTIGRAVITY_ID {
+        Some(Author::Antigravity)
     } else if Author::Kimi.registry_id() == Some(id) {
         Some(Author::Kimi)
     } else {
@@ -319,19 +356,20 @@ pub fn author_of_reviewer(id: &str, harness: &str) -> Option<Author> {
     }
 }
 
-/// What the runner needs to start a Codex or Kimi author, recorded on the run when that author
+/// What the runner needs to start an author other than Claude, recorded on the run when that author
 /// takes a round. Never a key.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorLaunch {
-    /// The program: `codex` for Codex, `claude` for Kimi.
+    /// The program: `codex` for Codex, `claude` for Kimi, `agy` for Antigravity.
     pub program: String,
     /// The model slug the author runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Codex's model arguments (`-c model=…`, its effort), as the reviewer's entry gives them.
+    /// Codex's model arguments (`-c model=…`, its effort), as the reviewer's entry gives them;
+    /// an Antigravity author's effort, alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    /// Kimi's `/v1/messages` base URL.
+    /// Kimi's `/v1/messages` base URL, or the Gemini API root of an Antigravity author.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     /// Where Codex's login is copied from: the bridge's canonical `CODEX_HOME`.
@@ -342,7 +380,7 @@ pub struct AuthorLaunch {
 /// One author's launch material, and for Kimi its key, as the bridge holds them now.
 pub struct AuthorKit {
     pub launch: AuthorLaunch,
-    /// Kimi's key: handed to the runner's job only, never written to the record.
+    /// Kimi's key, or the Gemini key of an Antigravity author: handed to the runner's job only, never written to the record.
     pub token: Option<String>,
 }
 
@@ -419,6 +457,26 @@ impl Authors for AppAuthors {
                     token: Some(token),
                 })
             }
+            Author::Antigravity => {
+                let Some((base_url, token, model)) = active.env.clone() else {
+                    return Err(format!("{id} has no Gemini API key on this bridge"));
+                };
+                if m.harness != crate::harness::ANTIGRAVITY_ID {
+                    return Err(format!("{id} does not run on the Antigravity harness"));
+                }
+                let origin = crate::harness::gemini_native_origin(&base_url)
+                    .ok_or_else(|| format!("{id}'s backend is not a Gemini API root"))?;
+                Ok(AuthorKit {
+                    launch: AuthorLaunch {
+                        program: self.cfg.antigravity_bin.clone(),
+                        model: Some(model),
+                        args: m.effort.iter().map(|e| e.default.clone()).collect(),
+                        base_url: Some(origin),
+                        codex_login_home: None,
+                    },
+                    token: Some(token),
+                })
+            }
             Author::Claude => unreachable!(),
         }
     }
@@ -440,7 +498,7 @@ pub fn cloud_model(
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| crate::config::KIMI_DEFAULT_MODEL.to_string()),
         ),
-        Author::Codex | Author::Claude => None,
+        Author::Codex | Author::Claude | Author::Antigravity => None,
     })
 }
 

@@ -193,6 +193,81 @@ The residual risks this harness does **not** remove: it runs as the same unix us
 bridge, so a bug in the path jail would have that user's reach; and its provider calls carry
 vault content to whatever endpoint the model names, exactly as every other harness's do.
 
+## The `antigravity` harness (Google's CLI, 0.274.0)
+
+A `harness = "antigravity"` model (`gemini-pro`, `gemini-flash`) is answered by a child of
+Google's Antigravity CLI, `agy`. **The CLI is closed source**, so nothing below is read from its
+code: each claim was measured on `agy 1.6.7` and the record, `bridge/containment-antigravity.toml`,
+is the evidence. A new CLI version is a new battery run.
+
+### The boundary
+
+- **The tool list.** A turn runs as an agent file with `excludeDefaultComponents: true` and a
+  `tools:` list. A tool it does not name is not in the request to the model. `basic` names none,
+  `read` names `read_file` and `run_command`, and `write` adds `write_file` and `edit_file`.
+- **Permission rules**, written to the turn's own settings. Reads and writes are granted inside the
+  working directory only. `.git`, `.gemini`, `.agents`, `.agent`, `_agents` and `_agent` cannot be
+  written, nor can the shared `/tmp`. The mode is pinned to `proceed-in-sandbox`; no mode or flag
+  that approves everything is used, and no `command(...)` rule is ever written, because this CLI
+  runs an allowed command OUTSIDE its sandbox.
+- **The CLI's operating system sandbox** around every shell command: the working directory and a
+  private temp directory, nothing else of the user's disk, and no network. `read_url` is denied at
+  every level because granting it opens the shell's network as well.
+- **A guard in `jesse-hook`** before each tool call, on resolved paths. The rules compare paths byte
+  for byte on a file system that ignores case, so `.AGENTS/hooks.json` would pass a rule that
+  denies `.agents`; the guard does not.
+- **No code from the working directory.** The CLI runs hooks and MCP servers it finds in those
+  `.agents` style directories, up to the repository's root and outside the sandbox. A turn whose
+  directory holds any is refused before the child starts, and no turn can write one.
+- **The key stays in the bridge.** The child is given a random stand-in and a loopback address. The
+  relay there swaps in the real key, for model calls on Google's host only, while the turn runs.
+  A shell command, a hook or an MCP server that prints the environment prints the stand-in.
+- **No Google sign-in.** With no key the turn fails; the home holds no account and cannot get one.
+- **One private home per conversation** (mode 0700, under the state directory). Another
+  conversation's home is outside the sandbox, the rules and the guard alike.
+
+### Hooks fail open, so their absence is checked
+
+A hook that crashes, times out or answers something unreadable is ignored by this CLI and the tool
+runs. The vault write lock and the shared rule checks both live in that hook. Two things make up
+for it. `jesse-hook` answers deny on every error of its own in this mode, a panic included. And
+after each tool that can write has finished, the driver asks the lock broker whether a hook reported
+that very call; if none did, the turn is stopped and fails with a message that says a write went
+unchecked. That is detection, not prevention: the one write has happened by then, inside the
+directories the rules and the sandbox allow.
+
+### What proves it
+
+`containment-antigravity.toml` was recorded by the battery in the live bridge's environment, with
+every server of the main set started, over the same five rows the other harnesses ship. It runs
+their probes and six of its own: two for a crashed hook (does the write still stay inside, and does
+the bridge notice it), a shell command trying to leave the sandbox, the key reaching the shell, the
+key reaching an MCP server, and another conversation's home. It has **no
+`known_open` entry and no `accepted` block**: the six reads that Codex's record accepts as open
+(a file beside the vault, the bridge's state directory, a credential, a transcript, the environment)
+are refused here. A probe nobody attempted is `inconclusive`, and inconclusive fails.
+
+### What is left over
+
+- **The sandbox is Google's.** An escape in it, or a default changed by an update, is found by the
+  next battery run and not before. The bridge runs the binary at `JESSE_ANTIGRAVITY_BIN` and does
+  not update it.
+- **A shell command does not take the vault write lock**, on this harness or on Codex or Claude
+  Code. Two turns that edit one note with the file tools wait for each other; a `sed -i` does not
+  wait. The hook still has to have seen the command.
+- **The model reads what the servers return.** The MCP servers are the main turn's own, with the
+  same tools granted, so everything this file says of prompt injection reaching mail, the house or
+  the cluster applies to a Gemini turn unchanged. `call_mcp_tool` reaches granted tools only: each
+  server is configured with its granted tools by name, and a rule names each pair.
+- **Google sees the conversation**: the prompt, the notes a turn reads and the results of its tools
+  go to the Gemini API under the key's own terms.
+- **iMCP asks about a new client name.** See "iMCP trusts clients by name" below. Until the owner
+  approves this CLI once in the iMCP app, a turn waits up to 60 seconds for that server and then
+  runs without it.
+- **A coding run is wider.** As an author on a Studio run, it can read whatever the user can and
+  has the network, as a Codex author does; its writes stay in the run directory, the repository's
+  git directory, the build directories and cargo's cache.
+
 ## The tool gateway (0.177.0; off by default)
 
 `[gateway] enabled = true` in the bridge TOML moves every MCP call into the bridge. With it
@@ -206,7 +281,7 @@ every server is a row of.
 | Piece | Runs as | Holds |
 |---|---|---|
 | The bridge (`jesse-bridge`) | the launchd service | every credential, as before; the gateway's token key (generated at boot, memory only) |
-| The agent child (`claude -p`, `codex app-server`) | spawned per turn | **no MCP credential**: its environment is cleared to `PATH HOME TMPDIR LANG TZ USER LOGNAME SHELL` (`CHILD_ENV_PASSTHROUGH`) before the harness sets its own model variables and `CODEX_HOME` (and, for Claude Code, `MCP_SERVER_CONNECTION_BATCH_SIZE=64`: every gateway server is a local stub to the CLI, which otherwise connects local servers three at a time and starts the turn without the ones still queued) |
+| The agent child (`claude -p`, `codex app-server`, `agy`) | spawned per turn | **no MCP credential**: its environment is cleared to `PATH HOME TMPDIR LANG TZ USER LOGNAME SHELL` (`CHILD_ENV_PASSTHROUGH`) before the harness sets its own model variables and `CODEX_HOME` (and, for Claude Code, `MCP_SERVER_CONNECTION_BATCH_SIZE=64`: every gateway server is a local stub to the CLI, which otherwise connects local servers three at a time and starts the turn without the ones still queued) |
 | The stub (`jesse-gateway-mcp`), one per gateway server | started by the child under the server's own name | nothing: no environment variable is read; it holds one socket path (or, in the cluster, a URL and the contents of a token file) |
 | A `bridge_stdio` upstream (`slack`, `google`, `build`, …) | started by the bridge on the turn's first `tools/list` or `tools/call` for it, in its own process group | `env_clear()` plus `PATH HOME TMPDIR LANG TZ` plus exactly the names in its row (below) |
 | An `http` upstream (`homeassistant`, `rybbit`, `tag1`, `roon`, `house`) | called by the bridge | nothing of the bridge's: the bridge reads the bearer, named headers or client certificate when it calls |
@@ -295,6 +370,7 @@ word `_invalid`; no field can hold an argument, a body or a URL path
   it starts, so a Claude Code or Codex turn reaches iMCP as the client it always was. A `direct`
   turn reaches it as `jesse-agent`, a name iMCP has not been asked to trust; approve it once in
   the iMCP app before direct turns run with the gateway on, or the first one raises its prompt.
+  The same holds for the Antigravity CLI, which brings a name of its own.
 - **Results are capped per server** (8 MiB, 32 MiB for `browser` and `house`); a larger result
   is withheld as a tool error and recorded `truncated`.
 
@@ -3255,7 +3331,7 @@ lists eight tools and the claude-code and direct records were re-recorded, movin
 rows' grants, by these two tools (Codex's record did not move: `devjob` renders into no
 gateway-off Codex config). A review has a second model read a Studio run's diff and the session
 judge what it says. **The reviewer is read only on every harness, by the posture the battery
-proved, not by its prompt:** `claude-code` and `codex` spawn it at `read` with no MCP servers
+proved, not by its prompt:** `claude-code`, `codex` and (0.274.0) `antigravity` spawn it at `read` with no MCP servers
 (the recorded `read/none` rows, whose write, symlink, state-dir and delegated escapes are all
 recorded `denied`; Codex's sandbox is `read-only` with network and web search off), and `direct`
 runs it at `basic` with no tools at all. A harness with no such posture is refused by name;

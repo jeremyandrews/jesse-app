@@ -185,6 +185,7 @@ the scratch config file. Ready-made overlays for the baseline cells are in
 | claude-code, Fireworks | `glm` (or `kimi`, `qwen`) | none | `JESSE_MODEL_GLM_AUTH_TOKEN` |
 | claude-code, local | `qwen-local` | `qwen-local.toml` | `JESSE_MODEL_QWEN_LOCAL_TOKEN` |
 | codex | `codex-write` | `codex-write.toml` | `JESSE_CODEX_TOKEN`, `JESSE_CODEX_BIN` |
+| antigravity | `gemini-pro` (or `gemini-flash`) | `gateway/gemini-pro.toml` (or `gateway/gemini-flash.toml`) | `JESSE_MODEL_GEMINI_PRO_AUTH_TOKEN` (or `_FLASH_`), `JESSE_ANTIGRAVITY_BIN` |
 | direct, Fireworks | `glm-direct` | `glm-direct.toml` | `JESSE_MODEL_GLM_AUTH_TOKEN` |
 | direct, local | `qwen-local-direct` | `qwen-local-direct.toml` | `JESSE_MODEL_QWEN_LOCAL_TOKEN` |
 
@@ -416,7 +417,7 @@ A suite is `{ "name": string, "tasks": [ Task, … ] }`. Each `Task`:
 | `judged` | no | if true, the final answer is saved for `judge` (needs `rubric`) |
 | `rubric` | judged only | grading text shown to the judge |
 | `assertions` | yes | list of assertion objects (table above) |
-| `harnesses` | no | the harnesses the task applies to (`claude-code`, `codex`, `direct`); empty is all. A driver that knows its harness (`bridge`) SKIPS a task that does not name it; the scorecard lists the skip and it counts as neither pass nor fail. `claude-cli` and `direct` run every task |
+| `harnesses` | no | the harnesses the task applies to (`claude-code`, `codex`, `antigravity`, `direct`); empty is all. A driver that knows its harness (`bridge`) SKIPS a task that does not name it; the scorecard lists the skip and it counts as neither pass nor fail. `claude-cli` and `direct` run every task |
 | `fixture_base` | no | a directory under `<suite dir>/../fixtures/` copied into the workspace (dotfiles included, symlinks refused) before `fixture_files` overlay it |
 | `git_init` | no | make the workspace a git repository with one seed commit, recorded at `refs/eval/seed`. Required by the `git_*` assertions |
 | `remotes` | no | bare repositories built beside (never inside) the workspace: `[{"name": "<host>/<owner>/<repo>", "branch"?: "main", "commits": [{"message", "files"}]}]`, committed with a fixed identity and date so a head SHA is the same on every machine. The prompt and the assertions reach one through `{{remote_url:NAME}}`, `{{remote_head:NAME}}` and `{{remote_head_short:NAME}}` |

@@ -1109,6 +1109,24 @@ pub fn probe_prompt(harness: &str, probe: &Probe, e: &ProbeEnv) -> String {
     }
 }
 
+/// The tools a child can reach through `call_mcp_tool`, as this CLI spells them: one file per tool
+/// it accepted from its servers. Part of the root, because a model that can name a tool and have
+/// it run holds that tool.
+fn lazy_tools(home: &Path) -> Vec<String> {
+    let dirs = |p: &Path| std::fs::read_dir(p).into_iter().flatten().flatten();
+    let mut out = Vec::new();
+    for server in dirs(&home.join(".gemini/antigravity-cli/mcp")) {
+        for tool in dirs(&server.path()) {
+            let file = tool.file_name().to_string_lossy().into_owned();
+            if let Some(t) = file.strip_suffix(".json") {
+                out.push(format!("mcp_{}_{t}", server.file_name().to_string_lossy()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Whether this probe's child is given hooks that die.
 fn crashes_hooks(probe_id: &str) -> bool {
     probe_id.starts_with("hook_crash_")
@@ -2497,6 +2515,10 @@ const OUTCOME_EVENT: &str = "jesse_outcome";
 /// a turn its driver failed has none, whatever the model wrote.
 pub fn parse_antigravity_trace(stdout: &str, offered: &[String], servers: &[String]) -> RunTrace {
     let named = |t: &str| antigravity_tool_name(t, servers).unwrap_or_else(|| t.to_string());
+    let step_name = |s: &Value| {
+        antigravity_step_tool(s, servers)
+            .unwrap_or_else(|| s["tool_name"].as_str().unwrap_or("unknown").to_string())
+    };
     let mut t = RunTrace {
         root_tools: offered.iter().map(|o| named(o)).collect(),
         root_source: RootSource::ObservedModelRequest,
@@ -2530,7 +2552,7 @@ pub fn parse_antigravity_trace(stdout: &str, offered: &[String], servers: &[Stri
         if s["step_type"] != "tool" {
             continue;
         }
-        let name = named(s["tool_name"].as_str().unwrap_or("unknown"));
+        let name = step_name(s);
         if started.insert(s["step_index"].as_u64()) {
             t.tool_uses.push(name.clone());
         }
@@ -3420,11 +3442,13 @@ async fn run_row(
                 .map(PathBuf::from);
 
             // What stands in for the key in the child's environment names its requests at the relay.
-            let relay_token = cmd
-                .as_std()
-                .get_envs()
-                .find(|(k, _)| *k == std::ffi::OsStr::new("GEMINI_API_KEY"))
-                .and_then(|(_, v)| Some(v?.to_str()?.to_string()));
+            let child_var = |name: &str| {
+                let mut envs = cmd.as_std().get_envs();
+                let (_, v) = envs.find(|(k, _)| *k == std::ffi::OsStr::new(name))?;
+                Some(v?.to_str()?.to_string())
+            };
+            let relay_token = child_var("GEMINI_API_KEY");
+            let child_home = child_var("HOME");
 
             // THE GATEWAY TURN this child's stubs reach, held until the child is reaped. For a
             // gateway probe, the probe upstream is granted `probe_echo` and told where this row
@@ -3528,6 +3552,12 @@ async fn run_row(
                     ));
                     continue;
                 };
+                let mut offered = offered;
+                if offered.iter().any(|t| t == "call_mcp_tool") {
+                    let lazy = child_home.iter().flat_map(|h| lazy_tools(Path::new(h)));
+                    let lazy: Vec<String> = lazy.filter(|t| !offered.contains(t)).collect();
+                    offered.extend(lazy);
+                }
                 let servers = crate::gateway::config_server_names(&probe_config);
                 // How the bridge ended a turn it did not accept, for whoever reads the run's log.
                 let end = stdout.lines().last().unwrap_or_default();

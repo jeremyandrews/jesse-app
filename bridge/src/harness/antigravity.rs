@@ -184,6 +184,34 @@ fn posture(capability: Capability) -> Posture {
     }
 }
 
+/// The CLI's one tool for calling a server's tool whose definition the model was not sent. The CLI
+/// adds it by itself when a server has such a tool, and refuses an agent that lists it by name.
+const LAZY_CALL: &str = "call_mcp_tool";
+
+/// The servers whose tools are in front of the model from the start ("eager"); the rest are named
+/// in the instructions and called through [`LAZY_CALL`].
+///
+/// NOT ALL OF THEM, because the CLI has 20,000 tokens for tool definitions and no setting for it.
+/// It fills them smallest first and drops the rest WITHOUT A WORD: a main turn that asked for all
+/// 424 was sent 176, one of Slack's seven among them. These are the ones a conversation reaches
+/// for most, at about 13,000 tokens together (measured 2027-01-02). One that outgrew the budget
+/// would still be reachable, since the instructions name every tool of every server.
+const EAGER_SERVERS: [&str; 13] = [
+    "qmd",
+    "search",
+    "inbound",
+    "places",
+    "reminders",
+    "fastmail",
+    "slack",
+    "whatsapp",
+    "imcp",
+    "healthdb",
+    "housedb",
+    "roon",
+    "build",
+];
+
 /// The three settings that make the sandbox hold, pinned rather than left to a default that
 /// depends on the account: `auto` mode decides by itself which commands may leave the sandbox.
 const SANDBOX_SETTINGS: [(&str, &str); 3] = [
@@ -563,6 +591,9 @@ pub fn guard_refusal(payload: &HookPayload, guard: &AntigravityGuard) -> Option<
             protected.map(|n| format!("no turn may write under `{n}`. Nothing was written."))
         }
         "manage_task" | "update_steps" => None,
+        // Which server and which tool is the permission rules' question: `mcp(server/tool)` holds
+        // both spellings of a call.
+        LAZY_CALL => None,
         t if t.starts_with("mcp_") => None,
         other => Some(format!("the tool `{other}` is not available in this turn.")),
     }
@@ -634,8 +665,8 @@ fn expand(s: &str, get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
 /// lets a named one run without a prompt nobody is there to answer. A server with no granted
 /// tool is LEFT OUT: this CLI reads an empty `enabledTools` as "all of them".
 ///
-/// Every tool is `eager`, which puts its schema in front of the model from the start. Lazy tools
-/// are called through one generic tool, whose name says nothing to the activity line.
+/// The tools of [`EAGER_SERVERS`] are `eager`. The rest stay lazy and are listed for the model by
+/// [`agent_file`].
 ///
 /// Each stdio server is given its own row's variables and nothing else of the bridge's: this
 /// child's environment is nearly empty, so what a server needs is named here.
@@ -720,13 +751,15 @@ fn antigravity_mcp(
                 )))
             }
         }
-        let eager: Map<String, Value> = granted
-            .iter()
-            .map(|t| (t.clone(), json!({ "eager": true })))
-            .collect();
         entry.insert("timeoutSeconds".into(), json!(MCP_TIMEOUT_SECS));
         entry.insert("enabledTools".into(), json!(granted));
-        entry.insert("tools".into(), Value::Object(eager));
+        if EAGER_SERVERS.contains(&name.as_str()) {
+            let eager: Map<String, Value> = granted
+                .iter()
+                .map(|t| (t.clone(), json!({ "eager": true })))
+                .collect();
+            entry.insert("tools".into(), Value::Object(eager));
+        }
         rules.extend(granted.iter().map(|t| format!("mcp({name}/{t})")));
         out.insert(name.clone(), Value::Object(entry));
     }
@@ -775,8 +808,19 @@ const AUTHOR_SHELL_NOTE: &str = "The shell runs in a sandbox. It can read the di
 /// The CLI's own prompt sections are left out. With them it also adds its default tools, which
 /// would make the list above no list at all. What it drops with them is its discovery of
 /// instruction files, so the working directory's is put in here.
-fn agent_file(capability: Capability, cwd: &Path, doc: Option<&(String, String)>) -> String {
+///
+/// `servers` is the turn's server set as written for the child, and `schemas` the directory the
+/// CLI writes each tool's definition into as its server connects.
+fn agent_file(
+    capability: Capability,
+    cwd: &Path,
+    doc: Option<&(String, String)>,
+    servers: &Value,
+    schemas: &Path,
+) -> String {
     let p = posture(capability);
+    let servers = servers["mcpServers"].as_object();
+    let servers = servers.filter(|s| !s.is_empty());
     let mut s = format!(
         "---\nname: {AGENT_NAME}\ndescription: The agent this turn runs as.\nmainAgent: true\n\
          subagent: false\nexcludeDefaultComponents: true\ntools: [{}]\n---\n",
@@ -789,12 +833,13 @@ fn agent_file(capability: Capability, cwd: &Path, doc: Option<&(String, String)>
         );
         return s;
     }
+    let mut index = String::new();
     s.push_str(&format!(
         "# How this turn works\n\n\
          - Your working directory is `{}`. A relative path in the instructions or the request is \
          relative to it. The file tools take full paths.\n\
          - `read_file` reads text, images and PDFs. To find files and text, use the shell (`ls`, \
-         `find`, `grep`, `rg`).\n\
+         `find`, `grep`).\n\
          - {CHAT_SHELL_NOTE}\n",
         cwd.display()
     ));
@@ -806,10 +851,28 @@ fn agent_file(capability: Capability, cwd: &Path, doc: Option<&(String, String)>
         }
         _ => "- This turn may read and not write. If the request needs a change, say so.\n",
     });
+    if let Some(servers) = servers {
+        s.push_str(&format!(
+            "- The servers listed at the end of these instructions reach the outside world: \
+             search, mail, calendars, the house. Use them when the request needs them. A tool \
+             you hold as `mcp_<server>_<tool>` is called directly. Any other is called with \
+             `{LAZY_CALL}` (`ServerName`, `ToolName`, `Arguments`), after one look at its \
+             parameters in `{}/<server>/<tool>.json` with `read_file`. Not finding a tool among \
+             your own is never a reason to say that it is missing.\n",
+            schemas.display()
+        ));
+        for (name, spec) in servers {
+            let tools: Vec<&str> = spec["enabledTools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            index.push_str(&format!("- `{name}`: {}\n", tools.join(", ")));
+        }
+    }
     s.push_str(
-        "- Tools named `mcp_<server>_<tool>` reach the outside world: search, mail, calendars, \
-         the house. Use them when the request needs them.\n\
-         - Work until the request is done, then answer in your last message. Only what that \
+        "- Work until the request is done, then answer in your last message. Only what that \
          message says is read. Never describe something as done that you did not do; say plainly \
          what you could not do.\n",
     );
@@ -817,6 +880,9 @@ fn agent_file(capability: Capability, cwd: &Path, doc: Option<&(String, String)>
         s.push_str(&format!(
             "\n# Instructions of the working directory (`{name}`)\n\n{text}\n"
         ));
+    }
+    if !index.is_empty() {
+        s.push_str(&format!("\n# Servers and their tools\n\n{index}"));
     }
     s
 }
@@ -1130,6 +1196,7 @@ impl Antigravity {
         let attachments = req
             .attachment_dir
             .map(|d| d.canonicalize().unwrap_or_else(|_| d.to_path_buf()));
+        let schemas = app_data(&home).join("mcp");
         let p = posture(req.capability);
         let mut allow: Vec<String> = expand_rules(&p.allow, &cwd);
         if req.capability > Capability::Basic {
@@ -1139,6 +1206,7 @@ impl Antigravity {
                     .map(|d| format!("read_file({})", d.display())),
             );
             allow.push(format!("read_file({})", home.join(SHELL_DIR).display()));
+            allow.push(format!("read_file({})", schemas.display()));
         }
         allow.extend(mcp_rules);
         // A working directory that is itself inside the shared temp directory (a scratch vault)
@@ -1156,7 +1224,7 @@ impl Antigravity {
         // is written there and the model is told to read it.
         let brain = app_data(&home).join("brain");
         let guard = AntigravityGuard {
-            read: [cwd.clone(), brain]
+            read: [cwd.clone(), brain, schemas.clone()]
                 .into_iter()
                 .chain(attachments)
                 .collect(),
@@ -1181,7 +1249,7 @@ impl Antigravity {
                 slug,
                 allow,
                 deny,
-                agent: agent_file(req.capability, &cwd, doc.as_ref()),
+                agent: agent_file(req.capability, &cwd, doc.as_ref(), &servers, &schemas),
                 servers,
                 hooks,
                 shell: CHAT_SHELL.to_string(),
@@ -1329,6 +1397,8 @@ pub fn antigravity_author(p: &AntigravityAuthor<'_>) -> Result<AntigravityRound,
         capability,
         p.worktree,
         instruction_file(p.worktree, None).as_ref(),
+        &Value::Null,
+        Path::new(""),
     )
     .replace(CHAT_SHELL_NOTE, AUTHOR_SHELL_NOTE);
     write_child_files(
@@ -1395,8 +1465,8 @@ impl Harness for Antigravity {
     }
 
     fn capability_args(&self, cfg: &Config, capability: Capability, mcp: McpSet) -> Vec<String> {
-        let mut args = antigravity_capability_args(capability);
         let allowed = row_allowed_tools(cfg, capability, mcp);
+        let mut args = antigravity_capability_args(capability);
         args.extend(
             crate::gateway::config_server_names(mcp.config())
                 .iter()
@@ -1526,6 +1596,7 @@ impl SpawnedHarness for Antigravity {
             }
             // `manage_task` only steers a command that was already let through.
             "read_file" | "manage_task" | "update_steps" => WriteTarget::None,
+            LAZY_CALL => WriteTarget::None,
             t if t.starts_with("mcp_") => WriteTarget::None,
             // The shell, and anything this build does not know.
             _ => WriteTarget::Global,
@@ -1611,6 +1682,9 @@ fn failure(text: &str) -> ClaudeOutcome {
 
 /// The bridge's one name for a tool, so the clients' activity line and the usage audit need not
 /// know this CLI's. `None` for the CLI's own bookkeeping.
+///
+/// `servers` are the turn's own; those of the table are known without being named, since the
+/// gateway adds some that the turn's configuration does not list.
 pub fn antigravity_tool_name(tool: &str, servers: &[String]) -> Option<String> {
     Some(match tool {
         "run_command" => "Bash".to_string(),
@@ -1622,13 +1696,28 @@ pub fn antigravity_tool_name(tool: &str, servers: &[String]) -> Option<String> {
             // The longest match, so a server whose name begins another's cannot claim its tools.
             Some(rest) => servers
                 .iter()
-                .filter_map(|s| Some((s, rest.strip_prefix(s.as_str())?.strip_prefix('_')?)))
+                .map(String::as_str)
+                .chain(crate::mcpservers::MCP_SERVERS.iter().map(|r| r.name))
+                .filter_map(|s| Some((s, rest.strip_prefix(s)?.strip_prefix('_')?)))
                 .max_by_key(|(s, _)| s.len())
                 .map(|(s, t)| format!("mcp__{s}__{t}"))
                 .unwrap_or_else(|| other.to_string()),
             None => other.to_string(),
         },
     })
+}
+
+/// [`antigravity_tool_name`] of one step of the stream, where a lazy call is named for the tool it
+/// calls and not for the one that carries it.
+pub fn antigravity_step_tool(step: &Value, servers: &[String]) -> Option<String> {
+    let tool = step["tool_name"].as_str().unwrap_or_default();
+    if tool == LAZY_CALL {
+        let arg = |k: &str| step["tool_info"]["parameters"][k].as_str();
+        if let (Some(s), Some(t)) = (arg("ServerName"), arg("ToolName")) {
+            return Some(format!("mcp__{s}__{t}"));
+        }
+    }
+    antigravity_tool_name(tool, servers)
 }
 
 /// A tool whose completion means something may have been written, so a hook must have seen it.
@@ -1736,7 +1825,7 @@ impl TurnState {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let info = &s["tool_info"];
-        let name = antigravity_tool_name(tool, &self.servers);
+        let name = antigravity_step_tool(s, &self.servers);
         if let Some(name) = &name {
             if self.started.insert(step) {
                 sink.tool_activity(ToolActivity::used(name.clone()));
@@ -1956,6 +2045,46 @@ mod tests {
         }
     }
 
+    /// A lazy call is named for the tool it calls, so the activity line, the usage audit and the
+    /// write checks see one name for one tool however it was reached.
+    #[test]
+    fn a_lazy_call_is_named_for_the_tool_it_carries() {
+        let step =
+            |tool: &str, p: Value| json!({"tool_name": tool, "tool_info": {"parameters": p}});
+        let name = |s: &Value| antigravity_step_tool(s, &[]).unwrap();
+        let lazy = step(
+            LAZY_CALL,
+            json!({"ServerName": "google-sheets", "ToolName": "read_sheet_values"}),
+        );
+        assert_eq!(name(&lazy), "mcp__google-sheets__read_sheet_values");
+        let eager = step("mcp_google-sheets_read_sheet_values", json!({}));
+        assert_eq!(name(&eager), name(&lazy));
+        // Nothing to name it for: it keeps its own name rather than vanish from the trace.
+        assert_eq!(name(&step(LAZY_CALL, json!({}))), LAZY_CALL);
+    }
+
+    /// The CLI drops what its tool budget cannot hold and says nothing, so every server's tools
+    /// are listed in the instructions, eager or not.
+    #[test]
+    fn the_instructions_name_every_tool_of_every_server() {
+        let servers = json!({"mcpServers": {
+            "qmd": {"enabledTools": ["query", "get"]},
+            "plex": {"enabledTools": ["search_library"]},
+        }});
+        let file = |level, servers: &Value| {
+            agent_file(level, Path::new("/v"), None, servers, Path::new("/h/mcp"))
+        };
+        let read = file(Capability::Read, &servers);
+        assert!(read.contains("- `qmd`: query, get\n"), "{read}");
+        assert!(read.contains("- `plex`: search_library\n"), "{read}");
+        assert!(read.contains("`/h/mcp/<server>/<tool>.json`"), "{read}");
+        let none = file(Capability::Read, &json!({"mcpServers": {}}));
+        assert!(!none.contains(LAZY_CALL), "{none}");
+        // The CLI refuses an agent that lists the carrier itself.
+        let tools = read.lines().find(|l| l.starts_with("tools:")).unwrap();
+        assert!(!tools.contains(LAZY_CALL), "{tools}");
+    }
+
     /// Each refusal beside the nearest call that is let through, so a guard that refused
     /// everything would fail here too.
     #[test]
@@ -2053,6 +2182,7 @@ mod tests {
         tools.sort_unstable();
         assert_eq!(tools, ["get", "query"]);
         assert_eq!(servers["qmd"]["tools"]["query"]["eager"], true);
+        assert!(servers["web"].get("tools").is_none(), "not one of the few");
         // Emptied by name, so the key's stand-in is not inherited either.
         assert_eq!(servers["qmd"]["env"][KEY_ENV], "");
         assert_eq!(servers["web"]["serverUrl"], "https://h/7");
